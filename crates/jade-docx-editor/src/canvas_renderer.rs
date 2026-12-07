@@ -6530,6 +6530,8 @@ where
     edit_render_this_pass: bool,
     /// Dirty visible pages a lazy band edit left unpainted (session lifetime).
     band_redraw_skipped_pages: Cell<u64>,
+    /// Skipped table cell fragments kept in place across terminal band seeks.
+    band_redraw_retained_seek_cells: u64,
     band_redraw_fallback_page_not_dirty: Cell<u64>,
     band_redraw_fallback_no_layout: Cell<u64>,
     band_redraw_fallback_unstable: Cell<u64>,
@@ -12651,6 +12653,7 @@ where
             edit_render_pending: false,
             edit_render_this_pass: false,
             band_redraw_skipped_pages: Cell::new(0),
+            band_redraw_retained_seek_cells: 0,
             band_redraw_fallback_page_not_dirty: Cell::new(0),
             band_redraw_fallback_no_layout: Cell::new(0),
             band_redraw_fallback_unstable: Cell::new(0),
@@ -12786,6 +12789,10 @@ where
     /// Dirty visible pages lazy band edits left unpainted (session lifetime).
     pub fn band_redraw_skipped_pages(&self) -> u64 {
         self.band_redraw_skipped_pages.get()
+    }
+
+    pub fn band_redraw_retained_seek_cells(&self) -> u64 {
+        self.band_redraw_retained_seek_cells
     }
 
     /// Makes band renders paint only the band page. Set for lazy sessions,
@@ -20010,11 +20017,17 @@ where
                 });
         let mut stable_cells =
             preserve_stable_edit_pagination.then(|| self.selection.take_cell_registry());
-        let mut previous_cells = if preserve_pixel_pagination || stable_cells.is_some() {
-            Vec::new()
-        } else {
-            self.selection.take_cell_layouts()
-        };
+        let mut terminal_cells = (!preserve_pixel_pagination
+            && stable_cells.is_none()
+            && trailing_join_band.is_some()
+            && self.band_redraw_plan.is_some())
+        .then(|| self.selection.take_cell_registry());
+        let mut previous_cells =
+            if preserve_pixel_pagination || stable_cells.is_some() || terminal_cells.is_some() {
+                Vec::new()
+            } else {
+                self.selection.take_cell_layouts()
+            };
         // No parked tail outlives the pass that parked it (a handed-over one
         // is detached into `EditDownstream`). One left by a bug would make
         // every later park take its tail instead, copying it per keystroke.
@@ -20479,6 +20492,16 @@ where
             self.table_handles = handles;
             self.table_row_handles = row_handles;
             self.table_counter = keep;
+            if let Some(mut cells) = terminal_cells.take() {
+                let retained = cells.try_retain_skipped_prefix(keep, seek.paragraph_index);
+                self.selection.restore_cell_registry(cells);
+                if retained {
+                    self.band_redraw_retained_seek_cells +=
+                        self.selection.cell_layouts().len() as u64;
+                } else {
+                    previous_cells = self.selection.take_cell_layouts();
+                }
+            }
             let is_skipped_prefix_cell = |cell: &CellLayout| {
                 cell.table_id < keep
                     && cell
@@ -56922,6 +56945,109 @@ mod tests {
             anchored.paragraphs.map(|slot| slot.map(std::ptr::from_ref)),
             full.paragraphs.map(|slot| slot.map(std::ptr::from_ref))
         );
+    }
+
+    #[test]
+    fn final_empty_join_band_keeps_cell_hits_and_resize_metadata_across_page_seek() {
+        let mut document =
+            doc_with_paragraph_texts(&["Page one", "Page two", "Before tail", "", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            unreachable!()
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        let table = table_measure_document().body.unwrap().elements.remove(0);
+        elements.insert(1, table.clone());
+        elements.insert(3, table);
+
+        let mut model = WordDocument::from_document(document);
+        let edited = model.paragraph_count() - 2;
+        let options = Options::default();
+        let make_renderer = || {
+            let (host, _) = PerPageRecordingHost::new(2);
+            CanvasRenderer::with_host(Box::new(host), false).unwrap()
+        };
+        let render_model = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        let mut renderer = make_renderer();
+        renderer.set_band_redraw_enabled(true);
+        render_model(&mut renderer, &model);
+        assert_eq!(renderer.selection.cell_layouts().len(), 8);
+        renderer.set_visible_page_range(Some(2..=2));
+        let band = renderer
+            .trailing_join_band_candidate(&model, edited)
+            .unwrap();
+        model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .pop();
+        model.rebuild_paragraph_surfaces();
+
+        renderer.clear_dirty_regions();
+        renderer.set_incremental_dirty_from(edited);
+        renderer.invalidate_layout_from(edited);
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.prefer_dirty_page_seek_once();
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        renderer.set_selection_range_for_render(Some(SelectionRange::collapsed(
+            TextPosition::new(edited, 0),
+        )));
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        renderer.prefer_trailing_join_band_once(Some(band));
+        render_model(&mut renderer, &model);
+
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((1, EditRenderKind::Band))
+        );
+        assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
+        let mut full = make_renderer();
+        render_model(&mut full, &model);
+        assert_eq!(
+            serde_json::to_value(renderer.selection.cell_layouts()).unwrap(),
+            serde_json::to_value(full.selection.cell_layouts()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(renderer.table_resize_metadata()).unwrap(),
+            serde_json::to_value(full.table_resize_metadata()).unwrap()
+        );
+        let cells = full.selection.cell_layouts().to_vec();
+        for (id, cell) in cells.iter().enumerate() {
+            let x = (cell.left + cell.right) * 0.5;
+            let y = (cell.top + cell.bottom) * 0.5;
+            assert_eq!(full.selection.cell_at_point(x, y), Some(id));
+            assert_eq!(renderer.selection.cell_at_point(x, y), Some(id));
+            for &paragraph in &cell.paragraphs {
+                assert_eq!(
+                    renderer.selection.cell_id_for_paragraph(paragraph),
+                    Some(id)
+                );
+            }
+            let range = Some(SelectionRange::collapsed(TextPosition::new(cell.paragraphs[0], 0)));
+            renderer.selection.set_cell_selection(id, id);
+            full.selection.set_cell_selection(id, id);
+            assert_eq!(
+                renderer.selection.navigate(range, CaretMovement::Right, true, None),
+                full.selection.navigate(range, CaretMovement::Right, true, None),
+            );
+        }
     }
 
     #[test]

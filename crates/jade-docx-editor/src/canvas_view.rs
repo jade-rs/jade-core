@@ -19239,6 +19239,7 @@ impl OffscreenDocumentView {
             /// Dirty visible pages a lazy band edit left unpainted; their
             /// pixels are repainted when fetched.
             skipped_pages: u64,
+            retained_seek_cells: u64,
         }
 
         #[derive(Serialize)]
@@ -19349,6 +19350,7 @@ impl OffscreenDocumentView {
                     .map(|(name, count)| (name.to_string(), count))
                     .collect(),
                 skipped_pages: renderer.band_redraw_skipped_pages(),
+                retained_seek_cells: renderer.band_redraw_retained_seek_cells(),
             },
             span_seek: SpanSeekStatsView {
                 enabled: renderer.span_seek_enabled(),
