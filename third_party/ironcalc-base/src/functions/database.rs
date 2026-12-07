@@ -1,3 +1,6 @@
+#[cfg(target_arch = "wasm32")]
+use regex_lite as regex;
+
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
@@ -698,8 +701,8 @@ impl<'a> Model<'a> {
         // Convert the criteria cell to a string for operator parsing if possible,
         // otherwise fall back to equality via compare_values.
 
-        let mut criteria = match crit_cell {
-            CalcResult::String(s) => s.trim().to_string(),
+        let criteria = match crit_cell {
+            CalcResult::String(s) => s.as_str(),
             CalcResult::Number(n) => {
                 // treat as equality with number
                 return match db_val {
@@ -714,25 +717,23 @@ impl<'a> Model<'a> {
                     _ => false,
                 };
             }
-            CalcResult::EmptyCell | CalcResult::EmptyArg => "".to_string(),
+            CalcResult::EmptyCell | CalcResult::EmptyArg => "",
             CalcResult::Error { .. } => return false,
             CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
                 return false
             }
         };
 
-        // Detect operator prefix
-        let mut op = "="; // default equality (with wildcard semantics for strings)
-        let prefixes = ["<>", ">=", "<=", ">", "<", "="];
-        for p in prefixes.iter() {
-            if criteria.starts_with(p) {
-                op = p;
-                criteria = criteria[p.len()..].trim().to_string();
-                break;
-            }
+        let (op, criteria) = ["<>", ">=", "<=", ">", "<", "="]
+            .iter()
+            .find_map(|&op| criteria.strip_prefix(op).map(|text| (op, text)))
+            .unwrap_or(("", criteria));
+        if criteria.is_empty() && matches!(op, "=" | "<>") {
+            let blank = matches!(db_val, CalcResult::EmptyCell | CalcResult::EmptyArg);
+            return blank == (op == "=");
         }
 
-        let formatted_number = parse_formatted_number(&criteria, &[], self.locale);
+        let formatted_number = parse_formatted_number(criteria, &[], self.locale);
 
         match op {
             ">" | ">=" | "<" | "<=" => {
@@ -752,10 +753,10 @@ impl<'a> Model<'a> {
                 } else {
                     // string comparison (case-insensitive) using compare_values semantics
                     let rhs = CalcResult::String(criteria.to_lowercase());
-                    let lhs = match db_val {
-                        CalcResult::String(s) => CalcResult::String(s.to_lowercase()),
-                        x => x.clone(),
+                    let CalcResult::String(text) = db_val else {
+                        return false;
                     };
+                    let lhs = CalcResult::String(text.to_lowercase());
                     let c = compare_values(&lhs, &rhs);
                     match op {
                         ">" => c > 0,
@@ -767,6 +768,12 @@ impl<'a> Model<'a> {
                 }
             }
             "<>" => {
+                if let CalcResult::Boolean(value) = db_val {
+                    let is_true = criteria.eq_ignore_ascii_case("TRUE");
+                    if is_true || criteria.eq_ignore_ascii_case("FALSE") {
+                        return *value != is_true;
+                    }
+                }
                 // not equal (with wildcard semantics for strings)
                 // If rhs has wildcards and db_val is string, do regex; else use compare_values != 0
                 if let CalcResult::String(s) = db_val {
@@ -800,21 +807,34 @@ impl<'a> Model<'a> {
                         compare_values(db_val, &CalcResult::Number(n)) == 0
                     }
                 } else {
-                    // textual/boolean equals (case-insensitive), wildcard-enabled for strings
-                    if let CalcResult::String(s) = db_val {
-                        if criteria.contains('*') || criteria.contains('?') {
-                            if let Ok(re) = from_wildcard_to_regex(&criteria.to_lowercase(), true) {
-                                return result_matches_regex(
-                                    &CalcResult::String(s.to_lowercase()),
-                                    &re,
-                                );
+                    match db_val {
+                        CalcResult::String(text) => {
+                            let text = text.to_lowercase();
+                            let criterion = criteria.to_lowercase();
+                            if criterion.contains('*') || criterion.contains('?') {
+                                let pattern = if op.is_empty() {
+                                    regex::Regex::new(&format!(
+                                        "^{}",
+                                        super::util::wildcard_regex_pattern(&criterion, false)
+                                    ))
+                                } else {
+                                    from_wildcard_to_regex(&criterion, true)
+                                };
+                                if let Ok(pattern) = pattern {
+                                    return pattern.is_match(&text);
+                                }
+                            }
+                            if op.is_empty() {
+                                text.starts_with(&criterion)
+                            } else {
+                                text == criterion
                             }
                         }
-                        // This is weird but we only need to check if "starts with" for equality
-                        return s.to_lowercase().starts_with(&criteria.to_lowercase());
+                        CalcResult::Boolean(value) => {
+                            criteria.eq_ignore_ascii_case(if *value { "TRUE" } else { "FALSE" })
+                        }
+                        _ => false,
                     }
-                    // Fallback: compare_values equality
-                    compare_values(db_val, &CalcResult::String(criteria.to_lowercase())) == 0
                 }
             }
         }
