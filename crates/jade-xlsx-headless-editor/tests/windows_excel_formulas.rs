@@ -1657,6 +1657,20 @@ fn windows_excel_xirr_reference_cash_flows() {
     ));
 }
 
+#[test]
+fn windows_excel_irr_convergence() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-irr-convergence.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_irr_guess_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-irr-guess-bounds.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

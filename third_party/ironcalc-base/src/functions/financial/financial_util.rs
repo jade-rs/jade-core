@@ -78,8 +78,9 @@ pub(crate) fn compute_npv(rate: f64, values: &[f64]) -> Result<f64, (Error, Stri
 // * If that fails (no root found of the interval) uses Newton-Raphson around the edges
 // Values for x1, x2 and the guess for N-R are fine tuned using heuristics
 pub(crate) fn compute_irr(values: &[f64], guess: f64) -> Result<f64, (Error, String)> {
-    if guess <= -1.0 {
-        return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
+    let growth = 1.0 + guess;
+    if growth <= 0.0 || !growth.is_finite() || growth == guess {
+        return Err((Error::VALUE, "Invalid initial guess".to_string()));
     }
     // The values cannot be all positive or all negative
     if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
@@ -88,42 +89,61 @@ pub(crate) fn compute_irr(values: &[f64], guess: f64) -> Result<f64, (Error, Str
     if let Ok(f) = compute_irr_newton_raphson(values, guess) {
         return Ok(f);
     };
-    // We try bisection
-    let max_iterations = 50;
-    let eps = 1e-10;
-    let x1 = -0.99999;
-    let x2 = 100.0;
-    let f1 = compute_npv(x1, values)?;
-    let f2 = compute_npv(x2, values)?;
-    if f1 * f2 > 0.0 {
-        // The root is not within the limits or there are two roots
-        // We try Newton-Raphson a bit above the upper limit and a bit below the lower limit
-        if let Ok(f) = compute_irr_newton_raphson(values, 200.0) {
-            return Ok(f);
-        };
-        if let Ok(f) = compute_irr_newton_raphson(values, -2.0) {
-            return Ok(f);
-        };
+    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    let first = values.iter().position(|&value| value != 0.0).unwrap_or(0);
+    let last = values
+        .iter()
+        .rposition(|&value| value != 0.0)
+        .unwrap_or(first);
+    let balance = |rate| irr_balance(rate, &values[first..=last], scale);
+    let mut lower = (-1.0_f64).next_up();
+    let mut upper = 100.0;
+    let low_balance = balance(lower);
+    let high_balance = balance(upper);
+    if low_balance == 0.0 {
+        return Ok(lower);
+    }
+    if high_balance == 0.0 {
+        return Ok(upper);
+    }
+    if low_balance.is_sign_negative() == high_balance.is_sign_negative() {
+        // There may be two roots, or the root may be above the upper bound.
+        if let Ok(rate) = compute_irr_newton_raphson(values, 200.0) {
+            return Ok(rate);
+        }
+        if let Ok(rate) = compute_irr_newton_raphson(values, -2.0) {
+            return Ok(rate);
+        }
         return Err((Error::NUM, "Failed to converge".to_string()));
     }
-    let (mut rtb, mut dx) = if f1 < 0.0 {
-        (x1, x2 - x1)
-    } else {
-        (x2, x1 - x2)
-    };
-    for _ in 1..max_iterations {
-        dx *= 0.5;
-        let x_mid = rtb + dx;
-        let f_mid = compute_npv(x_mid, values)?;
-        if f_mid <= 0.0 {
-            rtb = x_mid;
+    for _ in 0..100 {
+        let middle = (lower + upper) * 0.5;
+        let value = balance(middle);
+        if value == 0.0 || middle == lower || middle == upper {
+            return Ok(middle);
         }
-        if f_mid.abs() < eps || dx.abs() < eps {
-            return Ok(x_mid);
+        if value.is_sign_negative() == low_balance.is_sign_negative() {
+            lower = middle;
+        } else {
+            upper = middle;
         }
     }
-
     Err((Error::NUM, "Failed to converge".to_string()))
+}
+
+fn irr_balance(rate: f64, values: &[f64], scale: f64) -> f64 {
+    let growth = 1.0 + rate;
+    if growth < 1.0 {
+        // Evaluate the balance at the final period to keep the powers bounded.
+        values
+            .iter()
+            .fold(0.0, |balance, value| balance * growth + value / scale)
+    } else {
+        values
+            .iter()
+            .rev()
+            .fold(0.0, |balance, value| balance / growth + value / scale)
+    }
 }
 
 fn compute_npv_prime(rate: f64, values: &[f64]) -> Result<f64, (Error, String)> {
@@ -143,6 +163,10 @@ fn compute_irr_newton_raphson(values: &[f64], guess: f64) -> Result<f64, (Error,
     let eps = 1e-8;
     for _ in 1..=max_iterations {
         let f = compute_npv(irr, values)?;
+        if irr == 0.0 && f == 0.0 {
+            // At rate zero, every discount factor is exactly one.
+            return Ok(0.0);
+        }
         let f_prime = compute_npv_prime(irr, values)?;
         let new_irr = irr - f / f_prime;
         if (new_irr - irr).abs() < eps {
@@ -151,6 +175,9 @@ fn compute_irr_newton_raphson(values: &[f64], guess: f64) -> Result<f64, (Error,
             // to bisection, which finds the economically meaningful root.
             if new_irr <= -1.0 {
                 return Err((Error::NUM, "converged to invalid rate".to_string()));
+            }
+            if new_irr.abs() <= f64::EPSILON && values.iter().sum::<f64>() == 0.0 {
+                return Ok(0.0);
             }
             return Ok(new_irr);
         }
