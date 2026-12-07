@@ -1989,6 +1989,41 @@ fn windows_excel_matrix_pivot_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_decimal_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-text.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_zero_prefix() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-zero-prefix.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_width() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-width.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_width_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-width-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -47,21 +47,29 @@ fn round_formula_number(
 // Parse up to 255 base-36 digits exactly, then round once to binary64.
 // This avoids imposing i64 limits or accumulating per-digit float rounding.
 fn decimal_integer(text: &str, radix: u32) -> Result<f64, Error> {
-    if !(2..=36).contains(&radix) || text.chars().count() > 255 {
-        return Err(Error::NUM);
-    }
-    // Preserve the existing signed-text parsing policy pending native captures.
-    let (negative, digits) = if let Some(digits) = text.strip_prefix('-') {
-        (true, digits)
-    } else {
-        (false, text.strip_prefix('+').unwrap_or(text))
+    let digits = text.trim_start_matches([' ', '\t']).trim_start_matches('0');
+    let digits = match radix {
+        2 if digits.len() > 1 => digits.strip_suffix(['b', 'B']).unwrap_or(digits),
+        16 => {
+            if let Some(digits) = digits.strip_prefix(['x', 'X']) {
+                digits.strip_suffix(['h', 'H']).unwrap_or(digits)
+            } else if digits.len() > 1 {
+                digits.strip_suffix(['h', 'H']).unwrap_or(digits)
+            } else {
+                digits
+            }
+        }
+        _ => digits,
     };
-    if digits.is_empty() {
-        return Err(Error::VALUE);
+    // Excel limits the significant digit count to the largest complete radix
+    // power that fits within the binary64 exponent range.
+    let max_digits = (f64::from(f64::MAX_EXP) / f64::from(radix).log2()) as usize;
+    if digits.len() > max_digits {
+        return Err(Error::NUM);
     }
     let mut limbs = vec![0_u32];
     for digit in digits.chars() {
-        let mut carry = u64::from(digit.to_digit(radix).ok_or(Error::VALUE)?);
+        let mut carry = u64::from(digit.to_digit(radix).ok_or(Error::NUM)?);
         for limb in &mut limbs {
             let value = u64::from(*limb) * u64::from(radix) + carry;
             *limb = value as u32;
@@ -87,11 +95,7 @@ fn decimal_integer(text: &str, radix: u32) -> Result<f64, Error> {
     if !number.is_finite() {
         return Err(Error::NUM);
     }
-    Ok(if negative && number != 0.0 {
-        -number
-    } else {
-        number
-    })
+    Ok(number)
 }
 
 impl<'a> Model<'a> {
@@ -173,6 +177,13 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
+            if text.encode_utf16().take(256).count() > 255 {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "DECIMAL text is too long".into(),
+                );
+            }
             let radix = match model.cast_to_number(values[1].clone(), cell) {
                 Ok(radix) if radix.is_finite() && (2.0..=36.0).contains(&radix.trunc()) => {
                     radix.trunc() as u32
@@ -1207,7 +1218,7 @@ mod decimal_tests {
     }
 
     #[test]
-    fn decimal_integer_checks_length_overflow_and_wide_values() {
+    fn decimal_integer_checks_overflow_and_wide_values() {
         assert_eq!(
             decimal_integer(&format!("1{}", "0".repeat(64)), 16),
             Ok(2.0_f64.powi(256))
@@ -1217,9 +1228,8 @@ mod decimal_tests {
             Ok(2.0_f64.powi(1020))
         );
         assert_eq!(decimal_integer(&"Z".repeat(255), 36), Err(Error::NUM));
-        assert_eq!(decimal_integer(&"0".repeat(256), 2), Err(Error::NUM));
-        assert_eq!(decimal_integer("-FF", 16), Ok(-255.0));
-        assert_eq!(decimal_integer("G", 16), Err(Error::VALUE));
-        assert_eq!(decimal_integer("", 16), Err(Error::VALUE));
+        assert_eq!(decimal_integer("-FF", 16), Err(Error::NUM));
+        assert_eq!(decimal_integer("G", 16), Err(Error::NUM));
+        assert_eq!(decimal_integer("", 16), Ok(0.0));
     }
 }
