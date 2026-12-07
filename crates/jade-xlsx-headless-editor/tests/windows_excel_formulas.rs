@@ -1372,6 +1372,13 @@ fn windows_excel_f_inverse_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_annuity_precision() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-annuity-precision.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
