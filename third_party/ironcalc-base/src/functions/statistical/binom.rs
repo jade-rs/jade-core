@@ -337,7 +337,14 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if number_f < 0.0 || number_s < 1.0 || probability_s <= 0.0 || probability_s >= 1.0 {
+        if !number_f.is_finite()
+            || number_f < 0.0
+            || !number_s.is_finite()
+            || number_s < 1.0
+            || !probability_s.is_finite()
+            || probability_s <= 0.0
+            || probability_s >= 1.0
+        {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -345,8 +352,23 @@ impl<'a> Model<'a> {
             };
         }
 
+        let failures = number_f.trunc();
+        if failures == 0.0 {
+            // Both tails at zero failures are exactly the first probability mass.
+            return CalcResult::Number((number_s * probability_s.ln()).exp());
+        }
+        if number_s == 1.0 {
+            let log_failure = (-probability_s).ln_1p();
+            let result = if cumulative {
+                -((failures + 1.0) * log_failure).exp_m1()
+            } else {
+                (failures * log_failure + probability_s.ln()).exp()
+            };
+            return CalcResult::Number(result);
+        }
+
         // Guard against absurdly large failures that won't fit in u64
-        if number_f > (u64::MAX as f64) {
+        if failures >= u64::MAX as f64 {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -365,7 +387,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let f_u = number_f as u64;
+        let f_u = failures as u64;
         let result = if cumulative {
             dist.cdf(f_u)
         } else {

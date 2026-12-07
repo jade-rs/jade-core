@@ -1940,6 +1940,13 @@ fn windows_excel_bitwise_shift_errors() {
     ));
 }
 
+#[test]
+fn windows_excel_negative_binomial_edges() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-edges.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
