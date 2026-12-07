@@ -2518,6 +2518,7 @@ dependencies = [
  "chrono-tz",
  "csv",
  "js-sys",
+ "libm",
  "rand 0.8.8",
  "regex",
  "regex-lite",
