@@ -1671,6 +1671,27 @@ fn windows_excel_irr_guess_bounds() {
     ));
 }
 
+#[test]
+fn windows_excel_xirr_nonfinite_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-nonfinite-text.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xirr_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xirr_decimal_text_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xirr-decimal-text-limits.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

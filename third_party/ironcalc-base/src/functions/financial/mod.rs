@@ -246,6 +246,36 @@ struct CashFlowSeries {
     elements: Box<dyn Iterator<Item = CashFlowElement>>,
 }
 
+fn xirr_decimal_text(text: &str, number: f64) -> Option<f64> {
+    if !number.is_finite() {
+        return None;
+    }
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exponent = i64::from(exponent.parse::<i32>().ok()?);
+    let mantissa = mantissa.trim_start_matches(['+', '-']);
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let first_digit = integer
+        .bytes()
+        .chain(fraction.bytes())
+        .position(|digit| digit != b'0');
+    let Some(first_digit) = first_digit else {
+        let zero_exponent = exponent - fraction.len() as i64;
+        return (-308..=308).contains(&zero_exponent).then_some(number);
+    };
+    let decimal_exponent = exponent + integer.len() as i64 - 1 - first_digit as i64;
+    if !(-309..=307).contains(&decimal_exponent) {
+        return None;
+    }
+
+    // The first 15-digit decimal above the minimum normal double stays nonzero.
+    const MIN_NORMAL_TEXT: f64 = 2.225_073_858_507_21e-308;
+    Some(if number.abs() < MIN_NORMAL_TEXT {
+        0.0
+    } else {
+        number
+    })
+}
+
 impl<'a> Model<'a> {
     fn get_array_of_numbers_generic(
         &mut self,
@@ -467,7 +497,38 @@ impl<'a> Model<'a> {
                 crate::functions::lookup_and_reference::array_node_to_calc_result(&value, cell)
             }
         };
-        self.cast_to_number_no_bools(value, cell)
+        self.xirr_finite_number(value, cell)
+    }
+
+    fn xirr_finite_number(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let error = if let CalcResult::String(text) = &value {
+            let text = text.trim();
+            if let Ok(number) = text.parse::<f64>() {
+                return xirr_decimal_text(text, number).ok_or_else(|| {
+                    CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expected a finite number".to_string(),
+                    )
+                });
+            }
+            Error::VALUE
+        } else {
+            Error::NUM
+        };
+        let number = self.cast_to_number_no_bools(value, cell)?;
+        if !number.is_finite() {
+            return Err(CalcResult::new_error(
+                error,
+                cell,
+                "Expected a finite number".to_string(),
+            ));
+        }
+        Ok(number)
     }
 
     /// PMT(rate, nper, pv, [fv], [type])
@@ -950,7 +1011,10 @@ impl<'a> Model<'a> {
     fn xirr(&mut self, args: &[Node], cell: CellReferenceIndex) -> Result<f64, CalcResult> {
         let guess = match args.get(2) {
             None | Some(Node::EmptyArgKind) => 0.1,
-            Some(arg) => self.get_number_no_bools(arg, cell)?,
+            Some(arg) => {
+                let value = self.evaluate_node_in_context(arg, cell);
+                self.xirr_finite_number(value, cell)?
+            }
         };
         if guess <= -1.0 {
             return Err(CalcResult::new_error(
