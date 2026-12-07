@@ -1,4 +1,5 @@
 use statrs::distribution::{ChiSquared, Continuous, ContinuousCDF};
+use statrs::function::gamma::gamma;
 
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
@@ -6,6 +7,50 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 const MAX_DEGREES_OF_FREEDOM: f64 = 10_000_000_000.0;
+
+// The gamma CDF in statrs rounds its argument to zero within its
+// absolute accuracy threshold. In this interval, the leading series
+// term has a smaller relative error than the remaining CDF algorithm.
+fn chi_squared_cdf(dist: &ChiSquared, x: f64) -> f64 {
+    if x > 0.0 && x <= 2.0 * statrs::prec::DEFAULT_F64_ACC {
+        let shape = dist.freedom() / 2.0;
+        x.powf(shape) * 0.5_f64.powf(shape) / gamma(shape + 1.0)
+    } else {
+        dist.cdf(x)
+    }
+}
+
+/// Bisect the smaller probability tail without subtracting it from one.
+fn chi_squared_quantile(dist: &ChiSquared, probability: f64, right_tail: bool) -> f64 {
+    let (probability, right_tail) = if probability > 0.5 {
+        (1.0 - probability, !right_tail)
+    } else {
+        (probability, right_tail)
+    };
+    if probability == 0.0 {
+        return 0.0;
+    }
+
+    // Nonnegative finite floats are ordered by their bit representations.
+    // Bisect those representations to also resolve quantiles very near zero.
+    let mut low = 0_u64;
+    let mut high = f64::MAX.to_bits();
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        let x = f64::from_bits(middle);
+        let passed = if right_tail {
+            dist.sf(x) <= probability
+        } else {
+            chi_squared_cdf(dist, x) >= probability
+        };
+        if passed {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    f64::from_bits(high)
+}
 
 impl<'a> Model<'a> {
     // CHISQ.DIST(x, deg_freedom, cumulative)
@@ -56,7 +101,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if cumulative {
+            chi_squared_cdf(&dist, x)
+        } else {
+            dist.pdf(x)
+        };
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -150,12 +199,12 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        // if probability < 0 or > 1 → #NUM!
-        if !(0.0..=1.0).contains(&p) {
+        // Values at the infinite end of the distribution are invalid.
+        if !(0.0..1.0).contains(&p) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "probability must be in [0,1] in CHISQ.INV".to_string(),
+                "probability must be in [0,1) in CHISQ.INV".to_string(),
             );
         }
 
@@ -179,7 +228,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let x = dist.inverse_cdf(p);
+        let x = chi_squared_quantile(&dist, p, false);
 
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
@@ -214,12 +263,12 @@ impl<'a> Model<'a> {
 
         let df = df_raw.trunc();
 
-        // if probability < 0 or > 1 → #NUM!
-        if !(0.0..=1.0).contains(&p) {
+        // Values at the infinite end of the distribution are invalid.
+        if p <= 0.0 || !(0.0..=1.0).contains(&p) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "probability must be in [0,1] in CHISQ.INV.RT".to_string(),
+                "probability must be in (0,1] in CHISQ.INV.RT".to_string(),
             );
         }
         // if degrees of freedom < 1 or > 10^10 → #NUM!
@@ -242,9 +291,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        // Right-tail inverse: p = P(X > x) = SF(x) = 1 - CDF(x)
-        // So x = inverse_cdf(1 - p).
-        let x = dist.inverse_cdf(1.0 - p);
+        let x = chi_squared_quantile(&dist, p, true);
 
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
@@ -389,16 +436,6 @@ impl<'a> Model<'a> {
             }
         };
 
-        let mut p = 1.0 - dist.cdf(chi2);
-
-        // clamp tiny fp noise
-        if p < 0.0 && p > -1e-15 {
-            p = 0.0;
-        }
-        if p > 1.0 && p < 1.0 + 1e-15 {
-            p = 1.0;
-        }
-
-        CalcResult::Number(p)
+        CalcResult::Number(dist.sf(chi2))
     }
 }

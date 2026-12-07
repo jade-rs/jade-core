@@ -1225,6 +1225,20 @@ fn windows_excel_cumulative_payments() {
     ));
 }
 
+#[test]
+fn windows_excel_chisq_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-chisq-tails.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_chisq_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-chisq-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
