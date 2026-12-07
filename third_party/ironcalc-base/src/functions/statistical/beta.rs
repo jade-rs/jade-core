@@ -1,10 +1,22 @@
 use statrs::distribution::{Beta, Continuous, ContinuousCDF};
+use statrs::function::gamma::{gamma, gamma_lr};
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::statistical::fisher::beta_tail;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+fn beta_shape_gamma(shape: f64) -> f64 {
+    if shape.fract() != 0.5 {
+        return gamma(shape);
+    }
+    // For the bounded half-integer shapes, Gamma(1/2) and the recurrence
+    // avoid accumulating error in the generic gamma approximant.
+    (0..shape as u32).fold(std::f64::consts::PI.sqrt(), |product, index| {
+        product * (f64::from(index) + 0.5)
+    })
+}
 
 fn beta_cumulative(distribution: &Beta, x: f64) -> f64 {
     let a = distribution.shape_a();
@@ -23,6 +35,17 @@ fn beta_cumulative(distribution: &Beta, x: f64) -> f64 {
         }
     } else if (2.0..=64.0).contains(&a) && a.fract() == 0.0 && x <= 0.01 && b * x <= 0.5 {
         beta_tail(a, b, x)
+    } else if b >= 1e9
+        && (0.125..=4.0).contains(&a)
+        && a.fract() != 0.0
+        && (1e-8..=16.0).contains(&(b * x))
+    {
+        // On this scale the beta CDF approaches the gamma CDF. Integrating
+        // the first-order density correction leaves one boundary term.
+        let z = b * x;
+        let boundary = z.powf(a) * (-z).exp() / beta_shape_gamma(a);
+        let correction = (a - 1.0 + z) / 2.0 / b * boundary;
+        gamma_lr(a, z) + correction
     } else {
         distribution.cdf(x)
     }
@@ -64,6 +87,14 @@ fn beta_density(distribution: &Beta, x: f64) -> f64 {
             (4.0 * x * (1.0 - x)).ln()
         };
         return 2.0 * (a / std::f64::consts::PI).sqrt() * (ratio_log + (a - 1.0) * log_scale).exp();
+    }
+    if b >= 32.0 && (0.125..=16.0).contains(&a) && a.fract() != 0.0 && x <= 0.01 && b * x <= 16.0 {
+        // Scale Gamma(b+a)/Gamma(b) by b^a before evaluating the gamma
+        // ratio so the large logarithms of the denominator cancel symbolically.
+        let ratio_log = (b + a - 0.5) * (a / b).ln_1p() - a + stirling_correction(b + a)
+            - stirling_correction(b);
+        let scale = (ratio_log + (b - 1.0) * (-x).ln_1p()).exp() / beta_shape_gamma(a);
+        return b * ((b * x).powf(a - 1.0) * scale);
     }
     distribution.pdf(x)
 }
