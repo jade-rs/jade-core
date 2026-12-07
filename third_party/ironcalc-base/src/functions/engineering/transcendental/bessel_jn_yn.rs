@@ -127,12 +127,12 @@ pub(crate) fn jn(n: i32, x: f64) -> f64 {
             } else {
                 let temp = x * 0.5;
                 let mut b = temp;
-                let mut a = 1;
+                let mut a = 1.0;
                 for i in 2..=n {
-                    a *= i; /* a = n! */
+                    a *= f64::from(i); /* a = n! */
                     b *= temp; /* b = (x/2)^n */
                 }
-                b / (a as f64)
+                b / a
             }
         } else {
             /* use backward recurrence */
