@@ -265,15 +265,7 @@ fn result_is_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
 }
 
 fn result_is_not_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            if target != s.to_lowercase() {
-                return true;
-            }
-            false
-        }
-        _ => false,
-    }
+    !result_is_equal_to_string(calc_result, target)
 }
 
 fn result_is_less_than_string(calc_result: &CalcResult, target: &str) -> bool {
@@ -361,6 +353,9 @@ pub(crate) fn build_criteria<'a>(
     locale: &'a Locale,
 ) -> Box<dyn Fn(&CalcResult) -> bool + 'a> {
     match value {
+        CalcResult::String(s) if s == "=" => {
+            Box::new(|result| matches!(result, CalcResult::EmptyCell))
+        }
         CalcResult::String(s) => {
             if let Some(v) = s.strip_prefix("<=") {
                 // TODO: I am not implementing <= ERROR or <= BOOLEAN

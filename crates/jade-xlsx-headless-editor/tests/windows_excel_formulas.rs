@@ -1779,6 +1779,13 @@ fn windows_excel_lookup_sparse_keys() {
     ));
 }
 
+#[test]
+fn windows_excel_criteria_literals() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-criteria-literals.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
