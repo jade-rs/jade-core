@@ -34,15 +34,14 @@ pub(crate) fn filter_state(sheet: u32, row: i32) -> Option<FilterState> {
         {
             return Some(FilterState::Unknown);
         }
+        // An active filter makes SUBTOTAL exclude hidden rows across the sheet.
+        if !sheet.filtered_ranges.is_empty() {
+            return Some(FilterState::Filtered);
+        }
         if sheet.manual_hidden_rows.contains(&row) {
             return Some(FilterState::Manual);
         }
-        let end = sheet
-            .filtered_ranges
-            .partition_point(|(start, _)| *start <= row);
-        if end > 0 && row <= sheet.filtered_ranges[end - 1].1 {
-            Some(FilterState::Filtered)
-        } else if sheet.unknown_filtered_range {
+        if sheet.unknown_filtered_range {
             Some(FilterState::Unknown)
         } else {
             Some(FilterState::Manual)
@@ -100,7 +99,7 @@ mod tests {
     use crate::Model;
 
     #[test]
-    fn known_manual_rows_and_uncertain_filter_snapshots_have_distinct_subtotal_behavior() {
+    fn subtotal_visibility_preserves_uncertain_filter_snapshots() {
         let mut model = Model::new_empty("workbook", "en", "UTC", "en").unwrap();
         for (row, value) in [(1, "10"), (2, "20"), (3, "30")] {
             model.set_user_input(0, row, 1, value.into()).unwrap();
@@ -124,7 +123,7 @@ mod tests {
                     model.evaluate();
                     assert_eq!(
                         model.get_formatted_cell_value(0, 5, 1).unwrap(),
-                        if uncertain { "#ERROR!" } else { "30" }
+                        if uncertain { "#ERROR!" } else { "10" }
                     );
                     assert_eq!(model.get_formatted_cell_value(0, 5, 2).unwrap(), "10");
                 },
@@ -216,7 +215,7 @@ mod tests {
             }],
             || {
                 model.evaluate();
-                assert_eq!(model.get_formatted_cell_value(0, 6, 1).unwrap(), "30");
+                assert_eq!(model.get_formatted_cell_value(0, 6, 1).unwrap(), "20");
                 assert_eq!(model.get_formatted_cell_value(0, 6, 2).unwrap(), "20");
             },
         );

@@ -4584,7 +4584,7 @@ fn single_cell_subtotals_obey_row_visibility_and_nested_subtotals_are_not_counte
 }
 
 #[test]
-fn saved_worksheet_filters_exclude_hidden_body_rows_even_outside_the_filtered_columns() {
+fn saved_worksheet_filters_exclude_hidden_rows_across_the_sheet() {
     let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr filterMode="1"/><sheetData><row r="1" hidden="1"><c r="D1"><v>5</v></c></row><row r="2" hidden="1"><c r="D2"><v>10</v></c></row><row r="3"><c r="D3"><v>20</v></c></row><row r="4" hidden="1"><c r="D4"><v>30</v></c></row><row r="6" hidden="1"><c r="D6"><v>40</v></c></row><row r="7"><c r="A7"><f>SUBTOTAL(9,D1:D6)</f><v>0</v></c><c r="B7"><f>SUBTOTAL(109,D1:D6)</f><v>0</v></c></row></sheetData><autoFilter ref="A1:C4"><filterColumn colId="0"><filters><filter val="Alpha"/></filters></filterColumn></autoFilter></worksheet>"#;
     let book = read_xlsx(&workbook(xml, None, false)).unwrap();
     let result = evaluate(&book).unwrap();
@@ -4596,7 +4596,7 @@ fn saved_worksheet_filters_exclude_hidden_body_rows_even_outside_the_filtered_co
             .find(|cell| cell.reference == CellRef::parse("A7").unwrap())
             .unwrap()
             .value,
-        CellValue::Number(65.0)
+        CellValue::Number(20.0)
     );
     assert_eq!(
         result

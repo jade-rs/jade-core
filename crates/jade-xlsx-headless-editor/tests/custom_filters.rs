@@ -93,7 +93,7 @@ fn numeric_comparisons_compose_with_other_columns_and_preserve_exact_history() {
         assert!(!hidden(&book, 3));
         assert!(hidden(&book, 7));
         assert_eq!(text(&book, "C6"), "30");
-        assert_eq!(text(&book, "B10"), "70");
+        assert_eq!(text(&book, "B10"), "30");
         let after = book.bytes().to_vec();
         book.undo().unwrap();
         assert_eq!(book.bytes(), before);
