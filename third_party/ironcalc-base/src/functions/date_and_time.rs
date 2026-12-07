@@ -1,3 +1,4 @@
+use super::lookup_and_reference::array_node_to_calc_result;
 use crate::tz::Tz;
 use chrono::DateTime;
 use chrono::Datelike;
@@ -220,11 +221,8 @@ use crate::expressions::types::CellReferenceIndex;
 use crate::formatter::dates::date_to_serial_number;
 use crate::formatter::dates::DATE_OUT_OF_RANGE_MESSAGE;
 use crate::{
-    calc_result::CalcResult,
-    expressions::parser::{ArrayNode, Node},
-    expressions::token::Error,
-    formatter::dates::from_excel_date,
-    model::Model,
+    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error,
+    formatter::dates::from_excel_date, model::Model,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -871,21 +869,45 @@ impl<'a> Model<'a> {
         self.month_shift(args, cell, false)
     }
 
-    /// Walk a scalar / range / array node and invoke the provided closure with every
-    /// numeric date serial that is encountered.
     fn holiday_serial(&self, number: f64, cell: CellReferenceIndex) -> Result<i64, CalcResult> {
-        if !number.is_finite() {
+        let serial = number.floor() as i64;
+        if !number.is_finite()
+            || !(0..=i64::from(crate::date_system::maximum_serial())).contains(&serial)
+        {
             return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
                 "Invalid holiday date".into(),
             ));
         }
-        let serial = number.floor() as i64;
-        self.excel_date(serial, cell)?;
         Ok(serial)
     }
 
+    fn accept_holiday<F>(
+        &self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+        handle: &mut F,
+    ) -> Result<(), CalcResult>
+    where
+        F: FnMut(i64) -> Result<(), CalcResult>,
+    {
+        let invalid = || CalcResult::new_error(Error::VALUE, cell, "Invalid holiday date".into());
+        let number = match value {
+            CalcResult::Number(number) => number,
+            CalcResult::String(text) => self
+                .cast_number(&text)
+                .filter(|number| number.is_finite())
+                .or_else(|| parse_datevalue_text(&text, self.locale).ok().map(f64::from))
+                .ok_or_else(invalid)?,
+            CalcResult::EmptyArg | CalcResult::EmptyCell => return Ok(()),
+            error @ CalcResult::Error { .. } => return Err(error),
+            _ => return Err(invalid()),
+        };
+        handle(self.holiday_serial(number, cell)?)
+    }
+
+    /// Walk a scalar, range, or array and invoke the closure with each holiday serial.
     fn collect_serial_numbers<F>(
         &mut self,
         node: &Node,
@@ -896,10 +918,6 @@ impl<'a> Model<'a> {
         F: FnMut(i64) -> Result<(), CalcResult>,
     {
         match self.evaluate_node_in_context(node, cell) {
-            CalcResult::Number(v) => {
-                let serial = self.holiday_serial(v, cell)?;
-                handle(serial)?;
-            }
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -910,64 +928,21 @@ impl<'a> Model<'a> {
                 }
                 for row in left.row..=right.row {
                     for column in left.column..=right.column {
-                        match self.evaluate_cell(CellReferenceIndex {
+                        let value = self.evaluate_cell(CellReferenceIndex {
                             sheet: left.sheet,
                             row,
                             column,
-                        }) {
-                            CalcResult::Number(v) => {
-                                let serial = self.holiday_serial(v, cell)?;
-                                handle(serial)?;
-                            }
-                            CalcResult::EmptyArg | CalcResult::EmptyCell => {}
-                            e @ CalcResult::Error { .. } => return Err(e),
-                            _ => {
-                                return Err(CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Invalid holiday date".to_string(),
-                                ))
-                            }
-                        }
+                        });
+                        self.accept_holiday(value, cell, &mut handle)?;
                     }
                 }
             }
             CalcResult::Array(array) => {
-                for row in array {
-                    for value in row {
-                        match value {
-                            ArrayNode::Number(num) => {
-                                let serial = self.holiday_serial(num, cell)?;
-                                handle(serial)?;
-                            }
-                            ArrayNode::Empty => {}
-                            ArrayNode::Error(error) => {
-                                return Err(CalcResult::Error {
-                                    error,
-                                    origin: cell,
-                                    message: "Error in array".to_string(),
-                                });
-                            }
-                            _ => {
-                                return Err(CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Invalid holiday date".to_string(),
-                                ))
-                            }
-                        }
-                    }
+                for value in array.iter().flatten() {
+                    self.accept_holiday(array_node_to_calc_result(value, cell), cell, &mut handle)?;
                 }
             }
-            CalcResult::EmptyArg | CalcResult::EmptyCell => {}
-            e @ CalcResult::Error { .. } => return Err(e),
-            _ => {
-                return Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Invalid holiday date".to_string(),
-                ))
-            }
+            value => self.accept_holiday(value, cell, &mut handle)?,
         }
         Ok(())
     }
@@ -1137,10 +1112,14 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
     ) -> Result<[bool; 7], CalcResult> {
         let mut weekend = [false, false, false, false, false, true, true];
+        let value = match value {
+            CalcResult::Boolean(value) => CalcResult::Number(f64::from(u8::from(value))),
+            value => value,
+        };
         match value {
             CalcResult::Number(n) => {
                 let code = n.trunc() as i32;
-                if (n - n.trunc()).abs() > f64::EPSILON {
+                if !n.is_finite() {
                     return Err(CalcResult::new_error(
                         Error::NUM,
                         cell,
@@ -1800,9 +1779,12 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
             let days = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(number) => number.trunc(),
+                Ok(number) => number,
                 Err(error) => return error,
             };
+            if days == 0.0 {
+                return CalcResult::Number(start_serial as f64);
+            }
             let weekend = match Self::weekend_mask_value(
                 values.get(2).cloned().unwrap_or(CalcResult::EmptyArg),
                 cell,
@@ -1817,7 +1799,7 @@ impl<'a> Model<'a> {
             if weekend == [true; 7] {
                 return CalcResult::new_error(Error::VALUE, cell, "Invalid weekend mask".into());
             }
-            model.workday_result(date, days, &weekend, holidays, cell)
+            model.workday_result(date, days.trunc(), &weekend, holidays, cell)
         })
     }
 
@@ -1898,6 +1880,8 @@ impl<'a> Model<'a> {
 
         if let Some(arg) = arg_option {
             self.collect_serial_numbers(arg, cell, |serial| match from_excel_date(serial) {
+                // In the 1900 system zero is a valid holiday before the supported start dates.
+                Err(_) if serial == 0 => Ok(()),
                 Ok(date) => {
                     holiday_set.insert(date);
                     Ok(())
@@ -2066,6 +2050,7 @@ impl<'a> Model<'a> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::expressions::parser::ArrayNode;
 
     #[test]
     fn holiday_numbers_reject_nonfinite_values_in_both_date_systems() {
