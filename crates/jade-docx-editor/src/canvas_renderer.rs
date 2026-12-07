@@ -4268,6 +4268,23 @@ fn paragraph_hosts_no_text_boxes(paragraph: &Paragraph) -> bool {
     paragraph.runs.iter().all(|run| run.text_box.is_none())
 }
 
+fn paragraph_has_band_revision_marks(paragraph: &Paragraph) -> bool {
+    paragraph.properties.as_ref().is_some_and(|props| {
+        props.mark_revision.is_some()
+            || props.has_format_change
+            || props
+                .mark_run_properties
+                .as_ref()
+                .is_some_and(|run| run.change.is_some())
+    }) || paragraph.runs.iter().any(|run| {
+        run.revision.is_some()
+            || run
+                .properties
+                .as_ref()
+                .is_some_and(|props| props.change.is_some())
+    })
+}
+
 /// Measured header and footer content heights per physical page.
 type ChromeHeights = (Vec<Option<f64>>, Vec<Option<f64>>);
 
@@ -16384,7 +16401,6 @@ where
             || self.pageless_mode
             || !self.last_layout_complete
             || !self.use_selection_overlay
-            || options.render_changes
             || self.document_has_notes
             || self.any_section_valign_enabled()
             || self.has_any_line_numbering()
@@ -16394,6 +16410,31 @@ where
             return None;
         }
         let document = model.document.as_ref()?;
+        if options.render_changes {
+            // All Markup can depend on deleted list items in the prefix. Use
+            // the same negative witness as a page-top seek, for this exact
+            // snapshot, and exclude recording a new revision during the join.
+            let unchanged_revision_prefix = self.last_document_deleted_runs == Some(false)
+                && self
+                    .last_document
+                    .as_ref()
+                    .is_some_and(|last| Rc::ptr_eq(last, document))
+                && !options.record_changes
+                && model.revision_session().is_none();
+            // A change bar paints across a whole line box, including where
+            // glyph-ink checks would allow a clip. Exclude reviewed paragraphs
+            // in the join and in the bounded preceding band check.
+            let first_checked = edited.saturating_sub(BAND_MAX_REPAINTED_NEIGHBORS + 1);
+            if !unchanged_revision_prefix
+                || (first_checked..=edited + 1).any(|index| {
+                    model
+                        .paragraph(index)
+                        .is_none_or(paragraph_has_band_revision_marks)
+                })
+            {
+                return None;
+            }
+        }
         // Continuous section transitions and multi-column layout can move
         // content above the removed line when the final column rebalances.
         if document.sections.len() > 1
@@ -56252,6 +56293,64 @@ mod tests {
             renderer.cached_paragraph_start_page(2)
         );
         assert!(renderer.trailing_join_band_candidate(&model, 1).is_none());
+    }
+
+    #[test]
+    fn final_empty_join_band_checks_markup_snapshot_and_nearby_revisions() {
+        let options = Options {
+            render_changes: true,
+            ..Options::default()
+        };
+        let edited = 4;
+        let paragraphs = ["Earlier", "Untouched", "Untouched", "Preceding", "", ""];
+        let mut document = doc_with_paragraph_texts(&paragraphs);
+        let mut insertion = build_revision_run(RevisionKind::Inserted);
+        insertion.revision.as_mut().unwrap().id = Some("1".into());
+        let earlier = &mut document.body.as_mut().unwrap().elements[0];
+        let BodyElement::Paragraph(earlier) = earlier else {
+            panic!("expected an earlier paragraph");
+        };
+        earlier.runs.push(insertion.clone());
+        let mut model = WordDocument::from_document(document);
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        let render_model = |renderer: &mut CanvasRenderer, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        render_model(&mut renderer, &model);
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .is_some());
+
+        let preceding = &mut model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[edited - 1];
+        let BodyElement::Paragraph(preceding) = preceding else {
+            panic!("expected the preceding paragraph");
+        };
+        insertion.revision.as_mut().unwrap().id = Some("0".into());
+        preceding.runs.push(insertion);
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .is_none());
+        render_model(&mut renderer, &model);
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .is_none());
     }
 
     #[test]
