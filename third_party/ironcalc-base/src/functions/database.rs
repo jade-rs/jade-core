@@ -5,7 +5,7 @@ use crate::{
     calc_result::CalcResult,
     expressions::{
         parser::{stringify::to_english_string, Node},
-        token::Error,
+        token::{get_error_by_english_name, get_error_by_name, Error},
         types::{CellReferenceIndex, CellReferenceRC},
     },
     formatter::format::parse_formatted_number,
@@ -717,10 +717,7 @@ impl<'a> Model<'a> {
             CalcResult::String(s) => s.as_str(),
             CalcResult::Number(n) => {
                 // treat as equality with number
-                return match db_val {
-                    CalcResult::Number(v) => (*v - *n).abs() <= f64::EPSILON,
-                    _ => false,
-                };
+                return super::util::result_is_equal_to_number(db_val, *n, self.locale);
             }
             CalcResult::Boolean(b) => {
                 // check equality with boolean
@@ -730,7 +727,9 @@ impl<'a> Model<'a> {
                 };
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => "",
-            CalcResult::Error { .. } => return false,
+            CalcResult::Error { error, .. } => {
+                return matches!(db_val, CalcResult::Error { error: value, .. } if value == error);
+            }
             CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
                 return false
             }
@@ -743,6 +742,36 @@ impl<'a> Model<'a> {
         if criteria.is_empty() && matches!(op, "=" | "<>") {
             let blank = matches!(db_val, CalcResult::EmptyCell | CalcResult::EmptyArg);
             return blank == (op == "=");
+        }
+
+        let boolean = if criteria.eq_ignore_ascii_case("TRUE") {
+            Some(true)
+        } else if criteria.eq_ignore_ascii_case("FALSE") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(target) = boolean {
+            let CalcResult::Boolean(value) = db_val else {
+                return op == "<>";
+            };
+            return match op {
+                "<>" => *value != target,
+                ">" => *value && !target,
+                ">=" => *value || !target,
+                "<" => !*value && target,
+                "<=" => !*value || target,
+                _ => *value == target,
+            };
+        }
+        if criteria.starts_with('#') && matches!(op, "" | "=" | "<>") {
+            let name = criteria.to_uppercase();
+            if let Some(target) =
+                get_error_by_name(&name, self.language).or_else(|| get_error_by_english_name(&name))
+            {
+                let equal = matches!(db_val, CalcResult::Error { error, .. } if *error == target);
+                return equal != (op == "<>");
+            }
         }
 
         let formatted_number = parse_formatted_number(criteria, &[], self.locale);
@@ -780,12 +809,6 @@ impl<'a> Model<'a> {
                 }
             }
             "<>" => {
-                if let CalcResult::Boolean(value) = db_val {
-                    let is_true = criteria.eq_ignore_ascii_case("TRUE");
-                    if is_true || criteria.eq_ignore_ascii_case("FALSE") {
-                        return *value != is_true;
-                    }
-                }
                 // not equal (with wildcard semantics for strings)
                 // If rhs has wildcards and db_val is string, do regex; else use compare_values != 0
                 if let CalcResult::String(s) = db_val {
@@ -798,11 +821,10 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                let rhs = if let Ok((n, _)) = formatted_number {
-                    CalcResult::Number(n)
-                } else {
-                    CalcResult::String(criteria.to_lowercase())
-                };
+                if let Ok((number, _)) = formatted_number {
+                    return super::util::result_is_not_equal_to_number(db_val, number);
+                }
+                let rhs = CalcResult::String(criteria.to_lowercase());
                 let lhs = match db_val {
                     CalcResult::String(s) => CalcResult::String(s.to_lowercase()),
                     x => x.clone(),
@@ -813,11 +835,7 @@ impl<'a> Model<'a> {
                 // equality. For strings, support wildcards (*, ?)
                 if let Ok((n, _)) = formatted_number {
                     // numeric equals
-                    if let CalcResult::Number(m) = db_val {
-                        (*m - n).abs() <= f64::EPSILON
-                    } else {
-                        compare_values(db_val, &CalcResult::Number(n)) == 0
-                    }
+                    super::util::result_is_equal_to_number(db_val, n, self.locale)
                 } else {
                     match db_val {
                         CalcResult::String(text) => {
@@ -841,9 +859,6 @@ impl<'a> Model<'a> {
                             } else {
                                 text == criterion
                             }
-                        }
-                        CalcResult::Boolean(value) => {
-                            criteria.eq_ignore_ascii_case(if *value { "TRUE" } else { "FALSE" })
                         }
                         _ => false,
                     }
