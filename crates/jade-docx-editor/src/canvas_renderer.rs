@@ -24740,31 +24740,44 @@ where
                 requested_before,
                 preceding_spacing_after,
             );
-            self.ensure_space(spacing_before)?;
-            if flow_container != (self.current_page_number, self.column_index) {
-                // The paragraph now starts in another column or page: its
-                // lines take that column's origin and width.
-                self.sync_column_state(&mut x, &mut column_x, &mut column_width, &mut column_right);
-                self.trailing_spacing_after = None;
-                spacing_before = self.body_paragraph_spacing_before(
-                    paragraph,
-                    body_element_index,
-                    section_index,
-                    requested_before,
-                    0.0,
-                );
-                // The original page-start snapshot still owns the pending
-                // after spacing. Replace it only when reservation actually
-                // advances the flow; a zero-before pass must not erase it.
-                self.record_page_start_seek_snapshot(
-                    paragraph_index,
-                    body_element_index,
-                    section_index,
-                    numbering_counter,
-                );
+            if current_direction == Some(TextDirection::TbRl)
+                && !self.rendering_header_footer_story
+                && !self.rendering_note_story
+                && self.paragraph_frame_column.is_none()
+            {
+                self.apply_tb_rl_paragraph_spacing(spacing_before, true);
+            } else {
+                self.ensure_space(spacing_before)?;
+                if flow_container != (self.current_page_number, self.column_index) {
+                    // The paragraph now starts in another column or page: its
+                    // lines take that column's origin and width.
+                    self.sync_column_state(
+                        &mut x,
+                        &mut column_x,
+                        &mut column_width,
+                        &mut column_right,
+                    );
+                    self.trailing_spacing_after = None;
+                    spacing_before = self.body_paragraph_spacing_before(
+                        paragraph,
+                        body_element_index,
+                        section_index,
+                        requested_before,
+                        0.0,
+                    );
+                    // The original page-start snapshot still owns the pending
+                    // after spacing. Replace it only when reservation actually
+                    // advances the flow; a zero-before pass must not erase it.
+                    self.record_page_start_seek_snapshot(
+                        paragraph_index,
+                        body_element_index,
+                        section_index,
+                        numbering_counter,
+                    );
+                }
+                self.current_y += spacing_before;
+                applied_spacing_before = spacing_before;
             }
-            self.current_y += spacing_before;
-            applied_spacing_before = spacing_before;
         }
 
         let spacing_advanced_page = page_before_spacing != self.current_page_number;
@@ -28134,7 +28147,7 @@ where
                     && !self.rendering_note_story
                     && self.paragraph_frame_column.is_none()
                 {
-                    self.apply_tb_rl_spacing_after(spacing_after);
+                    self.apply_tb_rl_paragraph_spacing(spacing_after, false);
                 } else {
                     self.apply_spacing_after_value(spacing_after)?;
                 }
@@ -42644,14 +42657,20 @@ where
         self.effective_body_top() + self.current_page_valign_offset()
     }
 
-    /// Space after a top-to-bottom paragraph lies between right-to-left columns.
-    /// Consume what fits on this page without starting a page for the gap alone.
-    fn apply_tb_rl_spacing_after(&mut self, spacing: f64) {
-        if let Some((page, edge)) = self.vertical_flow {
-            if page == self.current_page_number && spacing > 0.0 {
-                let left = self.current_column_x();
-                self.vertical_flow = Some((page, (edge - spacing).max(left)));
-            }
+    /// Vertical paragraph spacing lies between right-to-left columns.
+    /// Space before can begin the flow, while space after only extends it.
+    fn apply_tb_rl_paragraph_spacing(&mut self, spacing: f64, before: bool) {
+        if spacing <= 0.0 {
+            return;
+        }
+        let left = self.current_column_x();
+        let edge = self
+            .vertical_flow
+            .filter(|&(page, _)| page == self.current_page_number)
+            .map(|(_, edge)| edge)
+            .or_else(|| before.then(|| left + self.current_column_width()));
+        if let Some(edge) = edge {
+            self.vertical_flow = Some((self.current_page_number, (edge - spacing).max(left)));
         }
     }
 
@@ -48733,9 +48752,13 @@ where
             .as_deref()
             .and_then(|document| document.sections.get(section_index))
             .map_or(0, |section| section.start);
-        let at_flow_start =
+        let at_flow_start = if self.current_text_direction == Some(TextDirection::TbRl) {
+            self.vertical_flow
+                .is_none_or(|(page, _)| page != self.current_page_number)
+        } else {
             (self.current_y - self.effective_body_top() - self.current_page_valign_offset()).abs()
-                <= 1e-3;
+                <= 1e-3
+        };
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -81417,6 +81440,39 @@ mod tests {
         assert!((painted[0].2 - painted[1].2).abs() < 0.5, "{painted:?}");
         assert!((painted[1].2 - painted[2].2).abs() < 0.5, "{painted:?}");
         assert_eq!(renderer.current_page_number, 1);
+    }
+
+    #[test]
+    fn vertical_paragraph_space_before_collapses_on_the_column_axis() {
+        let columns = |before: u32, after: u32| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:spacing w:after="{after}"/></w:pPr><w:r><w:t>甲</w:t></w:r></w:p>
+                <w:p><w:pPr><w:spacing w:before="{before}"/></w:pPr><w:r><w:t>乙</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/></w:sectPr>
+            </w:body></w:document>"#
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let (mut renderer, painter) = recording_renderer();
+            renderer
+                .render(&document, &options_for_seek_tests())
+                .unwrap();
+            let positions = painted_at(&painter.ops(), &["甲", "乙"]);
+            assert_eq!(positions.len(), 2, "{positions:?}");
+            assert!((positions[0].2 - positions[1].2).abs() < 0.5, "{positions:?}");
+            positions[0].1 - positions[1].1
+        };
+        let unspaced = columns(0, 0);
+        let collapsed = columns(120, 60);
+        let expected = points_to_px(6.0);
+        assert!(
+            (collapsed - unspaced - expected).abs() < 0.5,
+            "gap from spacing: {}",
+            collapsed - unspaced,
+        );
     }
 
     #[test]
