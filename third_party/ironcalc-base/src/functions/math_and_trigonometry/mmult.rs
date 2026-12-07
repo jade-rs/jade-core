@@ -1,4 +1,4 @@
-use super::matrix::matrix_numbers;
+use super::matrix::{flush_matrix_underflow, matrix_numbers};
 use crate::{
     calc_result::CalcResult,
     expressions::{
@@ -85,7 +85,7 @@ impl<'a> Model<'a> {
             for j in 0..n {
                 let mut s = 0.0f64;
                 for (p, a_entry) in a_row.iter().enumerate() {
-                    s += a_entry * b_num[p * n + j];
+                    s += flush_matrix_underflow(a_entry * b_num[p * n + j]);
                 }
                 if s.is_infinite() || s.is_nan() {
                     return CalcResult::new_error(
