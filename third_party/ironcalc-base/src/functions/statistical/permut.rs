@@ -31,6 +31,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
             let k = match model.cast_to_number(values[1].clone(), cell) {
+                Ok(number) if repetitions => number.trunc(),
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -45,8 +46,9 @@ impl<'a> Model<'a> {
                 || !k.is_finite()
                 || n < 0.0
                 || k < 0.0
-                || (!repetitions && (n == 0.0 || k > n))
-                || (repetitions && n == 0.0 && k > 0.0)
+                || n >= f64::from(i32::MAX)
+                || k >= f64::from(i32::MAX)
+                || (!repetitions && k > n)
             {
                 return invalid();
             }
@@ -58,11 +60,7 @@ impl<'a> Model<'a> {
                     return invalid();
                 }
                 let mut result = 1.0;
-                let mut exact = if n <= 9_007_199_254_740_992.0 {
-                    Some(1_u128)
-                } else {
-                    None
-                };
+                let mut exact = Some(1_u128);
                 for index in 0..k as usize {
                     let next =
                         exact.and_then(|previous| previous.checked_mul(n as u128 - index as u128));
