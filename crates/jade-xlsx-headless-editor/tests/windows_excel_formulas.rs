@@ -1559,6 +1559,20 @@ fn windows_excel_irr_input_priority() {
     ));
 }
 
+#[test]
+fn windows_excel_multinomial_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-multinomial-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_multinomial_error_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-multinomial-error-order.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
