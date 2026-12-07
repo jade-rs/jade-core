@@ -166,9 +166,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let rate = 1.0 / beta_scale;
-
-        let dist = match Gamma::new(alpha, rate) {
+        let dist = match Gamma::new(alpha, 1.0) {
             Ok(d) => d,
             Err(_) => {
                 return CalcResult::new_error(
@@ -191,7 +189,7 @@ impl<'a> Model<'a> {
             }
             0.0
         } else {
-            dist.pdf(x)
+            dist.pdf(x / beta_scale) / beta_scale
         };
 
         if result.is_nan() || result.is_infinite() {

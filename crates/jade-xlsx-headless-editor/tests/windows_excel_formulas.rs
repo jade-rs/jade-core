@@ -1433,6 +1433,13 @@ fn windows_excel_weibull_scale() {
     ));
 }
 
+#[test]
+fn windows_excel_gamma_scale() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gamma-scale.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
