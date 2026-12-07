@@ -246,64 +246,48 @@ impl<'a> Model<'a> {
         arg: &Node,
         cell: CellReferenceIndex,
     ) -> Result<Vec<Vec<f64>>, CalcResult> {
+        let non_numeric = || {
+            CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Regression data must contain only numbers".into(),
+            )
+        };
         match self.evaluate_node_in_context(arg, cell) {
-            CalcResult::Range { left, right } => {
-                let n_rows = (right.row - left.row + 1) as usize;
-                let n_cols = (right.column - left.column + 1) as usize;
-                let mut matrix = vec![vec![0.0_f64; n_cols]; n_rows];
-                for (r, row) in matrix.iter_mut().enumerate() {
-                    for (c, val) in row.iter_mut().enumerate() {
-                        let ref_idx = crate::expressions::types::CellReferenceIndex {
-                            sheet: left.sheet,
-                            row: left.row + r as i32,
-                            column: left.column + c as i32,
-                        };
-                        match self.evaluate_cell(ref_idx) {
-                            CalcResult::Number(v) => *val = v,
-                            CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                            err @ CalcResult::Error { .. } => return Err(err),
-                            _ => {
-                                return Err(CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Regression: non-numeric value in data range".to_string(),
-                                ))
+            CalcResult::Range { left, right } => (left.row..=right.row)
+                .map(|row| {
+                    (left.column..=right.column)
+                        .map(|column| {
+                            match self.evaluate_cell(CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            }) {
+                                CalcResult::Number(value) => Ok(value),
+                                error @ CalcResult::Error {
+                                    error: Error::CIRC, ..
+                                } => Err(error),
+                                _ => Err(non_numeric()),
                             }
-                        }
-                    }
-                }
-                Ok(matrix)
-            }
-            CalcResult::Array(arr) => {
-                let mut matrix = Vec::new();
-                for row in arr {
-                    let mut mrow = Vec::new();
-                    for item in row {
-                        match item {
-                            crate::expressions::parser::ArrayNode::Number(v) => mrow.push(v),
-                            crate::expressions::parser::ArrayNode::Empty => mrow.push(0.0),
-                            crate::expressions::parser::ArrayNode::Error(_) => {
-                                return Err(CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Regression: error in data array".into(),
-                                ));
-                            }
-                            _ => mrow.push(0.0),
-                        }
-                    }
-                    matrix.push(mrow);
-                }
-                Ok(matrix)
-            }
+                        })
+                        .collect()
+                })
+                .collect(),
+            CalcResult::Array(matrix) => matrix
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| match value {
+                            ArrayNode::Number(value) => Ok(value),
+                            _ => Err(non_numeric()),
+                        })
+                        .collect()
+                })
+                .collect(),
             CalcResult::Number(n) => Ok(vec![vec![n]]),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![]),
             error @ CalcResult::Error { .. } => Err(error),
-            _ => Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Expected numeric range or array".to_string(),
-            )),
+            _ => Err(non_numeric()),
         }
     }
 }

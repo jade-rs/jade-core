@@ -619,6 +619,13 @@ fn windows_excel_groupby_headers() {
     ));
 }
 
+#[test]
+fn windows_excel_regression_data() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-regression-data.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
