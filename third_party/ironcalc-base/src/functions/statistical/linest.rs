@@ -1,5 +1,6 @@
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::lookup_and_reference::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -697,10 +698,21 @@ fn eval_optional_bool(
     cell: CellReferenceIndex,
     default: bool,
 ) -> Result<bool, CalcResult> {
-    match arg {
-        None | Some(Node::EmptyArgKind) => Ok(default),
-        Some(node) => model.get_boolean(node, cell),
+    let Some(node) = arg.filter(|node| !matches!(node, Node::EmptyArgKind)) else {
+        return Ok(default);
+    };
+    if !model.is_legacy_array_formula(cell) {
+        return model.get_boolean(node, cell);
     }
+    let value = match model.evaluate_node_in_context(node, cell) {
+        CalcResult::Range { left, right } if left.sheet == right.sheet => model.evaluate_cell(left),
+        CalcResult::Array(array) => match array.first().and_then(|row| row.first()) {
+            Some(value) => array_node_to_calc_result(value, cell),
+            None => CalcResult::new_error(Error::VALUE, cell, "Empty regression option".into()),
+        },
+        value => value,
+    };
+    model.cast_to_bool(value, cell)
 }
 
 /// Reconstruct internal beta vector [β_0, β_1, ..., β_p] from Excel-order coefficients.
