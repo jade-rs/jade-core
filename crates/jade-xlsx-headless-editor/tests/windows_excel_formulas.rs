@@ -1468,6 +1468,13 @@ fn windows_excel_date_unit_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_mirr_rate_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mirr-rate-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
