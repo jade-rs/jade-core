@@ -825,6 +825,13 @@ fn windows_excel_db_ddb_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_tbill_negative_price() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-tbill-negative-price.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

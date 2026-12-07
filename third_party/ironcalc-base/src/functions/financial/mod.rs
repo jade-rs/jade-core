@@ -1408,7 +1408,15 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         let result = if d_m < 183.0 {
-            365.0 * discount / (360.0 - discount * d_m)
+            let denominator = 360.0 - discount * d_m;
+            if denominator < 0.0 {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "The implied bill price is negative".to_string(),
+                );
+            }
+            365.0 * discount / denominator
         } else {
             let year = if d_m == 366.0 { 366.0 } else { 365.0 };
             let fraction = d_m / year;
