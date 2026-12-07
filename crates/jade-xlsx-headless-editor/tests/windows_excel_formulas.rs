@@ -1254,16 +1254,16 @@ fn windows_excel_days_1904() {
 }
 
 #[test]
-fn windows_excel_month_shifts_1900() {
+fn windows_excel_month_shift_text_1900() {
     compare_formulas(include_bytes!(
-        "../../../public/fixtures/windows-excel-month-shifts-1900.xlsx"
+        "../../../public/fixtures/windows-excel-month-shift-text-1900.xlsx"
     ));
 }
 
 #[test]
-fn windows_excel_month_shifts_1904() {
+fn windows_excel_month_shift_text_1904() {
     compare_formulas(include_bytes!(
-        "../../../public/fixtures/windows-excel-month-shifts-1904.xlsx"
+        "../../../public/fixtures/windows-excel-month-shift-text-1904.xlsx"
     ));
 }
 
