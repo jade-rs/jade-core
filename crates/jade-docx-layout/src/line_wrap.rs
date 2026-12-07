@@ -13531,7 +13531,12 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     flow_break_space = 0.0;
                 }
-                if flow_break_blank || measured_object && grapheme == "\u{202f}" {
+                // A leading narrow no-break space stays attached to the preceding text.
+                if flow_break_blank
+                    || measured_object
+                        && grapheme == "\u{202f}"
+                        && picture_suffix_space_start.is_some()
+                {
                     picture_suffix_space += space_width;
                     picture_suffix_space_start.get_or_insert(grapheme_start_abs);
                     picture_suffix_has_ideographic_space |= grapheme == "\u{3000}";
