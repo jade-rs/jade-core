@@ -156,6 +156,37 @@ fn invert_beta_tail(probability: f64, limit: f64, cumulative: impl Fn(f64) -> f6
     f64::from_bits(high)
 }
 
+fn skew_beta_quantile(probability: f64, a: f64, b: f64) -> Option<f64> {
+    if a > 0.125 || !(2.0..=256.0).contains(&b) || b.fract() != 0.0 {
+        return None;
+    }
+    // The integral partner makes the beta density a finite polynomial.
+    // Compare log probabilities to preserve the tail near one.
+    let draws = b as u32;
+    let log_coefficient: f64 = (1..draws).map(|i| (a / f64::from(i)).ln_1p()).sum();
+    let log_cdf = |x: f64| {
+        let mut term = 1.0;
+        let mut correction = 0.0;
+        for i in 1..draws {
+            let i = f64::from(i);
+            term *= x * ((i - b) / i);
+            let next = correction + a * term / (a + i);
+            if next == correction {
+                break;
+            }
+            correction = next;
+        }
+        a * x.ln() + log_coefficient + correction.ln_1p()
+    };
+    let limit = (4.0 / b).min(1.0);
+    let target = probability.ln();
+    if target <= log_cdf(limit) {
+        Some(invert_beta_tail(target, limit, log_cdf))
+    } else {
+        None
+    }
+}
+
 fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
     let a = distribution.shape_a();
     let b = distribution.shape_b();
@@ -180,6 +211,18 @@ fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
             - invert_beta_tail(1.0 - probability, 0.5, |x| {
                 beta_symmetric_lower(distribution, x)
             });
+    }
+
+    if let Some(x) = skew_beta_quantile(probability, a, b) {
+        if probability > 0.5 {
+            // Excel solves the complementary tail beyond the median. Its
+            // subtraction rounds to the spacing of floats below one.
+            return 1.0 - (1.0 - x).min(1.0_f64.next_down());
+        }
+        return x;
+    }
+    if let Some(x) = skew_beta_quantile(1.0 - probability, b, a) {
+        return 1.0 - x;
     }
 
     // Keep the search in the stable beta-tail series for small quantiles.

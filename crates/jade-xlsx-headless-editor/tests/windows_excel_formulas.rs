@@ -1622,6 +1622,13 @@ fn windows_excel_beta_fractional_shapes() {
     ));
 }
 
+#[test]
+fn windows_excel_beta_skew_quantiles() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-skew-quantiles.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
