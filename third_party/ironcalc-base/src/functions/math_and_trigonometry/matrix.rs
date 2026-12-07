@@ -64,12 +64,28 @@ fn to_square_matrix(
     Ok((n, mat))
 }
 
-/// LU decomposition with partial pivoting (in-place).
-/// Returns (sign, swaps) where swaps[k] is the row swapped with row k at step k.
-/// After the call `mat` holds the LU factors (L below diagonal, U on/above diagonal).
-fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
-    let mut swaps: Vec<usize> = vec![0; n];
+// Excel flushes underflow from matrix multiplication and division. Sums and
+// differences retain subnormal values until the next operation uses them.
+pub(super) fn flush_matrix_underflow(value: f64) -> f64 {
+    if value.is_subnormal() {
+        0.0
+    } else {
+        value
+    }
+}
+
+struct LuFactors {
+    swaps: Vec<usize>,
+    sign: f64,
+    singular: bool,
+}
+
+/// Build the LU factors in place, with L below the diagonal and U on and
+/// above it. Each entry in `swaps` is the row exchanged with that column's pivot.
+fn lu_decompose(mat: &mut [f64], n: usize) -> Result<LuFactors, ()> {
+    let mut swaps: Vec<usize> = (0..n).collect();
     let mut sign = 1.0f64;
+    let mut singular = false;
 
     for col in 0..n {
         let mut max_val = mat[col * n + col].abs();
@@ -81,8 +97,14 @@ fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
                 max_row = row;
             }
         }
-        if max_val == 0.0 {
+        if !max_val.is_finite() {
             return Err(());
+        }
+        if max_val < f64::MIN_POSITIVE {
+            // MDETERM can still encounter overflow in a later column.
+            mat[col * n + col] = 0.0;
+            singular = true;
+            continue;
         }
         swaps[col] = max_row;
         if max_row != col {
@@ -93,14 +115,23 @@ fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
         }
         let pivot = mat[col * n + col];
         for row in (col + 1)..n {
-            mat[row * n + col] /= pivot;
+            let multiplier = flush_matrix_underflow(mat[row * n + col] / pivot);
+            mat[row * n + col] = multiplier;
             for k in (col + 1)..n {
-                let tmp = mat[col * n + k];
-                mat[row * n + k] -= mat[row * n + col] * tmp;
+                let product = flush_matrix_underflow(multiplier * mat[col * n + k]);
+                let entry = &mut mat[row * n + k];
+                *entry -= product;
+                if !entry.is_finite() {
+                    return Err(());
+                }
             }
         }
     }
-    Ok((sign, swaps))
+    Ok(LuFactors {
+        swaps,
+        sign,
+        singular,
+    })
 }
 
 impl<'a> Model<'a> {
@@ -141,16 +172,21 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        match lu_decompose(&mut mat, n) {
-            Err(()) => CalcResult::Number(0.0),
-            Ok((sign, _)) => {
-                let mut det = sign;
-                for i in 0..n {
-                    det *= mat[i * n + i];
-                }
-                CalcResult::from_number(det, cell)
+        let factors = match lu_decompose(&mut mat, n) {
+            Ok(factors) => factors,
+            Err(()) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "matrix factorization overflow".into(),
+                )
             }
-        }
+        };
+        // Multiplying the pivots in order preserves overflow before a later zero pivot.
+        let determinant = (0..n).fold(factors.sign, |product, i| {
+            flush_matrix_underflow(product * mat[i * n + i])
+        });
+        CalcResult::from_number(determinant, cell)
     }
 
     // ── MINVERSE ──────────────────────────────────────────────────────────────
@@ -172,10 +208,15 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let (_, swaps) = match lu_decompose(&mut mat, n) {
-            Ok(v) => v,
+        let factors = match lu_decompose(&mut mat, n) {
+            Ok(factors) if !factors.singular => factors,
+            Ok(_) => return CalcResult::new_error(Error::NUM, cell, "matrix is singular".into()),
             Err(()) => {
-                return CalcResult::new_error(Error::NUM, cell, "matrix is singular".to_string())
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "matrix factorization overflow".into(),
+                )
             }
         };
 
@@ -186,21 +227,28 @@ impl<'a> Model<'a> {
             // Build identity column, then apply the same row swaps (P * e_col).
             col_vec.fill(0.0);
             col_vec[col] = 1.0;
-            for (i, &s) in swaps.iter().enumerate() {
+            for (i, &s) in factors.swaps.iter().enumerate() {
                 col_vec.swap(i, s);
             }
             // Forward substitution (L * y = P*e_col); L has implicit 1s on diagonal.
             for i in 1..n {
                 for k in 0..i {
-                    col_vec[i] -= mat[i * n + k] * col_vec[k];
+                    col_vec[i] -= flush_matrix_underflow(mat[i * n + k] * col_vec[k]);
                 }
             }
             // Back substitution (U * x = y).
             for i in (0..n).rev() {
                 for k in (i + 1)..n {
-                    col_vec[i] -= mat[i * n + k] * col_vec[k];
+                    col_vec[i] -= flush_matrix_underflow(mat[i * n + k] * col_vec[k]);
                 }
-                col_vec[i] /= mat[i * n + i];
+                col_vec[i] = flush_matrix_underflow(col_vec[i] / mat[i * n + i]);
+                if !col_vec[i].is_finite() {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "matrix inverse overflow".into(),
+                    );
+                }
             }
             for row in 0..n {
                 inv[row * n + col] = col_vec[row];
@@ -209,15 +257,7 @@ impl<'a> Model<'a> {
 
         let result = inv
             .chunks_exact(n)
-            .map(|row| {
-                row.iter()
-                    .map(|&number| {
-                        crate::cast::calc_result_to_array_node(CalcResult::from_number(
-                            number, cell,
-                        ))
-                    })
-                    .collect()
-            })
+            .map(|row| row.iter().copied().map(ArrayNode::Number).collect())
             .collect();
         CalcResult::Array(result)
     }

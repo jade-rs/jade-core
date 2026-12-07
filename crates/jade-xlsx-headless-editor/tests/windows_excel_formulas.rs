@@ -1975,6 +1975,20 @@ fn windows_excel_aggregate_ranks() {
     ));
 }
 
+#[test]
+fn windows_excel_matrix_arithmetic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-matrix-arithmetic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_matrix_pivot_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-matrix-pivot-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
