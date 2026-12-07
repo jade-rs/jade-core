@@ -5,6 +5,54 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
+fn binomial_interval(dist: &Binomial, n: u64, p: f64, lower: u64, upper: u64) -> f64 {
+    if p == 0.0 || p == 1.0 {
+        let point = if p == 0.0 { 0 } else { n };
+        return f64::from(lower <= point && point <= upper);
+    }
+
+    // This limit keeps the binomial coefficient finite and bounds the recurrence.
+    if n <= 1024 {
+        let q = 1.0 - p;
+        let mode = (((n + 1) as f64 * p).floor() as u64).clamp(lower, upper);
+        let terms = mode.min(n - mode);
+        let coefficient = (1..=terms).fold(1.0, |product, i| {
+            product * ((n - terms + i) as f64 / i as f64)
+        });
+        let left_power = p.powi(mode as i32);
+        let right_power = q.powi((n - mode) as i32);
+        let seed = if left_power.is_normal() && right_power.is_normal() {
+            coefficient * left_power * right_power
+        } else {
+            dist.pmf(mode)
+        };
+
+        let mut probability = seed;
+        let mut term = seed;
+        for k in (lower + 1..=mode).rev() {
+            term *= (k as f64 / (n - k + 1) as f64) * (q / p);
+            probability += term;
+        }
+        term = seed;
+        for k in mode..upper {
+            term *= ((n - k) as f64 / (k + 1) as f64) * (p / q);
+            probability += term;
+        }
+        return probability.min(1.0);
+    }
+
+    if lower == 0 {
+        dist.cdf(upper)
+    } else if lower == upper {
+        dist.pmf(lower)
+    } else if lower as f64 > n as f64 * p {
+        // Subtract probabilities from the upper tail without rounding either CDF to one.
+        dist.sf(lower - 1) - dist.sf(upper)
+    } else {
+        dist.cdf(upper) - dist.cdf(lower - 1)
+    }
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn fn_binom_dist(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 4 {
@@ -96,7 +144,7 @@ impl<'a> Model<'a> {
 
         // trials
         let trials = match self.get_number(&args[0], cell) {
-            Ok(f) => f.trunc(),
+            Ok(f) => f,
             Err(e) => return e,
         };
 
@@ -108,25 +156,24 @@ impl<'a> Model<'a> {
 
         // number_s (lower)
         let number_s = match self.get_number(&args[2], cell) {
-            Ok(f) => f.trunc(),
+            Ok(f) => f,
             Err(e) => return e,
         };
 
         // number_s2 (upper, optional)
-        let number_s2 = if args.len() == 4 {
-            match self.get_number(&args[3], cell) {
-                Ok(f) => f.trunc(),
-                Err(e) => return e,
-            }
-        } else {
-            number_s
+        let number_s2 = match args.get(3) {
+            None | Some(Node::EmptyArgKind) => number_s,
+            Some(upper) => match self.get_number(upper, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
+            },
         };
 
         if trials < 0.0
             || number_s < 0.0
             || number_s2 < 0.0
-            || number_s > number_s2
-            || number_s2 > trials
+            || number_s.trunc() > number_s2.trunc()
+            || number_s2.trunc() > trials.trunc()
             || p.is_nan()
             || !(0.0..=1.0).contains(&p)
         {
@@ -160,13 +207,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let prob = if lower == 0 {
-            dist.cdf(upper)
-        } else {
-            let cdf_upper = dist.cdf(upper);
-            let cdf_below_lower = dist.cdf(lower - 1);
-            cdf_upper - cdf_below_lower
-        };
+        let prob = binomial_interval(&dist, n, p, lower, upper);
 
         if prob.is_nan() || prob.is_infinite() {
             return CalcResult::new_error(
