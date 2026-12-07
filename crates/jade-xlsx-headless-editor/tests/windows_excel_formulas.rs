@@ -2,6 +2,8 @@ use jade_xlsx_headless_api::{CellInput, CellView};
 use jade_xlsx_headless_editor::HeadlessWorkbook;
 use jade_xlsx_reader::ArrayFormulaKind;
 
+const RELATIVE_NUMBER_TOLERANCE: f64 = 2e-14;
+
 #[test]
 fn rounding_arguments_match_windows_excel() {
     compare_formulas(include_bytes!(
@@ -720,7 +722,13 @@ fn compare_in_place_formulas(
         summary.refreshed + summary.unchanged,
         expected.len() + input_formulas
     );
-    let reopened = compare_exported_formula_results(&workbook, &expected, 'B', |_| 0.0);
+    let reopened = compare_exported_formula_results(
+        &workbook,
+        &expected,
+        'B',
+        RELATIVE_NUMBER_TOLERANCE,
+        |_| 0.0,
+    );
     assert_eq!(reopened.workbook().sheets[0].array_formulas, formulas);
 }
 
@@ -2108,6 +2116,13 @@ fn windows_excel_conversion_operands() {
     ));
 }
 
+#[test]
+fn windows_excel_decimal_precision() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-precision.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
@@ -2115,6 +2130,24 @@ fn compare_formulas(bytes: &[u8]) {
 fn compare_formulas_with_tolerance(
     bytes: &[u8],
     legacy_surrogate_display: bool,
+    absolute_tolerance: impl Fn(&str) -> f64,
+) {
+    compare_formulas_with_number_tolerances(
+        bytes,
+        legacy_surrogate_display,
+        RELATIVE_NUMBER_TOLERANCE,
+        absolute_tolerance,
+    );
+}
+
+fn compare_formulas_exactly(bytes: &[u8]) {
+    compare_formulas_with_number_tolerances(bytes, false, 0.0, |_| 0.0);
+}
+
+fn compare_formulas_with_number_tolerances(
+    bytes: &[u8],
+    legacy_surrogate_display: bool,
+    relative_tolerance: f64,
     absolute_tolerance: impl Fn(&str) -> f64,
 ) {
     const SHEET: &str = "Cases";
@@ -2156,13 +2189,20 @@ fn compare_formulas_with_tolerance(
         workbook.workbook().compatibility_version,
         compatibility_version
     );
-    compare_exported_formula_results(&workbook, &expected, 'C', absolute_tolerance);
+    compare_exported_formula_results(
+        &workbook,
+        &expected,
+        'C',
+        relative_tolerance,
+        absolute_tolerance,
+    );
 }
 
 fn compare_exported_formula_results(
     workbook: &HeadlessWorkbook,
     expected: &[CellView],
     column: char,
+    relative_tolerance: f64,
     absolute_tolerance: impl Fn(&str) -> f64,
 ) -> HeadlessWorkbook {
     let saved = workbook.export_bytes().expect("export calculated workbook");
@@ -2179,7 +2219,8 @@ fn compare_exported_formula_results(
             let numbers_match = match (actual.number, expected.number) {
                 (Some(actual), Some(value)) => {
                     let formula = expected.formula.as_deref().unwrap();
-                    (actual - value).abs() <= (2e-14 * value.abs()).max(absolute_tolerance(formula))
+                    (actual - value).abs()
+                        <= (relative_tolerance * value.abs()).max(absolute_tolerance(formula))
                 }
                 (actual, expected) => actual == expected,
             };

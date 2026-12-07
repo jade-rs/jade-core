@@ -44,8 +44,8 @@ fn round_formula_number(
     }
 }
 
-// Parse up to 255 base-36 digits exactly, then round once to binary64.
-// This avoids imposing i64 limits or accumulating per-digit float rounding.
+// Excel starts with the least significant digit and rounds each
+// multiplication and addition in binary64.
 fn decimal_integer(text: &str, radix: u32) -> Result<f64, Error> {
     let digits = text.trim_start_matches([' ', '\t']).trim_start_matches('0');
     let digits = match radix {
@@ -67,31 +67,13 @@ fn decimal_integer(text: &str, radix: u32) -> Result<f64, Error> {
     if digits.len() > max_digits {
         return Err(Error::NUM);
     }
-    let mut limbs = vec![0_u32];
-    for digit in digits.chars() {
-        let mut carry = u64::from(digit.to_digit(radix).ok_or(Error::NUM)?);
-        for limb in &mut limbs {
-            let value = u64::from(*limb) * u64::from(radix) + carry;
-            *limb = value as u32;
-            carry = value >> 32;
-        }
-        if carry != 0 {
-            limbs.push(carry as u32);
-        }
+    let mut number = 0.0;
+    let mut factor = 1.0;
+    for digit in digits.chars().rev() {
+        let digit = f64::from(digit.to_digit(radix).ok_or(Error::NUM)?);
+        number += digit * factor;
+        factor *= f64::from(radix);
     }
-    let bits = (limbs.len() - 1) * 32 + (32 - limbs[limbs.len() - 1].leading_zeros()) as usize;
-    if bits > 1024 {
-        return Err(Error::NUM);
-    }
-    let bit = |index: usize| (limbs[index / 32] >> (index % 32)) & 1 != 0;
-    let discarded = bits.saturating_sub(53);
-    let mut mantissa = (discarded..bits)
-        .rev()
-        .fold(0_u64, |value, index| (value << 1) | u64::from(bit(index)));
-    if discarded > 0 && bit(discarded - 1) && ((0..discarded - 1).any(bit) || mantissa & 1 != 0) {
-        mantissa += 1;
-    }
-    let number = mantissa as f64 * 2.0_f64.powi(discarded as i32);
     if !number.is_finite() {
         return Err(Error::NUM);
     }
@@ -1178,21 +1160,12 @@ mod decimal_tests {
         assert!(matches!(result, CalcResult::Number(number) if number == 2.0_f64.powi(64)));
     }
     #[test]
-    fn decimal_integer_rounds_exactly_across_all_radices() {
-        let mut values = vec![
-            0,
-            1,
-            (1_u128 << 53) - 1,
-            (1_u128 << 53) + 1,
-            (1_u128 << 53) + 3,
-            u64::MAX as u128,
-            (1_u128 << 127) - 1,
-            u128::MAX,
-        ];
+    fn decimal_integer_is_exact_within_the_binary64_integer_range() {
+        let mut values = vec![0, 1, (1_u128 << 53) - 1, 1_u128 << 53];
         let mut state = 0x123456789abcdef_u128;
         for _ in 0..128 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            values.push(state);
+            values.push(state & ((1 << 53) - 1));
         }
         for radix in 2..=36_u32 {
             for &value in &values {
