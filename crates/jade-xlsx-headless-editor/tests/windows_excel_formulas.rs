@@ -1884,6 +1884,13 @@ fn windows_excel_criteria_accounting() {
     ));
 }
 
+#[test]
+fn windows_excel_indirect_defined_names() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-defined-names.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
