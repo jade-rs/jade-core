@@ -1044,6 +1044,55 @@ fn windows_excel_workday_offset_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_xnpv() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_errors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_pairs() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-pairs.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_ties() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-ties.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_blanks() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-blanks.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

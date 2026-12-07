@@ -200,6 +200,16 @@ fn compute_ppmt(
 // All, except for rate are easily solvable in terms of the others.
 // In these formulas the payment (pmt) is normally negative
 
+enum XnpvElement {
+    Cell(CellReferenceIndex),
+    Array(ArrayNode),
+}
+
+struct XnpvSeries {
+    len: u64,
+    elements: Box<dyn Iterator<Item = XnpvElement>>,
+}
+
 impl<'a> Model<'a> {
     fn get_array_of_numbers_generic(
         &mut self,
@@ -329,32 +339,77 @@ impl<'a> Model<'a> {
         )
     }
 
-    fn get_array_of_numbers_xpnv(
+    fn xnpv_series(
         &mut self,
         arg: &Node,
-        cell: &CellReferenceIndex,
-        error: Error,
-    ) -> Result<Vec<f64>, CalcResult> {
-        let value = self.evaluate_node_in_context(arg, *cell);
-        self.get_array_of_numbers_generic(
-            value,
-            cell,
-            true, // accept_number_node
-            || {
-                Err(CalcResult::new_error(
-                    Error::NUM,
-                    *cell,
-                    "Expected number".to_string(),
-                ))
+        cell: CellReferenceIndex,
+    ) -> Result<XnpvSeries, CalcResult> {
+        let value = match self.evaluate_node_in_context(arg, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        let series = match value {
+            CalcResult::Range { left, right } => {
+                if left.sheet != right.sheet {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Ranges are in different sheets".to_string(),
+                    ));
+                }
+                let len = u64::try_from(right.row - left.row + 1).unwrap_or(0)
+                    * u64::try_from(right.column - left.column + 1).unwrap_or(0);
+                let elements = (left.row..=right.row).flat_map(move |row| {
+                    (left.column..=right.column).map(move |column| {
+                        XnpvElement::Cell(CellReferenceIndex {
+                            sheet: left.sheet,
+                            row,
+                            column,
+                        })
+                    })
+                });
+                XnpvSeries {
+                    len,
+                    elements: Box::new(elements),
+                }
+            }
+            CalcResult::Array(array) => XnpvSeries {
+                len: array.iter().map(|row| row.len() as u64).sum(),
+                elements: Box::new(array.into_iter().flatten().map(XnpvElement::Array)),
             },
-            || {
-                Err(CalcResult::new_error(
-                    error.clone(),
-                    *cell,
-                    "Expected number".to_string(),
-                ))
+            error @ CalcResult::Error { .. } => return Err(error),
+            scalar => {
+                let number = self.cast_to_number(scalar, cell)?;
+                XnpvSeries {
+                    len: 1,
+                    elements: Box::new(std::iter::once(XnpvElement::Array(ArrayNode::Number(
+                        number,
+                    )))),
+                }
+            }
+        };
+        Ok(series)
+    }
+
+    fn xnpv_number(
+        &mut self,
+        element: XnpvElement,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<f64>, CalcResult> {
+        match element {
+            XnpvElement::Cell(reference) => match self.evaluate_cell(reference) {
+                CalcResult::Number(number) => Ok(Some(number)),
+                error @ CalcResult::Error { .. } => Err(error),
+                _ => Ok(None),
             },
-        )
+            XnpvElement::Array(ArrayNode::Number(number)) => Ok(Some(number)),
+            XnpvElement::Array(ArrayNode::Error(error)) => Err(CalcResult::new_error(
+                error,
+                cell,
+                "Error in array".to_string(),
+            )),
+            XnpvElement::Array(_) => Ok(None),
+        }
     }
 
     fn get_array_of_numbers_xirr(
@@ -874,66 +929,84 @@ impl<'a> Model<'a> {
 
     // XNPV(rate, values, dates)
     pub(crate) fn fn_xnpv(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(2..=3).contains(&arg_count) {
+        if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let values = match self.get_array_of_numbers_xpnv(&args[1], &cell, Error::NUM) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-        let dates = match self.get_array_of_numbers_xpnv(&args[2], &cell, Error::VALUE) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-        // Decimal points on dates are truncated
-        let dates: Vec<f64> = dates.iter().map(|s| s.floor()).collect();
-        let values_count = values.len();
-        // If values and dates contain a different number of values, XNPV returns the #NUM! error value.
-        if values_count != dates.len() {
-            return CalcResult::new_error(
+        match self.xnpv(args, cell) {
+            Ok(value) => CalcResult::Number(value),
+            Err(error) => error,
+        }
+    }
+
+    fn xnpv(&mut self, args: &[Node], cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        let rate = self.get_number(&args[0], cell)?;
+        let values = self.xnpv_series(&args[1], cell)?;
+        let dates = self.xnpv_series(&args[2], cell)?;
+        if rate <= 0.0 {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Rate needs to be > 0".to_string(),
+            ));
+        }
+        if values.len != dates.len {
+            return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
                 "Values and dates must be the same length".to_string(),
-            );
+            ));
         }
-        if values_count == 0 {
-            return CalcResult::new_error(Error::NUM, cell, "Not enough values".to_string());
-        }
-        let first_date = dates[0];
-        for date in &dates {
-            if *date < crate::date_system::minimum_serial() as f64
-                || *date > crate::date_system::maximum_serial() as f64
-            {
-                // Excel docs claim that if any number in dates is not a valid date,
-                // XNPV returns the #VALUE! error value, but it seems to return #VALUE!
-                return CalcResult::new_error(
+        let mut pairs = values.elements.zip(dates.elements);
+        let Some((first_value, first_date)) = pairs.next() else {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Not enough values".to_string(),
+            ));
+        };
+
+        // XNPV tests serials against the same numeric limits in both date systems.
+        let min_date = f64::from(crate::constants::MINIMUM_DATE_SERIAL_NUMBER);
+        let max_date = f64::from(crate::constants::MAXIMUM_DATE_SERIAL_NUMBER);
+        let expect_number = |number: Option<f64>, error| {
+            number.ok_or_else(|| CalcResult::new_error(error, cell, "Expected number".to_string()))
+        };
+        let serial = |number, error| {
+            let date = expect_number(number, error)?.floor();
+            if (min_date..=max_date).contains(&date) {
+                Ok(date)
+            } else {
+                Err(CalcResult::new_error(
                     Error::NUM,
                     cell,
                     "Invalid number for date".to_string(),
-                );
+                ))
             }
-            // If any number in dates precedes the starting date, XNPV returns the #NUM! error value.
-            if date < &first_date {
-                return CalcResult::new_error(
+        };
+
+        // The starting date is needed before processing any of the cash flows.
+        let first_date = serial(self.xnpv_number(first_date, cell)?, Error::VALUE)?;
+        let first_value = expect_number(self.xnpv_number(first_value, cell)?, Error::VALUE)?;
+        let mut cash_flows = vec![first_value];
+        let mut serials = vec![first_date];
+
+        // Check both errors in a pair before converting its values.
+        for (value, date) in pairs {
+            let value = self.xnpv_number(value, cell)?;
+            let date = self.xnpv_number(date, cell)?;
+            let date = serial(date, Error::NUM)?;
+            if date < first_date {
+                return Err(CalcResult::new_error(
                     Error::NUM,
                     cell,
                     "Date precedes the starting date".to_string(),
-                );
+                ));
             }
+            cash_flows.push(expect_number(value, Error::NUM)?);
+            serials.push(date);
         }
-        // It seems Excel returns #NUM! if rate < 0, this is only necessary if r <= -1
-        if rate <= 0.0 {
-            return CalcResult::new_error(Error::NUM, cell, "rate needs to be > 0".to_string());
-        }
-        match compute_xnpv(rate, &values, &dates) {
-            Ok(f) => CalcResult::Number(f),
-            Err((error, message)) => CalcResult::new_error(error, cell, message),
-        }
+        compute_xnpv(rate, &cash_flows, &serials)
+            .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
     }
 
     // XIRR(values, dates, [guess])
