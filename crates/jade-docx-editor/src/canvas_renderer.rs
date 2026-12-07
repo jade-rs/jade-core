@@ -7749,7 +7749,10 @@ where
             return None;
         }
 
-        if self.prefer_dirty_page_seek_once && !self.horizontal_float_wrap_cache.seek_guard {
+        if self.prefer_dirty_page_seek_once
+            && !self.horizontal_float_wrap_cache.seek_guard
+            && !self.has_any_line_numbering()
+        {
             let first_dirty_page = self
                 .render_dirty_pages
                 .as_ref()
@@ -78942,6 +78945,20 @@ mod tests {
                 .page_number,
             6
         );
+        renderer.section_line_numbering = vec![Some(resolve_line_numbering(
+            &jade_docx_reader::document::LineNumbering {
+                restart: Some("continuous".into()),
+                ..Default::default()
+            },
+        ))];
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            5
+        );
+        renderer.section_line_numbering.clear();
         renderer.forced_dirty_from = Some(50);
         assert_eq!(
             renderer
