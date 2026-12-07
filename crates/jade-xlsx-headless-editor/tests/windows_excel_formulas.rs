@@ -895,6 +895,20 @@ fn windows_excel_roman_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_calendar_holidays() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calendar-holidays.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_calendar_holiday_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calendar-holiday-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
