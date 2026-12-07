@@ -1491,6 +1491,10 @@ def picture_position_tab_ending_variants(kind):
     }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
     mixed_endings = {
+        'kept-tab-center-before': (' ', 'End'),
+        'kept-tab-right-edge': (' ', 'End'),
+        'kept-tab-dec-out': (' ', '12.75 USD'),
+        'kept-tab-cont-text': (' ', 'Longer words'),
         'kept-tab-pos-in': (' ', 'End'),
         'kept-tab-pos-edge': (' ', 'End'),
         'kept-tab-pos-far': (' ', 'End'),
@@ -1531,13 +1535,17 @@ def picture_position_tab_ending_variants(kind):
 
 
 def generate_picture_position_tab_ending_controls(output, kind):
-    positions = {
-        'kept-tab-pos-near': 1920,
-        'kept-tab-pos-in': 7200,
-        'kept-tab-pos-edge': 7440,
-        'kept-tab-edge-heights': 7440,
-        'kept-tab-pos-far': 7500,
-        'kept-tab-pos-out': 7800,
+    tab_stops = {
+        'kept-tab-pos-near': ('left', 1920),
+        'kept-tab-pos-in': ('left', 7200),
+        'kept-tab-pos-edge': ('left', 7440),
+        'kept-tab-edge-heights': ('left', 7440),
+        'kept-tab-pos-far': ('left', 7500),
+        'kept-tab-pos-out': ('left', 7800),
+        'kept-tab-center-before': ('center', 1920),
+        'kept-tab-right-edge': ('right', 7500),
+        'kept-tab-dec-out': ('decimal', 7800),
+        'kept-tab-cont-text': ('left', 7440),
     }
     for case, reference, indents, spaces, closing_space, closing_tab_text in picture_position_tab_ending_variants(kind):
         yield from generate_bordered_pictures(
@@ -1547,7 +1555,7 @@ def generate_picture_position_tab_ending_controls(output, kind):
             opening_position_tab_reference=reference, picture_side_indents=indents,
             opening_tab_field_text='With pictures' + spaces,
             closing_space=closing_space, closing_tab_text=closing_tab_text,
-            closing_tab_position=positions.get(kind),
+            closing_tab_stop=tab_stops.get(kind),
         )
 
 
@@ -1581,7 +1589,7 @@ def generate_bordered_pictures(
     opening_tab_alignment="left",
     opening_tab_field_text=None,
     opening_position_tab=None, opening_position_tab_reference="margin",
-    closing_space=None, closing_tab_text=None, closing_tab_position=None,
+    closing_space=None, closing_tab_text=None, closing_tab_stop=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1716,12 +1724,13 @@ def generate_bordered_pictures(
                 if closing_tab_text:
                     replacement += f'<w:t>{escape(closing_tab_text)}</w:t>'
             xml = xml.replace(closing, replacement)
-        if closing_tab_position is not None:
+        if closing_tab_stop is not None:
+            alignment, position = closing_tab_stop
             field = xml.index(' With pictures')
             properties = xml.rindex('<w:pPr>', 0, field)
             properties_end = xml.index('</w:pPr>', properties)
             spacing = xml.index('<w:spacing ', properties, properties_end)
-            tabs = f'<w:tabs><w:tab w:val="left" w:pos="{closing_tab_position}"/></w:tabs>'
+            tabs = f'<w:tabs><w:tab w:val="{alignment}" w:pos="{position}"/></w:tabs>'
             xml = xml[:spacing] + tabs + xml[spacing:]
         parts['word/document.xml'] = xml.encode()
         write(output / (name + '.docx'), parts)
