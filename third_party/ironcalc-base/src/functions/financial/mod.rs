@@ -66,16 +66,13 @@ fn compute_payment(
     if rate <= -1.0 {
         return Err((Error::NUM, "Rate must be > -1".to_string()));
     };
-    let rate_nper = if nper == 0.0 {
-        1.0
-    } else {
-        (1.0 + rate).powf(nper)
-    };
+    let exponent = nper * rate.ln_1p();
+    let growth = exponent.exp();
+    let denominator = -exponent.exp_m1();
     let result = if period_start {
-        // type = 1
-        (fv + pv * rate_nper) * rate / ((1.0 + rate) * (1.0 - rate_nper))
+        (fv + pv * growth) * rate / ((1.0 + rate) * denominator)
     } else {
-        (fv * rate + pv * rate * rate_nper) / (1.0 - rate_nper)
+        (fv * rate + pv * rate * growth) / denominator
     };
     if result.is_nan() || result.is_infinite() {
         return Err((Error::NUM, "Invalid result".to_string()));
@@ -97,12 +94,22 @@ fn compute_future_value(
         return Err((Error::DIV, "Divide by zero".to_string()));
     }
 
-    let rate_nper = (1.0 + rate).powf(nper);
+    let growth = (1.0 + rate).powf(nper);
+    future_value_with_growth(rate, pmt, pv, period_start, growth, growth - 1.0)
+}
+
+fn future_value_with_growth(
+    rate: f64,
+    pmt: f64,
+    pv: f64,
+    period_start: bool,
+    growth: f64,
+    increment: f64,
+) -> Result<f64, (Error, String)> {
     let fv = if period_start {
-        // type = 1
-        -pv * rate_nper - pmt * (1.0 + rate) * (rate_nper - 1.0) / rate
+        -pv * growth - pmt * (1.0 + rate) * increment / rate
     } else {
-        -pv * rate_nper - pmt * (rate_nper - 1.0) / rate
+        -pv * growth - pmt * increment / rate
     };
     if fv.is_nan() {
         return Err((Error::NUM, "Invalid result".to_string()));
@@ -150,7 +157,19 @@ fn compute_ipmt(
             period - 1.0
         };
         let c = if period_start { -payment } else { 0.0 };
-        let fv = compute_future_value(rate, p, payment, present_value, period_start)?;
+        let fv = if rate == 0.0 {
+            -present_value - payment * p
+        } else {
+            let exponent = p * rate.ln_1p();
+            future_value_with_growth(
+                rate,
+                payment,
+                present_value,
+                period_start,
+                exponent.exp(),
+                exponent.exp_m1(),
+            )?
+        };
         Ok((fv + c) * rate)
     }
 }
