@@ -1863,6 +1863,13 @@ fn windows_excel_criteria_relational_types() {
     ));
 }
 
+#[test]
+fn windows_excel_db_criteria_columns() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-criteria-columns.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
