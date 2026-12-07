@@ -27,8 +27,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -97,8 +97,8 @@ impl<'a> Model<'a> {
             }
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -151,8 +151,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -224,8 +224,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -285,8 +285,8 @@ impl<'a> Model<'a> {
             }
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -336,8 +336,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -398,10 +398,7 @@ impl<'a> Model<'a> {
 
         let field_col = self.resolve_db_field_column(db_left, db_right, &args[1], cell)?;
 
-        let criteria = {
-            let r = self.get_reference(&args[2], cell)?;
-            (r.left, r.right)
-        };
+        let criteria = self.database_criteria_reference(&args[2], cell)?;
 
         if db_right.row <= db_left.row {
             // no data rows
@@ -558,6 +555,22 @@ impl<'a> Model<'a> {
         })
     }
 
+    fn database_criteria_reference(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<(CellReferenceIndex, CellReferenceIndex), CalcResult> {
+        let reference = self.get_reference(arg, cell)?;
+        if reference.right.row <= reference.left.row {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Criteria require a header and at least one row".to_string(),
+            ));
+        }
+        Ok((reference.left, reference.right))
+    }
+
     /// Check whether a database row matches the criteria range.
     /// Criteria logic: OR across criteria rows; AND across columns within a row.
     fn db_row_matches_criteria(
@@ -629,11 +642,6 @@ impl<'a> Model<'a> {
                     }
                 }
             };
-        }
-
-        if c_right.row <= c_left.row {
-            // If no criteria rows (only headers), everything matches
-            return true;
         }
 
         if header_count == 0 {
@@ -833,8 +841,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.database_criteria_reference(&args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
