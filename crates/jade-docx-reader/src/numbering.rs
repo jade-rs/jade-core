@@ -54,7 +54,7 @@ impl Default for NumberingPart {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AbstractNum {
     pub id: String,
-    pub levels: Vec<NumberingLevel>,
+    pub levels: Rc<Vec<NumberingLevel>>,
     /// The built-in gallery this definition was created from in this session,
     /// so applying the same gallery again continues the same list. Word keeps
     /// no such marker in `numbering.xml`, so a reopened document has none.
@@ -90,6 +90,13 @@ pub struct NumberingLevel {
     pub is_legal: bool,
 }
 
+impl NumberingLevel {
+    fn valid_restart(&self) -> Option<u32> {
+        self.restart
+            .filter(|restart| *restart <= self.ilvl && *restart <= 7)
+    }
+}
+
 /// Indentation offsets used when the numbering definition contributes its own
 /// layout (common for bullet lists).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -104,6 +111,14 @@ pub struct NumberingInstance {
     pub id: String,
     pub abstract_num_id: String,
     pub overrides: HashMap<u32, LevelOverride>,
+}
+
+impl NumberingInstance {
+    fn has_start_override(&self, level: u32) -> bool {
+        self.overrides
+            .get(&level)
+            .is_some_and(|value| value.start.is_some())
+    }
 }
 
 /// Built-in nine-level list galleries shared by the editor integrations.
@@ -327,7 +342,7 @@ impl NumberingPart {
                 if let Some(id) = attr_value(e, b"w:abstractNumId") {
                     *current_abstract = Some(AbstractNum {
                         id: id.into_owned(),
-                        levels: Vec::new(),
+                        levels: Rc::new(Vec::new()),
                         preset: None,
                     });
                 }
@@ -770,7 +785,7 @@ impl NumberingPart {
                         level.ilvl = index;
                         num.overrides.entry(index).or_default().level = Some(level);
                     } else if let Some(abs) = current_abstract.as_mut() {
-                        abs.levels.push(level);
+                        Rc::make_mut(&mut abs.levels).push(level);
                     }
                 }
             }
@@ -860,7 +875,7 @@ impl NumberingPart {
                 id.clone(),
                 AbstractNum {
                     id: id.clone(),
-                    levels: multilevel_preset_levels(preset),
+                    levels: Rc::new(multilevel_preset_levels(preset)),
                     preset: Some(preset),
                 },
             );
@@ -890,7 +905,7 @@ impl NumberingPart {
             abstract_id.clone(),
             AbstractNum {
                 id: abstract_id.clone(),
-                levels,
+                levels: Rc::new(levels),
                 preset: None,
             },
         );
@@ -929,7 +944,7 @@ impl NumberingPart {
 
         let abstract_num = AbstractNum {
             id: abstract_id.clone(),
-            levels: vec![NumberingLevel {
+            levels: Rc::new(vec![NumberingLevel {
                 ilvl: 0,
                 start: Some(1),
                 restart: None,
@@ -947,7 +962,7 @@ impl NumberingPart {
                 language: None,
                 is_legal: false,
                 picture_bullet: None,
-            }],
+            }]),
             preset: None,
         };
 
@@ -1013,7 +1028,7 @@ impl NumberingPart {
     pub fn levels_mut(&mut self) -> impl Iterator<Item = &mut NumberingLevel> {
         self.abstract_nums
             .values_mut()
-            .flat_map(|definition| definition.levels.iter_mut())
+            .flat_map(|definition| Rc::make_mut(&mut definition.levels).iter_mut())
             .chain(self.numbering_instances.values_mut().flat_map(|instance| {
                 instance
                     .overrides
@@ -1035,8 +1050,7 @@ impl NumberingPart {
     pub fn has_start_override(&self, num_id: &str, level: u32) -> bool {
         self.numbering_instances
             .get(num_id)
-            .and_then(|instance| instance.overrides.get(&level))
-            .is_some_and(|value| value.start.is_some())
+            .is_some_and(|instance| instance.has_start_override(level))
     }
 
     pub fn start_value(&self, num_id: &str, level: u32) -> Option<u32> {
@@ -1062,8 +1076,7 @@ impl NumberingPart {
     /// Word ignores start/restart properties inside a concrete level override.
     pub fn restart_value(&self, num_id: &str, level: u32) -> Option<u32> {
         self.abstract_level_info(num_id, level)
-            .and_then(|info| info.restart)
-            .filter(|restart| *restart <= level && *restart <= 7)
+            .and_then(NumberingLevel::valid_restart)
     }
 
     /// Formats a numbering text according to the level template (e.g. `%1.` or
@@ -1087,24 +1100,15 @@ impl NumberingPart {
         // `none` suppresses the numbering label, not merely the numeric part
         // substituted into `lvlText`. Returning before template expansion keeps
         // punctuation such as `%1.` from leaking as a standalone period.
-        if self
-            .get_level_info(num_id, level)
-            .and_then(|info| info.num_fmt.as_deref())
-            == Some("none")
-        {
+        let level_info = self.get_level_info(num_id, level);
+        if level_info.and_then(|info| info.num_fmt.as_deref()) == Some("none") {
             return String::new();
         }
 
-        let default_template = "%1.".to_string();
-
-        let template = self
-            .get_level_info(num_id, level)
-            .and_then(|info| info.lvl_text.clone())
-            .unwrap_or(default_template);
-
-        let legal = self
-            .get_level_info(num_id, level)
-            .is_some_and(|info| info.is_legal);
+        let template = level_info
+            .and_then(|info| info.lvl_text.as_deref())
+            .unwrap_or("%1.");
+        let legal = level_info.is_some_and(|info| info.is_legal);
         let mut result = String::new();
         let mut chars = template.chars().peekable();
 
@@ -1171,7 +1175,7 @@ impl NumberingPart {
             }
         }
 
-        if let Some(level_info) = self.get_level_info(num_id, level) {
+        if let Some(level_info) = level_info {
             if let Some(suffix) = level_info.suffix.as_deref() {
                 if suffix == "tab" || suffix == "space" {
                     result.push(' ');
@@ -1183,15 +1187,15 @@ impl NumberingPart {
     }
 
     fn format_counter_value(&self, num_id: &str, level: u32, value: u32) -> String {
-        let format = self
-            .get_level_info(num_id, level)
-            .and_then(|info| info.num_fmt.clone())
-            .unwrap_or_else(|| "decimal".to_string());
+        let level_info = self.get_level_info(num_id, level);
+        let format = level_info
+            .and_then(|info| info.num_fmt.as_deref())
+            .unwrap_or("decimal");
 
         // Decimal formats represent zero directly. Preserve the existing
         // one-based fallback for alphabetic and other numbering systems.
         let value = if matches!(
-            format.as_str(),
+            format,
             "decimal"
                 | "decimalHalfWidth"
                 | "decimalFullWidth"
@@ -1202,11 +1206,8 @@ impl NumberingPart {
         } else {
             value.max(1)
         };
-        let language = self
-            .get_level_info(num_id, level)
-            .and_then(|info| info.language.as_deref());
-
-        format_number_value(&format, value, language)
+        let language = level_info.and_then(|info| info.language.as_deref());
+        format_number_value(format, value, language)
     }
 }
 
@@ -1384,16 +1385,24 @@ impl NumberingCounter {
             return;
         }
         let Some(numbering) = numbering else { return };
-        let Some(abstract_id) = numbering.abstract_num_id(num_id) else {
+        let Some(instance) = numbering.numbering_instances.get(num_id) else {
             return;
         };
+        let abstract_id = instance.abstract_num_id.as_str();
+        let abstract_levels = numbering
+            .abstract_nums
+            .get(abstract_id)
+            .map(|definition| definition.levels.as_slice())
+            .unwrap_or_default();
         let concrete = self.counters.entry(num_id.to_owned()).or_default();
         let shared = self
             .abstract_counters
             .entry(abstract_id.to_owned())
             .or_default();
         for ancestor in 0..level {
-            if numbering.get_level_info(num_id, ancestor).is_none() {
+            let level_override = instance.overrides.get(&ancestor);
+            let abstract_level = abstract_levels.iter().find(|level| level.ilvl == ancestor);
+            if level_override.is_none_or(|value| value.level.is_none()) && abstract_level.is_none() {
                 continue;
             }
             let index = ancestor as usize;
@@ -1404,13 +1413,12 @@ impl NumberingCounter {
                 // must not move the definition's shared list (a num that
                 // restarts chapter 7 but only numbers articles leaves the
                 // chapters where they were).
-                if numbering.has_start_override(num_id, ancestor) {
-                    concrete[index] = Some(numbering.start_value(num_id, ancestor).unwrap_or(1));
+                if let Some(start) = level_override.and_then(|value| value.start) {
+                    concrete[index] = Some(start);
                 } else {
-                    concrete[index] =
-                        Some(shared[index].unwrap_or_else(|| {
-                            numbering.start_value(num_id, ancestor).unwrap_or(1)
-                        }));
+                    concrete[index] = Some(shared[index].unwrap_or_else(|| {
+                        abstract_level.and_then(|level| level.start).unwrap_or(1)
+                    }));
                     shared[index] = concrete[index];
                 }
             }
@@ -1448,66 +1456,93 @@ impl NumberingCounter {
         start: Option<u32>,
         has_start_override: bool,
     ) -> u32 {
-        // `w:lvlRestart` is one-based: the level restarts after any level up
-        // to the one it names.
-        let restarts = |deeper: usize| {
-            numbering
-                .and_then(|numbering| numbering.restart_value(num_id, deeper as u32))
-                .is_none_or(|restart| level < restart)
-        };
-        let counters = self.counters.entry(num_id.to_string()).or_default();
+        let advance = |counters: &mut Vec<Option<u32>>, abstract_levels: &mut Vec<Option<u32>>| {
+            let has_deeper_levels = level as usize + 1 < counters.len().max(abstract_levels.len());
+            let instance = if has_deeper_levels || level != 0 {
+                numbering.and_then(|part| part.numbering_instances.get(num_id))
+            } else {
+                None
+            };
+            let definition_levels = if has_deeper_levels {
+                numbering
+                    .zip(instance)
+                    .and_then(|(part, instance)| part.abstract_nums.get(&instance.abstract_num_id))
+                    .map(|definition| definition.levels.as_slice())
+                    .unwrap_or_default()
+            } else {
+                &[]
+            };
+            // `w:lvlRestart` is one-based. Missing and out-of-range values
+            // use the default restart rule.
+            let restarts = |deeper: usize| {
+                let deeper = deeper as u32;
+                definition_levels
+                    .iter()
+                    .find(|level| level.ilvl == deeper)
+                    .and_then(NumberingLevel::valid_restart)
+                    .is_none_or(|restart| level < restart)
+            };
 
-        // None distinguishes an unused/reset level from a valid zero start.
-        counters.resize(counters.len().max(level as usize + 1), None);
-        for (deeper, value) in counters.iter_mut().enumerate().skip(level as usize + 1) {
-            if restarts(deeper) {
-                *value = None;
-            }
-        }
-
-        let counter = &mut counters[level as usize];
-        // Word keeps one list per definition: a num without a start override
-        // continues it after whichever num advanced it last. A level the
-        // definition has tracked, even one a parent reset, is the list's
-        // state; only an untracked one keeps the num's own.
-        let abstract_levels = self
-            .abstract_counters
-            .entry(abstract_num_id.to_string())
-            .or_default();
-        let shared = abstract_levels.get(level as usize).copied();
-        let previous = match shared {
-            Some(shared) if !has_start_override => shared,
-            _ => *counter,
-        };
-        let value = previous.map_or_else(|| start.unwrap_or(1), |previous| previous + 1);
-        *counter = Some(value);
-
-        while abstract_levels.len() <= level as usize {
-            abstract_levels.push(None);
-        }
-        for (deeper, value) in abstract_levels
-            .iter_mut()
-            .enumerate()
-            .skip((level + 1) as usize)
-        {
-            if restarts(deeper) {
-                *value = None;
-            }
-        }
-        abstract_levels[level as usize] = Some(value);
-        if let Some(numbering) = numbering {
-            let concrete = counters;
-            for (ancestor, shared) in abstract_levels.iter().enumerate().take(level as usize) {
-                if shared.is_some()
-                    && ancestor < concrete.len()
-                    && !numbering.has_start_override(num_id, ancestor as u32)
-                {
-                    concrete[ancestor] = *shared;
+            // None distinguishes an unused/reset level from a valid zero start.
+            counters.resize(counters.len().max(level as usize + 1), None);
+            for (deeper, value) in counters.iter_mut().enumerate().skip(level as usize + 1) {
+                if restarts(deeper) {
+                    *value = None;
                 }
             }
-        }
 
-        value
+            let counter = &mut counters[level as usize];
+            // Word keeps one list per definition: a num without a start override
+            // continues it after whichever num advanced it last. A level the
+            // definition has tracked, even one a parent reset, is the list's
+            // state; only an untracked one keeps the num's own.
+            let shared = abstract_levels.get(level as usize).copied();
+            let previous = match shared {
+                Some(shared) if !has_start_override => shared,
+                _ => *counter,
+            };
+            let value = previous.map_or_else(|| start.unwrap_or(1), |previous| previous + 1);
+            *counter = Some(value);
+
+            while abstract_levels.len() <= level as usize {
+                abstract_levels.push(None);
+            }
+            for (deeper, value) in abstract_levels
+                .iter_mut()
+                .enumerate()
+                .skip((level + 1) as usize)
+            {
+                if restarts(deeper) {
+                    *value = None;
+                }
+            }
+            abstract_levels[level as usize] = Some(value);
+            if numbering.is_some() {
+                let concrete = counters;
+                for (ancestor, shared) in abstract_levels.iter().enumerate().take(level as usize) {
+                    if shared.is_some()
+                        && ancestor < concrete.len()
+                        && !instance.is_some_and(|instance| {
+                            instance.has_start_override(ancestor as u32)
+                        })
+                    {
+                        concrete[ancestor] = *shared;
+                    }
+                }
+            }
+
+            value
+        };
+        if let (Some(counters), Some(abstract_levels)) = (
+            self.counters.get_mut(num_id),
+            self.abstract_counters.get_mut(abstract_num_id),
+        ) {
+            return advance(counters, abstract_levels);
+        }
+        advance(
+            self.counters.entry(num_id.to_owned()).or_default(),
+            self.abstract_counters.entry(abstract_num_id.to_owned()).or_default(),
+        )
     }
 
     pub fn get_counter(&self, num_id: &str, level: u32) -> u32 {

@@ -8,6 +8,7 @@
 use quick_xml::escape::unescape;
 use quick_xml::events::{attributes::Attribute, BytesDecl, Event};
 use quick_xml::Reader;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Cursor;
@@ -428,9 +429,10 @@ impl DocxXmlDocument {
     /// While an edit journal is recording, the element's current contents
     /// are kept first so the edit can be rolled back.
     pub fn element_mut(&mut self, id: XmlNodeId) -> Option<&mut XmlElement> {
-        let path = self.path(id)?;
-        self.record_modification(id, path.as_slice());
-        Self::element_by_path_mut(&mut self.root, path.as_slice())
+        let mut positions = [0; 8];
+        let path = self.validated_path_with_scratch(id, &mut positions)?;
+        self.record_modification(id, path.as_ref());
+        Self::element_by_path_mut(&mut self.root, path.as_ref())
     }
 
     /// Edits existing subtrees in the supplied order and updates each index
@@ -635,6 +637,22 @@ impl DocxXmlDocument {
         })
     }
 
+    fn validated_path_with_scratch<'a>(
+        &self,
+        id: XmlNodeId,
+        positions: &'a mut [usize; 8],
+    ) -> Option<Cow<'a, [usize]>> {
+        if let Some(path) = self.indexed_path_with_scratch(id, positions) {
+            if Self::element_by_path(&self.root, path.as_ref())
+                .is_some_and(|element| element.id == id)
+            {
+                return Some(path);
+            }
+        }
+        let mut path = Vec::new();
+        Self::find_path(&self.root, id, &mut path).then(|| Cow::Owned(path))
+    }
+
     /// 親要素の ID を返す。ルートの場合は `None`。
     pub fn parent_id(&self, id: XmlNodeId) -> Option<XmlNodeId> {
         self.parent_with_child_position(id)
@@ -663,30 +681,40 @@ impl DocxXmlDocument {
             .flatten()
     }
 
-    /// Borrow a short indexed path without allocating. Longer paths keep the
-    /// collected positions and continue with the owned-path implementation.
     fn with_indexed_path<T>(
         &self,
         id: XmlNodeId,
         lookup: impl FnOnce(&[usize]) -> Option<T>,
     ) -> Option<T> {
         let mut positions = [0; 8];
+        let path = self.indexed_path_with_scratch(id, &mut positions)?;
+        lookup(path.as_ref())
+    }
+
+    /// Borrow a short indexed path without allocating. Longer paths keep the
+    /// collected positions and continue with the owned-path implementation.
+    #[inline]
+    fn indexed_path_with_scratch<'a>(
+        &self,
+        id: XmlNodeId,
+        positions: &'a mut [usize; 8],
+    ) -> Option<Cow<'a, [usize]>> {
         let mut start = positions.len();
         let mut current = id;
         loop {
             let entry = self.index.get(&current)?;
             let Some(parent) = entry.parent else {
                 return if current == self.root.id {
-                    lookup(&positions[start..])
+                    Some(Cow::Borrowed(&positions[start..]))
                 } else {
                     None
                 };
             };
             if start == 0 {
                 let mut overflow = Vec::with_capacity(positions.len() * 2);
-                overflow.extend(positions.into_iter().rev());
+                overflow.extend(positions.iter().rev().copied());
                 let path = self.indexed_path_from(overflow, current)?;
-                return lookup(path.as_slice());
+                return Some(Cow::Owned(path.into()));
             }
             start -= 1;
             positions[start] = entry.position;
@@ -1089,26 +1117,58 @@ impl DocxXmlDocument {
     /// 段落内のテキスト編集など、子要素のみが変更された場合に使用する。
     /// 全ツリー走査（`rebuild_index`）に比べて大幅に高速。
     pub fn rebuild_index_for_subtree(&mut self, element_id: XmlNodeId) {
-        let Some(element_path) = self.path(element_id) else {
+        let mut positions = [0; 8];
+        let Some(element_path) = self.validated_path_with_scratch(element_id, &mut positions)
+        else {
             return;
         };
-        self.rebuild_index_at_path(element_path.as_slice());
+        self.rebuild_index_at_path(element_path.as_ref());
     }
 
     fn rebuild_index_at_path(&mut self, path: &[usize]) {
-        // `next_id` already covers every unchanged subtree. Only the subtree
-        // being rebuilt can contain caller-supplied IDs that it has not seen,
-        // so avoid walking the entire document on every local edit.
+        let Some(element) = Self::element_by_path_mut(&mut self.root, path) else {
+            return;
+        };
+        let mut maximum = element.id.raw();
+        if Self::index_existing_descendants(element, &mut self.index, &mut maximum) {
+            self.next_id = self.next_id.max(maximum.saturating_add(1));
+            return;
+        }
+        // Placeholders must be assigned above every explicit ID in the subtree.
         let mut next_id = self.next_id;
-        if let Some(max_id) =
-            Self::element_by_path(&self.root, path).and_then(XmlElement::max_node_id)
-        {
+        if let Some(max_id) = element.max_node_id() {
             next_id = next_id.max(max_id.raw().saturating_add(1));
         }
-        if let Some(element) = Self::element_by_path_mut(&mut self.root, path) {
-            Self::assign_and_index_descendants(element, &mut self.index, &mut next_id);
-        }
+        Self::assign_and_index_descendants(element, &mut self.index, &mut next_id);
         self.next_id = next_id;
+    }
+
+    fn index_existing_descendants(
+        element: &XmlElement,
+        index: &mut NodeIndex,
+        maximum: &mut u32,
+    ) -> bool {
+        for (position, child) in element.children.iter().enumerate() {
+            let XmlNode::Element(child) = child else {
+                continue;
+            };
+            let id = child.id.raw();
+            if id == 0 {
+                return false;
+            }
+            *maximum = (*maximum).max(id);
+            index.insert(
+                child.id,
+                IndexEntry {
+                    parent: Some(element.id),
+                    position,
+                },
+            );
+            if !Self::index_existing_descendants(child, index, maximum) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Assign placeholder ids in preorder and record each child's final id

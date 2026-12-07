@@ -107,36 +107,57 @@ impl InsertTextCommand {
         if let Some(joins) = joins_across_hosted_stories(ctx.document, start, end) {
             return self.apply_across_hosted_stories(ctx, start, end, joins);
         }
-        // A collapsed caret right after a reference mark: the model offset
-        // is the mark's own, and the text goes behind it.
-        let after_mark = start == end
-            && !self.text.is_empty()
-            && ctx.document.rendered_position_follows_reference_mark(start);
-        // A caret right after an inline picture: the text goes behind it.
-        let after_objects = if start == end && !self.text.is_empty() {
-            ctx.document.rendered_objects_before_caret(start)
-        } else {
-            0
-        };
         let rendered_span = start != end;
-        let start = ctx.document.rendered_to_model_text_position(start);
-        let end = ctx.document.rendered_to_model_text_position(end);
+        let plain_len = if start.paragraph == end.paragraph
+            && start.offset <= isize::MAX as usize
+            && end.offset <= isize::MAX as usize
+        {
+            plain_body_text_len(ctx.document, start.paragraph)
+        } else {
+            None
+        };
+        let (start, end, after_mark, after_objects) = if plain_len.is_some() {
+            (start, end, false, 0)
+        } else {
+            // A collapsed caret after a reference mark or inline picture
+            // inserts behind it even when both sides share one model offset.
+            let typing_at_caret = start == end && !self.text.is_empty();
+            let after_mark =
+                typing_at_caret && ctx.document.rendered_position_follows_reference_mark(start);
+            let after_objects = if typing_at_caret {
+                ctx.document.rendered_objects_before_caret(start)
+            } else {
+                0
+            };
+            (
+                ctx.document.rendered_to_model_text_position(start),
+                ctx.document.rendered_to_model_text_position(end),
+                after_mark,
+                after_objects,
+            )
+        };
 
         let paragraph_count = ctx.document.paragraph_count();
         if start.paragraph >= paragraph_count || end.paragraph >= paragraph_count {
             return Err(CommandError::ParagraphUnavailable);
         }
 
-        let start_len = ctx
-            .document
-            .paragraph(start.paragraph)
-            .map(paragraph_len)
-            .ok_or(CommandError::ParagraphUnavailable)?;
-        let end_len = ctx
-            .document
-            .paragraph(end.paragraph)
-            .map(paragraph_len)
-            .ok_or(CommandError::ParagraphUnavailable)?;
+        let start_len = match plain_len {
+            Some(len) => len,
+            None => ctx
+                .document
+                .paragraph(start.paragraph)
+                .map(paragraph_len)
+                .ok_or(CommandError::ParagraphUnavailable)?,
+        };
+        let end_len = if start.paragraph == end.paragraph {
+            start_len
+        } else {
+            ctx.document
+                .paragraph(end.paragraph)
+                .map(paragraph_len)
+                .ok_or(CommandError::ParagraphUnavailable)?
+        };
 
         let start_offset = start.offset.min(start_len);
         let end_offset = end.offset.min(end_len);
@@ -785,19 +806,21 @@ impl InsertTextCommand {
                     self.text.len(),
                 );
             }
-            let zero_width = ctx.document.zero_width_runs(start.paragraph);
+            let inline_format = self
+                .inline_properties
+                .as_ref()
+                .filter(|_| !self.text.is_empty())
+                .map(|props| (props, ctx.document.zero_width_runs(start.paragraph)));
             if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
-                if let Some(props) = &self.inline_properties {
-                    if !self.text.is_empty() {
-                        let insert_end = insert_offset + self.text.len();
-                        apply_run_properties(
-                            &mut paragraph.runs,
-                            insert_offset,
-                            insert_end,
-                            props,
-                            &zero_width,
-                        );
-                    }
+                if let Some((props, ref zero_width)) = inline_format {
+                    let insert_end = insert_offset + self.text.len();
+                    apply_run_properties(
+                        &mut paragraph.runs,
+                        insert_offset,
+                        insert_end,
+                        props,
+                        zero_width,
+                    );
                 }
                 normalize_break_runs(&mut paragraph.runs);
             }
@@ -997,7 +1020,11 @@ impl InsertTextCommand {
                 );
             }
 
-            let zero_width = ctx.document.zero_width_runs(start.paragraph);
+            let inline_format = self
+                .inline_properties
+                .as_ref()
+                .filter(|_| !self.text.is_empty())
+                .map(|props| (props, ctx.document.zero_width_runs(start.paragraph)));
             if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
                 rebase_comment_anchors_for_edit(
                     paragraph,
@@ -1005,17 +1032,15 @@ impl InsertTextCommand {
                     start_len,
                     retained_len + self.text.len(),
                 );
-                if let Some(props) = &self.inline_properties {
-                    if !self.text.is_empty() {
-                        let insert_end = insert_offset + self.text.len();
-                        apply_run_properties(
-                            &mut paragraph.runs,
-                            insert_offset,
-                            insert_end,
-                            props,
-                            &zero_width,
-                        );
-                    }
+                if let Some((props, ref zero_width)) = inline_format {
+                    let insert_end = insert_offset + self.text.len();
+                    apply_run_properties(
+                        &mut paragraph.runs,
+                        insert_offset,
+                        insert_end,
+                        props,
+                        zero_width,
+                    );
                 }
                 normalize_break_runs(&mut paragraph.runs);
                 append_rebased_tail_comment_anchors(
@@ -1328,9 +1353,9 @@ impl Command for InsertTextCommand {
                 .ok_or(CommandError::ParagraphUnavailable)?;
             let backup = self
                 .previous_runs
-                .as_ref()
+                .take()
                 .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-            paragraph.runs = backup.clone();
+            paragraph.runs = backup;
             if let Some(anchors) = &self.previous_anchors {
                 anchors.restore(paragraph);
             }
@@ -1354,6 +1379,32 @@ impl Command for InsertTextCommand {
         }
         result
     }
+}
+
+/// Returns the length when rendered and model offsets coincide in a body paragraph.
+fn plain_body_text_len(
+    document: &crate::word_document::WordDocument,
+    paragraph_index: usize,
+) -> Option<usize> {
+    if !document.is_body_paragraph_surface(paragraph_index) {
+        return None;
+    }
+    document
+        .paragraph(paragraph_index)?
+        .runs
+        .iter()
+        .try_fold(0, |len, run| {
+            if run.field.is_some()
+                || run.math.is_some()
+                || run.image.is_some()
+                || run.text_box.is_some()
+                || !run.footnote_reference_ids.is_empty()
+                || !run.endnote_reference_ids.is_empty()
+            {
+                return None;
+            }
+            Some(len + run.text.len())
+        })
 }
 
 fn paragraph_len(paragraph: &Paragraph) -> usize {

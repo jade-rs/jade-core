@@ -65,16 +65,53 @@ pub fn has_features(descriptor: &str) -> bool {
 /// `descriptor` without its features token: the plain CSS shorthand a canvas
 /// accepts. Borrowed when there is nothing to remove.
 pub fn strip(descriptor: &str) -> std::borrow::Cow<'_, str> {
+    match strip_with_borrowed_tail(descriptor) {
+        std::borrow::Cow::Borrowed(tail) if tail.len() != descriptor.len() => {
+            std::borrow::Cow::Owned(tail.to_owned())
+        }
+        plain => plain,
+    }
+}
+
+/// Removes feature tokens while borrowing an already normalized CSS suffix when possible.
+pub fn strip_with_borrowed_tail(descriptor: &str) -> std::borrow::Cow<'_, str> {
     if !has_features(descriptor) {
         return std::borrow::Cow::Borrowed(descriptor);
     }
-    std::borrow::Cow::Owned(
-        descriptor
-            .split_whitespace()
-            .filter(|token| !token.starts_with(PREFIX))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    let remaining = descriptor
+        .strip_prefix(PREFIX)
+        .map_or(descriptor, |tagged| {
+            tagged
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, tail)| tail)
+        });
+    let mut separator = true;
+    let is_plain_ascii_tail = remaining.len() < descriptor.len()
+        && remaining.bytes().all(|byte| match byte {
+            b' ' => !std::mem::replace(&mut separator, true),
+            b'\t'..=b'\r' | b':' | 128..=255 => false,
+            _ => {
+                separator = false;
+                true
+            }
+        })
+        && !separator;
+    if is_plain_ascii_tail {
+        return std::borrow::Cow::Borrowed(remaining);
+    }
+    let mut tokens = remaining
+        .split_whitespace()
+        .filter(|token| !token.starts_with(PREFIX));
+    let Some(first) = tokens.next() else {
+        return std::borrow::Cow::Owned(String::new());
+    };
+    let mut plain = String::with_capacity(remaining.len().min(64).max(first.len()));
+    plain.push_str(first);
+    for token in tokens {
+        plain.push(' ');
+        plain.push_str(token);
+    }
+    std::borrow::Cow::Owned(plain)
 }
 
 /// The features `descriptor` asks for, in order.
@@ -146,6 +183,22 @@ mod tests {
     }
 
     #[test]
+    fn strip_with_borrowed_tail_preserves_normalization() {
+        use std::borrow::Cow;
+
+        assert!(matches!(
+            strip_with_borrowed_tail("ot:lnum,ss01\u{2003}16px Arial"),
+            Cow::Borrowed("16px Arial")
+        ));
+        for descriptor in ["ot:pnum  16px Arial", "ot:pnum 16px ot:ss01 Arial"] {
+            assert!(matches!(
+                strip_with_borrowed_tail(descriptor),
+                Cow::Owned(plain) if plain == "16px Arial"
+            ));
+        }
+    }
+
+    #[test]
     fn feature_detection_matches_tokenizer_at_every_unicode_boundary() {
         let mut descriptor = String::with_capacity(64);
         for codepoint in 0..=0x10ffff {
@@ -189,6 +242,7 @@ mod tests {
                     .filter(|token| !token.starts_with(PREFIX))
                     .collect::<Vec<_>>()
                     .join(" ");
+                assert!(matches!(stripped, std::borrow::Cow::Owned(_)));
                 assert_eq!(stripped, expected, "{descriptor:?}");
             } else {
                 assert!(matches!(stripped, std::borrow::Cow::Borrowed(_)));
@@ -213,6 +267,21 @@ mod tests {
         }
 
         visit(&mut String::new(), 4);
+
+        for byte in 0..=127 {
+            let separator = char::from(byte);
+            check(&format!("ot:liga{separator}11px Arial"));
+            check(&format!("ot:liga 11px{separator}Arial"));
+        }
+        for descriptor in [
+            "ot:liga 12pt 'Times New Roman'",
+            "ot:liga   12pt 'A:B'",
+            "ot:liga\u{0085}12pt\u{00a0}'ＭＳ 明朝'",
+            "ot:liga 12pt ot:lnum Arial",
+            "ot:liga \t",
+        ] {
+            check(descriptor);
+        }
     }
 
     #[test]

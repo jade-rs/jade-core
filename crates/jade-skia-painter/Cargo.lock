@@ -1491,6 +1491,7 @@ dependencies = [
  "jade-xlsx-reader",
  "js-sys",
  "lopdf 0.47.0",
+ "memchr",
  "png 0.17.16",
  "quick-xml 0.41.0",
  "resvg",

@@ -57,6 +57,7 @@ use jade_docx_layout::note_area::{
     fitting_note_prefix_height, fitting_note_prefix_height_strict, note_area_top,
     note_line_overflows, reserve_note_area, NoteAreaReserve, MIN_NOTE_LINE_PT,
 };
+use jade_docx_layout::section_columns::{resolve_section_columns, SectionColumnFrame};
 use jade_docx_layout::section_transition::{
     parity_page_advances, resolve_page_margins, resolve_section_transition,
     word_section_text_direction, SectionBreakType, SectionTransition, DEFAULT_MARGIN_PT,
@@ -3165,9 +3166,30 @@ impl ParagraphWrapCacheStats {
 }
 
 #[derive(Debug, Clone)]
+enum ColumnFrames {
+    Single(SectionColumnFrame),
+    Multiple(Vec<SectionColumnFrame>),
+}
+
+impl ColumnFrames {
+    fn as_slice(&self) -> &[SectionColumnFrame] {
+        match self {
+            Self::Single(frame) => std::slice::from_ref(frame),
+            Self::Multiple(frames) => frames,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [SectionColumnFrame] {
+        match self {
+            Self::Single(frame) => std::slice::from_mut(frame),
+            Self::Multiple(frames) => frames,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ColumnLayout {
-    widths: Vec<f64>,
-    offsets: Vec<f64>,
+    frames: ColumnFrames,
     /// Top and bottom coordinates for each band in a right-to-left vertical section.
     vertical_bands: Vec<(f64, f64)>,
     /// Top of a continuous section on the page where it begins.
@@ -3182,42 +3204,32 @@ struct ColumnLayout {
 
 impl ColumnLayout {
     fn single(total_width: f64, margin_left: f64) -> Self {
-        Self::from_widths(vec![total_width.max(1.0)], margin_left, &[])
-    }
-
-    fn from_section(columns: &SectionColumns, total_body_width: f64, margin_left: f64) -> Self {
-        let (offsets, widths): (Vec<_>, Vec<_>) =
-            jade_docx_layout::section_columns::resolve_section_columns(
-                columns,
-                margin_left,
-                total_body_width,
-            )
-            .map(|frame| (frame.left, frame.width))
-            .unzip();
         Self {
-            separator: widths.len() > 1 && columns.separator.unwrap_or(false),
-            widths,
-            offsets,
-            vertical_bands: Vec::new(),
-            section_top: None,
-            flow_bottom: None,
-        }
-    }
-
-    fn from_widths(widths: Vec<f64>, margin_left: f64, gaps: &[f64]) -> Self {
-        let mut offsets = Vec::with_capacity(widths.len());
-        let mut cursor = margin_left;
-        for (idx, width) in widths.iter().enumerate() {
-            offsets.push(cursor);
-            cursor += *width + gaps.get(idx).copied().unwrap_or(0.0);
-        }
-        Self {
-            widths,
-            offsets,
+            frames: ColumnFrames::Single(SectionColumnFrame {
+                left: margin_left,
+                width: total_width.max(1.0),
+            }),
             vertical_bands: Vec::new(),
             section_top: None,
             flow_bottom: None,
             separator: false,
+        }
+    }
+
+    fn from_section(columns: &SectionColumns, total_body_width: f64, margin_left: f64) -> Self {
+        let mut frames = resolve_section_columns(columns, margin_left, total_body_width);
+        let separator = frames.len() > 1 && columns.separator.unwrap_or(false);
+        let frames = if frames.len() == 1 {
+            ColumnFrames::Single(frames.next().unwrap())
+        } else {
+            ColumnFrames::Multiple(frames.collect())
+        };
+        Self {
+            frames,
+            vertical_bands: Vec::new(),
+            section_top: None,
+            flow_bottom: None,
+            separator,
         }
     }
 
@@ -3229,10 +3241,9 @@ impl ColumnLayout {
         height: f64,
     ) -> Self {
         let mut layout = Self::single(width, left);
-        layout.vertical_bands =
-            jade_docx_layout::section_columns::resolve_section_columns(columns, top, height)
-                .map(|frame| (frame.left, frame.right()))
-                .collect();
+        layout.vertical_bands = resolve_section_columns(columns, top, height)
+            .map(|frame| (frame.left, frame.right()))
+            .collect();
         layout.separator = columns.separator.unwrap_or(false);
         layout
     }
@@ -3243,8 +3254,8 @@ impl ColumnLayout {
 
     fn mirror_offsets(&mut self, left: f64, width: f64) {
         let right = left + width;
-        for (offset, column_width) in self.offsets.iter_mut().zip(&self.widths) {
-            *offset = right - (*offset - left) - column_width;
+        for frame in self.frames.as_mut_slice() {
+            frame.left = right - (frame.left - left) - frame.width;
         }
     }
 
@@ -3257,49 +3268,52 @@ impl ColumnLayout {
                 .map(|bands| (bands[0].1 + bands[1].0) / 2.0)
                 .collect();
         }
-        if !self.separator || self.widths.len() < 2 {
+        let frames = self.frames.as_slice();
+        if !self.separator || frames.len() < 2 {
             return Vec::new();
         }
-        let mut positions = Vec::with_capacity(self.widths.len() - 1);
-        for idx in 0..self.widths.len() - 1 {
-            let first_left = self.offsets[idx];
-            let second_left = self.offsets[idx + 1];
-            let gutter_left =
-                (first_left + self.widths[idx]).min(second_left + self.widths[idx + 1]);
-            let gutter_right = first_left.max(second_left);
-            positions.push((gutter_left + gutter_right) / 2.0);
-        }
-        positions
+        frames
+            .windows(2)
+            .map(|pair| {
+                let first = pair[0];
+                let second = pair[1];
+                let gutter_left = (first.left + first.width).min(second.left + second.width);
+                let gutter_right = first.left.max(second.left);
+                (gutter_left + gutter_right) / 2.0
+            })
+            .collect()
+    }
+
+    fn positions_match(&self, other: &Self) -> bool {
+        let position = |frame: &SectionColumnFrame| (frame.left, frame.width);
+        let positions = self.frames.as_slice().iter().map(position);
+        self.vertical_bands == other.vertical_bands
+            && positions.eq(other.frames.as_slice().iter().map(position))
     }
 
     fn count(&self) -> usize {
         if self.has_vertical_bands() {
             self.vertical_bands.len()
         } else {
-            self.widths.len().max(1)
+            self.frames.as_slice().len().max(1)
         }
+    }
+
+    fn frame(&self, index: usize) -> Option<&SectionColumnFrame> {
+        let frames = self.frames.as_slice();
+        frames.get(index).or_else(|| frames.last())
     }
 
     fn start_x(&self, index: usize) -> f64 {
-        if self.widths.is_empty() {
-            return 0.0;
-        }
-        let idx = index.min(self.widths.len() - 1);
-        self.offsets
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| *self.offsets.last().unwrap_or(&0.0))
+        self.frame(index).map_or(0.0, |frame| frame.left)
     }
 
     fn width(&self, index: usize) -> f64 {
-        if self.widths.is_empty() {
-            return 1.0;
-        }
-        let idx = index.min(self.widths.len() - 1);
-        self.widths
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| *self.widths.last().unwrap_or(&1.0))
+        self.frame(index).map_or(1.0, |frame| frame.width)
+    }
+
+    fn widths(&self) -> impl Iterator<Item = f64> + Clone + '_ {
+        self.frames.as_slice().iter().map(|frame| frame.width)
     }
 }
 
@@ -4631,6 +4645,24 @@ struct LineNumberState {
 }
 
 #[derive(Clone, Debug)]
+struct CachedDrawCommands {
+    unfiltered: Rc<[DrawCommand]>,
+    contains_selection_highlights: bool,
+}
+
+impl From<Vec<DrawCommand>> for CachedDrawCommands {
+    fn from(commands: Vec<DrawCommand>) -> Self {
+        let contains_selection_highlights = commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. }));
+        Self {
+            unfiltered: commands.into(),
+            contains_selection_highlights,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct CachedParagraphRender {
     windows_shading_continuation: bool,
     render_hash: ContentHash,
@@ -4652,7 +4684,7 @@ struct CachedParagraphRender {
     /// This avoids scanning paragraph runs/properties in prefix replay paths.
     numbering_increment: Option<CachedNumberingIncrement>,
     start_numbering_state: Option<NumberingCounterState>,
-    commands: Rc<[DrawCommand]>,
+    commands: CachedDrawCommands,
     selection_text: String,
     selection_lines: Vec<SelectionLineLayout>,
     hyperlink_regions: Vec<CachedHyperlinkRegion>,
@@ -4680,7 +4712,9 @@ impl CachedParagraphRender {
     ) {
         out.reserve(self.hyperlink_regions.len());
         for region in &self.hyperlink_regions {
-            retained.register(out, region.to_public_with_y_offset(offset));
+            if !retained.holds(region.paragraph) {
+                out.push(region.to_public_with_y_offset(offset));
+            }
         }
     }
 
@@ -4701,7 +4735,7 @@ impl CachedParagraphRender {
 
 #[derive(Clone, Debug)]
 struct DeferredCachedDrawEntry {
-    command_sets: Vec<Rc<[DrawCommand]>>,
+    command_sets: Vec<CachedDrawCommands>,
     y_offset: f64,
 }
 
@@ -11999,12 +12033,17 @@ where
         let margin = points_to_px(DEFAULT_MARGIN_PT);
 
         host.configure_base_canvas(page_width, page_height, pageless_mode, margin)?;
-        Ok(Self::with_preconfigured_host(Some(host), pageless_mode))
+        Ok(Self::with_preconfigured_host(
+            Some(host),
+            pageless_mode,
+            None,
+        ))
     }
 
     fn with_preconfigured_host(
         host: Option<BoxedRenderHost<HostPainter>>,
         pageless_mode: bool,
+        measurement_parent: Option<&Self>,
     ) -> Self {
         let page_width = points_to_px(DEFAULT_PAGE_WIDTH_PT);
         let page_height = points_to_px(DEFAULT_PAGE_HEIGHT_PT);
@@ -12357,7 +12396,12 @@ where
             current_fill_color: RefCell::new(None),
             text_batch_scratch: RefCell::new(TextBatchScratch::default()),
             render_pass_arena: Rc::new(RefCell::new(Bump::new())),
-            text_measure_cache: RefCell::new(TextMeasureCache::default()),
+            text_measure_cache: RefCell::new(if measurement_parent.is_some() {
+                // The measurer swaps in the parent's cache before using it.
+                TextMeasureCache::new(0)
+            } else {
+                TextMeasureCache::default()
+            }),
             font_vertical_metrics_cache: RefCell::new(FxHashMap::default()),
             band_control_mark_fonts: RefCell::new(Vec::new()),
             band_note_control_marks: Cell::new(false),
@@ -12365,12 +12409,24 @@ where
             band_control_mark_escaped: Cell::new(false),
             trailing_overhang_cache: RefCell::new(FxHashMap::default()),
             vertical_font_sample_cache: RefCell::new(FxHashMap::default()),
-            paragraph_wrap_cache: Rc::new(RefCell::new(ParagraphWrapCache::default())),
+            paragraph_wrap_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(ParagraphWrapCache::default())),
+                |parent| Rc::clone(&parent.paragraph_wrap_cache),
+            ),
             line_height_plan_cache: RefCell::default(),
-            table_autofit_cache: Rc::new(RefCell::new(table::TableAutofitCache::default())),
+            table_autofit_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(table::TableAutofitCache::default())),
+                |parent| Rc::clone(&parent.table_autofit_cache),
+            ),
             table_autofit_cache_enabled: true,
-            table_text_measure_cache: Rc::new(RefCell::new(TextMeasureCache::default())),
-            table_trailing_overhang_cache: Rc::new(RefCell::new(FxHashMap::default())),
+            table_text_measure_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(TextMeasureCache::default())),
+                |parent| Rc::clone(&parent.table_text_measure_cache),
+            ),
+            table_trailing_overhang_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(FxHashMap::default())),
+                |parent| Rc::clone(&parent.table_trailing_overhang_cache),
+            ),
             wrap_cache_sized_doc: None,
             last_render_body_element_count: 0,
             last_render_prefix_skips: 0,
@@ -13941,7 +13997,7 @@ where
     #[inline]
     fn defer_cached_draw_commands(
         deferred: &mut Vec<DeferredCachedDrawEntry>,
-        commands: Rc<[DrawCommand]>,
+        commands: CachedDrawCommands,
         y_offset: f64,
     ) {
         if let Some(last) = deferred.last_mut() {
@@ -13972,7 +14028,7 @@ where
     /// replay, for the overlay path that paints them separately.
     fn execute_cached_draw_commands_with_font_state<P: Painter>(
         context: &P,
-        commands: &[DrawCommand],
+        commands: &CachedDrawCommands,
         y_offset: f64,
         font_state: &mut FontStateTracker,
         skip_selection_highlights: bool,
@@ -13994,19 +14050,16 @@ where
     }
 
     fn cached_commands_for_replay(
-        commands: &[DrawCommand],
+        commands: &CachedDrawCommands,
         skip_selection_highlights: bool,
     ) -> Cow<'_, [DrawCommand]> {
-        if !skip_selection_highlights
-            || !commands
-                .iter()
-                .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. }))
-        {
-            return Cow::Borrowed(commands);
+        if !skip_selection_highlights || !commands.contains_selection_highlights {
+            return Cow::Borrowed(&commands.unfiltered);
         }
 
         Cow::Owned(
             commands
+                .unfiltered
                 .iter()
                 .filter(|command| !matches!(command, DrawCommand::SelectionHighlight { .. }))
                 .cloned()
@@ -14049,7 +14102,7 @@ where
                 for commands in &entry.command_sets {
                     Self::execute_cached_draw_commands_with_font_state(
                         context,
-                        commands.as_ref(),
+                        commands,
                         0.0,
                         font_state,
                         skip_selection_highlights,
@@ -14062,7 +14115,7 @@ where
                 for commands in &entry.command_sets {
                     result = Self::execute_cached_draw_commands_with_font_state(
                         context,
-                        commands.as_ref(),
+                        commands,
                         0.0,
                         font_state,
                         skip_selection_highlights,
@@ -14113,7 +14166,7 @@ where
     fn replay_cached_draw_commands<P: Painter>(
         context: &P,
         deferred: &mut Vec<DeferredCachedDrawEntry>,
-        commands: &[DrawCommand],
+        commands: &CachedDrawCommands,
         y_offset: f64,
         skip_selection_highlights: bool,
     ) -> Result<(), P::Error> {
@@ -15080,8 +15133,23 @@ where
             let numbering = props.numbering.as_ref();
 
             props.alignment.as_deref().hash(&mut hasher);
-            props.bidi.hash(&mut hasher);
-            props.contextual_spacing.hash(&mut hasher);
+            let flags = [
+                props.bidi,
+                props.contextual_spacing,
+                props.mirror_indents,
+                props.suppress_auto_hyphens,
+                props.keep_lines,
+                props.keep_next,
+                props.page_break_before,
+                props.widow_control,
+            ]
+            .into_iter()
+            .enumerate()
+            .fold(0_u16, |bits, (index, flag)| {
+                let value = flag.map_or(0, |value| 2 | u16::from(value));
+                bits | (value << (index * 2))
+            });
+            flags.hash(&mut hasher);
             // `w:textAlignment` shifts glyphs vertically within the line box, so a
             // toggle must invalidate the cached draw commands.
             props.text_alignment.as_deref().hash(&mut hasher);
@@ -15101,13 +15169,7 @@ where
                 .hash(&mut hasher);
             indent.and_then(|i| i.first_line_chars).hash(&mut hasher);
             indent.and_then(|i| i.hanging_chars).hash(&mut hasher);
-            props.mirror_indents.hash(&mut hasher);
-            props.suppress_auto_hyphens.hash(&mut hasher);
-            props.keep_lines.hash(&mut hasher);
-            props.keep_next.hash(&mut hasher);
-            props.page_break_before.hash(&mut hasher);
-            props.widow_control.hash(&mut hasher);
-            props.shading.hash(&mut hasher);
+            paragraph_hash::hash_shading(props.shading.as_ref(), &mut hasher);
             props.borders.hash(&mut hasher);
             props.drop_cap.hash(&mut hasher);
             props.positional_tabs.hash(&mut hasher);
@@ -15375,7 +15437,7 @@ where
                 props.keep_next.hash(&mut hasher);
                 props.page_break_before.hash(&mut hasher);
                 props.widow_control.hash(&mut hasher);
-                props.shading.hash(&mut hasher);
+                paragraph_hash::hash_shading(props.shading.as_ref(), &mut hasher);
                 props.borders.hash(&mut hasher);
                 props.drop_cap.hash(&mut hasher);
                 props.positional_tabs.hash(&mut hasher);
@@ -15399,17 +15461,32 @@ where
             }
 
             if let Some(props) = run.properties.as_ref() {
-                run_style_key::boolean_flags(props).hash(&mut hasher);
-                props.underline_kind.hash(&mut hasher);
-                props.underline_color.hash(&mut hasher);
-                props.east_asian_layout.hash(&mut hasher);
-                props
-                    .text_effects
-                    .as_ref()
-                    .map(|effects| format!("{effects:?}"))
-                    .hash(&mut hasher);
-                props.emphasis.hash(&mut hasher);
+                // Record the optional fields that contributed payloads with one hash write.
+                let mut style_presence = 0_u32;
+                macro_rules! hash_optional {
+                    ($bit:expr, $value:expr) => {
+                        if let Some(value) = $value {
+                            style_presence |= 1 << $bit;
+                            value.hash(&mut hasher);
+                        }
+                    };
+                }
+                // Mark Some before its payload. None writes a single zero below.
+                let style_flags = run_style_key::boolean_flags(props) | (1_u64 << 32);
+                style_flags.hash(&mut hasher);
+                hash_optional!(0, props.underline_kind.as_ref());
+                hash_optional!(1, props.underline_color.as_ref());
+                hash_optional!(2, props.east_asian_layout.as_ref());
+                hash_optional!(
+                    3,
+                    props
+                        .text_effects
+                        .as_ref()
+                        .map(|effects| format!("{effects:?}"))
+                );
+                hash_optional!(4, props.emphasis.as_ref());
                 if let Some(ruby) = props.ruby.as_ref() {
+                    style_presence |= 1 << 5;
                     ruby.text.hash(&mut hasher);
                     ruby.size_pt.map(f32::to_bits).hash(&mut hasher);
                     ruby.align.hash(&mut hasher);
@@ -15419,65 +15496,47 @@ where
                     ruby.continuation.hash(&mut hasher);
                 }
                 if let Some(border) = props.border.as_ref() {
-                    border.val.hash(&mut hasher);
-                    border.size_eighths.hash(&mut hasher);
-                    border.color.hash(&mut hasher);
+                    style_presence |= 1 << 6;
+                    hash_optional!(7, border.val.as_ref());
+                    hash_optional!(8, border.size_eighths);
+                    hash_optional!(9, border.color.as_ref());
                 }
-                props.baseline.as_deref().hash(&mut hasher);
-                // Encode the Option tags once in a presence mask; keep field
-                // order and all float bits, including signed zero and NaN
-                // payloads. Unset fields then cost a branch, not a hash write.
-                let mut metric_presence = 0_u8;
-                macro_rules! hash_metric {
-                    ($field:ident, $bit:expr) => {
-                        if let Some(value) = props.$field {
-                            metric_presence |= 1 << $bit;
-                            value.to_bits().hash(&mut hasher);
-                        }
-                    };
-                }
-                hash_metric!(text_position, 0);
-                hash_metric!(char_spacing, 1);
-                hash_metric!(kerning, 2);
-                hash_metric!(text_scale, 3);
-                hash_metric!(font_size, 4);
-                hash_metric!(font_size_complex, 5);
-                // The character style and fit-text width change the resolved
-                // style and glyph positions as much as direct formatting does.
-                if let Some(style) = props.style.as_deref() {
-                    metric_presence |= 1 << 6;
-                    style.hash(&mut hasher);
-                }
-                if let Some(fit) = props.fit_text.as_ref() {
-                    metric_presence |= 1 << 7;
-                    (fit.val, fit.id).hash(&mut hasher);
-                }
-                metric_presence.hash(&mut hasher);
-                props.font_family.as_deref().hash(&mut hasher);
+                hash_optional!(10, props.baseline.as_deref());
+                hash_optional!(11, props.text_position.map(f32::to_bits));
+                hash_optional!(12, props.char_spacing.map(f32::to_bits));
+                hash_optional!(13, props.kerning.map(f32::to_bits));
+                hash_optional!(14, props.text_scale.map(f32::to_bits));
+                hash_optional!(15, props.font_size.map(f32::to_bits));
+                hash_optional!(16, props.font_size_complex.map(f32::to_bits));
+                hash_optional!(17, props.style.as_deref());
+                hash_optional!(18, props.fit_text.as_ref().map(|fit| (fit.val, fit.id)));
+                hash_optional!(19, props.font_family.as_deref());
                 if props.language.is_some() || props.east_asia_language.is_some() {
                     hasher = run_style_key::hash_languages(props, hasher);
                 }
                 if let Some(fonts) = props.fonts.as_ref() {
-                    fonts.ascii.as_deref().hash(&mut hasher);
-                    fonts.h_ansi.as_deref().hash(&mut hasher);
-                    fonts.east_asia.as_deref().hash(&mut hasher);
-                    fonts.complex.as_deref().hash(&mut hasher);
+                    style_presence |= 1 << 20;
+                    hash_optional!(21, fonts.ascii.as_deref());
+                    hash_optional!(22, fonts.h_ansi.as_deref());
+                    hash_optional!(23, fonts.east_asia.as_deref());
+                    hash_optional!(24, fonts.complex.as_deref());
                     let hint_tag: u8 = match fonts.hint.as_ref().unwrap_or(&FontHint::Default) {
                         FontHint::Default => 0,
                         FontHint::EastAsia => 1,
                         FontHint::Complex => 2,
                     };
                     hint_tag.hash(&mut hasher);
-                } else {
-                    0_u8.hash(&mut hasher);
                 }
-                props.color.as_deref().hash(&mut hasher);
-                props.highlight.as_deref().hash(&mut hasher);
-                props
-                    .shading
-                    .as_ref()
-                    .and_then(|sh| sh.resolved_background_color())
-                    .hash(&mut hasher);
+                hash_optional!(25, props.color.as_deref());
+                hash_optional!(26, props.highlight.as_deref());
+                hash_optional!(
+                    27,
+                    props
+                        .shading
+                        .as_ref()
+                        .and_then(|sh| sh.resolved_background_color())
+                );
+                style_presence.hash(&mut hasher);
             } else {
                 0_u8.hash(&mut hasher);
             }
@@ -16816,7 +16875,7 @@ where
                 entry.start_page == page + 1
                     && (own.start_y - own.start_page_offset_y - entry.start_y).abs() < EPS
             })
-            .map(|entry| Rc::clone(&entry.commands))
+            .map(|entry| Rc::clone(&entry.commands.unfiltered))
     }
 
     /// Page-local vertical extent on the band's page of the fills paragraph
@@ -22475,10 +22534,7 @@ where
                     .map(|(_, y)| y);
                 self.apply_columns(section_props, document);
                 if let Some((top, previous)) = section_mark_top.zip(previous_layout) {
-                    if previous.widths != self.column_layout.widths
-                        || previous.offsets != self.column_layout.offsets
-                        || previous.vertical_bands != self.column_layout.vertical_bands
-                    {
+                    if !previous.positions_match(&self.column_layout) {
                         self.current_y = top;
                     }
                 }
@@ -23127,100 +23183,23 @@ where
             page: self.line_number_page,
             section: self.line_number_section,
         });
-        let cache_numbering_state = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.numbering.as_ref())
-            .and_then(|numbering| numbering.id.as_deref())
-            .and_then(|num_id| {
-                numbering_part?
-                    .abstract_num_id(num_id)
-                    .map(|abstract_id| numbering_counter.state_for(num_id, abstract_id))
-            });
         let cache_start_page = self.current_page_number;
         let cache_start_page_offset_y = self.page_offset_y;
         let cache_start_column = self.column_index;
-        let cached_layout_before =
-            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
-                self.paragraph_layout_cache
-                    .borrow()
-                    .get_entry(paragraph_index)
-                    .cloned()
-            } else {
-                None
-            };
         let should_draw_cached_replay =
             self.pageless_mode || self.should_draw_page_for_current_render(cache_start_page);
         let mut column_x = self.current_column_x();
         let mut column_width = self.current_column_width();
         let mut column_right = column_x + column_width;
         let mut x = column_x;
-        let mut paragraph_style = ParagraphStyle {
-            text_alignment: paragraph
-                .properties
-                .as_ref()
-                .and_then(|props| props.text_alignment.clone()),
-            automatic_note_separator_offset: self.automatic_note_separator_offset,
-            oracle_advance_px_by_text_offset: self
-                .word_oracle_paragraph_advances
-                .borrow()
-                .get(&paragraph_index)
-                .cloned(),
-            ..ParagraphStyle::default()
-        };
-        if self.column_layout.count() > 1
-            && paragraph_style.oracle_advance_px_by_text_offset.is_some()
-        {
-            // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
-            // records post-layout character positions for justified two-column
-            // text. Those positions are the oracle used by browser comparison,
-            // but the normal wrap safety margin can otherwise reject the final
-            // Word-fit word and then the Latin word-boundary repair moves too
-            // much text to the next line. Match the Rust oracle path's
-            // multi-column availability adjustment only while explicit COM
-            // advances are installed; normal browser/editor layout keeps using
-            // its ordinary Canvas measurements and wrap width.
-            paragraph_style.first_line_available_adjustment -=
-                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
-            paragraph_style.continuation_available_adjustment +=
-                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
-        }
-        paragraph_style.east_asian_rules =
-            self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
-        paragraph_style.enable_line_break_rules =
-            paragraph_style.east_asian_rules.use_east_asian_layout;
-        paragraph_style.word_east_asian_font_line_box = matches!(
-            paragraph_style.text_alignment.as_deref(),
-            Some("top" | "center" | "bottom")
-        )
-            || jade_docx_layout::line_metrics::word_east_asian_font_metrics_apply_on_grid(
-                paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.spacing.as_ref()),
-                self.document_east_asian_rules.use_east_asian_layout,
-                word_grid_line_centres_text(
-                    self.resolve_paragraph_snap_to_grid(paragraph),
-                    self.current_doc_grid.as_ref(),
-                ),
-            );
-        if jade_docx_layout::line_wrap::compresses_punctuation(
-            paragraph_style
-                .east_asian_rules
-                .character_spacing_control
-                .as_deref(),
-        ) && !doc_grid_has_active_line_grid(self.current_doc_grid.as_ref())
-            && !doc_grid_has_active_char_grid(self.current_doc_grid.as_ref())
-        {
-            paragraph_style.east_asian_advance_scale =
-                jade_docx_layout::line_metrics::word_compressed_punctuation_east_asian_advance_scale();
-        }
+        let word_platform = jade_docx_layout::line_metrics::word_layout_platform();
+        let windows_word =
+            word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let paragraph_offset = 0usize;
         let current_direction = self.current_text_direction;
         // Word shades the whole grid pitch after a matching adjacent shaded
         // paragraph. The initial paragraph alone leaves its leading unpainted.
-        let windows_shading_continuation = if paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        let windows_shading_continuation = if windows_word
             && paragraph
                 .properties
                 .as_ref()
@@ -23252,18 +23231,24 @@ where
         };
 
         let previous_body_element = body_element_index.checked_sub(1);
-        let border_box_continues_from_previous = previous_body_element
-            .is_some_and(|previous| self.paragraph_border_box_continues_after(previous));
-        let border_box_continues = self.paragraph_border_box_continues_after(body_element_index);
         let paragraph_box_borders = paragraph
             .properties
             .as_ref()
             .and_then(|props| props.borders.as_ref());
+        let (border_box_continues_from_previous, border_box_continues) = if paragraph_box_borders
+            .is_some()
+        {
+            (
+                previous_body_element
+                    .is_some_and(|previous| self.paragraph_border_box_continues_after(previous)),
+                self.paragraph_border_box_continues_after(body_element_index),
+            )
+        } else {
+            (false, false)
+        };
         let vector_pattern = |kind| {
             kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
         };
-        let windows_word = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && windows_word
             && paragraph_box_borders.is_some_and(|borders| {
@@ -23735,41 +23720,36 @@ where
                         | TextDirection::TbLrV
                 )
             )
-            && (options.revision_view().is_plain()
-                || !paragraph
-                    .properties
-                    .as_ref()
-                    .is_some_and(|properties| properties.has_format_change))
-            && paragraph.runs.iter().all(|run| {
-                ((!options.render_changes && options.revision_view().is_plain())
-                    || (run.revision.is_none()
-                        && run
-                            .properties
-                            .as_ref()
-                            .is_none_or(|properties| properties.change.is_none())))
-                    && run.image.is_none()
-                    && run.text_box.is_none()
-                    && run.math.is_none()
-                    && !run.text.contains(PAGE_BREAK_CHAR)
-                    // Note references update the per-render footnote/endnote order while
-                    // building layout text. Replaying a cached paragraph would draw the
-                    // superscript marker but skip that side effect, so the note body would
-                    // be omitted from on-demand page bitmap rerenders.
-                    && (!options.render_footnotes || run.footnote_reference_ids.is_empty())
-                    && (!options.render_endnotes || run.endnote_reference_ids.is_empty())
-            });
-        let layout_content_hash =
-            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
-                // A joined paragraph is cached under its first member's hash,
-                // which `find_first_changed_paragraph` compares.
-                Some(match self.joined_render.as_ref() {
-                    Some(joined) => joined.head_hash,
-                    None => self.paragraph_content_hash_cached(paragraph),
+            && {
+                let plain_revision_view = options.revision_view().is_plain();
+                (plain_revision_view
+                    || !paragraph
+                        .properties
+                        .as_ref()
+                        .is_some_and(|properties| properties.has_format_change))
+                && paragraph.runs.iter().all(|run| {
+                    const PAGE_BREAK_BYTE: u8 = {
+                        assert!(PAGE_BREAK_CHAR.is_ascii());
+                        PAGE_BREAK_CHAR as u8
+                    };
+                    ((!options.render_changes && plain_revision_view)
+                        || (run.revision.is_none()
+                            && run
+                                .properties
+                                .as_ref()
+                                .is_none_or(|properties| properties.change.is_none())))
+                        && run.image.is_none()
+                        && run.text_box.is_none()
+                        && run.math.is_none()
+                        && memchr::memchr(PAGE_BREAK_BYTE, run.text.as_bytes()).is_none()
+                        // Note references update the per-render footnote/endnote order while
+                        // building layout text. Replaying a cached paragraph would draw the
+                        // superscript marker but skip that side effect, so the note body would
+                        // be omitted from on-demand page bitmap rerenders.
+                        && (!options.render_footnotes || run.footnote_reference_ids.is_empty())
+                        && (!options.render_endnotes || run.endnote_reference_ids.is_empty())
                 })
-            } else {
-                None
             };
-
         // Fast replay path: when enabled (layout shift not expected), replay cached render results
         // WITHOUT computing render hashes.
         //
@@ -23888,6 +23868,18 @@ where
                 }
             }
         }
+
+        let layout_content_hash =
+            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
+                // A joined paragraph is cached under its first member's hash,
+                // which `find_first_changed_paragraph` compares.
+                Some(match self.joined_render.as_ref() {
+                    Some(joined) => joined.head_hash,
+                    None => self.paragraph_content_hash_cached(paragraph),
+                })
+            } else {
+                None
+            };
 
         // Inline-style commands can change drawing-only properties while leaving paragraph
         // content hashes unchanged. Once a paragraph is marked dirty for this render pass,
@@ -24424,6 +24416,92 @@ where
                 }
             }
         }
+
+        // Capture the pre-layout counters only when a new cache entry is possible.
+        let cache_numbering_state = cache_render_hash.and_then(|_| {
+            paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.numbering.as_ref())
+                .and_then(|numbering| numbering.id.as_deref())
+                .and_then(|num_id| {
+                    numbering_part?
+                        .abstract_num_id(num_id)
+                        .map(|abstract_id| numbering_counter.state_for(num_id, abstract_id))
+                })
+        });
+
+        let mut paragraph_style = ParagraphStyle {
+            word_platform,
+            text_alignment: paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.text_alignment.clone()),
+            automatic_note_separator_offset: self.automatic_note_separator_offset,
+            oracle_advance_px_by_text_offset: self
+                .word_oracle_paragraph_advances
+                .borrow()
+                .get(&paragraph_index)
+                .cloned(),
+            ..ParagraphStyle::default()
+        };
+        if self.column_layout.count() > 1
+            && paragraph_style.oracle_advance_px_by_text_offset.is_some()
+        {
+            // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
+            // records post-layout character positions for justified two-column
+            // text. Those positions are the oracle used by browser comparison,
+            // but the normal wrap safety margin can otherwise reject the final
+            // Word-fit word and then the Latin word-boundary repair moves too
+            // much text to the next line. Match the Rust oracle path's
+            // multi-column availability adjustment only while explicit COM
+            // advances are installed; normal browser/editor layout keeps using
+            // its ordinary Canvas measurements and wrap width.
+            paragraph_style.first_line_available_adjustment -=
+                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
+            paragraph_style.continuation_available_adjustment +=
+                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
+        }
+        paragraph_style.east_asian_rules =
+            self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
+        paragraph_style.enable_line_break_rules =
+            paragraph_style.east_asian_rules.use_east_asian_layout;
+        paragraph_style.word_east_asian_font_line_box = matches!(
+            paragraph_style.text_alignment.as_deref(),
+            Some("top" | "center" | "bottom")
+        )
+            || jade_docx_layout::line_metrics::word_east_asian_font_metrics_apply_on_grid(
+                paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.spacing.as_ref()),
+                self.document_east_asian_rules.use_east_asian_layout,
+                word_grid_line_centres_text(
+                    self.resolve_paragraph_snap_to_grid(paragraph),
+                    self.current_doc_grid.as_ref(),
+                ),
+            );
+        if jade_docx_layout::line_wrap::compresses_punctuation(
+            paragraph_style
+                .east_asian_rules
+                .character_spacing_control
+                .as_deref(),
+        ) && !doc_grid_has_active_line_grid(self.current_doc_grid.as_ref())
+            && !doc_grid_has_active_char_grid(self.current_doc_grid.as_ref())
+        {
+            paragraph_style.east_asian_advance_scale =
+                jade_docx_layout::line_metrics::word_compressed_punctuation_east_asian_advance_scale();
+        }
+
+        let cached_layout_before =
+            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
+                self.paragraph_layout_cache
+                    .borrow()
+                    .get_entry(paragraph_index)
+                    .cloned()
+            } else {
+                None
+            };
 
         if !self.pageless_mode {
             // Cache miss means we'll actually draw this page; make sure it's captured later.
@@ -31221,9 +31299,7 @@ where
                 pitch,
                 jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX,
                 self.column_layout
-                    .widths
-                    .iter()
-                    .copied()
+                    .widths()
                     .cycle()
                     .skip(self.column_index)
                     .take(self.column_layout.count()),
@@ -31241,9 +31317,10 @@ where
             && (has_tabs
                 || self
                     .column_layout
-                    .widths
+                    .frames
+                    .as_slice()
                     .windows(2)
-                    .any(|pair| (pair[0] - pair[1]).abs() > 1e-6))
+                    .any(|pair| (pair[0].width - pair[1].width).abs() > 1e-6))
             && line_height.is_finite()
             && line_height > 0.0
             && text.len() > 512
@@ -31508,9 +31585,10 @@ where
         let keep_lines_enabled = keep_lines_enabled && oversized_picture_break.is_none();
         let same_column_width = self
             .column_layout
-            .widths
+            .frames
+            .as_slice()
             .windows(2)
-            .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
+            .all(|pair| (pair[0].width - pair[1].width).abs() <= COLUMN_EPS);
         let manual_picture_fit = manual_line_picture_borders.is_some();
         let fit_picture_borders = fixed_bordered_break || manual_picture_fit;
         // At a manual line break, Word tries the remaining column widths
@@ -31974,7 +32052,7 @@ where
                 let mut fits = Vec::new();
                 if will_move && can_probe_unequal_columns {
                     let room = self.effective_body_bottom() - self.current_column_top() + epsilon;
-                    for &width in self.column_layout.widths.iter().skip(self.column_index + 1) {
+                    for width in self.column_layout.widths().skip(self.column_index + 1) {
                         let required = if (width - entry_column_width).abs() <= COLUMN_EPS {
                             fit
                         } else {
@@ -33034,9 +33112,6 @@ where
             let mut build_state = TextAdvanceState::default();
             let mut cluster_cursor = 0usize;
             for (seg_idx, segment) in non_empty_segments.iter().enumerate() {
-                let next_grapheme_after_segment = non_empty_segments
-                    .get(seg_idx + 1)
-                    .and_then(|next| Self::first_grapheme(next.text.as_str()));
                 // Planning consumes the resolved descriptors directly and
                 // activates a font only when it must measure missing metrics.
                 // Avoid pre-activating the Latin font for every segment here;
@@ -33070,29 +33145,34 @@ where
                 };
                 let planned = if let Some(planned) = cluster_plan {
                     planned
-                } else if extent_only {
-                    self.build_fragment_layout_with_ink_bounds_and_visuals::<false>(
-                        &render_pass_arena,
-                        segment,
-                        &style,
-                        Some(paragraph_style),
-                        build_state.prev_prev_grapheme.as_deref(),
-                        build_state.prev_grapheme.as_deref(),
-                        build_state.prev_adjusted_glyph_width,
-                        next_grapheme_after_segment,
-                        FragmentInkBounds::Measure,
-                    )?
                 } else {
-                    self.build_fragment_layout(
-                        &render_pass_arena,
-                        segment,
-                        &style,
-                        Some(paragraph_style),
-                        build_state.prev_prev_grapheme.as_deref(),
-                        build_state.prev_grapheme.as_deref(),
-                        build_state.prev_adjusted_glyph_width,
-                        next_grapheme_after_segment,
-                    )?
+                    let next_grapheme_after_segment = non_empty_segments
+                        .get(seg_idx + 1)
+                        .and_then(|next| Self::first_grapheme(next.text.as_str()));
+                    if extent_only {
+                        self.build_fragment_layout_with_ink_bounds_and_visuals::<false>(
+                            &render_pass_arena,
+                            segment,
+                            &style,
+                            Some(paragraph_style),
+                            build_state.prev_prev_grapheme.as_deref(),
+                            build_state.prev_grapheme.as_deref(),
+                            build_state.prev_adjusted_glyph_width,
+                            next_grapheme_after_segment,
+                            FragmentInkBounds::Measure,
+                        )?
+                    } else {
+                        self.build_fragment_layout(
+                            &render_pass_arena,
+                            segment,
+                            &style,
+                            Some(paragraph_style),
+                            build_state.prev_prev_grapheme.as_deref(),
+                            build_state.prev_grapheme.as_deref(),
+                            build_state.prev_adjusted_glyph_width,
+                            next_grapheme_after_segment,
+                        )?
+                    }
                 };
                 segment_line_width += segment.leading_width + planned.width;
                 prepared_segments.push(PreparedSegment {
@@ -42884,18 +42964,17 @@ where
     fn group_arabic_visual_segments(segments: &[TextSegment]) -> Cow<'_, [TextSegment]> {
         use unicode_script::{Script, UnicodeScript};
 
+        let starts_with_arabic = |segment: &TextSegment| {
+            segment
+                .text
+                .chars()
+                .next()
+                .is_some_and(|ch| ch >= '\u{0600}' && ch.script() == Script::Arabic)
+        };
         let joins = |left: &TextSegment, right: &TextSegment| {
             left.start == right.end
-                && left
-                    .text
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.script() == Script::Arabic)
-                && right
-                    .text
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.script() == Script::Arabic)
+                && starts_with_arabic(left)
+                && starts_with_arabic(right)
                 && left.properties == right.properties
                 && left.revision == right.revision
                 && left.hyperlink == right.hyperlink
@@ -47389,8 +47468,8 @@ where
         self.margin_right = points_to_px(margins.right);
         let delta = self.margin_left - previous_left;
         if delta.abs() > f64::EPSILON {
-            for offset in &mut self.column_layout.offsets {
-                *offset += delta;
+            for frame in self.column_layout.frames.as_mut_slice() {
+                frame.left += delta;
             }
         }
     }
@@ -57941,7 +58020,8 @@ mod tests {
                 y: 3.0,
                 style: CmdTextStyle::default(),
             },
-        ];
+        ]
+        .into();
 
         let filtered = <CanvasRenderer>::cached_commands_for_replay(&commands, true);
         assert_eq!(filtered.len(), 2);
@@ -57950,7 +58030,12 @@ mod tests {
             .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. })));
 
         let unfiltered = <CanvasRenderer>::cached_commands_for_replay(&commands, false);
-        assert_eq!(unfiltered.len(), commands.len());
+        assert_eq!(unfiltered.len(), 3);
+
+        let without_highlights = filtered.into_owned().into();
+        let replay = <CanvasRenderer>::cached_commands_for_replay(&without_highlights, true);
+        assert!(matches!(replay, Cow::Borrowed(_)));
+        assert_eq!(replay.len(), 2);
     }
 
     #[test]
@@ -60163,6 +60248,7 @@ mod tests {
                             Some(DrawCommand::FillRect { .. })
                         ));
                     }
+                    let commands = commands.into();
                     for replay in [false, true] {
                         if replay {
                             painter.clear();
@@ -60314,6 +60400,7 @@ mod tests {
                     Some(DrawCommand::FillRect { .. })
                 ));
             }
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -60426,6 +60513,7 @@ mod tests {
                 .iter()
                 .map(|(x, y, radius, _, _)| (*x, *y, *radius))
                 .collect();
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -60516,6 +60604,7 @@ mod tests {
                         )
                         .unwrap();
                     assert!((measured - painted).abs() < 1e-9);
+                    let commands = commands.into();
                     for replay in [false, true] {
                         if replay {
                             painter.clear();
@@ -60656,6 +60745,7 @@ mod tests {
                 )
                 .unwrap();
             assert!((measured - painted).abs() < 1e-9);
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -60764,6 +60854,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!((painted_width - width).abs() < 1e-9);
+                let commands = commands.into();
                 for replay in [false, true] {
                     if replay {
                         painter.clear();
@@ -60936,6 +61027,7 @@ mod tests {
                     })
                     .collect::<String>();
                 assert_eq!(captured, lines[0].line.text);
+                let commands = commands.into();
                 for replay in [false, true] {
                     if replay {
                         painter.clear();
@@ -61379,6 +61471,7 @@ mod tests {
                 )
                 .unwrap();
             assert!((painted_width - width).abs() < 1e-9);
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -61508,7 +61601,7 @@ mod tests {
             <CanvasRenderer>::replay_cached_draw_commands(
                 &painter,
                 &mut Vec::new(),
-                &commands,
+                &commands.into(),
                 0.0,
                 false,
             )
@@ -64291,7 +64384,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for command in cached.commands.iter() {
+        for command in cached.commands.unfiltered.iter() {
             if let DrawCommand::ClipRect {
                 x,
                 y,
@@ -67376,21 +67469,18 @@ mod tests {
     fn a_deferred_group_shares_one_transform_and_one_font_state() {
         use jade_painter::recording::{Op, RecordingPainter};
         let painter = RecordingPainter::new();
-        let paragraph: Rc<[DrawCommand]> = Rc::from(
-            [
-                DrawCommand::SetFont {
-                    font: Rc::from("12pt serif"),
-                },
-                DrawCommand::FillRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                    color: Rc::from("#000000"),
-                },
-            ]
-            .as_slice(),
-        );
+        let paragraph = CachedDrawCommands::from(vec![
+            DrawCommand::SetFont {
+                font: Rc::from("12pt serif"),
+            },
+            DrawCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: Rc::from("#000000"),
+            },
+        ]);
         let mut deferred = vec![DeferredCachedDrawEntry {
             command_sets: vec![paragraph.clone(), paragraph.clone(), paragraph],
             y_offset: 12.0,
@@ -67418,17 +67508,14 @@ mod tests {
     fn a_replay_paints_queued_paragraphs_before_its_own() {
         use jade_painter::recording::{Op, RecordingPainter};
         let painter = RecordingPainter::new();
-        let queued = |color: &str| -> Rc<[DrawCommand]> {
-            Rc::from(
-                [DrawCommand::FillRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                    color: Rc::from(color),
-                }]
-                .as_slice(),
-            )
+        let queued = |color: &str| {
+            CachedDrawCommands::from(vec![DrawCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: Rc::from(color),
+            }])
         };
         let mut deferred = vec![DeferredCachedDrawEntry {
             command_sets: vec![queued("#111111")],
@@ -67438,13 +67525,7 @@ mod tests {
         <CanvasRenderer>::replay_cached_draw_commands(
             &painter,
             &mut deferred,
-            &[DrawCommand::FillRect {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-                color: Rc::from("#222222"),
-            }],
+            &queued("#222222"),
             0.0,
             false,
         )
@@ -67474,16 +67555,17 @@ mod tests {
 
         <CanvasRenderer>::execute_cached_draw_commands_with_font_state(
             &painter,
-            &[DrawCommand::FillRect {
+            &vec![DrawCommand::FillRect {
                 x: 1.0,
                 y: 2.0,
                 width: 3.0,
                 height: 4.0,
                 color: Rc::from("#ff0000"),
-            }],
+            }]
+            .into(),
             0.0,
             &mut font_state,
-            false,
+            true,
         )
         .expect("recording backend is infallible");
 
@@ -67502,13 +67584,14 @@ mod tests {
 
         <CanvasRenderer>::execute_cached_draw_commands_with_font_state(
             &painter,
-            &[DrawCommand::FillRect {
+            &vec![DrawCommand::FillRect {
                 x: 1.0,
                 y: 2.0,
                 width: 3.0,
                 height: 4.0,
                 color: Rc::from("#ff0000"),
-            }],
+            }]
+            .into(),
             40.0,
             &mut font_state,
             false,
@@ -67527,7 +67610,7 @@ mod tests {
     #[test]
     fn selection_highlights_can_be_left_out_of_a_replay() {
         use jade_painter::recording::RecordingPainter;
-        let commands = [
+        let commands = vec![
             DrawCommand::SelectionHighlight {
                 x: 0.0,
                 y: 0.0,
@@ -67541,7 +67624,8 @@ mod tests {
                 height: 4.0,
                 color: Rc::from("#ff0000"),
             },
-        ];
+        ]
+        .into();
 
         let painted = |skip| {
             let painter = RecordingPainter::new();
@@ -67559,6 +67643,7 @@ mod tests {
 
         // The overlay path paints selection separately, so replay must be able
         // to drop it while still painting everything else.
+        assert_eq!(painted(true), 1);
         assert_eq!(painted(false), 2);
         assert_eq!(painted(true), 1);
     }
@@ -76712,7 +76797,7 @@ mod tests {
     #[test]
     #[ignore]
     fn benchmark_deferred_cached_draw_queue_hot_path() {
-        fn sample_commands() -> Rc<[DrawCommand]> {
+        fn sample_commands() -> CachedDrawCommands {
             vec![
                 DrawCommand::Text {
                     text: Rc::from("sample"),
@@ -76734,7 +76819,7 @@ mod tests {
 
         fn legacy_defer(
             deferred: &mut Vec<DeferredCachedDrawEntry>,
-            commands: Rc<[DrawCommand]>,
+            commands: CachedDrawCommands,
             y_offset: f64,
         ) {
             deferred.push(DeferredCachedDrawEntry {
@@ -76744,7 +76829,7 @@ mod tests {
         }
 
         const ITERS: usize = 100_000;
-        let command_sets: Vec<Rc<[DrawCommand]>> = (0..32).map(|_| sample_commands()).collect();
+        let command_sets: Vec<_> = (0..32).map(|_| sample_commands()).collect();
 
         let legacy_start = Instant::now();
         for _ in 0..ITERS {
@@ -87697,12 +87782,36 @@ mod tests {
 
     #[test]
     fn right_to_left_columns_keep_logical_widths_and_gutters() {
-        let mut layout = ColumnLayout::from_widths(vec![70.0, 100.0, 140.0], 40.0, &[10.0, 20.0]);
-        layout.separator = true;
+        let mut layout = ColumnLayout {
+            frames: ColumnFrames::Multiple(vec![
+                SectionColumnFrame {
+                    left: 40.0,
+                    width: 70.0,
+                },
+                SectionColumnFrame {
+                    left: 120.0,
+                    width: 100.0,
+                },
+                SectionColumnFrame {
+                    left: 240.0,
+                    width: 140.0,
+                },
+            ]),
+            vertical_bands: Vec::new(),
+            section_top: None,
+            flow_bottom: None,
+            separator: true,
+        };
         layout.mirror_offsets(40.0, 340.0);
 
-        assert_eq!(layout.widths, [70.0, 100.0, 140.0]);
-        assert_eq!(layout.offsets, [310.0, 200.0, 40.0]);
+        assert_eq!(
+            [0, 1, 2].map(|index| layout.width(index)),
+            [70.0, 100.0, 140.0]
+        );
+        assert_eq!(
+            [0, 1, 2].map(|index| layout.start_x(index)),
+            [310.0, 200.0, 40.0]
+        );
         assert_eq!(layout.separator_positions(), [305.0, 190.0]);
     }
 
@@ -92552,6 +92661,7 @@ mod tests {
                 let entry = cache.entries[0].as_ref().unwrap();
                 let clips = entry
                     .commands
+                    .unfiltered
                     .iter()
                     .filter_map(|cmd| match cmd {
                         DrawCommand::ClipRect {

@@ -426,6 +426,12 @@ pub trait Painter {
     /// Keep the searchable text of an outline already drawn by the caller.
     fn record_outline_text(&self, _text: &str, _metrics: OutlineText) {}
 
+    /// Both positioned glyph batch methods decline runs below this length.
+    #[inline]
+    fn min_glyph_run_batch_len(&self) -> usize {
+        0
+    }
+
     /// Draws a run of single-code-unit glyphs at explicit x positions in one
     /// call, using the font already set.
     ///
