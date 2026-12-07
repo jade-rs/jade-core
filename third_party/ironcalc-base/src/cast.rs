@@ -7,7 +7,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::{parse_formatted_number, parse_formula_number_text},
+    formatter::format::{parse_conversion_number_text, parse_formatted_number},
     model::Model,
 };
 
@@ -542,13 +542,14 @@ impl<'a> Model<'a> {
         }
     }
 
-    pub(crate) fn cast_to_number_with_text_precision(
+    pub(crate) fn cast_to_conversion_number(
         &mut self,
         result: &CalcResult,
         cell: CellReferenceIndex,
     ) -> Result<f64, CalcResult> {
         if let CalcResult::String(text) = result {
-            parse_formula_number_text(text, self.locale)
+            parse_conversion_number_text(text, self.locale)
+                .or_else(|| self.conversion_temporal_number(text))
                 .ok_or_else(|| CalcResult::new_error(Error::VALUE, cell, "Expecting number".into()))
         } else {
             self.cast_to_number(result.clone(), cell)
