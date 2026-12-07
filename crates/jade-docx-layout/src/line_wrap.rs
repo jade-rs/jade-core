@@ -13158,6 +13158,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut trailing_space = 0.0;
     let mut paragraph_end_space = 0.0;
     let mut flow_break_space = 0.0;
+    let mut picture_tail_has_nonbreaking_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
     let mut run_index = start_run_index;
@@ -13209,6 +13210,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             }
             trailing_space = 0.0;
             flow_break_space = 0.0;
+            picture_tail_has_nonbreaking_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
             state = TextAdvanceState {
@@ -13336,9 +13338,8 @@ fn measure_tab_segment<C: LineWrapContext>(
                     if prefix.ends_at_picture_break {
                         let break_space = if grapheme == "\n" {
                             prefix.paragraph_end_space_start = paragraph_end_space_start;
-                            prefix.nonbreaking_space_before_hard_break = text
-                                [..after_break - grapheme.len()]
-                                .ends_with(['\u{00a0}', '\u{2007}', '\u{202f}']);
+                            prefix.nonbreaking_space_before_hard_break =
+                                picture_tail_has_nonbreaking_space;
                             paragraph_end_space
                         } else {
                             flow_break_space
@@ -13513,6 +13514,9 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let right_picture_blank = prefix.right_position_tab
                     && measured_object
                     && grapheme.chars().all(char::is_whitespace);
+                picture_tail_has_nonbreaking_space = right_picture_blank
+                    && (picture_tail_has_nonbreaking_space
+                        || matches!(grapheme, "\u{00a0}" | "\u{2007}" | "\u{202f}"));
                 if !right_picture_blank
                     && !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte))
                 {
