@@ -7907,7 +7907,8 @@ impl WordDocument {
             return false;
         };
         **survivor = first.clone();
-        body.elements.push(BodyElement::from_paragraph(last.clone()));
+        body.elements
+            .push(BodyElement::from_paragraph(last.clone()));
         section.end += 1;
         self.paragraph_surfaces.push(ParagraphSurface::Body {
             path: vec![PathEntry::Element(body_index + 1)],
