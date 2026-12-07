@@ -1,5 +1,6 @@
 use crate::{
     calc_result::CalcResult,
+    constants::{LAST_COLUMN, LAST_ROW},
     expressions::{parser::Node, token::Error, types::CellReferenceIndex, utils::quote_name},
     model::Model,
 };
@@ -24,55 +25,41 @@ impl<'a> Model<'a> {
             Ok(n) => n as i32,
             Err(e) => return e,
         };
-        if row_num < 1 {
-            return CalcResult::new_error(Error::VALUE, cell, "row_num must be >= 1".to_string());
-        }
-
         let col_num = match self.get_number(&args[1], cell) {
             Ok(n) => n as i32,
             Err(e) => return e,
         };
-        if col_num < 1 {
-            return CalcResult::new_error(Error::VALUE, cell, "col_num must be >= 1".to_string());
-        }
-
-        let abs_num = if args.len() >= 3 {
-            match self.get_number(&args[2], cell) {
+        let abs_num = match args.get(2) {
+            None | Some(Node::EmptyArgKind) => 1,
+            Some(arg) => match self.get_number(arg, cell) {
                 Ok(n) => n as i32,
                 Err(e) => return e,
-            }
-        } else {
-            1
+            },
         };
-
-        if !(1..=4).contains(&abs_num) {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "abs_num must be 1, 2, 3, or 4".to_string(),
-            );
-        }
-
-        let use_a1 = if args.len() >= 4 {
-            match self.get_boolean(&args[3], cell) {
+        let use_a1 = match args.get(3) {
+            None | Some(Node::EmptyArgKind) => true,
+            Some(arg) => match self.get_boolean(arg, cell) {
                 Ok(b) => b,
                 Err(e) => return e,
-            }
-        } else {
-            true
+            },
         };
 
-        // When `sheet_text` is present the `!` separator is always emitted, even
-        // for an empty string: ADDRESS(1,1,1,TRUE,"") is "!$A$1" in Excel. A
-        // `sheet_text` that is omitted entirely produces no prefix.
-        let sheet_prefix = if args.len() == 5 {
-            match self.get_string(&args[4], cell) {
+        // A supplied empty string still contributes the sheet separator.
+        let sheet_prefix = match args.get(4) {
+            None | Some(Node::EmptyArgKind) => String::new(),
+            Some(arg) => match self.get_string(arg, cell) {
                 Ok(s) => format!("{}!", quote_name(&s)),
                 Err(e) => return e,
-            }
-        } else {
-            String::new()
+            },
         };
+        let max_row = LAST_ROW - i32::from(!use_a1 && matches!(abs_num, 3 | 4));
+        let max_column = LAST_COLUMN - i32::from(!use_a1 && matches!(abs_num, 2 | 4));
+        if !(1..=max_row).contains(&row_num)
+            || !(1..=max_column).contains(&col_num)
+            || !(1..=4).contains(&abs_num)
+        {
+            return CalcResult::new_error(Error::VALUE, cell, "Invalid address".to_string());
+        }
 
         let address = if use_a1 {
             let col_letter = match number_to_column(col_num) {
