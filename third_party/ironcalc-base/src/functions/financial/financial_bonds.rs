@@ -1,4 +1,4 @@
-use chrono::{Datelike, Months, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate};
 
 use crate::{
     calc_result::CalcResult,
@@ -183,16 +183,36 @@ fn coupon_days_e(
     match basis {
         0 | 2 | 4 => Ok(360.0 / frequency as f64),
         1 => {
-            let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
-            // The actual-basis denominator shifts from the previous coupon.
-            let month_end =
-                crate::date_system::is_1904() && is_last_day_of_month(from_excel_date(maturity)?);
-            let period_end = change_month(prev, (12 / frequency) as i32, month_end)?;
-            Ok(actual_days(prev, period_end))
+            let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
+            Ok(actual_days(from_excel_date(prev)?, from_excel_date(next)?))
         }
         3 => Ok(365.0 / frequency as f64),
         _ => Err("Invalid basis".to_string()),
     }
+}
+
+fn coupon_days_formula(
+    settlement: i64,
+    maturity: i64,
+    frequency: u32,
+    basis: u32,
+) -> Result<f64, String> {
+    if basis != 1 {
+        return coupon_days_e(settlement, maturity, frequency, basis);
+    }
+    // COUPDAYS shifts forward one period from the previous coupon.
+    let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
+    let month_end =
+        crate::date_system::is_1904() && is_last_day_of_month(from_excel_date(maturity)?);
+    let period_end = change_month(prev, (12 / frequency) as i32, month_end)?;
+    Ok(actual_days(prev, period_end))
+}
+
+fn coupon_basis_date(serial: i64, basis: u32) -> Result<NaiveDate, String> {
+    let date = from_excel_date(serial)?;
+    // The 1904 coupon calculation applies 30/360 to dates one day later.
+    let adjust = crate::date_system::is_1904() && matches!(basis, 0 | 4);
+    Ok(date + Days::new(u64::from(adjust)))
 }
 
 // Accrued days from the previous coupon to settlement (A).
@@ -202,8 +222,8 @@ fn coupon_days_a(
     frequency: u32,
     basis: u32,
 ) -> Result<f64, String> {
-    let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
-    let set = from_excel_date(settlement)?;
+    let prev = coupon_basis_date(prev_coupon_date(settlement, maturity, frequency)?, basis)?;
+    let set = coupon_basis_date(settlement, basis)?;
     Ok(basis_days(prev, set, basis))
 }
 
@@ -740,10 +760,10 @@ fn coupon_days_remaining(
     basis: u32,
 ) -> Result<f64, String> {
     let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
-    let settlement = from_excel_date(settlement)?;
-    let next = from_excel_date(next)?;
+    let settlement = coupon_basis_date(settlement, basis)?;
+    let next = coupon_basis_date(next, basis)?;
     if basis == 0 {
-        let prev = from_excel_date(prev)?;
+        let prev = coupon_basis_date(prev, basis)?;
         return Ok(days_30_360_us_both(prev, next) - days_30_360_us(prev, settlement));
     }
     Ok(basis_days(settlement, next, basis))
@@ -1350,7 +1370,7 @@ impl<'a> Model<'a> {
     // COUPDAYS(settlement, maturity, frequency, [basis])
     // Total days in the coupon period that contains settlement.
     pub(crate) fn fn_coupdays(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.calculate_coupon(args, cell, coupon_days_e)
+        self.calculate_coupon(args, cell, coupon_days_formula)
     }
 
     // COUPDAYSNC(settlement, maturity, frequency, [basis])
