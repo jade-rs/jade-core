@@ -867,6 +867,20 @@ fn windows_excel_treasury_1904_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_arabic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arabic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_arabic_controls() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arabic-controls.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
