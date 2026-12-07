@@ -1323,6 +1323,13 @@ fn windows_excel_gamma_tails() {
     ));
 }
 
+#[test]
+fn windows_excel_lognormal_tails() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-lognormal-tails.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
