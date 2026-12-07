@@ -992,13 +992,6 @@ impl<'a> Model<'a> {
             .elements
             .map(|value| self.xirr_number(value, cell))
             .collect::<Result<Vec<_>, _>>()?;
-        if serials.iter().any(|date| *date < serials[0]) {
-            return Err(CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "Date precedes the starting date".to_string(),
-            ));
-        }
         compute_xirr(&cash_flows, &serials, guess)
             .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
     }

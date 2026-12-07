@@ -181,98 +181,90 @@ pub(crate) fn compute_xnpv(
     Ok(xnpv)
 }
 
-fn compute_xnpv_prime(rate: f64, values: &[f64], dates: &[f64]) -> Result<f64, (Error, String)> {
-    let mut xnpv = 0.0;
-    let d0 = dates[0];
-    let n = values.len();
-    for i in 1..n {
-        let vi = values[i];
-        let di = dates[i];
-        let ratio = (di - d0) / 365.0;
-        let power = (1.0 + rate).powf(ratio + 1.0);
-        xnpv -= vi * ratio / power;
-    }
-    if xnpv.is_infinite() || xnpv.is_nan() {
-        return Err((Error::NUM, "NaN".to_string()));
-    }
-    Ok(xnpv)
-}
-
-fn compute_xirr_newton_raphson(
-    values: &[f64],
-    dates: &[f64],
-    guess: f64,
-) -> Result<f64, (Error, String)> {
-    let mut xirr = guess;
-    let max_iterations = 100;
-    let eps = 1e-7;
-    for _ in 1..=max_iterations {
-        let f = compute_xnpv(xirr, values, dates)?;
-        let f_prime = compute_xnpv_prime(xirr, values, dates)?;
-        let new_xirr = xirr - f / f_prime;
-        if (new_xirr - xirr).abs() < eps {
-            return Ok(new_xirr);
-        }
-        xirr = new_xirr;
-    }
-    Err((Error::NUM, "Failed to converge".to_string()))
-}
-
-// NOTES:
-// 1. If the cash-flows (value[i] for i > 0) are always of the same sign, the function is monotonous
-// 3. Say (d_max, v_max) are the pair where d_max is the largest date,
-//    then if v_max and v_0 have different signs, it's guaranteed there is a zero
-// The algorithm needs to be improved but it works so far in all practical cases
 pub(crate) fn compute_xirr(
     values: &[f64],
     dates: &[f64],
     guess: f64,
 ) -> Result<f64, (Error, String)> {
-    if guess <= -1.0 {
-        return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
+    const MAX_ITERATIONS: usize = 100;
+    const TOLERANCE: f64 = 1e-8;
+
+    let failed = || (Error::NUM, "Failed to converge".to_string());
+    if values.iter().all(|&value| value >= 0.0) || values.iter().all(|&value| value <= 0.0) {
+        return Err(failed());
     }
-    // The values cannot be all positive or all negative
-    if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
-        return Err((Error::NUM, "Failed to converge".to_string()));
-    }
-    if let Ok(f) = compute_xirr_newton_raphson(values, dates, guess) {
-        return Ok(f);
-    };
-    // We try bisection
-    let max_iterations = 50;
-    let eps = 1e-8;
-    // This will miss 0's very close to -1
-    let x1 = -0.9999;
-    let x2 = 100.0;
-    let f1 = compute_xnpv(x1, values, dates)?;
-    let f2 = compute_xnpv(x2, values, dates)?;
-    if f1 * f2 > 0.0 {
-        // The root is not within the limits (or there are two roots)
-        // We try Newton-Raphson above the upper limit
-        // (we cannot go to the left of -1)
-        if let Ok(f) = compute_xirr_newton_raphson(values, dates, 200.0) {
-            return Ok(f);
-        };
-        return Err((Error::NUM, "Failed to converge".to_string()));
+    let first_value = values[0];
+    let first_date = dates[0];
+    if first_value != 0.0
+        && dates.iter().any(|&date| date < first_date)
+        && !dates.iter().any(|&date| date > first_date)
+    {
+        return Err(failed());
     }
 
-    let (mut rtb, mut dx) = if f1 < 0.0 {
-        (x1, x2 - x1)
+    // Orient the discounted balance so the initial outflow or inflow has negative sign.
+    let balance = |rate: f64| {
+        // A zero initial cash flow selects the zero end of the initial bracket.
+        if first_value == 0.0 {
+            return Ok(0.0);
+        }
+        let mut value = first_value;
+        for (&amount, &date) in values.iter().zip(dates).skip(1) {
+            let growth = (1.0 + rate).powf((date - first_date) / 365.0);
+            if growth == 0.0 || !growth.is_finite() {
+                return Err(failed());
+            }
+            value += amount / growth;
+        }
+        if !value.is_finite() {
+            return Err(failed());
+        }
+        Ok(if first_value < 0.0 { value } else { -value })
+    };
+
+    let guess = if guess == 0.0 { 1e-5 } else { guess };
+    let mut iterations = 0;
+    let (mut lower, mut upper, mut bracketed) = if balance(0.0)? < 0.0 {
+        let rate = -guess.abs();
+        if rate <= -1.0 {
+            return Err(failed());
+        }
+        if balance(rate)? > 0.0 {
+            (rate, 0.0, true)
+        } else {
+            (-1.0, rate, false)
+        }
     } else {
-        (x2, x1 - x2)
+        if guess < 0.0 {
+            return Err(failed());
+        }
+        let mut upper = guess;
+        while balance(upper)? > 0.0 {
+            iterations += 1;
+            if iterations == MAX_ITERATIONS {
+                return Err(failed());
+            }
+            upper *= 2.0;
+        }
+        (0.0, upper, true)
     };
 
-    for _ in 1..max_iterations {
-        dx *= 0.5;
-        let x_mid = rtb + dx;
-        let f_mid = compute_xnpv(x_mid, values, dates)?;
-        if f_mid <= 0.0 {
-            rtb = x_mid;
+    while upper - lower > TOLERANCE * (1.0 + lower.abs() + upper.abs()) {
+        iterations += 1;
+        if iterations == MAX_ITERATIONS {
+            return Err(failed());
         }
-        if f_mid.abs() < eps || dx.abs() < eps {
-            return Ok(x_mid);
+        let middle = (lower + upper) * 0.5;
+        if balance(middle)? > 0.0 {
+            lower = middle;
+            bracketed = true;
+        } else {
+            upper = middle;
         }
     }
-
-    Err((Error::NUM, "Failed to converge".to_string()))
+    if bracketed {
+        Ok((lower + upper) * 0.5)
+    } else {
+        Err(failed())
+    }
 }
