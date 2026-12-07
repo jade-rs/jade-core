@@ -661,6 +661,20 @@ fn windows_excel_complex_aggregates() {
     ));
 }
 
+#[test]
+fn windows_excel_groupby_sort_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-groupby-sort-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_groupby_sort_vectors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-groupby-sort-vectors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
