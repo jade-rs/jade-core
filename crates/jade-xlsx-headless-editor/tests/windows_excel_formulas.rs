@@ -981,6 +981,13 @@ fn windows_excel_binom_range() {
     ));
 }
 
+#[test]
+fn windows_excel_binom_inverse() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binom-inverse.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
