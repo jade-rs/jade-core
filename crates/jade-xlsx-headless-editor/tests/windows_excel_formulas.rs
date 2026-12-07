@@ -1107,6 +1107,13 @@ fn windows_excel_binomial_first_mass_subnormal() {
     ));
 }
 
+#[test]
+fn windows_excel_holiday_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-holiday-text.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
