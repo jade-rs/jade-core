@@ -1491,6 +1491,8 @@ def picture_position_tab_ending_variants(kind):
     }
     seed = 'word-windows-inline-pair-auto-480-align-top-28'
     mixed_endings = {
+        'kept-tab-two-left': (' ', 'End'),
+        'kept-tab-two-center': (' ', 'End'),
         'kept-tab-center-before': (' ', 'End'),
         'kept-tab-right-edge': (' ', 'End'),
         'kept-tab-dec-out': (' ', '12.75 USD'),
@@ -1547,6 +1549,10 @@ def generate_picture_position_tab_ending_controls(output, kind):
         'kept-tab-dec-out': ('decimal', 7800),
         'kept-tab-cont-text': ('left', 7440),
     }
+    closing_position_tabs = {
+        'kept-tab-two-left': 'left',
+        'kept-tab-two-center': 'center',
+    }
     for case, reference, indents, spaces, closing_space, closing_tab_text in picture_position_tab_ending_variants(kind):
         yield from generate_bordered_pictures(
             output, cases=(case,), column_widths=(7440, 4440, 4560), space=6,
@@ -1555,7 +1561,7 @@ def generate_picture_position_tab_ending_controls(output, kind):
             opening_position_tab_reference=reference, picture_side_indents=indents,
             opening_tab_field_text='With pictures' + spaces,
             closing_space=closing_space, closing_tab_text=closing_tab_text,
-            closing_tab_stop=tab_stops.get(kind),
+            closing_tab_stop=tab_stops.get(kind), closing_position_tab=closing_position_tabs.get(kind),
         )
 
 
@@ -1589,7 +1595,7 @@ def generate_bordered_pictures(
     opening_tab_alignment="left",
     opening_tab_field_text=None,
     opening_position_tab=None, opening_position_tab_reference="margin",
-    closing_space=None, closing_tab_text=None, closing_tab_stop=None,
+    closing_space=None, closing_tab_text=None, closing_tab_stop=None, closing_position_tab=None,
 ):
     if cases is None:
         cases = bordered_picture_variants()
@@ -1720,7 +1726,12 @@ def generate_bordered_pictures(
             assert xml.count(closing) == 1, name
             replacement = f'<w:t xml:space="preserve"> Closing{escape(closing_space)}</w:t>'
             if closing_tab_text is not None:
-                replacement += '<w:tab/>'
+                if closing_position_tab is None:
+                    replacement += '<w:tab/>'
+                else:
+                    replacement += (
+                        f'<w:ptab w:alignment="{closing_position_tab}" w:relativeTo="margin" w:leader="none"/>'
+                    )
                 if closing_tab_text:
                     replacement += f'<w:t>{escape(closing_tab_text)}</w:t>'
             xml = xml.replace(closing, replacement)

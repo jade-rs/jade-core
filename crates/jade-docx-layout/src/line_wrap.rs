@@ -10312,22 +10312,40 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         if !fits_visible_field {
                             return prefix.width;
                         }
-                        // The last word can move with an ordinary tab at a
-                        // right indent while the rest of the picture field
-                        // stays aligned on this line.
+                        // Word can move the last word off the aligned picture
+                        // line before resolving the following tab.
                         if signed_picture_field
                             && paragraph_style.right_indent > f64::EPSILON
                             && prefix.ends_at_tab
-                            && positional_tab_stops.is_some_and(|(stops, _)| stops.len() == 1)
                         {
-                            let (next_stop, _, _) = find_next_tab_stop(
-                                paragraph_style,
-                                frame_base_x,
-                                target_x,
-                                &paragraph_style.tab_stops,
-                            );
-                            if next_stop <= line_origin + current_available + WRAP_FIT_TOLERANCE_PX
-                            {
+                            let (stops, _) = positional_tab_stops?;
+                            let moves_last_word = if stops.len() == 1 {
+                                let (next_stop, _, _) = find_next_tab_stop(
+                                    paragraph_style,
+                                    frame_base_x,
+                                    target_x,
+                                    &paragraph_style.tab_stops,
+                                );
+                                next_stop > line_origin + current_available + WRAP_FIT_TOLERANCE_PX
+                            } else {
+                                stops
+                                    .iter()
+                                    .find(|stop| stop.ordinal == tab_ordinal + 1)
+                                    .is_some_and(|stop| {
+                                        matches!(
+                                            stop.alignment,
+                                            TabAlignment::Left | TabAlignment::Center
+                                        ) && positional_tab_target(
+                                            stop,
+                                            paragraph_style,
+                                            frame_base_x,
+                                            frame_right_edge,
+                                            windows_tabs,
+                                        )
+                                        .0 < target_x
+                                    })
+                            };
+                            if !moves_last_word {
                                 return None;
                             }
                             return prefix.width.and_then(|width| {
