@@ -826,46 +826,67 @@ fn parse_holiday_without_year(
 }
 
 impl<'a> Model<'a> {
+    fn worksheet_date_number(&self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        if let Ok(number) = text.parse::<f64>() {
+            return Some(number);
+        }
+
+        let (date, time) = if let Some(colon) = text.find(':') {
+            let boundary = text[..colon].rfind(char::is_whitespace)?;
+            let (date, clock) = text.split_at(boundary);
+            let clock = clock.trim();
+            let time = parse_component_clock_seconds(clock)
+                .map(|seconds| seconds / SECONDS_PER_DAY_F64)
+                .or_else(|| parse_time_string(clock))
+                .or_else(|| {
+                    validate_holiday_clock(&clock.split_whitespace().collect::<Vec<_>>())
+                        .map(|_| 0.0)
+                })?;
+            (date.trim_end(), time)
+        } else {
+            (text, 0.0)
+        };
+        let normalized = date
+            .strip_suffix('日')
+            .filter(|date| date.contains('年') && date.contains('月'))
+            .map(|date| date.replace(['年', '月'], "/"));
+        let date = normalized.as_deref().unwrap_or(date);
+        if date
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'/' | b'-' | b'.'))
+        {
+            let mut parts = date.split(['/', '-', '.']);
+            let first = parts.next()?;
+            if parts.count() >= 2 && (first.len() != 4 || date.contains('.')) {
+                return None;
+            }
+        }
+        parse_holiday_date_text(date, self.locale)
+            .or_else(|| parse_holiday_without_year(date, self.locale, &self.tz))
+            .map(|serial| serial + time)
+    }
+
     fn cast_date_serial(
         &mut self,
         result: CalcResult,
         cell: CellReferenceIndex,
     ) -> Result<i64, CalcResult> {
-        match result {
-            CalcResult::Number(f) if f.is_finite() => Ok(f.floor() as i64),
-            CalcResult::Number(_) => Err(CalcResult::new_error(
+        let number = match result {
+            CalcResult::String(text) => self.worksheet_date_number(&text).ok_or_else(|| {
+                CalcResult::new_error(Error::VALUE, cell, "Invalid date text".into())
+            })?,
+            value => self.cast_to_number(value, cell)?,
+        };
+        let serial = number.floor() as i64;
+        if !number.is_finite() || !is_valid_calendar_serial(serial) {
+            return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
                 DATE_OUT_OF_RANGE_MESSAGE.into(),
-            )),
-            CalcResult::String(s) => match parse_datevalue_text(&s, self.locale) {
-                Ok(n) => Ok(n as i64),
-                Err(_) => Err(CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Invalid date".to_string(),
-                }),
-            },
-            CalcResult::Boolean(b) => {
-                if b {
-                    Ok(1)
-                } else {
-                    Ok(0)
-                }
-            }
-            error @ CalcResult::Error { .. } => Err(error),
-            CalcResult::Range { .. } => Err(CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Arrays not supported yet".to_string(),
-            }),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(0),
-            CalcResult::Array(_) | CalcResult::Lambda(_) => Err(CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Arrays not supported yet".to_string(),
-            }),
+            ));
         }
+        Ok(serial)
     }
 
     // -----------------------------------------------------------------------
@@ -1486,135 +1507,68 @@ impl<'a> Model<'a> {
         }
 
         self.map_scalar_arguments(args, cell, |model, values| {
-            let start_serial = match model.cast_date_serial(values[0].clone(), cell) {
-                Ok(v) => v,
-                Err(e) => return e,
+            let start = match model.cast_date_serial(values[0].clone(), cell) {
+                Ok(serial) => serial,
+                Err(error) => return error,
             };
-            let end_serial = match model.cast_date_serial(values[1].clone(), cell) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            if end_serial < start_serial {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Start date greater than end date".to_string(),
-                };
-            }
-            let start = match model.excel_date(start_serial, cell) {
-                Ok(d) => d,
-                Err(e) => return e,
-            };
-            let end = match model.excel_date(end_serial, cell) {
-                Ok(d) => d,
-                Err(e) => return e,
+            let end = match model.cast_date_serial(values[1].clone(), cell) {
+                Ok(serial) => serial,
+                Err(error) => return error,
             };
             let unit = match model.cast_to_string(values[2].clone(), cell) {
-                Ok(s) => s.to_uppercase(),
-                Err(e) => return e,
+                Ok(unit) => unit.to_ascii_uppercase(),
+                Err(error) => return error,
+            };
+            let invalid_date =
+                || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            if end < start {
+                return invalid_date();
+            }
+            let (Some((start_year, start_month, start_day)), Some((end_year, end_month, end_day))) =
+                (excel_serial_to_ymd(start), excel_serial_to_ymd(end))
+            else {
+                return invalid_date();
             };
 
-            let result = match unit.as_str() {
-                "Y" => {
-                    let mut years = end.year() - start.year();
-                    if (end.month(), end.day()) < (start.month(), start.day()) {
-                        years -= 1;
-                    }
-                    years as f64
-                }
-                "M" => {
-                    let mut months = (end.year() - start.year()) * 12
-                        + (end.month() as i32 - start.month() as i32);
-                    if end.day() < start.day() {
-                        months -= 1;
-                    }
-                    months as f64
-                }
-                "D" => (end_serial - start_serial) as f64,
-                "YM" => {
-                    let mut months = (end.year() - start.year()) * 12
-                        + (end.month() as i32 - start.month() as i32);
-                    if end.day() < start.day() {
-                        months -= 1;
-                    }
-                    (months % 12).abs() as f64
+            let years = end_year - start_year;
+            let months = years * 12 + end_month as i32 - start_month as i32;
+            let before_day = end_day < start_day;
+            let before_anniversary = (end_month, end_day) < (start_month, start_day);
+            let difference = match unit.as_str() {
+                "Y" => i64::from(years - i32::from(before_anniversary)),
+                "M" => i64::from(months - i32::from(before_day)),
+                "D" => end - start,
+                "YM" => i64::from((months - i32::from(before_day)) % 12),
+                "YD" if before_anniversary && start_month <= 2 => {
+                    // A year remainder beginning before March uses the start year's leap day.
+                    let Ok(month_start) = date_to_serial_number(1, end_month, start_year + 1)
+                    else {
+                        return invalid_date();
+                    };
+                    i64::from(month_start) + i64::from(end_day) - 1 - start
                 }
                 "YD" => {
-                    // Helper to create a date or early-return with #NUM! if impossible
-                    let make_date =
-                        |y: i32, m: u32, d: u32| -> Result<chrono::NaiveDate, CalcResult> {
-                            match chrono::NaiveDate::from_ymd_opt(y, m, d) {
-                                Some(dt) => Ok(dt),
-                                None => Err(CalcResult::Error {
-                                    error: Error::NUM,
-                                    origin: cell,
-                                    message: "Invalid date".to_string(),
-                                }),
-                            }
-                        };
-
-                    // Compute the last valid day of a given month/year.
-                    let make_last_day_of_month =
-                        |y: i32, m: u32| -> Result<chrono::NaiveDate, CalcResult> {
-                            let (next_y, next_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                            let first_next = make_date(next_y, next_m, 1)?;
-                            let last_day = first_next - chrono::Duration::days(1);
-                            make_date(y, m, last_day.day())
-                        };
-
-                    // Attempt to build the anniversary date in the end year.
-                    let mut start_adj = match chrono::NaiveDate::from_ymd_opt(
-                        end.year(),
-                        start.month(),
-                        start.day(),
-                    ) {
-                        Some(d) => d,
-                        None => match make_last_day_of_month(end.year(), start.month()) {
-                            Ok(d) => d,
-                            Err(e) => return e,
-                        },
+                    let year = end_year - i32::from(before_anniversary);
+                    let Ok(month_start) = date_to_serial_number(1, start_month, year) else {
+                        return invalid_date();
                     };
-
-                    // If the adjusted date is after the end date, shift one year back.
-                    if start_adj > end {
-                        let shift_year = end.year() - 1;
-                        start_adj = match chrono::NaiveDate::from_ymd_opt(
-                            shift_year,
-                            start.month(),
-                            start.day(),
-                        ) {
-                            Some(d) => d,
-                            None => match make_last_day_of_month(shift_year, start.month()) {
-                                Ok(d) => d,
-                                Err(e) => return e,
-                            },
-                        };
-                    }
-
-                    (end - start_adj).num_days() as f64
+                    // An anniversary on 29 February rolls into March in an ordinary year.
+                    end - (i64::from(month_start) + i64::from(start_day) - 1)
                 }
-                "MD" => {
-                    let mut months = (end.year() - start.year()) * 12
-                        + (end.month() as i32 - start.month() as i32);
-                    if end.day() < start.day() {
-                        months -= 1;
-                    }
-                    let start_shifted = if months >= 0 {
-                        start + Months::new(months as u32)
-                    } else {
-                        start - Months::new((-months) as u32)
+                "MD" if before_day => {
+                    let month = (end_year * 12 + end_month as i32) - 2;
+                    let year = month.div_euclid(12);
+                    let month = month.rem_euclid(12) as u32 + 1;
+                    let Ok(month_start) = date_to_serial_number(1, month, year) else {
+                        return invalid_date();
                     };
-                    (end - start_shifted).num_days() as f64
+                    // Excel rolls an out-of-month anniversary forward, which can make MD negative.
+                    end - (i64::from(month_start) + i64::from(start_day) - 1)
                 }
-                _ => {
-                    return CalcResult::Error {
-                        error: Error::VALUE,
-                        origin: cell,
-                        message: "Invalid unit".to_string(),
-                    };
-                }
+                "MD" => i64::from(end_day - start_day),
+                _ => return CalcResult::new_error(Error::NUM, cell, "Invalid unit".into()),
             };
-            CalcResult::Number(result)
+            CalcResult::Number(difference as f64)
         })
     }
 

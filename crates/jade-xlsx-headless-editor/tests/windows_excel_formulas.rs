@@ -1190,6 +1190,34 @@ fn windows_excel_weibull() {
     ));
 }
 
+#[test]
+fn windows_excel_datedif_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datedif-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datedif_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datedif-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datedif_anniversaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datedif-anniversaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datedif_anniversary_order() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datedif-anniversary-order.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
