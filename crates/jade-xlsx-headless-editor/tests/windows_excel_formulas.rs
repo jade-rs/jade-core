@@ -1744,6 +1744,27 @@ fn windows_excel_normal_distribution_limits() {
     ));
 }
 
+#[test]
+fn windows_excel_normal_cumulative() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-normal-cumulative.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_normal_inverse() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-normal-inverse.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_normal_confidence() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-normal-confidence.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

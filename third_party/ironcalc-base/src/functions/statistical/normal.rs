@@ -1,9 +1,15 @@
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use statrs::distribution::{Continuous, ContinuousCDF, Normal, StudentsT};
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+fn standard_normal_cdf(z: f64) -> f64 {
+    0.5 * libm::erfc(-z * FRAC_1_SQRT_2)
+}
 
 impl<'a> Model<'a> {
     // NORM.DIST(x, mean, standard_dev, cumulative)
@@ -49,9 +55,12 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
-
         let z = (x - mean) / std_dev;
+        let result = if cumulative {
+            standard_normal_cdf(z)
+        } else {
+            dist.pdf(x)
+        };
         if !z.is_finite() || (!cumulative && !(z * z).is_finite()) || !result.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
@@ -140,7 +149,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(z) } else { dist.pdf(z) };
+        let result = if cumulative {
+            standard_normal_cdf(z)
+        } else {
+            dist.pdf(z)
+        };
 
         if !z.is_finite() || (!cumulative && !(z * z).is_finite()) || !result.is_finite() {
             return CalcResult::Error {
