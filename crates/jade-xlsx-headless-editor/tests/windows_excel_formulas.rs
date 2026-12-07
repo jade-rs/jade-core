@@ -1510,6 +1510,13 @@ fn windows_excel_besseli_overflow() {
     ));
 }
 
+#[test]
+fn windows_excel_erf_omitted() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-erf-omitted.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
