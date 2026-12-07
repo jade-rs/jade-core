@@ -51,6 +51,10 @@ fn student_two_tail(x: f64, df: f64) -> f64 {
     if x.is_infinite() {
         return 0.0;
     }
+    // Excel reaches the beta endpoint when adding x² cannot change the degrees of freedom.
+    if df + x * x == df {
+        return 1.0;
+    }
     if df == 1.0 {
         // Cauchy tail, evaluated at the reciprocal to avoid cancellation.
         return std::f64::consts::FRAC_2_PI * x.recip().atan();
