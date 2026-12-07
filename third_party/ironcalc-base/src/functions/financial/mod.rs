@@ -236,14 +236,14 @@ fn compute_ppmt(
 // All, except for rate are easily solvable in terms of the others.
 // In these formulas the payment (pmt) is normally negative
 
-enum XnpvElement {
+enum CashFlowElement {
     Cell(CellReferenceIndex),
     Array(ArrayNode),
 }
 
-struct XnpvSeries {
+struct CashFlowSeries {
     len: u64,
-    elements: Box<dyn Iterator<Item = XnpvElement>>,
+    elements: Box<dyn Iterator<Item = CashFlowElement>>,
 }
 
 impl<'a> Model<'a> {
@@ -379,11 +379,22 @@ impl<'a> Model<'a> {
         &mut self,
         arg: &Node,
         cell: CellReferenceIndex,
-    ) -> Result<XnpvSeries, CalcResult> {
+    ) -> Result<CashFlowSeries, CalcResult> {
         let value = match self.evaluate_node_in_context(arg, cell) {
             CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
             value => value,
         };
+        let value = match value {
+            value @ (CalcResult::Range { .. } | CalcResult::Array(_)) => value,
+            scalar => CalcResult::Number(self.cast_to_number(scalar, cell)?),
+        };
+        Self::cash_flow_series(value, cell)
+    }
+
+    fn cash_flow_series(
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<CashFlowSeries, CalcResult> {
         let series = match value {
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
@@ -397,76 +408,66 @@ impl<'a> Model<'a> {
                     * u64::try_from(right.column - left.column + 1).unwrap_or(0);
                 let elements = (left.row..=right.row).flat_map(move |row| {
                     (left.column..=right.column).map(move |column| {
-                        XnpvElement::Cell(CellReferenceIndex {
+                        CashFlowElement::Cell(CellReferenceIndex {
                             sheet: left.sheet,
                             row,
                             column,
                         })
                     })
                 });
-                XnpvSeries {
+                CashFlowSeries {
                     len,
                     elements: Box::new(elements),
                 }
             }
-            CalcResult::Array(array) => XnpvSeries {
+            CalcResult::Array(array) => CashFlowSeries {
                 len: array.iter().map(|row| row.len() as u64).sum(),
-                elements: Box::new(array.into_iter().flatten().map(XnpvElement::Array)),
+                elements: Box::new(array.into_iter().flatten().map(CashFlowElement::Array)),
             },
             error @ CalcResult::Error { .. } => return Err(error),
-            scalar => {
-                let number = self.cast_to_number(scalar, cell)?;
-                XnpvSeries {
-                    len: 1,
-                    elements: Box::new(std::iter::once(XnpvElement::Array(ArrayNode::Number(
-                        number,
-                    )))),
-                }
-            }
+            scalar => CashFlowSeries {
+                len: 1,
+                elements: Box::new(std::iter::once(CashFlowElement::Array(
+                    crate::cast::calc_result_to_array_node(scalar),
+                ))),
+            },
         };
         Ok(series)
     }
 
     fn xnpv_number(
         &mut self,
-        element: XnpvElement,
+        element: CashFlowElement,
         cell: CellReferenceIndex,
     ) -> Result<Option<f64>, CalcResult> {
         match element {
-            XnpvElement::Cell(reference) => match self.evaluate_cell(reference) {
+            CashFlowElement::Cell(reference) => match self.evaluate_cell(reference) {
                 CalcResult::Number(number) => Ok(Some(number)),
                 error @ CalcResult::Error { .. } => Err(error),
                 _ => Ok(None),
             },
-            XnpvElement::Array(ArrayNode::Number(number)) => Ok(Some(number)),
-            XnpvElement::Array(ArrayNode::Error(error)) => Err(CalcResult::new_error(
+            CashFlowElement::Array(ArrayNode::Number(number)) => Ok(Some(number)),
+            CashFlowElement::Array(ArrayNode::Error(error)) => Err(CalcResult::new_error(
                 error,
                 cell,
                 "Error in array".to_string(),
             )),
-            XnpvElement::Array(_) => Ok(None),
+            CashFlowElement::Array(_) => Ok(None),
         }
     }
 
-    fn get_array_of_numbers_xirr(
+    fn xirr_number(
         &mut self,
-        arg: &Node,
-        cell: &CellReferenceIndex,
-    ) -> Result<Vec<f64>, CalcResult> {
-        let value = self.evaluate_node_in_context(arg, *cell);
-        self.get_array_of_numbers_generic(
-            value,
-            cell,
-            false,            // Do not accept a single number node
-            || Ok(Some(0.0)), // Treat empty cells as zero
-            || {
-                Err(CalcResult::new_error(
-                    Error::VALUE,
-                    *cell,
-                    "Expected number".to_string(),
-                ))
-            },
-        )
+        element: CashFlowElement,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = match element {
+            CashFlowElement::Cell(reference) => self.evaluate_cell(reference),
+            CashFlowElement::Array(value) => {
+                crate::functions::lookup_and_reference::array_node_to_calc_result(&value, cell)
+            }
+        };
+        self.cast_to_number_no_bools(value, cell)
     }
 
     /// PMT(rate, nper, pv, [fv], [type])
@@ -940,64 +941,66 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let values = match self.get_array_of_numbers_xirr(&args[0], &cell) {
-            Ok(s) => s,
-            Err(error) => return error,
+        match self.xirr(args, cell) {
+            Ok(value) => CalcResult::Number(value),
+            Err(error) => error,
+        }
+    }
+
+    fn xirr(&mut self, args: &[Node], cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        let guess = match args.get(2) {
+            None | Some(Node::EmptyArgKind) => 0.1,
+            Some(arg) => self.get_number_no_bools(arg, cell)?,
         };
-        let dates = match self.get_array_of_numbers_xirr(&args[1], &cell) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-        let guess = if arg_count == 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.1
-        };
-        // Decimal points on dates are truncated
-        let dates: Vec<f64> = dates.iter().map(|s| s.floor()).collect();
-        let values_count = values.len();
-        // If values and dates contain a different number of values, XNPV returns the #NUM! error value.
-        if values_count != dates.len() {
-            return CalcResult::new_error(
+        if guess <= -1.0 {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Rate initial guess must be > -1".to_string(),
+            ));
+        }
+        let values = Self::cash_flow_series(self.evaluate_node_in_context(&args[0], cell), cell)?;
+        let dates = Self::cash_flow_series(self.evaluate_node_in_context(&args[1], cell), cell)?;
+        if values.len != dates.len {
+            return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
                 "Values and dates must be the same length".to_string(),
-            );
+            ));
         }
-        if values_count == 0 {
-            return CalcResult::new_error(Error::NUM, cell, "Not enough values".to_string());
+        if values.len < 2 {
+            return Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "At least two cash flows are required".to_string(),
+            ));
         }
-        let first_date = dates[0];
-        for date in &dates {
-            if *date < crate::date_system::minimum_serial() as f64
-                || *date > crate::date_system::maximum_serial() as f64
-            {
-                return CalcResult::new_error(
+        let max_date = f64::from(crate::date_system::maximum_serial());
+        let mut serials = Vec::new();
+        for date in dates.elements {
+            let date = self.xirr_number(date, cell)?.floor();
+            if !(0.0..=max_date).contains(&date) {
+                return Err(CalcResult::new_error(
                     Error::NUM,
                     cell,
                     "Invalid number for date".to_string(),
-                );
+                ));
             }
-            // If any number in dates precedes the starting date, XIRR returns the #NUM! error value.
-            if date < &first_date {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Date precedes the starting date".to_string(),
-                );
-            }
+            serials.push(date);
         }
-        match compute_xirr(&values, &dates, guess) {
-            Ok(f) => CalcResult::Number(f),
-            Err((error, message)) => CalcResult::Error {
-                error,
-                origin: cell,
-                message,
-            },
+        let cash_flows = values
+            .elements
+            .map(|value| self.xirr_number(value, cell))
+            .collect::<Result<Vec<_>, _>>()?;
+        if serials.iter().any(|date| *date < serials[0]) {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Date precedes the starting date".to_string(),
+            ));
         }
+        compute_xirr(&cash_flows, &serials, guess)
+            .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
     }
 
     //  MIRR(values, finance_rate, reinvest_rate)
