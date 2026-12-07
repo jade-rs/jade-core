@@ -85,9 +85,13 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let field_col = match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
-            Ok(c) => c,
-            Err(e) => return e,
+        let field_col = if matches!(args[1], Node::EmptyArgKind) {
+            None
+        } else {
+            match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
+                Ok(c) => Some(c),
+                Err(e) => return e,
+            }
         };
 
         let criteria = match self.get_reference(&args[2], cell) {
@@ -108,12 +112,16 @@ impl<'a> Model<'a> {
         let mut row = db_left.row + 1; // skip header
         while row <= db_right.row {
             if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
-                let v = self.evaluate_cell(CellReferenceIndex {
-                    sheet: db_left.sheet,
-                    row,
-                    column: field_col,
-                });
-                if matches!(v, CalcResult::Number(_)) {
+                if field_col.is_none_or(|column| {
+                    matches!(
+                        self.evaluate_cell(CellReferenceIndex {
+                            sheet: db_left.sheet,
+                            row,
+                            column,
+                        }),
+                        CalcResult::Number(_)
+                    )
+                }) {
                     count += 1;
                 }
             }
@@ -265,9 +273,13 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let field_col = match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
-            Ok(c) => c,
-            Err(e) => return e,
+        let field_col = if matches!(args[1], Node::EmptyArgKind) {
+            None
+        } else {
+            match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
+                Ok(c) => Some(c),
+                Err(e) => return e,
+            }
         };
 
         let criteria = match self.get_reference(&args[2], cell) {
@@ -287,12 +299,16 @@ impl<'a> Model<'a> {
         let mut count = 0;
         for row in (db_left.row + 1)..=db_right.row {
             if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
-                let v = self.evaluate_cell(CellReferenceIndex {
-                    sheet: db_left.sheet,
-                    row,
-                    column: field_col,
-                });
-                if !matches!(v, CalcResult::EmptyCell | CalcResult::EmptyArg) {
+                if field_col.is_none_or(|column| {
+                    !matches!(
+                        self.evaluate_cell(CellReferenceIndex {
+                            sheet: db_left.sheet,
+                            row,
+                            column,
+                        }),
+                        CalcResult::EmptyCell | CalcResult::EmptyArg
+                    )
+                }) {
                     count += 1;
                 }
             }
@@ -531,7 +547,7 @@ impl<'a> Model<'a> {
             CalcResult::String(s) => s.to_lowercase(),
             CalcResult::Number(index) => {
                 let index = index.floor() as i32;
-                if index < 1 || db_left.column + index - 1 > db_right.column {
+                if index < 1 || index > db_right.column - db_left.column + 1 {
                     return Err(CalcResult::Error {
                         error: Error::VALUE,
                         origin: cell,
@@ -555,14 +571,13 @@ impl<'a> Model<'a> {
             error @ CalcResult::Error { .. } => {
                 return Err(error);
             }
-            CalcResult::Range { .. } => {
-                return Err(CalcResult::Error {
-                    error: Error::NIMPL,
-                    origin: cell,
-                    message: "Arrays not supported yet".to_string(),
-                })
+            CalcResult::Range { .. } | CalcResult::EmptyCell | CalcResult::EmptyArg => {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a field number or header name".to_string(),
+                ));
             }
-            CalcResult::EmptyCell | CalcResult::EmptyArg => "".to_string(),
             CalcResult::Array(_) | CalcResult::Lambda(_) => {
                 return Err(CalcResult::Error {
                     error: Error::NIMPL,
