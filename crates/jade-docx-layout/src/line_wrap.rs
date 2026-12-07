@@ -7726,7 +7726,7 @@ pub struct TabStopSegment {
     pub end_x: f64,
     /// Use the measured stop rather than the fitting gap when positioning the next glyph.
     pub reanchor_after_picture_field: bool,
-    /// A successor stop that led to wrapping within the tabbed text.
+    /// This picture field changes the line placement of its keepNext group.
     pub wraps_authored_picture_field: bool,
     /// Width the tab gave up to a final comma or full stop that would end
     /// past the edge (`shrink_tab_for_final_mark`).
@@ -9835,6 +9835,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .positional_tabs
         .as_deref()
         .map(|stops| (stops, stops.is_sorted_by_key(|stop| stop.ordinal)));
+    let positional_tab_at = |ordinal| {
+        let (stops, sorted) = positional_tab_stops?;
+        if sorted {
+            let index = stops.partition_point(|stop| stop.ordinal < ordinal);
+            stops.get(index).filter(|stop| stop.ordinal == ordinal)
+        } else {
+            stops.iter().find(|stop| stop.ordinal == ordinal)
+        }
+    };
     let windows_tabs = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && matches!(
@@ -10127,7 +10136,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let cursor_x = line_origin + current_width;
                 // An absolute position tab goes to its own position, whatever
                 // the tab stops say.
-                let positional = positional_tab_stops.and_then(|(stops, sorted)| {
+                let positional = positional_tab_stops.and_then(|_| {
                     let local = grapheme_start_abs.saturating_sub(base_offset);
                     if local < tab_offset {
                         (tab_offset, tab_ordinal) = (0, 0);
@@ -10137,13 +10146,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .filter(|&&byte| byte == b'\t')
                         .count();
                     tab_offset = local;
-                    if sorted {
-                        let index = stops.partition_point(|stop| stop.ordinal < tab_ordinal);
-                        stops.get(index).filter(|stop| stop.ordinal == tab_ordinal)
-                    } else {
-                        stops.iter().find(|stop| stop.ordinal == tab_ordinal)
-                    }
-                    .copied()
+                    positional_tab_at(tab_ordinal).copied()
                 });
                 let mirror_tab = paragraph_style.bidi
                     && paragraph_style.word_platform
@@ -10197,11 +10200,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     });
                 let follows_split_picture_field = split_picture_field_before_left_position
                     && positional.is_some_and(|stop| stop.alignment == TabAlignment::Left);
-                let following_position = positional.and_then(|stop| {
-                    positional_tab_stops.and_then(|(stops, _)| {
-                        stops.iter().find(|next| next.ordinal == stop.ordinal + 1)
-                    })
-                });
+                let following_position =
+                    positional.and_then(|stop| positional_tab_at(stop.ordinal + 1));
                 let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
                 let normal_windows_tabs = windows_tabs
@@ -10752,7 +10752,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     if complete_picture_field {
                         picture_tab_end_spaces = prefix
                             .paragraph_end_space_start
-                            .map(|start| (start, target_x));
+                            .map(|start| (start, target_x, picture_field_has_break));
                     }
                 }
                 current_line_tab_stops.push(TabStopSegment {
@@ -11246,7 +11246,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // after the visible right-aligned picture field.
                 let wraps_picture_tab_thin_space = grapheme == "\u{2009}"
                     && !current_line_tab_stops.is_empty()
-                    && picture_tab_end_spaces.is_some_and(|(start, right)| {
+                    && picture_tab_end_spaces.is_some_and(|(start, right, _)| {
                         grapheme_start_abs >= start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
                                 + current_line_indent
@@ -11302,6 +11302,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !keeps_line_start_forbidden_character
                     && !fits_with_windows_float_mark
                 {
+                    if let Some(tab) = current_line_tab_stops.last_mut().filter(|_| {
+                        wraps_picture_tab_thin_space
+                            && paragraph_style.right_indent > f64::EPSILON
+                            && picture_tab_end_spaces
+                                .is_some_and(|(_, _, before_break)| before_break)
+                    }) {
+                        tab.wraps_authored_picture_field = true;
+                    }
                     if !buffer.is_empty() {
                         let segment_text = std::mem::take(&mut buffer);
                         push_text_segment(
