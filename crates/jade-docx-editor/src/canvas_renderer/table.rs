@@ -1807,6 +1807,26 @@ impl TextBoxTablePlan {
 }
 
 impl NestedTableLayout {
+    /// Copy table geometry while retaining only the rows on this page.
+    fn fragment(&self, rows: Vec<NestedRowLayout>, margin_top: f64, margin_bottom: f64) -> Self {
+        let height = margin_top + margin_bottom + rows.iter().map(|row| row.height).sum::<f64>();
+        Self {
+            table: self.table.clone(),
+            order: self.order,
+            column_widths: self.column_widths.clone(),
+            resize_geometry: self.resize_geometry.clone(),
+            column_positions: self.column_positions.clone(),
+            rows,
+            width: self.width,
+            windows_preferred_grid: self.windows_preferred_grid,
+            windows_fixed_grid_rounded: self.windows_fixed_grid_rounded,
+            height,
+            margin_top,
+            margin_bottom,
+            line_height: self.line_height,
+        }
+    }
+
     fn uses_windows_inline_placement(&self) -> bool {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
         self.windows_preferred_grid
@@ -16698,9 +16718,6 @@ fn split_nested_table_for_available_height(
     if head_rows.is_empty() || tail_rows.is_empty() || !has_body {
         return None;
     }
-    let mut head = layout.clone();
-    head.margin_bottom = 0.0;
-    head.height = head.margin_top + head_rows.iter().map(|r| r.height).sum::<f64>();
     // A vertical merge crossing this boundary needs an owner on the
     // continuation page, including text that falls below the first fragment.
     if let Some(first_tail) = tail_rows.first_mut() {
@@ -16738,12 +16755,10 @@ fn split_nested_table_for_available_height(
             }
         }
     }
-    head.rows = head_rows;
-    let mut tail = layout.clone();
-    tail.rows = tail_rows;
-    tail.margin_top = 0.0;
-    tail.height = tail.margin_bottom + tail.rows.iter().map(|r| r.height).sum::<f64>();
-    Some((head, tail))
+    Some((
+        layout.fragment(head_rows, layout.margin_top, 0.0),
+        layout.fragment(tail_rows, 0.0, layout.margin_bottom),
+    ))
 }
 
 /// Keep top-aligned horizontal paragraphs in the exact rows where they fit.
