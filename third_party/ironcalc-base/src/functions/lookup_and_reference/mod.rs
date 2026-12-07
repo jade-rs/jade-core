@@ -131,6 +131,25 @@ fn lookup_index(
     }
 }
 
+fn lookup_approximate_index(target: &CalcResult, keys: &[CalcResult]) -> Option<usize> {
+    let positions: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| {
+            matches!(
+                (target, key),
+                (CalcResult::Number(_), CalcResult::Number(_))
+                    | (CalcResult::String(_), CalcResult::String(_))
+                    | (CalcResult::Boolean(_), CalcResult::Boolean(_))
+            )
+        })
+        .collect();
+    positions
+        .partition_point(|(_, key)| compare_lookup_values(key, target) <= 0)
+        .checked_sub(1)
+        .map(|position| positions[position].0)
+}
+
 fn offset_bounds(origin: i32, offset: f64, extent: f64, limit: i32) -> Option<(i32, i32)> {
     if extent == 0.0 {
         return None;
@@ -575,7 +594,7 @@ impl<'a> Model<'a> {
                 Ok(values) => values,
                 Err(error) => return error,
             };
-            let l = match lookup_index(&target, &lookup_vector, true) {
+            let l = match lookup_approximate_index(&target, &lookup_vector) {
                 Some(l) => l,
                 None => return not_found,
             };
@@ -605,14 +624,14 @@ impl<'a> Model<'a> {
         if table.columns() > table.rows() {
             // Search the first row, return from the last row.
             let search_vector = table.first_row(self, cell);
-            match lookup_index(&target, &search_vector, true) {
+            match lookup_approximate_index(&target, &search_vector) {
                 Some(column) => table.get(self, table.rows() - 1, column as i32, cell),
                 None => not_found,
             }
         } else {
             // Search the first column, return from the last column.
             let search_vector = table.first_column(self, cell);
-            match lookup_index(&target, &search_vector, true) {
+            match lookup_approximate_index(&target, &search_vector) {
                 Some(row) => table.get(self, row as i32, table.columns() - 1, cell),
                 None => not_found,
             }
