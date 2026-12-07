@@ -25,7 +25,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if x < 0.0 || lambda <= 0.0 {
+        let exponent = -lambda * x;
+        if x < 0.0 || lambda <= 0.0 || !exponent.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -34,11 +35,9 @@ impl<'a> Model<'a> {
         }
 
         let result = if cumulative {
-            // CDF
-            1.0 - (-lambda * x).exp()
+            -exponent.exp_m1()
         } else {
-            // PDF
-            lambda * (-lambda * x).exp()
+            lambda * exponent.exp()
         };
 
         if result.is_nan() || result.is_infinite() {

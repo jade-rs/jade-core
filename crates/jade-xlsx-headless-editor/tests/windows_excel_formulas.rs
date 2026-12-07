@@ -1898,6 +1898,13 @@ fn windows_excel_financial_growth_errors() {
     ));
 }
 
+#[test]
+fn windows_excel_exponential_distribution() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-exponential-distribution.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
