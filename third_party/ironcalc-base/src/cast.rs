@@ -28,6 +28,13 @@ pub(crate) enum StringOrArray {
     Array(Vec<Vec<ArrayNode>>),
 }
 
+#[derive(Clone, Copy)]
+enum BroadcastReferences {
+    Arrays,
+    ScalarSingletons,
+    SingleCellOnly,
+}
+
 /// Collapses a scalar [`CalcResult`] into a single array element.
 /// Ranges, arrays and lambdas cannot be a single element, so they become `#VALUE!`.
 pub(crate) fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
@@ -118,11 +125,22 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
-        scalar_singleton_references: bool,
+        references: BroadcastReferences,
     ) -> Result<CalcResult, CalcResult> {
         match self.evaluate_node_in_context(node, cell) {
-            CalcResult::Range { left, right } if scalar_singleton_references && left == right => {
+            CalcResult::Range { left, right }
+                if !matches!(references, BroadcastReferences::Arrays) && left == right =>
+            {
                 Ok(self.evaluate_cell(left))
+            }
+            CalcResult::Range { .. }
+                if matches!(references, BroadcastReferences::SingleCellOnly) =>
+            {
+                Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a single-cell reference".into(),
+                ))
             }
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
@@ -153,7 +171,7 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         mut map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
     ) -> CalcResult {
-        let array = match self.evaluate_broadcast_operand(node, cell, false) {
+        let array = match self.evaluate_broadcast_operand(node, cell, BroadcastReferences::Arrays) {
             Ok(CalcResult::Array(array)) => array,
             Ok(value) => return map(self, value),
             Err(error) => return error,
@@ -204,17 +222,45 @@ impl<'a> Model<'a> {
         nodes: &[Node],
         cell: CellReferenceIndex,
         scalar_singleton_references: bool,
+        map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
+    ) -> CalcResult {
+        let references = if scalar_singleton_references {
+            BroadcastReferences::ScalarSingletons
+        } else {
+            BroadcastReferences::Arrays
+        };
+        self.map_scalar_operands(nodes, cell, references, map)
+    }
+
+    pub(crate) fn map_scalar_arguments_with_single_cells(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        mut map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_operands(
+            nodes,
+            cell,
+            BroadcastReferences::SingleCellOnly,
+            |model, values, _| map(model, values),
+        )
+    }
+
+    fn map_scalar_operands(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        references: BroadcastReferences,
         mut map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
     ) -> CalcResult {
         let mut values = Vec::with_capacity(nodes.len());
         let (mut rows, mut columns) = (1, 1);
         let mut has_array = false;
         for node in nodes {
-            let value =
-                match self.evaluate_broadcast_operand(node, cell, scalar_singleton_references) {
-                    Ok(value) => value,
-                    Err(error) => return error,
-                };
+            let value = match self.evaluate_broadcast_operand(node, cell, references) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
             if matches!(
                 &value,
                 CalcResult::Error {

@@ -591,6 +591,27 @@ fn windows_excel_coupon_schedule_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_coupon_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_coupon_references() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-references.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_coupon_references_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-coupon-references-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
