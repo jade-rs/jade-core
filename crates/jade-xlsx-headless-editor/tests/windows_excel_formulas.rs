@@ -1405,6 +1405,13 @@ fn windows_excel_ft_high_df() {
     ));
 }
 
+#[test]
+fn windows_excel_ft_high_df_density() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ft-high-df-density.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }

@@ -29,6 +29,20 @@ pub(super) fn student_large_df_probability(x: f64, df: f64, central: bool) -> Op
     })
 }
 
+/// Density corresponding to the bounded large-degrees-of-freedom t expansion.
+pub(super) fn student_large_df_density(x: f64, df: f64) -> Option<f64> {
+    if df < 1.0e9 || !(0.0..=10.0).contains(&x.abs()) {
+        return None;
+    }
+
+    // Differentiate the two-sided tail expansion through 1/df².
+    let square = x * x;
+    let density = (-0.5 * square).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let leading = ((square - 2.0) * square - 1.0) / 4.0;
+    let next = ((((3.0 * square - 28.0) * square + 30.0) * square + 12.0) * square + 3.0) / 96.0;
+    Some(density * (1.0 + (leading + next / df) / df))
+}
+
 /// Probability outside [-x, x] for x >= 0.
 fn student_two_tail(x: f64, df: f64) -> f64 {
     if x == 0.0 {
@@ -167,7 +181,7 @@ impl<'a> Model<'a> {
                 1.0 - tail
             }
         } else {
-            dist.pdf(x)
+            student_large_df_density(x, df).unwrap_or_else(|| dist.pdf(x))
         };
 
         if !result.is_finite() {

@@ -2,7 +2,9 @@ use statrs::distribution::{Continuous, ContinuousCDF, FisherSnedecor};
 use statrs::function::beta::checked_beta_reg;
 
 use crate::expressions::types::CellReferenceIndex;
-use crate::functions::statistical::t_dist::{sample_var, student_large_df_probability};
+use crate::functions::statistical::t_dist::{
+    sample_var, student_large_df_density, student_large_df_probability,
+};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -209,6 +211,13 @@ impl<'a> Model<'a> {
                 2.0 => 1.0,
                 _ => 0.0,
             }
+        } else if df1 == 2.0 && df2 >= 1.0e9 {
+            let ratio = x / (df2 / 2.0);
+            (f_two_df_log_tail(x, df2) - ratio.ln_1p()).exp()
+        } else if df1 == 1.0 {
+            let root = x.sqrt();
+            student_large_df_density(root, df2)
+                .map_or_else(|| dist.pdf(x), |density| density / root)
         } else {
             dist.pdf(x)
         };
