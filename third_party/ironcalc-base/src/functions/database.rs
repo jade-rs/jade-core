@@ -127,8 +127,8 @@ impl<'a> Model<'a> {
         let mut count = 0usize;
         let mut row = db_left.row + 1; // skip header
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
-                if field_col.is_none_or(|column| {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell)
+                && field_col.is_none_or(|column| {
                     matches!(
                         self.evaluate_cell(CellReferenceIndex {
                             sheet: db_left.sheet,
@@ -137,9 +137,9 @@ impl<'a> Model<'a> {
                         }),
                         CalcResult::Number(_)
                     )
-                }) {
-                    count += 1;
-                }
+                })
+            {
+                count += 1;
             }
             row += 1;
         }
@@ -314,8 +314,8 @@ impl<'a> Model<'a> {
 
         let mut count = 0;
         for row in (db_left.row + 1)..=db_right.row {
-            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
-                if field_col.is_none_or(|column| {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell)
+                && field_col.is_none_or(|column| {
                     !matches!(
                         self.evaluate_cell(CellReferenceIndex {
                             sheet: db_left.sheet,
@@ -324,9 +324,9 @@ impl<'a> Model<'a> {
                         }),
                         CalcResult::EmptyCell | CalcResult::EmptyArg
                     )
-                }) {
-                    count += 1;
-                }
+                })
+            {
+                count += 1;
             }
         }
 
