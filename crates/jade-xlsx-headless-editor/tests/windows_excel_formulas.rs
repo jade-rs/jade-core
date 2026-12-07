@@ -1128,6 +1128,13 @@ fn windows_excel_networkdays_scalar_holidays_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_holiday_text_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-holiday-text-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
