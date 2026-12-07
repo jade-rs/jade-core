@@ -34669,8 +34669,18 @@ where
                     0.0
                 };
 
+                let picture_field_tab = wrapped_line
+                    .tab_stops
+                    .iter()
+                    .find(|tab| tab.reanchor_after_picture_field);
                 for (idx, prepared) in prepared_segments.iter_mut().enumerate() {
-                    cursor_x += prepared.segment.leading_width;
+                    if let Some(tab) =
+                        picture_field_tab.filter(|tab| tab.end_offset == prepared.segment.start)
+                    {
+                        cursor_x = cursor_x.max(tab.end_x);
+                    } else {
+                        cursor_x += prepared.segment.leading_width;
+                    }
                     prepared.fragment.x = cursor_x;
                     fragments.push(std::mem::take(&mut prepared.fragment));
                     positions.push(cursor_x);
