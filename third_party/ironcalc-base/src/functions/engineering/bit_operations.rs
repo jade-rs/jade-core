@@ -44,17 +44,8 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 2];
             for (number, value) in numbers.iter_mut().zip(values) {
-                *number = match model.cast_to_number(value.clone(), cell) {
-                    Ok(number) if number.is_finite() || !matches!(value, CalcResult::String(_)) => {
-                        number
-                    }
-                    Ok(_) => {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Expecting a finite numeric text".into(),
-                        );
-                    }
+                *number = match model.cast_to_conversion_number(value, cell) {
+                    Ok(number) => number,
                     Err(error) => return error,
                 };
             }

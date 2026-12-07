@@ -946,7 +946,7 @@ pub(crate) fn parse_formatted_number(
     parse_formatted_number_impl(original, currencies, locale, None)
 }
 
-pub(crate) fn parse_formula_number_text(original: &str, locale: &Locale) -> Option<f64> {
+pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> Option<f64> {
     let group_separator = locale.numbers.symbols.group.chars().next();
     let bytes = original.as_bytes();
     if original.char_indices().any(|(index, character)| {
@@ -1046,9 +1046,12 @@ fn parse_formatted_number_impl(
         }
     }
 
-    // check if it is a date. NOTE: we don't trim the original here
-    if let Ok((serial_number, format)) = parse_date(original, locale) {
-        return Ok((serial_number as f64, Some(format)));
+    // Cell input supports dates through the general formatter. Conversion
+    // operands use their worksheet date and clock rules instead.
+    if text_precision.is_none() {
+        if let Ok((serial_number, format)) = parse_date(original, locale) {
+            return Ok((serial_number as f64, Some(format)));
+        }
     }
 
     // Lastly we check if it is a number

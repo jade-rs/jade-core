@@ -397,18 +397,22 @@ fn rounded_seconds_of_day(serial: f64) -> i64 {
     (fraction * SECONDS_PER_DAY_F64) as i64 % i64::from(SECONDS_PER_DAY)
 }
 
-fn parse_component_clock_seconds(clock: &str) -> Option<f64> {
+fn clock_fields(clock: &str) -> Option<(&str, &str, &str, bool)> {
     // A fractional clock with one colon is minutes and seconds. With two
     // colons the first component is hours, which may extend past midnight.
     let mut components = clock.split(':');
     let first = components.next()?;
     let second = components.next()?;
-    let (hours, minutes, seconds, elapsed_minutes) = match (components.next(), components.next()) {
-        (Some(seconds), None) => (first, second, seconds, false),
-        (None, None) if second.contains('.') => ("0", first, second, true),
-        (None, None) => (first, second, "0", false),
-        _ => return None,
-    };
+    match (components.next(), components.next()) {
+        (Some(seconds), None) => Some((first, second, seconds, false)),
+        (None, None) if second.contains('.') => Some(("0", first, second, true)),
+        (None, None) => Some((first, second, "0", false)),
+        _ => None,
+    }
+}
+
+fn parse_component_clock_seconds(clock: &str) -> Option<f64> {
+    let (hours, minutes, seconds, elapsed_minutes) = clock_fields(clock)?;
     let hours = hours.parse::<u32>().ok()?;
     let minutes = minutes.parse::<u32>().ok()?;
     if (!elapsed_minutes && minutes >= 60)
@@ -498,26 +502,69 @@ fn should_normalize_time_components(hour: i32, minute: i32, second: i32) -> bool
     false
 }
 
-// Helper function to parse simple "N PM" / "N AM" formats (case-insensitive)
-fn parse_simple_am_pm(text: &str) -> Option<(&str, bool)> {
-    let (hour_part, suffix) = text.rsplit_once(char::is_whitespace)?;
-
+fn split_clock_meridiem(text: &str) -> Option<(&str, bool)> {
+    let (clock, suffix) = text.rsplit_once(char::is_whitespace)?;
     let suffix = suffix.strip_suffix('.').unwrap_or(suffix);
-
-    let is_pm = if suffix.eq_ignore_ascii_case("pm") {
-        true
+    if suffix.eq_ignore_ascii_case("pm") {
+        Some((clock.trim_end(), true))
     } else if suffix.eq_ignore_ascii_case("am") {
-        false
+        Some((clock.trim_end(), false))
     } else {
-        return None;
-    };
+        None
+    }
+}
 
-    let hour_part = hour_part.trim();
+fn parse_simple_am_pm(text: &str) -> Option<(&str, bool)> {
+    let (hour_part, is_pm) = split_clock_meridiem(text)?;
+    let hour_part = hour_part.trim_start();
 
     if !hour_part.is_empty() && hour_part.chars().all(|c| c.is_ascii_digit()) {
         return Some((hour_part, is_pm));
     }
     None
+}
+
+fn parse_conversion_clock_field(field: &str) -> Option<f64> {
+    let field = field.trim_matches(' ');
+    let (integer, fraction) = field.split_once('.').unwrap_or((field, ""));
+    if integer.is_empty()
+        || integer.len() > 4
+        || (integer.len() > 2 && integer.starts_with('0'))
+        || !integer.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    field.parse().ok()
+}
+
+fn parse_conversion_clock(clock: &str) -> Option<f64> {
+    let (clock, meridiem) = match split_clock_meridiem(clock) {
+        Some((clock, is_pm)) => (clock, Some(is_pm)),
+        None => (clock, None),
+    };
+    let (hours, minutes, seconds, _) = if meridiem.is_some() && !clock.contains(':') {
+        (clock, "0", "0", false)
+    } else {
+        clock_fields(clock)?
+    };
+    if hours.contains('.') || (minutes.contains('.') && seconds.contains('.')) {
+        return None;
+    }
+    let mut hours = parse_conversion_clock_field(hours)?;
+    let minutes = parse_conversion_clock_field(minutes)?;
+    let seconds = parse_conversion_clock_field(seconds)?;
+    if let Some(is_pm) = meridiem {
+        if hours > 12.0 || minutes >= 60.0 || seconds >= 60.0 {
+            return None;
+        }
+        hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
+    }
+    let total_seconds = hours * 3600.0 + minutes * 60.0 + seconds;
+    if total_seconds >= 10_000.0 * 3600.0 {
+        return None;
+    }
+    Some((total_seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64))
 }
 
 fn parse_day_simple(day_str: &str) -> Result<u32, String> {
@@ -807,6 +854,65 @@ fn parse_holiday_without_year(
 }
 
 impl<'a> Model<'a> {
+    pub(crate) fn conversion_temporal_number(&self, text: &str) -> Option<f64> {
+        if text.starts_with(' ')
+            || text
+                .chars()
+                .any(|character| character != ' ' && character.is_whitespace())
+        {
+            return None;
+        }
+        let text = text.trim_end_matches(' ');
+        if let Some(clock) = parse_conversion_clock(text) {
+            return Some(clock);
+        }
+
+        let clock_head = if let Some(colon) = text.find(':') {
+            Some(&text[..colon])
+        } else {
+            split_clock_meridiem(text).map(|(clock, _)| clock)
+        };
+        let (date, clock) = if let Some(clock_head) = clock_head {
+            let (date, _) = clock_head.trim_end_matches(' ').rsplit_once(' ')?;
+            let clock = parse_conversion_clock(text[date.len()..].trim_start_matches(' '))?;
+            (date.trim_end_matches(' '), Some(clock))
+        } else {
+            (text, None)
+        };
+        if date.parse::<f64>().is_ok() {
+            return None;
+        }
+
+        let japanese = date.contains('年') && date.contains('月');
+        let normalized = if japanese {
+            if clock.is_some() {
+                return None;
+            }
+            Some(
+                date.trim_end_matches(['月', '日'])
+                    .replace(['年', '月'], "/"),
+            )
+        } else {
+            None
+        };
+        let date = normalized.as_deref().unwrap_or(date);
+        let full_month = date
+            .split_once(['/', '-'])
+            .filter(|(year, month)| {
+                year.len() == 4
+                    && year.bytes().all(|byte| byte.is_ascii_digit())
+                    && (1..=2).contains(&month.len())
+                    && month.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map(|(year, month)| format!("{year}/{month}/1"));
+
+        let date = self.worksheet_date_number(full_month.as_deref().unwrap_or(date))?;
+        if date < 0.0 || (date == 0.0 && !crate::date_system::is_1904()) {
+            return None;
+        }
+        Some(date + clock.unwrap_or(0.0))
+    }
+
     fn worksheet_date_number(&self, text: &str) -> Option<f64> {
         let text = text.trim();
         if let Ok(number) = text.parse::<f64>() {

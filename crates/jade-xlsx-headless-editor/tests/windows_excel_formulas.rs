@@ -2073,6 +2073,41 @@ fn windows_excel_negative_binomial_central() {
     ));
 }
 
+#[test]
+fn windows_excel_base_temporal() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-base-temporal.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_clock_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-clock-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_clock_carry() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-clock-carry.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-operands.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -129,7 +129,7 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 3];
             for (number, value) in numbers.iter_mut().zip(values) {
-                *number = match model.cast_to_number_with_text_precision(value, cell) {
+                *number = match model.cast_to_conversion_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
@@ -183,7 +183,7 @@ impl<'a> Model<'a> {
                     "DECIMAL text is too long".into(),
                 );
             }
-            let radix = match model.cast_to_number(values[1].clone(), cell) {
+            let radix = match model.cast_to_conversion_number(&values[1], cell) {
                 Ok(radix) if radix.is_finite() && (2.0..=36.0).contains(&radix.trunc()) => {
                     radix.trunc() as u32
                 }
