@@ -1919,6 +1919,27 @@ fn windows_excel_matrix_error_order() {
     ));
 }
 
+#[test]
+fn windows_excel_bitwise_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bitwise-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bitwise_shifts() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bitwise-shifts.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bitwise_shift_errors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bitwise-shift-errors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
