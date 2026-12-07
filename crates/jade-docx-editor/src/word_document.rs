@@ -41052,7 +41052,9 @@ impl WordDocument {
                         (Some(raw), Some(source_node_id)) => {
                             let copied_mark = mark_copy
                                 .filter(|copy| copy.source == source_node_id)
-                                .and_then(|copy| Self::insert_terminal_paragraph_mark_copy(raw, copy));
+                                .and_then(|copy| {
+                                    Self::insert_terminal_paragraph_mark_copy(raw, copy)
+                                });
                             if let Some(new_id) = copied_mark {
                                 (Some(new_id), SplitTailCopies::default(), true)
                             } else if let Some((new_id, copies)) = Self::split_paragraph_element(

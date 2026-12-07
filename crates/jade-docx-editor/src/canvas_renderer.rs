@@ -56716,7 +56716,9 @@ mod tests {
                 .unwrap()
                 .matches_paragraph(model.paragraph(edited).unwrap()));
             if change == TrailingBandChange::Restore {
-                assert!(paragraph_is_empty_for_trailing_band(model.paragraph(edited + 1).unwrap()));
+                assert!(paragraph_is_empty_for_trailing_band(
+                    model.paragraph(edited + 1).unwrap()
+                ));
             }
 
             renderer.clear_dirty_regions();
@@ -56806,7 +56808,10 @@ mod tests {
         } else {
             EditRenderKind::Full
         };
-        assert_eq!(renderer.last_edit_full_page_valid(), Some((0, expected_kind)));
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((0, expected_kind))
+        );
         assert_eq!(renderer.band_redraw_stats().1, u64::from(dpr >= 1.0));
         assert_eq!(renderer.selection_range(), caret);
         let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
@@ -56884,7 +56889,8 @@ mod tests {
 
     #[test]
     fn final_empty_join_band_window_matches_full_walk_across_table_cells() {
-        let mut document = doc_with_paragraph_texts(&["Page one", "Page two", "Before tail", "", ""]);
+        let mut document =
+            doc_with_paragraph_texts(&["Page one", "Page two", "Before tail", "", ""]);
         let elements = &mut document.body.as_mut().unwrap().elements;
         let BodyElement::Paragraph(second_page) = &mut elements[1] else {
             panic!("expected a page-start paragraph");
@@ -56930,7 +56936,13 @@ mod tests {
             .window_anchor
             .is_none());
 
-        let elements = &mut model.document_mut().unwrap().body.as_mut().unwrap().elements;
+        let elements = &mut model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements;
         elements.pop();
         const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
         let first = edited - RADIUS;
@@ -57040,12 +57052,18 @@ mod tests {
                     Some(id)
                 );
             }
-            let range = Some(SelectionRange::collapsed(TextPosition::new(cell.paragraphs[0], 0)));
+            let range = Some(SelectionRange::collapsed(TextPosition::new(
+                cell.paragraphs[0],
+                0,
+            )));
             renderer.selection.set_cell_selection(id, id);
             full.selection.set_cell_selection(id, id);
             assert_eq!(
-                renderer.selection.navigate(range, CaretMovement::Right, true, None),
-                full.selection.navigate(range, CaretMovement::Right, true, None),
+                renderer
+                    .selection
+                    .navigate(range, CaretMovement::Right, true, None),
+                full.selection
+                    .navigate(range, CaretMovement::Right, true, None),
             );
         }
     }
@@ -58222,9 +58240,9 @@ mod tests {
             .unwrap()
             .runs[0]
             .text_box = Some(RunTextBox {
-                shape: TextBoxShape::Line,
-                ..Default::default()
-            });
+            shape: TextBoxShape::Line,
+            ..Default::default()
+        });
         let with_text_box = WordDocument::from_document(document);
         assert_eq!(
             with_text_box.paragraph_count(),
