@@ -121,19 +121,29 @@ fn change_month(date: NaiveDate, num_months: i32, return_last: bool) -> Result<N
 }
 
 // Walks the coupon schedule backwards from maturity to find the previous coupon
-// date (<= settlement) and the next coupon date (> settlement). Port of
-// `findPcdNcd`/`findCouponDates` from ExcelFinancialFunctions, including the
-// end-of-month rule anchored on the maturity date.
+// date (<= settlement) and the next coupon date (> settlement).
 fn find_pcd_ncd(settlement: i64, maturity: i64, frequency: u32) -> Result<(i64, i64), String> {
     let months_per = (12 / frequency) as i32;
     let mat = from_excel_date(maturity)?;
-    let return_last = is_last_day_of_month(mat);
+    let maturity_month_end = last_day_of_month(mat.year(), mat.month());
+    let days_from_month_end = maturity_month_end - mat.day();
+    let ordinary_coupon_offset = u32::from(crate::date_system::is_1904());
 
     let mut front = mat;
     let mut trailing = mat;
+    let mut month_offset = 0;
     while naivedate_to_serial(front) > settlement {
         trailing = front;
-        front = change_month(front, -months_per, return_last)?;
+        month_offset -= months_per;
+        // Shift from maturity so a short month cannot move later coupons.
+        let month = change_month(mat, month_offset, false)?;
+        let month_end = last_day_of_month(month.year(), month.month());
+        let day = if days_from_month_end <= ordinary_coupon_offset {
+            month_end - days_from_month_end
+        } else {
+            mat.day().min(month_end - ordinary_coupon_offset)
+        };
+        front = month.with_day(day).ok_or("Invalid coupon date")?;
     }
     Ok((naivedate_to_serial(front), naivedate_to_serial(trailing)))
 }
@@ -174,8 +184,11 @@ fn coupon_days_e(
         0 | 2 | 4 => Ok(360.0 / frequency as f64),
         1 => {
             let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
-            let next = from_excel_date(next_coupon_date(settlement, maturity, frequency)?)?;
-            Ok(actual_days(prev, next))
+            // The actual-basis denominator shifts from the previous coupon.
+            let month_end =
+                crate::date_system::is_1904() && is_last_day_of_month(from_excel_date(maturity)?);
+            let period_end = change_month(prev, (12 / frequency) as i32, month_end)?;
+            Ok(actual_days(prev, period_end))
         }
         3 => Ok(365.0 / frequency as f64),
         _ => Err("Invalid basis".to_string()),
