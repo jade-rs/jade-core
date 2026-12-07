@@ -1716,6 +1716,13 @@ fn windows_excel_address_grid() {
     ));
 }
 
+#[test]
+fn windows_excel_db_field_selection() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-field-selection.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
