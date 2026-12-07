@@ -13020,9 +13020,17 @@ struct PictureTabEndSpaces {
 }
 
 fn wraps_in_ideographic_picture_suffix(grapheme: &str) -> bool {
+    match grapheme {
+        "\u{00a0}" => false,
+        "\u{2006}" | "\u{2008}" | "\u{205f}" => true,
+        _ => retains_picture_space_before_hard_break(grapheme),
+    }
+}
+
+fn retains_picture_space_before_hard_break(grapheme: &str) -> bool {
     matches!(
         grapheme,
-        "\u{2000}" | "\u{2001}" | "\u{2004}" | "\u{2007}" | "\u{200a}" | "\u{202f}"
+        "\u{00a0}" | "\u{2000}" | "\u{2001}" | "\u{2004}" | "\u{2007}" | "\u{200a}" | "\u{202f}"
     )
 }
 
@@ -13574,8 +13582,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                     && grapheme.chars().all(char::is_whitespace);
                 picture_tail_has_retained_space = right_picture_blank
                     && (picture_tail_has_retained_space
-                        || grapheme == "\u{00a0}"
-                        || wraps_in_ideographic_picture_suffix(grapheme));
+                        || retains_picture_space_before_hard_break(grapheme));
                 if !right_picture_blank
                     && !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte))
                 {
