@@ -339,6 +339,7 @@ where
             Measure::GroupHead => None,
         };
         measurer.keep_next_tail_bottom = None;
+        measurer.keep_next_wraps_authored_picture_field = false;
         measurer.paragraph_join = None;
         measurer.paragraph_join_last = None;
         let result = (|| {
