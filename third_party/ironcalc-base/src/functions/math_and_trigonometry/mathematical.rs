@@ -865,13 +865,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_number(value, cell) {
+            let number = if double {
+                model.cast_to_number_no_bools(value, cell)
+            } else {
+                model.cast_to_number(value, cell)
+            };
+            let number = match number {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
             // 170! and 300!! are finite; the next respective integers overflow.
-            let maximum = if double { 300.0 } else { 170.0 };
-            if !number.is_finite() || !(0.0..=maximum).contains(&number) {
+            let bounds = if double { -1.0..=300.0 } else { 0.0..=170.0 };
+            if !bounds.contains(&number) {
                 return CalcResult::new_error(
                     Error::NUM,
                     cell,

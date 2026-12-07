@@ -1443,7 +1443,7 @@ fn factorials_bound_work_and_preserve_array_errors() {
         ],
         &[
             CellValue::Text("{1,1,120,#NUM!,#NUM!,#NUM!,#N/A}".into()),
-            CellValue::Text("{1,48,105,#NUM!,#NUM!,#NUM!,#N/A}".into()),
+            CellValue::Text("{1,48,105,1,#NUM!,#NUM!,#N/A}".into()),
             CellValue::Bool(true),
             CellValue::Bool(true),
             CellValue::Bool(true),
