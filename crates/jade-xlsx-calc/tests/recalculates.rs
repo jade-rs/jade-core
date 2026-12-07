@@ -2010,7 +2010,7 @@ fn datevalue_rejects_text_dates_outside_the_workbook_epoch() {
 }
 
 #[test]
-fn days_preserves_numeric_time_parts_and_broadcasts_text_dates() {
+fn days_counts_whole_serial_days_and_broadcasts_text_dates() {
     for epoch in [false, true] {
         assert_formulas(
             &[
@@ -2030,17 +2030,17 @@ fn days_preserves_numeric_time_parts_and_broadcasts_text_dates() {
                 "COLUMNS(DAYS({2,3},1))",
             ],
             &[
-                CellValue::Number(1.5),
-                CellValue::Number(-1.5),
                 CellValue::Number(1.0),
-                CellValue::Number(1.75),
-                CellValue::Number(0.75),
+                CellValue::Number(-1.0),
+                CellValue::Number(1.0),
+                CellValue::Number(1.0),
+                CellValue::Number(1.0),
                 CellValue::Number(42.0),
-                CellValue::Text("{2.5,1.5;3.5,2.5}".into()),
+                CellValue::Text("{2,1;3,2}".into()),
                 CellValue::Text("{#N/A,#N/A}".into()),
                 CellValue::Text("{1,#VALUE!,#N/A}".into()),
-                CellValue::Error("#VALUE!".into()),
-                CellValue::Number(0.5),
+                CellValue::Number(1.0),
+                CellValue::Number(0.0),
                 CellValue::Error("#NUM!".into()),
                 CellValue::Number(64.0),
                 CellValue::Number(2.0),

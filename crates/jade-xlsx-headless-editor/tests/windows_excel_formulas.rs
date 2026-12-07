@@ -1239,6 +1239,20 @@ fn windows_excel_chisq_controls() {
     ));
 }
 
+#[test]
+fn windows_excel_days_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, |_| 0.0);
 }
