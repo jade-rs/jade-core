@@ -204,6 +204,9 @@ impl Pattern {
 }
 
 fn currency_affixes(section: &str) -> Option<(&str, String, String)> {
+    const LEADING_AFFIX: [char; 2] = [' ', '('];
+    const TRAILING_AFFIX: [char; 2] = [' ', ')'];
+
     let Some(start) = section.find("[$") else {
         return Some((section.trim(), String::new(), String::new()));
     };
@@ -213,15 +216,15 @@ fn currency_affixes(section: &str) -> Option<(&str, String, String)> {
     let Token::Currency(symbol) = Lexer::new(tag).next_token() else {
         return None;
     };
-    let (body, mut prefix, mut suffix) = if before.trim_matches(' ').is_empty() {
+    let (body, mut prefix, mut suffix) = if before.trim_matches(LEADING_AFFIX).is_empty() {
         (after, format!("{before}{symbol}"), String::new())
-    } else if after.trim_matches(' ').is_empty() {
+    } else if after.trim_matches(TRAILING_AFFIX).is_empty() {
         (before, String::new(), format!("{symbol}{after}"))
     } else {
         return None;
     };
-    let start = body.len() - body.trim_start_matches(' ').len();
-    let end = body.trim_end_matches(' ').len().max(start);
+    let start = body.len() - body.trim_start_matches(LEADING_AFFIX).len();
+    let end = body.trim_end_matches(TRAILING_AFFIX).len().max(start);
     prefix.push_str(&body[..start]);
     suffix.insert_str(0, &body[end..]);
     Some((&body[start..end], prefix, suffix))
