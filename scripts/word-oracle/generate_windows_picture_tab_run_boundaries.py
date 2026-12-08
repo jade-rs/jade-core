@@ -21,7 +21,7 @@ def generate(output, kind, mode):
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
-    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break')
+    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break')
     if wraps_break and not before_break:
         raise ValueError(f'{kind} does not have an explicit break')
     properties = {
@@ -29,7 +29,7 @@ def generate(output, kind, mode):
         'small': '<w:rPr><w:sz w:val="16"/></w:rPr>',
         'large': '<w:rPr><w:sz w:val="36"/></w:rPr>',
     }
-    text_tag = "w:delText" if mode == "del-space" else "w:t"
+    text_tag = "w:delText" if mode in ("del-space", "orig-del-break") else "w:t"
     second = f'<w:r>{properties.get(mode, "")}<{text_tag} xml:space="preserve">'
     link = '<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
     target = ('<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
@@ -49,6 +49,7 @@ def generate(output, kind, mode):
         'sdt-link': (rich + link, end_link + end_control + target),
         'ins-break': ('<w:ins w:id="531" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:ins>'),
         'orig-ins-space': ('<w:ins w:id="533" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:ins>'),
+        'orig-del-break': ('<w:del w:id="534" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:del>'),
         'del-space': ('<w:del w:id="532" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:del>'),
     }
     opening, closing = wrappers.get(mode, ('', ''))
@@ -73,6 +74,8 @@ def generate(output, kind, mode):
                         if not run_end or '<w:p' in break_content:
                             raise ValueError(f'{original} does not have a break run')
                         tail += '<w:r>' + delimiter + break_content + run_end
+                    if mode == 'orig-del-break':
+                        tail = tail.replace('<w:t>', '<w:delText>').replace('</w:t>', '</w:delText>')
                     after = left + opening + tail + closing
                     if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
@@ -83,7 +86,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
