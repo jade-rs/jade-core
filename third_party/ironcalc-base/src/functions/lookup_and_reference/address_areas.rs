@@ -4,6 +4,7 @@ use crate::{
     expressions::{
         parser::Node, token::Error, types::CellReferenceIndex, utils::parse_reference_a1,
     },
+    formatter::format::parse_mixed_fraction_text,
     model::Model,
 };
 
@@ -52,6 +53,20 @@ fn address_sheet_prefix(name: &str) -> String {
 impl<'a> Model<'a> {
     // ── ADDRESS ───────────────────────────────────────────────────────────────
 
+    fn get_address_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        if let CalcResult::String(text) = &value {
+            if let Some(number) = parse_mixed_fraction_text(text) {
+                return Ok(number);
+            }
+        }
+        self.cast_to_number(value, cell)
+    }
+
     /// `=ADDRESS(row_num, col_num, [abs_num], [a1], [sheet_text])`
     ///
     /// Returns a cell address as text.
@@ -63,17 +78,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let row_num = match self.get_number(&args[0], cell) {
+        let row_num = match self.get_address_number(&args[0], cell) {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let col_num = match self.get_number(&args[1], cell) {
+        let col_num = match self.get_address_number(&args[1], cell) {
             Ok(n) => n,
             Err(e) => return e,
         };
         let abs_num = match args.get(2) {
             None | Some(Node::EmptyArgKind) => 1,
-            Some(arg) => match self.get_number(arg, cell) {
+            Some(arg) => match self.get_address_number(arg, cell) {
                 Ok(n) => n as i32,
                 Err(e) => return e,
             },
