@@ -589,12 +589,19 @@ impl<'a> Model<'a> {
             }
             let [value, significance, mode] = numbers;
             let significance = significance.abs();
-            if significance == 0.0 || (!allow_mode && significance.is_subnormal()) {
+            if significance == 0.0 {
                 return CalcResult::Number(0.0);
             }
+            if significance.is_subnormal() {
+                return if !allow_mode || (ceiling && value == 0.0) {
+                    CalcResult::Number(0.0)
+                } else {
+                    CalcResult::new_error(Error::DIV, cell, "Divide by 0".into())
+                };
+            }
             let ratio = to_excel_precision(value / significance, EXCEL_PRECISION);
-            // The PRECISE functions return zero when the quotient overflows or underflows.
-            if !allow_mode && (!ratio.is_finite() || ratio.is_subnormal()) {
+            // The PRECISE functions also return zero when the quotient overflows.
+            if ratio.is_subnormal() || (!allow_mode && !ratio.is_finite()) {
                 return CalcResult::Number(0.0);
             }
             let round_up = ceiling ^ (value < 0.0 && mode != 0.0);
@@ -657,7 +664,7 @@ impl<'a> Model<'a> {
                     message: "number and multiple must have the same sign".to_string(),
                 };
             }
-            if !value.is_finite() || !multiple.is_finite() {
+            if !value.is_finite() || !multiple.is_finite() || multiple.is_subnormal() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid MROUND arguments".into());
             }
             let ratio = value / multiple;
