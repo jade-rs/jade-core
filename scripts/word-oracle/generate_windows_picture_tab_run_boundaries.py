@@ -21,7 +21,7 @@ def generate(output, kind, mode):
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
-    wraps_break = mode in ('link-break', 'sdt-break')
+    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt')
     if wraps_break and not before_break:
         raise ValueError(f'{kind} does not have an explicit break')
     properties = {
@@ -30,6 +30,23 @@ def generate(output, kind, mode):
         'large': '<w:rPr><w:sz w:val="36"/></w:rPr>',
     }
     second = f'<w:r>{properties.get(mode, "")}<w:t xml:space="preserve">'
+    link = '<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
+    target = ('<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
+              '<w:bookmarkEnd w:id="419"/>')
+    control = '<w:sdt><w:sdtPr><w:id w:val="419"/>'
+    rich = control + '</w:sdtPr><w:sdtContent>'
+    plain = control + '<w:text/></w:sdtPr><w:sdtContent>'
+    end_control = '</w:sdtContent></w:sdt>'
+    end_link = '</w:hyperlink>'
+    wrappers = {
+        'bookmark': ('<w:bookmarkStart w:id="412" w:name="TabSuffix"/>', '<w:bookmarkEnd w:id="412"/>'),
+        'hyperlink': (link, end_link + target),
+        'link-break': (link, end_link + target),
+        'content-control': (plain, end_control),
+        'sdt-break': (rich, end_control),
+        'link-sdt': (link + rich, end_control + end_link + target),
+    }
+    opening, closing = wrappers.get(mode, ('', ''))
     output.mkdir(parents=True, exist_ok=True)
     for name, original, suffix in run_boundary_cases(kind, mode):
         with (
@@ -51,19 +68,7 @@ def generate(output, kind, mode):
                         if not run_end or '<w:p' in break_content:
                             raise ValueError(f'{original} does not have a break run')
                         tail += '<w:r>' + delimiter + break_content + run_end
-                    if mode == 'bookmark':
-                        tail = ('<w:bookmarkStart w:id="412" w:name="TabSuffix"/>'
-                                + tail + '<w:bookmarkEnd w:id="412"/>')
-                    elif mode in ('hyperlink', 'link-break'):
-                        tail = ('<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
-                                + tail + '</w:hyperlink>'
-                                + '<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
-                                + '<w:bookmarkEnd w:id="419"/>')
-                    elif mode in ('content-control', 'sdt-break'):
-                        text_type = '<w:text/>' if mode == 'content-control' else ''
-                        tail = ('<w:sdt><w:sdtPr><w:id w:val="419"/>' + text_type
-                                + '</w:sdtPr><w:sdtContent>' + tail + '</w:sdtContent></w:sdt>')
-                    after = left + tail
+                    after = left + opening + tail + closing
                     if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
                     data = (leading + after + remaining).encode()
@@ -73,7 +78,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
