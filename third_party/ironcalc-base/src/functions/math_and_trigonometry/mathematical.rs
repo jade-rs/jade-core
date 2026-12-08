@@ -834,12 +834,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = if double {
-                model.cast_to_number_no_bools(value, cell)
-            } else {
-                model.cast_to_number(value, cell)
-            };
-            let number = match number {
+            if double && matches!(value, CalcResult::Boolean(_)) {
+                return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
+            }
+            let number = match model.cast_to_formatted_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
