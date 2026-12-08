@@ -4484,6 +4484,20 @@ fn windows_excel_weeknum_logical_arguments_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_ets_sparse_calendar_timeline_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-sparse-calendar-timeline-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_sparse_calendar_timeline() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-sparse-calendar-timeline.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
