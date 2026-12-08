@@ -11,6 +11,29 @@ use crate::{
     number_format::comparison_precision,
 };
 
+pub(crate) const EXCEL_TRIG_ANGLE_LIMIT: f64 = 134_217_728.0;
+
+pub(crate) fn excel_sin_cos(angle: f64) -> (f64, f64) {
+    use std::f64::consts::FRAC_PI_2;
+
+    if angle.abs() >= EXCEL_TRIG_ANGLE_LIMIT {
+        return angle.sin_cos();
+    }
+
+    // Low part of π/2 rounded to the 64-bit significand used by Excel.
+    // Reduce against both parts before computing the sine and cosine.
+    const HALF_PI_LOW: f64 = 1130.0 / (1_u128 << 64) as f64;
+    let quadrant = (angle / FRAC_PI_2).round();
+    let reduced = (-quadrant).mul_add(FRAC_PI_2, angle) - quadrant * HALF_PI_LOW;
+    let (sine, cosine) = reduced.sin_cos();
+    match (quadrant as i32).rem_euclid(4) {
+        0 => (sine, cosine),
+        1 => (cosine, -sine),
+        2 => (-sine, -cosine),
+        _ => (-cosine, sine),
+    }
+}
+
 /// If `s` looks like a date literal in the given locale, return its Excel
 /// serial number as `f64`. Pure numeric strings are rejected here because the
 /// numeric branch in `build_criteria` handles them already, and date parsing
