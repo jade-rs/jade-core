@@ -553,7 +553,16 @@ fn parse_conversion_clock_field(field: &str) -> Option<f64> {
     field.parse().ok()
 }
 
-fn parse_conversion_clock(clock: &str) -> Option<f64> {
+enum ConversionClockContext {
+    Standalone,
+    Dated,
+}
+
+fn elapsed_clock_fields_overflow(hours: f64, minutes: f64, seconds: f64) -> bool {
+    (hours >= 24.0 && (minutes >= 60.0 || seconds >= 60.0)) || (minutes >= 60.0 && seconds >= 60.0)
+}
+
+fn parse_conversion_clock(clock: &str, context: ConversionClockContext) -> Option<f64> {
     let (clock, meridiem) = match split_clock_meridiem(clock) {
         Some((clock, is_pm)) => (clock, Some(is_pm)),
         None => (clock, None),
@@ -566,6 +575,7 @@ fn parse_conversion_clock(clock: &str) -> Option<f64> {
     if hours.contains('.') || (minutes.contains('.') && seconds.contains('.')) {
         return None;
     }
+    let integer_fields = !minutes.contains('.') && !seconds.contains('.');
     let mut hours = parse_conversion_clock_field(hours)?;
     let minutes = parse_conversion_clock_field(minutes)?;
     let seconds = parse_conversion_clock_field(seconds)?;
@@ -574,6 +584,11 @@ fn parse_conversion_clock(clock: &str) -> Option<f64> {
             return None;
         }
         hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
+    } else if matches!(context, ConversionClockContext::Standalone)
+        && integer_fields
+        && elapsed_clock_fields_overflow(hours, minutes, seconds)
+    {
+        return None;
     }
     let total_seconds = hours * 3600.0 + minutes * 60.0 + seconds;
     if total_seconds >= 10_000.0 * 3600.0 {
@@ -645,9 +660,7 @@ pub(super) fn parse_timevalue_clock(text: &str) -> Option<f64> {
             return None;
         }
         hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
-    } else if (hours >= 24.0 && (minutes >= 60.0 || seconds >= 60.0))
-        || (minutes >= 60.0 && seconds >= 60.0)
-    {
+    } else if elapsed_clock_fields_overflow(hours, minutes, seconds) {
         return None;
     }
     let seconds = hours * 3600.0 + minutes * 60.0 + seconds;
@@ -958,7 +971,7 @@ impl<'a> Model<'a> {
             return None;
         }
         let text = text.trim_end_matches(' ');
-        if let Some(clock) = parse_conversion_clock(text) {
+        if let Some(clock) = parse_conversion_clock(text, ConversionClockContext::Standalone) {
             return Some(clock);
         }
 
@@ -969,7 +982,10 @@ impl<'a> Model<'a> {
         };
         let (date, clock) = if let Some(clock_head) = clock_head {
             let (date, _) = clock_head.trim_end_matches(' ').rsplit_once(' ')?;
-            let clock = parse_conversion_clock(text[date.len()..].trim_start_matches(' '))?;
+            let clock = parse_conversion_clock(
+                text[date.len()..].trim_start_matches(' '),
+                ConversionClockContext::Dated,
+            )?;
             (date.trim_end_matches(' '), Some(clock))
         } else {
             (text, None)
