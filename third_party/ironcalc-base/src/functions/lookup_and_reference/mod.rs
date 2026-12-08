@@ -930,76 +930,62 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        if let CalcResult::Range { left, right } = self.evaluate_node_with_reference(&args[0], cell)
+        let left = match self.formula_query_reference(&args[0], cell) {
+            Ok(reference) => reference,
+            Err(error) => return error,
+        };
+        if crate::host::cell_look(left.sheet, left.row, left.column)
+            .flatten()
+            .is_some_and(|look| look.formula_hidden)
         {
-            if left.sheet != right.sheet {
-                return CalcResult::Error {
-                    error: Error::ERROR,
-                    origin: cell,
-                    message: "3D ranges not supported".to_string(),
-                };
-            }
-            // A multi-cell reference uses its top-left cell, rather than
-            // implicit intersection with the caller's row or column.
-            if crate::host::cell_look(left.sheet, left.row, left.column)
-                .flatten()
-                .is_some_and(|look| look.formula_hidden)
-            {
-                return CalcResult::new_error(
-                    Error::NA,
-                    cell,
-                    "Formula is hidden by worksheet protection".into(),
-                );
-            }
-            let (formula_row, formula_column) =
-                self.formula_information_reference(left.sheet, left.row, left.column);
-            let formula = self
-                .source_formulas
-                .get(&(left.sheet, formula_row, formula_column))
-                .cloned()
-                .or_else(|| {
-                    self.get_english_cell_formula(left.sheet, formula_row, formula_column)
-                        .ok()
-                        .flatten()
-                        .map(|formula| {
-                            if self
-                                .workbook
-                                .worksheet(left.sheet)
-                                .ok()
-                                .is_some_and(|sheet| {
-                                    matches!(
-                                        sheet.cell(formula_row, formula_column),
-                                        Some(crate::types::Cell::ArrayFormula {
-                                            kind: crate::types::ArrayKind::Cse,
-                                            ..
-                                        })
-                                    )
-                                })
-                            {
-                                format!("{{{formula}}}")
-                            } else {
-                                formula
-                            }
-                        })
-                });
-            if let Some(f) = formula {
-                if f.encode_utf16().count() > 8192 {
-                    CalcResult::new_error(Error::NA, cell, "Formula exceeds 8192 characters".into())
-                } else {
-                    CalcResult::String(f)
-                }
+            return CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Formula is hidden by worksheet protection".into(),
+            );
+        }
+        let (formula_row, formula_column) =
+            self.formula_information_reference(left.sheet, left.row, left.column);
+        let formula = self
+            .source_formulas
+            .get(&(left.sheet, formula_row, formula_column))
+            .cloned()
+            .or_else(|| {
+                self.get_english_cell_formula(left.sheet, formula_row, formula_column)
+                    .ok()
+                    .flatten()
+                    .map(|formula| {
+                        if self
+                            .workbook
+                            .worksheet(left.sheet)
+                            .ok()
+                            .is_some_and(|sheet| {
+                                matches!(
+                                    sheet.cell(formula_row, formula_column),
+                                    Some(crate::types::Cell::ArrayFormula {
+                                        kind: crate::types::ArrayKind::Cse,
+                                        ..
+                                    })
+                                )
+                            })
+                        {
+                            format!("{{{formula}}}")
+                        } else {
+                            formula
+                        }
+                    })
+            });
+        if let Some(f) = formula {
+            if f.encode_utf16().count() > 8192 {
+                CalcResult::new_error(Error::NA, cell, "Formula exceeds 8192 characters".into())
             } else {
-                CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Reference does not have a formula".to_string(),
-                }
+                CalcResult::String(f)
             }
         } else {
             CalcResult::Error {
-                error: Error::VALUE,
+                error: Error::NA,
                 origin: cell,
-                message: "Argument must be a reference".to_string(),
+                message: "Reference does not have a formula".to_string(),
             }
         }
     }
