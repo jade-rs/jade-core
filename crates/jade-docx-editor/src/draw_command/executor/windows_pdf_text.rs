@@ -269,7 +269,10 @@ pub(crate) fn inline_picture_print_origins<P: Painter>(
     let (_, _, realized) = realized_print_parts(descriptor, dpi)?;
     context.save();
     context.set_font(descriptor);
-    let widths = context.measure_windows_pdf_ascii_widths(text).ok().flatten();
+    let widths = context
+        .measure_windows_pdf_ascii_widths(text)
+        .ok()
+        .flatten();
     context.restore();
     if let Some(widths) = widths {
         if let Some(origins) = normalized_print_offsets(offsets.clone(), &widths, realized, dpi) {

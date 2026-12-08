@@ -31,11 +31,10 @@ pub(super) fn group_end(
         if index == start && !keep_next {
             return None;
         }
-        if paragraph
-            .runs
-            .iter()
-            .any(|run| run.text.contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR]))
-        {
+        if paragraph.runs.iter().any(|run| {
+            run.text
+                .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+        }) {
             return if index > start { Some(index - 1) } else { None };
         }
         if !keep_next {
