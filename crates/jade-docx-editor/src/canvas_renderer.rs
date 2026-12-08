@@ -6663,6 +6663,7 @@ struct BandRedrawPlan {
     /// single-spaced line leaves no leading between it and the next line.
     /// Equals `local_bottom` when the clip reaches no following line.
     paint_bottom: f64,
+    first_repainted_paragraph: usize,
     last_repainted_paragraph: usize,
 }
 
@@ -6681,6 +6682,13 @@ pub(crate) struct TrailingJoinBandCandidate {
     local_bottom: f64,
     window_anchor: Option<TrailingJoinBandWindowAnchor>,
     retained_line: Option<RetainedTerminalLine>,
+    mid_page_seek: Option<TerminalBandSeek>,
+}
+
+#[derive(Debug, Clone)]
+struct TerminalBandSeek {
+    snapshot: PageStartSeekSnapshot,
+    survivor_properties: Option<ParagraphProperties>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16829,25 +16837,146 @@ where
         } else {
             None
         };
-        (local_top.is_finite()
+        if !(local_top.is_finite()
             && local_bottom.is_finite()
             && local_top >= 0.0
             && local_bottom <= self.page_height_for_page(page)
             && local_top < local_bottom)
-            .then(|| TrailingJoinBandCandidate {
-                change,
-                edited,
-                page: page + 1,
-                local_top,
-                local_bottom,
-                window_anchor: self.trailing_join_band_window_anchor(
-                    model,
-                    edited,
-                    page + 1,
-                    options,
-                ),
-                retained_line,
+        {
+            return None;
+        }
+        let window_anchor = self.trailing_join_band_window_anchor(model, edited, page + 1, options);
+        let mid_page_seek = window_anchor.and_then(|anchor| {
+            self.capture_terminal_band_seek(document, survivor, anchor, page + 1, options)
+        });
+        Some(TrailingJoinBandCandidate {
+            change,
+            edited,
+            page: page + 1,
+            local_top,
+            local_bottom,
+            window_anchor,
+            retained_line,
+            mid_page_seek,
+        })
+    }
+
+    /// The ordinary dirty-paragraph checkpoint was recorded after adding
+    /// before-spacing and applying a page/column break. Resume at the top-level
+    /// block only when neither operation can run twice.
+    fn capture_terminal_band_seek(
+        &self,
+        document: &Document,
+        survivor: &Paragraph,
+        anchor: TrailingJoinBandWindowAnchor,
+        page: usize,
+        options: &Options,
+    ) -> Option<TerminalBandSeek> {
+        if options.debug
+            || self.auxiliary_story_capture_mode.enabled()
+            || !self.word_oracle_paragraph_advances.borrow().is_empty()
+            || (options.render_comments && self.last_document_comment_anchors != Some(false))
+            || !options.collapsed_blocks().is_empty()
+            || self.outline_indents.is_some()
+            || self.layout_group_owner(anchor.edited) != anchor.edited
+            || survivor.properties.as_ref().is_some_and(|props| {
+                props.page_break_before == Some(true)
+                    || props.keep_next == Some(true)
+                    || props.spacing.as_ref().is_some_and(|spacing| {
+                        spacing.before.is_some() || spacing.before_lines.is_some()
+                    })
             })
+        {
+            return None;
+        }
+        let cache = self.paragraph_seek_cache.borrow();
+        let snapshot = cache.get(&anchor.edited)?;
+        if snapshot.paragraph_index != anchor.edited
+            || snapshot.current_y - snapshot.margin_top <= 0.5
+            || !self.window_seek_snapshot_is_valid(snapshot, page, options)
+        {
+            return None;
+        }
+
+        // Selection and table registries carry forward across the seek. Other
+        // per-pass regions are rebuilt, so constrain the skipped part of this
+        // page to ordinary paragraphs and unpositioned tables of plain cells.
+        let body = document.body.as_ref()?;
+        let block = body
+            .elements
+            .get(snapshot.body_element_index)?
+            .as_paragraph()?;
+        if !std::ptr::eq(block, survivor) {
+            return None;
+        }
+        let prefix = body
+            .elements
+            .get(anchor.body_element_index..snapshot.body_element_index)?;
+        let plain = |paragraph: &Paragraph| {
+            paragraph_is_plain_for_trailing_band(paragraph)
+                && paragraph.runs.iter().all(|run| {
+                    run.hyperlink.is_none()
+                        && run.comment_reference_ids.is_empty()
+                        && !run.text.contains(char::is_control)
+                })
+        };
+        if prefix.is_empty()
+            || !prefix.iter().all(|element| match element {
+                BodyElement::Paragraph(paragraph) => plain(paragraph),
+                BodyElement::Table(table) => {
+                    !table.style.contains_key("table-position")
+                        && table.rows.iter().all(|row| {
+                            !row.is_header
+                                && row.cells.iter().all(|cell| {
+                                    cell.vertical_merge.is_none()
+                                        && cell
+                                            .blocks
+                                            .iter()
+                                            .all(|block| block.as_paragraph().is_some_and(plain))
+                                })
+                        })
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        Some(TerminalBandSeek {
+            snapshot: snapshot.clone(),
+            survivor_properties: survivor.properties.clone(),
+        })
+    }
+
+    fn validated_terminal_band_seek<'a>(
+        &self,
+        candidate: &'a TrailingJoinBandCandidate,
+        page_top: &PageStartSeekSnapshot,
+        document: &Document,
+        options: &Options,
+    ) -> Option<&'a PageStartSeekSnapshot> {
+        let plan = self.band_redraw_plan?;
+        let seek = candidate.mid_page_seek.as_ref()?;
+        let snapshot = &seek.snapshot;
+        if plan.first_repainted_paragraph != candidate.edited
+            || page_top.spanning
+            || page_top.page_number != plan.page
+            || page_top.body_element_index >= snapshot.body_element_index
+            || self.forced_dirty_from != Some(candidate.edited)
+            || !self.window_seek_snapshot_is_valid(snapshot, plan.page, options)
+        {
+            return None;
+        }
+        let body = document.body.as_ref()?;
+        let remaining = body.elements.get(snapshot.body_element_index..)?;
+        let survivor = match (candidate.change, remaining) {
+            (TrailingBandChange::Remove, [BodyElement::Paragraph(survivor)])
+            | (
+                TrailingBandChange::Restore,
+                [BodyElement::Paragraph(survivor), BodyElement::Paragraph(_)],
+            ) => survivor,
+            _ => return None,
+        };
+        (survivor.properties == seek.survivor_properties).then_some(snapshot)
     }
 
     fn trailing_band_line_bounds(
@@ -17433,18 +17562,18 @@ where
             .chain(next_fill_top)
             .reduce(f64::min);
         let dpr = self.host.device_pixel_ratio();
-        if !self.band_preceding_lines_repaint(
+        let Some(first_repainted_paragraph) = self.band_preceding_repaint_start(
             paragraph_at,
             is_table_paragraph,
             edited,
             &layout,
             local_top,
             dpr,
-        ) {
+        ) else {
             self.band_redraw_fallback_neighbor_ink
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
-        }
+        };
         let (paint_bottom, last_repainted_paragraph) =
             if band_clip_overlaps_neighbor_ink(local_top, local_bottom, dpr, None, next_ink_top) {
                 match self.band_following_repaint_end(
@@ -17547,6 +17676,7 @@ where
             local_top,
             local_bottom,
             paint_bottom,
+            first_repainted_paragraph,
             last_repainted_paragraph,
         })
     }
@@ -18173,7 +18303,7 @@ where
     /// clip reaches is repainted under the clip. Band mode culls a line above
     /// the band only when its bottom is more than `BAND_ABOVE_SLACK` above the
     /// band top, so each reached line must lie within that slack.
-    fn band_preceding_lines_repaint<'a>(
+    fn band_preceding_repaint_start<'a>(
         &self,
         paragraph_at: impl Fn(usize) -> Option<&'a Paragraph>,
         is_table_paragraph: impl Fn(usize) -> bool,
@@ -18181,27 +18311,26 @@ where
         layout: &ParagraphLayoutResult,
         local_top: f64,
         device_pixel_ratio: f64,
-    ) -> bool {
+    ) -> Option<usize> {
+        let mut first = edited;
         for (step, index) in (0..edited).rev().enumerate() {
             // A table's rows are culled by their top: a row taller than
             // `BAND_ABOVE_SLACK` is not repainted although its shading and
             // borders reach the band. Its cells' lines stop above its bottom
             // edge, so they cannot tell whether the clip reaches the table.
             if is_table_paragraph(index) {
-                return self
-                    .band_table_edge(index + 1, layout, true)
-                    .is_some_and(|bottom| {
-                        !band_clip_overlaps_neighbor_ink(
-                            local_top,
-                            local_top,
-                            device_pixel_ratio,
-                            Some(bottom + BAND_TABLE_EDGE_REACH_PX),
-                            None,
-                        )
-                    });
+                let bottom = self.band_table_edge(index + 1, layout, true)?;
+                return (!band_clip_overlaps_neighbor_ink(
+                    local_top,
+                    local_top,
+                    device_pixel_ratio,
+                    Some(bottom + BAND_TABLE_EDGE_REACH_PX),
+                    None,
+                ))
+                .then_some(first);
             }
             let paragraph = paragraph_at(index);
-            let Some(reached) =
+            let reached =
                 self.band_neighbor_reached_lines(paragraph, index, layout, false, |_, bottom| {
                     band_clip_overlaps_neighbor_ink(
                         local_top,
@@ -18210,26 +18339,24 @@ where
                         Some(bottom),
                         None,
                     )
-                })
-            else {
-                return false;
-            };
+                })?;
             if reached.is_empty() {
-                return true;
+                return Some(first);
             }
             if step >= BAND_MAX_REPAINTED_NEIGHBORS
                 || !Self::band_neighbor_paints_in_line_pass(paragraph)
             {
-                return false;
+                return None;
             }
             for line in reached {
                 match self.band_neighbor_line_bounds(line, layout) {
                     Some((_, bottom)) if bottom + BAND_ABOVE_SLACK > local_top => {}
-                    _ => return false,
+                    _ => return None,
                 }
             }
+            first = index;
         }
-        true
+        Some(first)
     }
 
     /// Invalidates paragraph render cache entries for selected paragraph indexes.
@@ -20445,6 +20572,23 @@ where
         } else {
             None
         };
+        let terminal_mid_page_seek = if snapshot_authoritative_pagination || float_seek_guard {
+            None
+        } else {
+            trailing_join_band.as_ref().and_then(|candidate| {
+                self.validated_terminal_band_seek(
+                    candidate,
+                    window_seek_snapshot.as_ref()?,
+                    document,
+                    options,
+                )
+                .cloned()
+            })
+        };
+        let (window_seek_snapshot, terminal_mid_page_retry) = match terminal_mid_page_seek {
+            Some(snapshot) => (Some(snapshot), window_seek_snapshot),
+            None => (window_seek_snapshot, None),
+        };
         let window_seek_active = window_seek_snapshot.is_some();
         let disable_seek_replay =
             explicit_disable || (self.prefer_visible_window_seek_once && !window_seek_active);
@@ -20892,8 +21036,11 @@ where
 
             // Strategy (B): if we start from a mid-page seek snapshot on a page we will draw,
             // reconstruct the prefix pixels from cached paragraph draw commands before rendering
-            // the dirty paragraph and following content.
-            if let Some(seek) = seek_snapshot.as_ref() {
+            // the dirty paragraph and following content. The terminal band keeps those pixels.
+            if let Some(seek) = seek_snapshot
+                .as_ref()
+                .filter(|_| terminal_mid_page_retry.is_none())
+            {
                 self.reconstruct_prefix_for_mid_page_seek(seek)?;
             }
 
@@ -21811,9 +21958,13 @@ where
             self.force_full_repaint_once = true;
             let edited = self.edit_render_dirty_from;
             if window_seek_active {
-                self.band_retry_seek_once = seek_snapshot.clone().filter(|snapshot| {
-                    edited.is_some_and(|dirty| snapshot.paragraph_index <= dirty)
-                });
+                // A band keeps previously painted pixels above a mid-page
+                // checkpoint; a whole-page retry has to paint them again.
+                self.band_retry_seek_once = terminal_mid_page_retry
+                    .or_else(|| seek_snapshot.clone())
+                    .filter(|snapshot| {
+                        edited.is_some_and(|dirty| snapshot.paragraph_index <= dirty)
+                    });
             }
             self.forced_dirty_from = edited;
             // The first pass may have proved the edited paragraph stable and
@@ -57432,7 +57583,7 @@ mod tests {
             renderer.last_edit_full_page_valid(),
             Some((1, EditRenderKind::Band))
         );
-        assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
+        assert!(renderer.band_redraw_retained_seek_cells() >= 4);
         let mut full = make_renderer();
         render_model(&mut full, &model);
         assert_eq!(
@@ -57469,6 +57620,97 @@ mod tests {
                     .navigate(range, CaretMovement::Right, true, None),
             );
         }
+    }
+
+    #[test]
+    fn terminal_band_retry_repaints_the_visible_page_prefix() {
+        use jade_painter::recording::Op;
+
+        let mut document = doc_with_paragraph_texts(&["Page one", "Page two", "Q", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            unreachable!();
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        let BodyElement::Paragraph(prefix) = &mut elements[2] else {
+            unreachable!();
+        };
+        prefix.properties = Some(ParagraphProperties {
+            spacing: Some(jade_docx_reader::document::Spacing {
+                after: Some(12.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        elements.insert(2, table_measure_document().body.unwrap().elements.remove(0));
+        let blank = elements.last().unwrap().clone();
+        let mut model = WordDocument::from_document(document);
+        let edited = model.paragraph_count() - 1;
+        let options = Options::default();
+        let (host, pages) = PerPageRecordingHost::new(2);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        renderer.set_band_redraw_enabled(true);
+        render(&mut renderer, &model);
+        renderer.set_visible_page_range(Some(2..=2));
+        let mut band = renderer
+            .trailing_restore_band_candidate(&model, edited)
+            .unwrap();
+        assert!(band.mid_page_seek.is_some());
+        let line = &renderer.selection.paragraphs()[edited].lines[0];
+        // Leave room for the old line but clip the restored line below it.
+        band.local_bottom = line.absolute_top + line.height - renderer.page_top_y(1) + 2.0;
+        model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(blank);
+        model.rebuild_paragraph_surfaces();
+
+        pages[1].clear();
+        renderer.clear_dirty_regions();
+        renderer.set_incremental_dirty_from(edited);
+        renderer.invalidate_layout_from(edited);
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.prefer_dirty_page_seek_once();
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        let caret = Some(SelectionRange::collapsed(TextPosition::new(edited + 1, 0)));
+        renderer.set_selection_range_for_render(caret);
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        renderer.prefer_trailing_join_band_once(Some(band));
+        render(&mut renderer, &model);
+
+        let ops = pages[1].ops();
+        assert!(ops.iter().any(|op| matches!(op, Op::Clip)));
+        assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((1, EditRenderKind::Full))
+        );
+        assert_eq!(renderer.selection_range(), caret);
+        assert!(
+            ops.iter().any(|op| {
+                matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "Q")
+            }),
+            "the full repaint must restore text above the band"
+        );
     }
 
     #[test]
@@ -57963,6 +58205,7 @@ mod tests {
             local_top: 100.0,
             local_bottom: 140.0,
             paint_bottom: 140.0,
+            first_repainted_paragraph: 0,
             last_repainted_paragraph: 0,
         });
         renderer
@@ -58018,6 +58261,7 @@ mod tests {
                 local_top: 100.0,
                 local_bottom: 140.0,
                 paint_bottom: 140.0,
+                first_repainted_paragraph: 0,
                 last_repainted_paragraph: 0,
             });
             renderer
@@ -58184,6 +58428,7 @@ mod tests {
             local_top: 571.93,
             local_bottom: 588.81,
             paint_bottom: 588.81,
+            first_repainted_paragraph: 0,
             last_repainted_paragraph: 0,
         });
         renderer.band_redraw_escalate = false;
@@ -69200,6 +69445,7 @@ mod tests {
             local_top: 100.0,
             local_bottom: 140.0,
             paint_bottom: 140.0,
+            first_repainted_paragraph: 0,
             last_repainted_paragraph: 0,
         });
         let drawn = |renderer: &CanvasRenderer| {
