@@ -1258,15 +1258,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let cost = match model.cast_to_number_with_finite_text(values[0].clone(), cell) {
+            let cost = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let salvage = match model.cast_to_number_with_finite_text(values[1].clone(), cell) {
+            let salvage = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let life = match model.cast_to_number_with_finite_text(values[2].clone(), cell) {
+            let life = match model.cast_to_formatted_argument_number(&values[2], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
@@ -1287,19 +1287,19 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let cost = match model.cast_to_number_with_finite_text(values[0].clone(), cell) {
+            let cost = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let salvage = match model.cast_to_number_with_finite_text(values[1].clone(), cell) {
+            let salvage = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let life = match model.cast_to_number_with_finite_text(values[2].clone(), cell) {
+            let life = match model.cast_to_formatted_argument_number(&values[2], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let per = match model.cast_to_number_with_finite_text(values[3].clone(), cell) {
+            let per = match model.cast_to_formatted_argument_number(&values[3], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };

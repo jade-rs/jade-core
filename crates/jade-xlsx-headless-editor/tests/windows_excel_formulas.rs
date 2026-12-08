@@ -812,7 +812,8 @@ fn choose_single_cell_indices_match_windows_excel() {
 
 #[test]
 fn choose_fraction_indices_match_windows_excel() {
-    let bytes = include_bytes!("../../../public/fixtures/windows-excel-choose-fraction-indices.xlsx");
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-choose-fraction-indices.xlsx");
     compare_in_place_formulas(bytes, 2..=180, 2, 0);
 }
 
@@ -3785,6 +3786,13 @@ fn windows_excel_engineering_comparison_formatted_arguments() {
 fn windows_excel_rept_formatted_count() {
     compare_formulas_exactly(include_bytes!(
         "../../../public/fixtures/windows-excel-rept-formatted-count.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sln_syd_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sln-syd-formatted-arguments.xlsx"
     ));
 }
 
