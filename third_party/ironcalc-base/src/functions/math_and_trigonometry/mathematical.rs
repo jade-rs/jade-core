@@ -84,7 +84,24 @@ fn round_formula_number(
             _ => {}
         }
     }
+    let near_underflow = value.abs() <= f64::MIN_POSITIVE;
+    if decimals.is_finite()
+        && (crate::arithmetic::is_zero_for_sign(value)
+            || (near_underflow && !matches!(mode, DecimalRounding::Nearest)))
+    {
+        return CalcResult::Number(value);
+    }
+
+    let mode = match mode {
+        DecimalRounding::AwayFromZero if decimals >= f64::from(f64::MAX_10_EXP) => {
+            DecimalRounding::TowardZero
+        }
+        mode => mode,
+    };
     match round_decimal(value, decimals, mode) {
+        Some(number) if number.is_subnormal() || (near_underflow && number == value) => {
+            CalcResult::Number(0.0)
+        }
         Some(number) => CalcResult::Number(number),
         None => CalcResult::new_error(Error::NUM, cell, "Rounding result out of range".into()),
     }

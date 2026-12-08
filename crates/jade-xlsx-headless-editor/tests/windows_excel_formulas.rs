@@ -3283,6 +3283,20 @@ fn windows_excel_correlation_variance_bounds() {
     ));
 }
 
+#[test]
+fn windows_excel_decimal_rounding_subnormal_nested_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-subnormal-nested.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_rounding_underflow_transition_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-underflow-transition.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
