@@ -13,6 +13,36 @@ enum StatisticalArgumentMode {
     AverageA,
 }
 
+fn standard_deviation_for_moments(
+    values: &[f64],
+    mean: f64,
+    degrees_of_freedom: f64,
+) -> Result<f64, Error> {
+    let mut squared_deviations = 0.0;
+    let mut overflowed = false;
+    for value in values {
+        let squared = (value - mean).powi(2);
+        if !squared.is_finite() {
+            overflowed = true;
+        } else if squared >= f64::MIN_POSITIVE {
+            squared_deviations += squared;
+            // Excel continues the variance sum from zero after an overflowing addition.
+            if !squared_deviations.is_finite() {
+                squared_deviations = 0.0;
+                overflowed = true;
+            }
+        }
+    }
+    let variance = squared_deviations / degrees_of_freedom;
+    if variance < f64::MIN_POSITIVE {
+        return Err(Error::DIV);
+    }
+    if overflowed {
+        return Err(Error::NUM);
+    }
+    Ok(variance.sqrt())
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn for_each_value<F>(
         &mut self,
@@ -556,21 +586,10 @@ impl<'a> Model<'a> {
         let n_f = n as f64;
         let mean = values.iter().sum::<f64>() / n_f;
 
-        let mut m2 = 0.0;
-        for &x in &values {
-            let d = x - mean;
-            m2 += d * d;
-        }
-
-        if m2 == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Zero variance in SKEW".to_string(),
-            };
-        }
-
-        let s = (m2 / (n_f - 1.0)).sqrt();
+        let s = match standard_deviation_for_moments(&values, mean, n_f - 1.0) {
+            Ok(deviation) => deviation,
+            Err(error) => return CalcResult::new_error(error, cell, "Invalid variance".into()),
+        };
 
         let mut sum_cubed = 0.0;
         for &x in &values {
@@ -605,21 +624,10 @@ impl<'a> Model<'a> {
         let n_f = n as f64;
         let mean = values.iter().sum::<f64>() / n_f;
 
-        let mut m2 = 0.0;
-        for &x in &values {
-            let d = x - mean;
-            m2 += d * d;
-        }
-
-        if m2 == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Zero variance in SKEW.P".to_string(),
-            };
-        }
-
-        let sigma = (m2 / n_f).sqrt();
+        let sigma = match standard_deviation_for_moments(&values, mean, n_f) {
+            Ok(deviation) => deviation,
+            Err(error) => return CalcResult::new_error(error, cell, "Invalid variance".into()),
+        };
 
         let mut sum_cubed = 0.0;
         for &x in &values {
@@ -653,21 +661,10 @@ impl<'a> Model<'a> {
         let n_f = n as f64;
         let mean = values.iter().sum::<f64>() / n_f;
 
-        let mut m2 = 0.0;
-        for &x in &values {
-            let d = x - mean;
-            m2 += d * d;
-        }
-
-        if m2 == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Zero variance in KURT".to_string(),
-            };
-        }
-
-        let s = (m2 / (n_f - 1.0)).sqrt();
+        let s = match standard_deviation_for_moments(&values, mean, n_f - 1.0) {
+            Ok(deviation) => deviation,
+            Err(error) => return CalcResult::new_error(error, cell, "Invalid variance".into()),
+        };
 
         let mut sum_fourth = 0.0;
         for &x in &values {
