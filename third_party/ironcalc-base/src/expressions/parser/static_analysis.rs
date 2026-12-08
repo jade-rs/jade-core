@@ -1,3 +1,6 @@
+use crate::expressions::utils::{
+    is_valid_column_number, is_valid_row, parse_reference_a1, parse_reference_r1c1,
+};
 use crate::functions::Function;
 
 use super::Node;
@@ -71,6 +74,19 @@ fn intersect_coordinates(node: &Node, coordinate_array: bool) -> bool {
             }
         )
         && !matches!(run_static_analysis_on_node(node), StaticResult::Scalar)
+}
+
+// INDIRECT already intersects bare reference operands in ordinary formulas.
+// Keep explicit intersections visible when those formulas are saved.
+fn indirect_intersects_range(kind: &Function, argument: &Node) -> bool {
+    if *kind != Function::Indirect {
+        return false;
+    }
+    let argument = match argument {
+        Node::ImplicitIntersection { child, .. } => child,
+        argument => argument,
+    };
+    matches!(argument, Node::RangeKind { .. })
 }
 
 fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
@@ -196,6 +212,7 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
             let signature = get_function_args_signature(kind, arg_count);
             for index in 0..arg_count {
                 let child_add = matches!(signature[index], Signature::Scalar)
+                    && !indirect_intersects_range(kind, &args[index])
                     && if *kind == Function::If {
                         // The condition is scalar in legacy formulas. A branch
                         // keeps its reference when the caller expects an array.
@@ -328,6 +345,7 @@ fn remove_redundant_implicit_intersection_in_context(
                 // Scalar arguments are an intersecting context; vector arguments
                 // (ranges/arrays) are not.
                 let child_add = matches!(signature[index], Signature::Scalar)
+                    && !indirect_intersects_range(kind, &args[index])
                     && (*kind != Function::If || index == 0 || add);
                 remove_redundant_implicit_intersection_in_context(
                     &mut args[index],
@@ -571,9 +589,24 @@ fn static_analysis_offset(args: &[Node]) -> StaticResult {
 //     StaticResult::Unknown
 // }
 
-fn static_analysis_indirect(_args: &[Node]) -> StaticResult {
-    // We will always insert the @, but we don't need to do that in every scenario`
-    StaticResult::Unknown
+fn static_analysis_indirect(args: &[Node]) -> StaticResult {
+    let Some(Node::StringKind(text)) = args.first() else {
+        return StaticResult::Unknown;
+    };
+    let text = text.to_ascii_uppercase();
+    // A valid cell address cannot name a multi-cell definition in the other mode.
+    let single_cell = parse_reference_a1(&text).is_some()
+        || parse_reference_r1c1(&text).is_some_and(|reference| {
+            reference.absolute_row
+                && reference.absolute_column
+                && is_valid_row(reference.row)
+                && is_valid_column_number(reference.column)
+        });
+    if single_cell {
+        StaticResult::Scalar
+    } else {
+        StaticResult::Unknown
+    }
 }
 
 fn static_analysis_index(args: &[Node]) -> StaticResult {
@@ -594,7 +627,7 @@ fn static_analysis_coordinates(args: &[Node], by_row: bool) -> StaticResult {
     };
     // A function such as IF can preserve the selected reference here even
     // when its ordinary scalar analysis only considers the condition.
-    if matches!(arg, Node::FunctionKind { .. }) {
+    if matches!(arg, Node::FunctionKind { kind, .. } if *kind != Function::Indirect) {
         return StaticResult::Unknown;
     }
     match run_static_analysis_on_node(arg) {
