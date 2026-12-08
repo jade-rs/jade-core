@@ -738,7 +738,12 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self) -> Node {
         let at_formula_start = self.lexer.get_position() == 0;
-        let next_token = self.lexer.next_token();
+        let next_token = match self.lexer.next_token() {
+            // In an operand, a leading backslash begins a defined name.
+            // Array separators are consumed by the array parser.
+            TokenType::Backslash => self.lexer.consume_backslash_name(),
+            token => token,
+        };
         match next_token {
             TokenType::LeftParenthesis => {
                 let mut t = self.parse_expr();

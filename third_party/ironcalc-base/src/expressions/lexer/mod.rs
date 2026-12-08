@@ -662,6 +662,9 @@ impl<'a> Lexer<'a> {
     // Consumes an identifier from the input stream
     fn consume_identifier(&mut self) -> String {
         let mut position = self.position;
+        if self.chars.get(position) == Some(&'\\') {
+            position += 1;
+        }
         while position < self.len {
             let next_char = self.chars[position];
             if next_char.is_alphanumeric() || next_char == '_' || next_char == '.' {
@@ -673,6 +676,16 @@ impl<'a> Lexer<'a> {
         let chars = self.chars[self.position..position].iter().collect();
         self.position = position;
         chars
+    }
+
+    pub(super) fn consume_backslash_name(&mut self) -> TokenType {
+        self.position -= 1;
+        let name = self.consume_identifier();
+        if utils::is_valid_identifier(&name.to_uppercase()) {
+            TokenType::Ident(name)
+        } else {
+            TokenType::Illegal(self.set_error("Invalid defined name", self.position))
+        }
     }
 
     fn consume_string(&mut self) -> Result<String> {

@@ -41,11 +41,22 @@ fn windows_excel_range_endpoint_errors() {
 
 #[test]
 fn windows_excel_qualified_defined_names() {
-    const FIXTURE: &[u8] =
-        include_bytes!("../../../public/fixtures/windows-excel-qualified-defined-names.xlsx");
-    compare_imported_and_reauthored_formulas(FIXTURE);
+    compare_defined_name_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-qualified-defined-names.xlsx"
+    ));
+}
 
-    let mut workbook = HeadlessWorkbook::open(FIXTURE).unwrap();
+#[test]
+fn windows_excel_backslash_defined_names() {
+    compare_defined_name_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-backslash-defined-names.xlsx"
+    ));
+}
+
+fn compare_defined_name_formulas(bytes: &[u8]) {
+    compare_imported_and_reauthored_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
     let rows = workbook.workbook().sheets[0].rows.len();
     let expected: Vec<_> = (2..=rows)
         .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
