@@ -10268,7 +10268,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         ends_at_tab: false,
                         ends_at_picture_break: false,
                         retained_space_before_hard_break: false,
-                        ideographic_space_before_hard_break: false,
+                        end_spaces_contain_ideographic_space: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
@@ -10772,7 +10772,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                     right: target_x,
                                     before_break: picture_field_has_break,
                                     contains_ideographic_space: prefix
-                                        .ideographic_space_before_hard_break,
+                                        .end_spaces_contain_ideographic_space,
                                 });
                     } else if prefix.retained_space_before_hard_break
                         && fitting_width.is_some_and(|width| width > 0.0)
@@ -13043,7 +13043,7 @@ struct TabFieldPrefix {
     ends_at_tab: bool,
     ends_at_picture_break: bool,
     retained_space_before_hard_break: bool,
-    ideographic_space_before_hard_break: bool,
+    end_spaces_contain_ideographic_space: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
@@ -13377,7 +13377,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                         if grapheme == "\n" {
                             prefix.retained_space_before_hard_break =
                                 picture_tail_has_retained_space;
-                            prefix.ideographic_space_before_hard_break =
+                            prefix.end_spaces_contain_ideographic_space =
                                 picture_suffix_has_ideographic_space;
                             prefix.paragraph_end_space_start =
                                 if picture_suffix_has_ideographic_space {
@@ -13633,8 +13633,15 @@ fn measure_tab_segment<C: LineWrapContext>(
     if let Some(prefix) =
         fitting_prefix.filter(|prefix| measured_object && prefix.trims_space_at_paragraph_end)
     {
-        prefix.trailing_space_before_tab = paragraph_end_space;
-        prefix.paragraph_end_space_start = paragraph_end_space_start;
+        prefix.end_spaces_contain_ideographic_space = picture_suffix_has_ideographic_space;
+        (
+            prefix.trailing_space_before_tab,
+            prefix.paragraph_end_space_start,
+        ) = if picture_suffix_has_ideographic_space {
+            (picture_suffix_space, picture_suffix_space_start)
+        } else {
+            (paragraph_end_space, paragraph_end_space_start)
+        };
     }
     let total = width + character_border_extent_px(previous_border);
     let implicit_prefix = if windows {
