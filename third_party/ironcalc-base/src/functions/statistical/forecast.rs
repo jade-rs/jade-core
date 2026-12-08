@@ -95,6 +95,11 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn ets_number(&mut self, node: &Node, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_localized_argument_number(&value, cell)
+    }
+
     /// The optional number at `index`, `default` when left out.
     fn ets_option(
         &mut self,
@@ -105,7 +110,7 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         match args.get(index) {
             None | Some(Node::EmptyArgKind) => Ok(default),
-            Some(node) => self.get_formatted_argument_number(node, cell),
+            Some(node) => self.ets_number(node, cell),
         }
     }
 
@@ -178,7 +183,7 @@ impl<'a> Model<'a> {
         series: &ets::Series,
         cell: CellReferenceIndex,
     ) -> Result<(f64, f64), CalcResult> {
-        let target = self.get_formatted_argument_number(node, cell)?;
+        let target = self.ets_number(node, cell)?;
         match series.position(target) {
             Some(position) if series.accepts_target_position(position) => Ok((target, position)),
             _ => Err(CalcResult::new_error(
@@ -220,7 +225,7 @@ impl<'a> Model<'a> {
         }
         let confidence = match args.get(3) {
             None | Some(Node::EmptyArgKind) => 0.95,
-            Some(argument) => match self.get_formatted_argument_number(argument, cell) {
+            Some(argument) => match self.ets_number(argument, cell) {
                 Ok(confidence) => confidence,
                 Err(error) => return error,
             },
@@ -279,7 +284,7 @@ impl<'a> Model<'a> {
         if !(3..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let statistic = match self.get_formatted_argument_number(&args[2], cell) {
+        let statistic = match self.ets_number(&args[2], cell) {
             Ok(statistic) => statistic,
             Err(error) => return error,
         };
