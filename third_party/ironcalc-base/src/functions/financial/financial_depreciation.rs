@@ -26,28 +26,42 @@ struct AmorArguments {
 // See https://github.com/fsprojects/ExcelFinancialFunctions
 // ---------------------------------------------------------------------------
 
+enum VdbMethod {
+    DecliningOnly,
+    Switchable,
+    StraightLine,
+}
+
 fn vdb_annual_depreciation(
     book_value: f64,
     remaining: f64,
     life: f64,
     rate: f64,
-    straight_line: bool,
+    method: &mut VdbMethod,
 ) -> f64 {
-    let declining = book_value * rate;
+    let declining = book_value * rate.min(1.0);
     let linear = remaining / life;
-    if straight_line && linear > declining {
+    // Keep declining balance in a partial final period if the uncapped charge exceeds the balance.
+    if matches!(method, VdbMethod::Switchable)
+        && linear > declining
+        && (life >= 1.0 || book_value * rate <= remaining)
+    {
+        *method = VdbMethod::StraightLine;
+    }
+    if matches!(method, VdbMethod::StraightLine) {
         linear
     } else {
         declining.min(remaining)
     }
 }
+
 fn vdb_schedule(
     cost: f64,
     salvage: f64,
     life: f64,
     period: f64,
     rate: f64,
-    straight_line: bool,
+    method: &mut VdbMethod,
 ) -> (f64, f64) {
     let mut book_value = cost;
     let mut total = 0.0;
@@ -59,7 +73,7 @@ fn vdb_schedule(
         }
 
         let depreciation =
-            vdb_annual_depreciation(book_value, remaining, life - start, rate, straight_line);
+            vdb_annual_depreciation(book_value, remaining, life - start, rate, method);
         if depreciation == 0.0 {
             break;
         }
@@ -92,10 +106,11 @@ fn vdb_depr_between(
         return (remaining / life) * (end_period - start_period);
     }
 
-    let rate = (factor / life).min(1.0);
+    let rate = factor / life;
     if !straight_line {
-        let (_, previous) = vdb_schedule(cost, salvage, life, start_period, rate, false);
-        let (_, through_end) = vdb_schedule(cost, salvage, life, end_period, rate, false);
+        let mut method = VdbMethod::DecliningOnly;
+        let (_, previous) = vdb_schedule(cost, salvage, life, start_period, rate, &mut method);
+        let (_, through_end) = vdb_schedule(cost, salvage, life, end_period, rate, &mut method);
         return through_end - previous;
     }
 
@@ -103,15 +118,20 @@ fn vdb_depr_between(
     // This can change the book value and remaining life at the straight-line switch.
     let whole_periods = start_period.floor();
     let fraction = start_period - whole_periods;
-    let initial_rate = vdb_annual_depreciation(cost, remaining, life, rate, true);
-    let initial_depreciation = (initial_rate * fraction).min(remaining);
+    let mut method = VdbMethod::Switchable;
+    let initial_depreciation = if fraction > 0.0 {
+        let annual = vdb_annual_depreciation(cost, remaining, life, rate, &mut method);
+        (annual * fraction).min(remaining)
+    } else {
+        0.0
+    };
     let (book_at_start, _) = vdb_schedule(
         cost - initial_depreciation,
         salvage,
         life - fraction,
         whole_periods,
         rate,
-        true,
+        &mut method,
     );
     let (_, depreciation) = vdb_schedule(
         book_at_start,
@@ -119,7 +139,7 @@ fn vdb_depr_between(
         life - start_period,
         end_period - start_period,
         rate,
-        true,
+        &mut method,
     );
     depreciation
 }
