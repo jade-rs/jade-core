@@ -2645,6 +2645,13 @@ fn windows_excel_isref_operands() {
     ));
 }
 
+#[test]
+fn windows_excel_formula_info_reference_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-info-reference-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

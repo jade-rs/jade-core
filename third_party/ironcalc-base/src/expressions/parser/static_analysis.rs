@@ -1053,7 +1053,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Iserr => args_signature_scalars(arg_count, 1, 0),
         Function::Iserror => args_signature_scalars(arg_count, 1, 0),
         Function::Iseven => args_signature_scalars(arg_count, 1, 0),
-        Function::Isformula => args_signature_scalars(arg_count, 1, 0),
+        Function::Isformula => args_signature_one_vector(arg_count),
         Function::Islogical => args_signature_scalars(arg_count, 1, 0),
         Function::Isna => args_signature_scalars(arg_count, 1, 0),
         Function::Isnontext => args_signature_scalars(arg_count, 1, 0),

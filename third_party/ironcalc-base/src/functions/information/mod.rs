@@ -146,46 +146,48 @@ impl<'a> Model<'a> {
         })
     }
 
-    // ISFORMULA arg needs to be a reference or something that evaluates to a reference
+    pub(crate) fn formula_query_reference(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<CellReferenceIndex, CalcResult> {
+        match self.evaluate_node_with_reference(node, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => Ok(left),
+            CalcResult::Range { .. } => Err(CalcResult::new_error(
+                Error::ERROR,
+                cell,
+                "3D ranges not supported".into(),
+            )),
+            // Excel's scalar formula queries read the first cell of the first area.
+            CalcResult::ReferenceUnion(areas) => Ok(areas[0].left),
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Argument must be a reference".into(),
+            )),
+        }
+    }
+
     pub(crate) fn fn_isformula(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        if let CalcResult::Range { left, right } = self.evaluate_node_with_reference(&args[0], cell)
-        {
-            if left.sheet != right.sheet {
-                return CalcResult::Error {
-                    error: Error::ERROR,
-                    origin: cell,
-                    message: "3D ranges not supported".to_string(),
-                };
-            }
-            if left.row != right.row && left.column != right.column {
-                // FIXME: Implicit intersection or dynamic arrays
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "argument must be a reference to a single cell".to_string(),
-                };
-            }
-            let (formula_row, formula_column) =
-                self.formula_information_reference(left.sheet, left.row, left.column);
-            let is_formula =
-                self.source_formulas
-                    .contains_key(&(left.sheet, formula_row, formula_column))
-                    || self
-                        .get_cell_formula(left.sheet, formula_row, formula_column)
-                        .ok()
-                        .flatten()
-                        .is_some();
-            CalcResult::Boolean(is_formula)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Argument must be a reference".to_string(),
-            }
-        }
+        let reference = match self.formula_query_reference(&args[0], cell) {
+            Ok(reference) => reference,
+            Err(error) => return error,
+        };
+        let (row, column) =
+            self.formula_information_reference(reference.sheet, reference.row, reference.column);
+        CalcResult::Boolean(
+            self.source_formulas
+                .contains_key(&(reference.sheet, row, column))
+                || self
+                    .get_cell_formula(reference.sheet, row, column)
+                    .ok()
+                    .flatten()
+                    .is_some(),
+        )
     }
 
     pub(crate) fn fn_errortype(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
