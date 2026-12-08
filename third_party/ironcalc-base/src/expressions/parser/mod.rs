@@ -432,13 +432,16 @@ impl<'a> Parser<'a> {
     }
 
     fn get_sheet_index_by_name(&self, name: &str) -> Option<u32> {
-        let worksheets = &self.worksheets;
-        for (i, sheet) in worksheets.iter().enumerate() {
-            if sheet == name {
-                return Some(i as u32);
-            }
-        }
-        None
+        self.worksheets
+            .iter()
+            .position(|sheet| sheet == name)
+            .or_else(|| {
+                let name = name.to_uppercase();
+                self.worksheets
+                    .iter()
+                    .position(|sheet| sheet.to_uppercase() == name)
+            })
+            .map(|index| index as u32)
     }
 
     // Returns:
@@ -941,14 +944,7 @@ impl<'a> Parser<'a> {
             TokenType::QualifiedDefinedName { name, qualifier } => {
                 let (scope, formula) = match &qualifier {
                     DefinedNameQualifier::Sheet(sheet) => {
-                        let index = self.get_sheet_index_by_name(sheet).or_else(|| {
-                            let folded = sheet.to_lowercase();
-                            self.worksheets
-                                .iter()
-                                .position(|candidate| candidate.to_lowercase() == folded)
-                                .map(|index| index as u32)
-                        });
-                        let Some(sheet) = index else {
+                        let Some(sheet) = self.get_sheet_index_by_name(sheet) else {
                             return Node::ErrorKind(token::Error::REF);
                         };
                         self.get_defined_name(&name, sheet)
