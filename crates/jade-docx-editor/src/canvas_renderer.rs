@@ -45891,6 +45891,12 @@ where
         if !self.should_draw_current_page_for_render() || glyph_steps.is_empty() {
             return Ok(());
         }
+        if self.band_redraw_escalate
+            && self.band_redraw_clip_active
+            && self.host.requires_full_page_repaint_without_band()
+        {
+            return Ok(());
+        }
         if text_style.outline
             || text_style.shadow
             || text_style.emboss
