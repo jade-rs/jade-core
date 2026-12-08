@@ -704,12 +704,26 @@ impl<'a> Model<'a> {
         let Some(reference) = args.first() else {
             return CalcResult::Number(coordinate(cell) as f64);
         };
-        let range = match self.get_reference(reference, cell) {
-            Ok(range) => range,
-            Err(error) => return error,
+        let (left, right) = match self.evaluate_node_with_reference(reference, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => (left, right),
+            CalcResult::ReferenceUnion(_) => {
+                return CalcResult::new_error(
+                    Error::REF,
+                    cell,
+                    "Expected a single reference area".into(),
+                )
+            }
+            error @ CalcResult::Error { .. } => return error,
+            _ => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a reference on one worksheet".into(),
+                )
+            }
         };
-        let left = coordinate(range.left);
-        let right = coordinate(range.right);
+        let left = coordinate(left);
+        let right = coordinate(right);
         let first = left.min(right);
         let last = left.max(right);
         if intersect || first == last {
