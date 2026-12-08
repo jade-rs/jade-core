@@ -4,6 +4,7 @@ use crate::calc_result::CalcResult;
 use crate::expressions::parser::Node;
 use crate::expressions::types::CellReferenceIndex;
 use crate::model::Model;
+use crate::number_format::{round_decimal, DecimalRounding};
 
 const DIGITS: [&str; 10] = [
     "ศูนย์",
@@ -62,14 +63,17 @@ fn whole(value: u64, text: &mut String) {
 /// `value` rounded to the satang, in words: บาท then ถ้วน (exact) or the
 /// satang and สตางค์; ลบ before a negative amount.
 pub(crate) fn baht_text(value: f64) -> String {
-    let satang_total = (value.abs() * 100.0).round() as u64;
+    let magnitude = value.abs();
+    let amount = round_decimal(magnitude, 2.0, DecimalRounding::Nearest).unwrap_or(magnitude);
+    let satang_total = (amount * 100.0).round() as u64;
     let (baht, satang) = (satang_total / 100, satang_total % 100);
-    if satang_total == 0 {
-        return "ศูนย์บาทถ้วน".to_string();
-    }
     let mut text = String::new();
     if value < 0.0 {
         text.push_str("ลบ");
+    }
+    if satang_total == 0 {
+        text.push_str("ศูนย์บาทถ้วน");
+        return text;
     }
     if baht > 0 {
         whole(baht, &mut text);
@@ -89,7 +93,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        match self.get_number(&args[0], cell) {
+        match self.get_formatted_argument_number(&args[0], cell) {
             Ok(value) => CalcResult::String(baht_text(value)),
             Err(error) => error,
         }
