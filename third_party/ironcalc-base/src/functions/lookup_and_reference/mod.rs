@@ -871,7 +871,10 @@ impl<'a> Model<'a> {
         let [node] = args else {
             return CalcResult::new_args_number_error(cell);
         };
-        match self.evaluate_node_with_reference(node, cell) {
+        let value = self.with_formula_query_array_caller(Some(cell), |model| {
+            model.evaluate_node_with_reference(node, cell)
+        });
+        match value {
             CalcResult::Range { left, right } if left.sheet == right.sheet => {
                 let rows = left.row.abs_diff(right.row) as usize + 1;
                 let columns = left.column.abs_diff(right.column) as usize + 1;
