@@ -1124,21 +1124,7 @@ impl<'a> Model<'a> {
                 }
             })
             .or_else(|| self.conversion_temporal_number(text))
-            .or_else(|| {
-                let text = text.trim_end_matches(' ');
-                let (date, clock) = text
-                    .find(' ')
-                    .map_or((text, ""), |position| text.split_at(position));
-                let (first, second) = date.split_once('/')?;
-                if ![first, second].into_iter().all(|part| {
-                    (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
-                }) {
-                    return None;
-                }
-                let first = first.parse::<u32>().ok()?;
-                let month = second.parse::<u32>().ok()?;
-                self.partial_day_or_year_number(first, month, clock, false)
-            })
+            .or_else(|| self.partial_numeric_date_number(text.trim_end_matches(' '), false))
     }
 
     // SUBSTITUTE(text, old_text, new_text, [instance_num])
