@@ -8,6 +8,7 @@ macro_rules! single_number_fn {
             self.apply_number_unary_with_coercion(
                 &args[0],
                 cell,
+                false,
                 |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
                 |number| {
                     if !number.is_finite() {

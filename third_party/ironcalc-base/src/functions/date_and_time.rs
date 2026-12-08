@@ -189,6 +189,7 @@ macro_rules! date_part_fn {
             self.apply_number_unary_with_coercion(
                 &args[0],
                 cell,
+                true,
                 |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
                 |serial| {
                     if !serial.is_finite() || serial < 0.0 {
@@ -1323,7 +1324,7 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let mut components = [0.0; 3];
             for (index, value) in values.iter().enumerate() {
                 components[index] = match model.cast_to_formatted_argument_number(value, cell) {
@@ -1737,7 +1738,7 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let hour = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
@@ -1871,7 +1872,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let start = match model.cast_date_difference_serial(values[0].clone(), false, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
@@ -1941,7 +1942,7 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let end = match model.cast_date_difference_serial(values[0].clone(), true, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
@@ -1958,7 +1959,7 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let start_serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(c) if c.is_finite() => rounded_calendar_serial(c),
                 Ok(_) => {
@@ -2019,7 +2020,7 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(number) if number.is_finite() && number >= 0.0 => {
                     rounded_calendar_serial(number)
@@ -2168,6 +2169,7 @@ impl<'a> Model<'a> {
         self.apply_number_unary_with_coercion(
             &args[0],
             cell,
+            true,
             |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
             |serial| {
                 if !serial.is_finite() {
