@@ -709,6 +709,13 @@ fn coupon_selectors_match_windows_excel_in_the_1904_system() {
 }
 
 #[test]
+fn bond_duration_arguments_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-bond-duration-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=183, 2, 0);
+}
+
+#[test]
 fn windows_excel_coupon_references() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-coupon-references.xlsx"

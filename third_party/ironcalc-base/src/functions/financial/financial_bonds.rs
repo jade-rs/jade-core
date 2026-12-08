@@ -819,45 +819,59 @@ fn coupon_days_remaining(
 impl<'a> Model<'a> {
     // DURATION(settlement, maturity, coupon, yld, frequency, [basis])
     pub(crate) fn fn_duration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(5..=6).contains(&arg_count) {
+        self.calculate_bond_duration(args, cell, false)
+    }
+
+    // MDURATION(settlement, maturity, coupon, yld, frequency, [basis])
+    pub(crate) fn fn_mduration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.calculate_bond_duration(args, cell, true)
+    }
+
+    fn calculate_bond_duration(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        modified: bool,
+    ) -> CalcResult {
+        if !(5..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(e) => return e,
+        let operands = (|| {
+            let mut number = |node: &Node, formatted: bool| {
+                let value = match self.evaluate_node_in_context(node, cell) {
+                    CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+                    CalcResult::Range { .. } => {
+                        return Err(CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected a single-cell reference".into(),
+                        ));
+                    }
+                    value => value,
+                };
+                if formatted {
+                    self.required_formatted_financial_number(value, cell)
+                } else {
+                    self.required_financial_number(value, cell)
+                }
+            };
+            let settlement = number(&args[0], false)?.floor() as i64;
+            let maturity = number(&args[1], false)?.floor() as i64;
+            let rate = number(&args[2], true)?;
+            let yld = number(&args[3], true)?;
+            let frequency = number(&args[4], true)?.floor() as u32;
+            validate_frequency(frequency, cell)?;
+            let basis = match args.get(5) {
+                None | Some(Node::EmptyArgKind) => 0,
+                Some(node) => u32::try_from(number(node, true)?.floor() as i64).unwrap_or(u32::MAX),
+            };
+            validate_basis(basis, cell)?;
+            Ok((settlement, maturity, rate, yld, frequency, basis))
+        })();
+        let (settlement, maturity, rate, yld, frequency, basis) = match operands {
+            Ok(values) => values,
+            Err(error) => return error,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(e) => return e,
-        };
-        let rate = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let yld = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let frequency = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.floor() as u32,
-            Err(e) => return e,
-        };
-        let basis = if arg_count == 6 {
-            match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f.floor() as u32,
-                Err(e) => return e,
-            }
-        } else {
-            0
-        };
-
-        if let Err(e) = validate_frequency(frequency, cell) {
-            return e;
-        }
-        if let Err(e) = validate_basis(basis, cell) {
-            return e;
-        }
         if rate < 0.0 || yld < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -909,28 +923,8 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
         }
 
-        CalcResult::Number(num / den / frequency as f64)
-    }
-
-    // MDURATION(settlement, maturity, coupon, yld, frequency, [basis])
-    pub(crate) fn fn_mduration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(5..=6).contains(&arg_count) {
-            return CalcResult::new_args_number_error(cell);
-        }
-        // Reuse DURATION, then apply the Modified Duration adjustment.
-        let yld = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let frequency = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.floor() as u32,
-            Err(e) => return e,
-        };
-        match self.fn_duration(args, cell) {
-            CalcResult::Number(d) => CalcResult::Number(d / (1.0 + yld / frequency as f64)),
-            other => other,
-        }
+        let duration = num / den / frequency as f64;
+        CalcResult::Number(if modified { duration / v } else { duration })
     }
 
     // PRICE(settlement, maturity, rate, yld, redemption, frequency, [basis])
