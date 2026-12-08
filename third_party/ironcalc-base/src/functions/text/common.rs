@@ -10,7 +10,9 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::{format_number, parse_date, parse_formatted_number},
+    formatter::format::{
+        format_number, parse_conversion_number_text, parse_date, parse_formatted_number,
+    },
     functions::{
         text::util::{match_any_delimiter, substitute},
         util::wildcard_regex_pattern,
@@ -74,6 +76,26 @@ fn value_time_fraction(text: &str) -> Option<f64> {
         hours = hours % 12 + if pm { 12 } else { 0 };
     }
     Some((f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds) / 86400.0)
+}
+
+fn mixed_position_fraction(text: &str) -> Option<f64> {
+    let (whole, fraction) = text.trim_matches(' ').split_once(' ')?;
+    let (numerator, denominator) = fraction.split_once('/')?;
+    let integer = |part: &str| {
+        if part.bytes().all(|byte| byte.is_ascii_digit()) {
+            part.parse::<f64>().ok().filter(|value| value.is_finite())
+        } else {
+            None
+        }
+    };
+    let denominator = integer(denominator)?;
+    if denominator == 0.0 {
+        return None;
+    }
+    let negative = whole.starts_with('-');
+    let whole = integer(whole.strip_prefix(['+', '-']).unwrap_or(whole))?;
+    let value = whole + integer(numerator)? / denominator;
+    Some(if negative { -value } else { value })
 }
 
 /// A bounded TEXTJOIN result. Empty runs advance delimiter cycling without
@@ -1073,6 +1095,32 @@ impl<'a> Model<'a> {
         result.finish(cell)
     }
 
+    pub(super) fn text_position_number(&self, text: &str) -> Option<f64> {
+        parse_conversion_number_text(text, self.locale)
+            .or_else(|| mixed_position_fraction(text))
+            .or_else(|| self.conversion_temporal_number(text))
+            .or_else(|| {
+                let (first, second) = text.trim_end_matches(' ').split_once('/')?;
+                if ![first, second].into_iter().all(|part| {
+                    (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+                }) {
+                    return None;
+                }
+                let first = first.parse::<u32>().ok()?;
+                let month = second.parse::<u32>().ok()?;
+                if !(1..=12).contains(&month) || first < 13 {
+                    return None;
+                }
+                // A leading field above 31 is the two-digit year of a year/month pair.
+                let date = if first > 31 {
+                    format!("{}/{month}/1", 1900 + first)
+                } else {
+                    format!("{month}/{first}")
+                };
+                self.conversion_temporal_number(&date)
+            })
+    }
+
     // SUBSTITUTE(text, old_text, new_text, [instance_num])
     pub(crate) fn fn_substitute(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(3..=4).contains(&args.len()) {
@@ -1096,7 +1144,7 @@ impl<'a> Model<'a> {
                 let number = match value {
                     ArrayNode::Number(n) => *n,
                     ArrayNode::Empty => 0.0,
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE)?,
                     ArrayNode::Boolean(_) => return Err(Error::VALUE),
                     ArrayNode::Error(error) => return Err(error.clone()),
                 }

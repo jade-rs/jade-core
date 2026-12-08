@@ -3164,6 +3164,27 @@ fn windows_excel_unary_finite_number_text() {
     ));
 }
 
+#[test]
+fn r20_replace_formatted_positions_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-replace-formatted-positions.xlsx"
+    ));
+}
+
+#[test]
+fn r20_replacement_formatted_controls_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-replacement-formatted-controls.xlsx"
+    ));
+}
+
+#[test]
+fn r20_substitute_boundaries_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-substitute-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
