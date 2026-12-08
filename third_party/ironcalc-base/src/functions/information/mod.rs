@@ -168,9 +168,9 @@ impl<'a> Model<'a> {
                 )
             }
         };
-        // Scalar queries use the first cell. Legacy array formulas can inspect every
-        // cell in the first area without evaluating the referenced formulas.
-        if !self.is_legacy_array_formula(cell) {
+        // Scalar queries use the first cell. Array contexts inspect every cell
+        // in the first area without evaluating the referenced formulas.
+        if self.formula_query_array_caller != Some(cell) && !self.is_legacy_array_formula(cell) {
             return query(self, left);
         }
         let rows = (right.row - left.row + 1) as usize;

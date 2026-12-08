@@ -789,6 +789,13 @@ fn windows_excel_formula_info_cse() {
     compare_in_place_formulas(bytes, 2..=57, 5, 56);
 }
 
+#[test]
+fn windows_excel_formula_query_nested() {
+    compare_imported_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-query-nested.xlsx"
+    ));
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,

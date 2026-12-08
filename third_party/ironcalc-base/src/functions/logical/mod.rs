@@ -119,6 +119,19 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         preserve_reference: bool,
     ) -> CalcResult {
+        // An enclosing array consumer does not lift formula queries in IF's
+        // arguments. A legacy array formula still evaluates them as arrays.
+        self.with_formula_query_array_caller(None, |model| {
+            model.evaluate_if_inner(args, cell, preserve_reference)
+        })
+    }
+
+    fn evaluate_if_inner(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
         if args.len() != 2 && args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
