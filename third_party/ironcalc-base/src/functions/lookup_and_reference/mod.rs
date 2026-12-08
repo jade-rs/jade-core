@@ -392,10 +392,16 @@ impl<'a> Model<'a> {
         match source {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;
+                let num_cols = (right.column - left.column + 1) as usize;
                 let (row_eff, col_eff) =
                     index_effective_indices(num_rows, row_num, col_num, two_arg);
-                let num_cols = (right.column - left.column + 1) as usize;
-                if row_eff > num_rows || col_eff > num_cols {
+                if row_eff > num_rows
+                    || col_eff > num_cols
+                    || (two_arg
+                        && num_rows > 1
+                        && num_cols > 1
+                        && self.is_legacy_array_formula(cell))
+                {
                     return CalcResult::Error {
                         error: Error::REF,
                         origin: cell,

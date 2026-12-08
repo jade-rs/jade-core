@@ -839,6 +839,13 @@ fn sum_index_reference_arguments_match_windows_excel() {
     ));
 }
 
+#[test]
+fn index_cse_reference_form_matches_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-index-cse-reference-form.xlsx");
+    compare_in_place_formulas(bytes, 2..=217, 3, 216);
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
