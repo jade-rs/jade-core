@@ -418,23 +418,34 @@ fn search_wildcard_pattern(needle: &str, dbcs: bool) -> String {
         return pattern;
     }
 
-    // A single question mark without a star matches one byte in SEARCHB.
+    // With a literal suffix, a pair of question marks must span two bytes.
     // The wildcard converter escapes literal dots and stars in the pattern.
     let mut chars = pattern.char_indices();
-    let mut question = None;
+    let mut questions = None;
     while let Some((offset, c)) = chars.next() {
         match c {
             '\\' => {
                 let _ = chars.next();
             }
-            '.' if question.is_none() => question = Some(offset),
-            '.' | '*' => return pattern,
+            '.' => match &mut questions {
+                None => questions = Some(offset..offset + 1),
+                Some(run) if run.len() == 1 && run.end == offset && offset + 1 < pattern.len() => {
+                    run.end += 1;
+                }
+                _ => return pattern,
+            },
+            '*' => return pattern,
             _ => {}
         }
     }
-    if let Some(offset) = question {
-        const SINGLE_DBCS_BYTE: &str = r"(?-i:[\x00-\x7F\u{FF61}-\u{FF9F}\u{F0000}-\u{F07FF}])";
-        pattern.replace_range(offset..offset + 1, SINGLE_DBCS_BYTE);
+    if let Some(run) = questions {
+        const SINGLE_BYTE_UNITS: &str = r"\x00-\x7F\u{FF61}-\u{FF9F}\u{F0000}-\u{F07FF}";
+        let bytes = if run.len() == 1 {
+            format!("(?-i:[{SINGLE_BYTE_UNITS}])")
+        } else {
+            format!("(?-i:[{SINGLE_BYTE_UNITS}]{{2}}|[^{SINGLE_BYTE_UNITS}])")
+        };
+        pattern.replace_range(run, &bytes);
     }
     pattern
 }
