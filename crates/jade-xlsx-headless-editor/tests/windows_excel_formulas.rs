@@ -3389,6 +3389,13 @@ fn windows_excel_power_formatted_arguments_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_text_search_formatted_start() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-search-formatted-start.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
