@@ -3452,6 +3452,13 @@ fn windows_excel_character_code_formatted_number() {
     ));
 }
 
+#[test]
+fn windows_excel_information_predicate_unions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-information-predicate-unions.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

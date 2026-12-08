@@ -46,6 +46,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |_, value| {
+            let value = match value {
+                CalcResult::ReferenceUnion(_) => CalcResult::reference_union_value_error(cell),
+                value => value,
+            };
             CalcResult::Boolean(predicate(&value))
         })
     }
