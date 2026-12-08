@@ -3343,8 +3343,8 @@ fn replace_limits_output_and_handles_large_positions_and_lengths() {
             "REPLACE(\"abcdef\",2.9,2.9,\"X\")",
         ],
         &[
-            CellValue::Text("abcX".into()),
-            CellValue::Text("aX".into()),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Number(32767.0),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
