@@ -6308,3 +6308,17 @@ fn windows_excel_n_t_reference_origin_1904() {
         "../../../public/fixtures/windows-excel-n-t-reference-origin-1904.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_formula_queries_extents_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-queries-extents-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_formula_queries_extents_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-queries-extents-1904.xlsx"
+    ));
+}
