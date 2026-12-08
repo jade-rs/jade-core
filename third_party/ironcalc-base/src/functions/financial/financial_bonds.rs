@@ -4,6 +4,7 @@ use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     formatter::dates::from_excel_date,
+    functions::lookup_and_reference::array_node_to_calc_result,
     model::Model,
 };
 
@@ -846,6 +847,16 @@ impl<'a> Model<'a> {
                             cell,
                             "Expected a single-cell reference".into(),
                         ));
+                    }
+                    CalcResult::Array(rows) if !self.is_legacy_array_formula(cell) => {
+                        let Some(first) = rows.first().and_then(|row| row.first()) else {
+                            return Err(CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Expected a value in the array".into(),
+                            ));
+                        };
+                        array_node_to_calc_result(first, cell)
                     }
                     value => value,
                 };
