@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::date_and_time::parse_timevalue_clock;
-use super::japanese::to_halfwidth;
+use super::japanese::{era_text_serial, to_halfwidth};
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
@@ -349,6 +349,7 @@ impl<'a> Model<'a> {
             return parse_conversion_number_text(&text, self.locale)
                 .or_else(|| parse_mixed_fraction_text(&text))
                 .or_else(|| self.formatted_calendar_number(&text))
+                .or_else(|| era_text_serial(&text, self.locale))
                 .or_else(|| {
                     let clock = text.trim_end_matches(' ');
                     if clock.ends_with(':') && !clock.starts_with(char::is_whitespace) {
