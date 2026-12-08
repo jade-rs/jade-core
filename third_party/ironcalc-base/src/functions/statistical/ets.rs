@@ -206,7 +206,7 @@ impl Series {
             return Err(EtsError::Number);
         }
         let end = dates[dates.len() - 1];
-        let differences: Vec<f64> = dates.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let mut differences: Vec<f64> = dates.windows(2).map(|pair| pair[1] - pair[0]).collect();
         let step = differences.iter().cloned().fold(f64::MAX, f64::min);
         let even = differences.iter().all(|difference| {
             let ratio = difference / step;
@@ -264,13 +264,25 @@ impl Series {
             }
             let calendar_confidence_window =
                 every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
-            // When a gapped monthly series has a clear cadence and no short
-            // February intervals, Excel reports its shortest observed gap.
-            let step_size = if every == 1
+            let step_size = if every == 1 && missing == 0 {
+                // Excel reports the most common day interval, using the shorter one on ties.
+                differences.sort_unstable_by(f64::total_cmp);
+                differences
+                    .chunk_by(|first, second| first == second)
+                    .max_by(|first, second| {
+                        first
+                            .len()
+                            .cmp(&second.len())
+                            .then_with(|| second[0].total_cmp(&first[0]))
+                    })
+                    .map_or(step, |intervals| intervals[0])
+            } else if every == 1
                 && one_step_majority
                 && missing > 0
                 && (30.0..=31.0).contains(&step)
             {
+                // Gapped monthly series with a clear cadence and no short
+                // February intervals report their shortest observed gap.
                 step
             } else {
                 dates
