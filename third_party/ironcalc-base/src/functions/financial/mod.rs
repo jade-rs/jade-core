@@ -1664,17 +1664,28 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn dollar_fraction_argument(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(_) => self.cast_to_localized_argument_number(value, cell),
+            value => self.required_financial_number(value.clone(), cell),
+        }
+    }
+
     // DOLLARDE(fractional_dollar, fraction)
     pub(crate) fn fn_dollarde(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let fractional_dollar = match model.required_financial_number(values[0].clone(), cell) {
+            let fractional_dollar = match model.dollar_fraction_argument(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let fraction = match model.required_financial_number(values[1].clone(), cell) {
+            let fraction = match model.dollar_fraction_argument(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
@@ -1709,11 +1720,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let decimal_dollar = match model.required_financial_number(values[0].clone(), cell) {
+            let decimal_dollar = match model.dollar_fraction_argument(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let fraction = match model.required_financial_number(values[1].clone(), cell) {
+            let fraction = match model.dollar_fraction_argument(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
