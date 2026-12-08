@@ -360,7 +360,10 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        let source = match self.evaluate_node_with_reference(&args[0], cell) {
+        let source = self.with_formula_query_array_caller(Some(cell), |model| {
+            model.evaluate_node_with_reference(&args[0], cell)
+        });
+        let source = match source {
             CalcResult::ReferenceUnion(areas) => match areas.get(area_num - 1) {
                 Some(area) => CalcResult::Range {
                     left: area.left,

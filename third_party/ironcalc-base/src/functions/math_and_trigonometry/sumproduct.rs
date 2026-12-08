@@ -17,7 +17,10 @@ impl<'a> Model<'a> {
 
         let mut arrays = Vec::with_capacity(args.len());
         for arg in args {
-            let value = match self.evaluate_node_in_context(arg, cell) {
+            let operand = self.with_formula_query_array_caller(Some(cell), |model| {
+                model.evaluate_node_in_context(arg, cell)
+            });
+            let value = match operand {
                 CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
                 value => value,
             };

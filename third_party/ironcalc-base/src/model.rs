@@ -220,6 +220,7 @@ pub struct Model<'a> {
     // Anchors that produced actual arrays in this evaluation, including 1x1
     // arrays whose first element is an error. Failed spills are not included.
     pub(crate) evaluated_arrays: HashSet<(u32, i32, i32)>,
+    pub(crate) formula_query_array_caller: Option<CellReferenceIndex>,
     pub(crate) read_trace: Option<crate::dependencies::ReadTrace>,
     /// A Rust internal representation of an Excel workbook
     pub workbook: Workbook,
@@ -860,6 +861,20 @@ impl<'a> Model<'a> {
         self.trace_range_result(cell, &result);
         result
     }
+
+    pub(crate) fn with_formula_query_array_caller(
+        &mut self,
+        caller: Option<CellReferenceIndex>,
+        evaluate: impl FnOnce(&mut Self) -> CalcResult,
+    ) -> CalcResult {
+        // A referenced cell evaluates its own formula, independently of the
+        // consumer's array operand.
+        let previous = std::mem::replace(&mut self.formula_query_array_caller, caller);
+        let result = evaluate(self);
+        self.formula_query_array_caller = previous;
+        result
+    }
+
     fn evaluate_node_in_context_inner(
         &mut self,
         node: &Node,
@@ -2227,6 +2242,7 @@ impl<'a> Model<'a> {
             source_formula_areas: Vec::new(),
             source_formula_exclusions: HashSet::new(),
             evaluated_arrays: HashSet::new(),
+            formula_query_array_caller: None,
             calculation: Default::default(),
             circular: false,
             read_trace: None,
