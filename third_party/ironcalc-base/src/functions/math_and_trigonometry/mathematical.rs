@@ -1037,11 +1037,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_number(values[1].clone(), cell) {
+            let y = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };

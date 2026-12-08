@@ -97,14 +97,11 @@ pub(crate) fn bcast_idx(len: usize, i: usize) -> Option<usize> {
 }
 
 /// Unify how we map booleans/strings to f64
-fn to_f64(value: &ArrayNode) -> Result<f64, Error> {
+fn to_f64(model: &Model<'_>, value: &ArrayNode) -> Result<f64, Error> {
     match value {
         ArrayNode::Number(f) => Ok(*f),
         ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        ArrayNode::String(s) => match s.parse::<f64>() {
-            Ok(f) => Ok(f),
-            Err(_) => Err(Error::VALUE),
-        },
+        ArrayNode::String(text) => model.text_position_number(text).ok_or(Error::VALUE),
         ArrayNode::Error(err) => Err(err.clone()),
         ArrayNode::Empty => Ok(0.0),
     }
@@ -167,7 +164,7 @@ impl<'a> Model<'a> {
                 for row in a2 {
                     let mut data_row = Vec::new();
                     for node in row {
-                        data_row.push(to_node(to_f64(&node).and_then(|f2| evaluate(f1, f2))));
+                        data_row.push(to_node(to_f64(self, &node).and_then(|f2| evaluate(f1, f2))));
                     }
                     array.push(data_row);
                 }
@@ -182,7 +179,7 @@ impl<'a> Model<'a> {
                 for row in a1 {
                     let mut data_row = Vec::new();
                     for node in row {
-                        data_row.push(to_node(to_f64(&node).and_then(|f1| evaluate(f1, f2))));
+                        data_row.push(to_node(to_f64(self, &node).and_then(|f1| evaluate(f1, f2))));
                     }
                     array.push(data_row);
                 }
@@ -212,7 +209,7 @@ impl<'a> Model<'a> {
 
                         let result = match (val1, val2) {
                             (Some(v1), Some(v2)) => {
-                                to_f64(v1).and_then(|f1| evaluate(f1, to_f64(v2)?))
+                                to_f64(self, v1).and_then(|f1| evaluate(f1, to_f64(self, v2)?))
                             }
                             _ => Err(Error::NA),
                         };
