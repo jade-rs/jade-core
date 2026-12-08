@@ -5848,6 +5848,20 @@ fn windows_excel_zero_present_value_payment_1904() {
 }
 
 #[test]
+fn windows_excel_long_zero_present_value_interest_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-zero-present-value-interest-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_zero_present_value_interest_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-zero-present-value-interest-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_tail_distributions_localized_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-tail-distributions-localized-1900.xlsx"
