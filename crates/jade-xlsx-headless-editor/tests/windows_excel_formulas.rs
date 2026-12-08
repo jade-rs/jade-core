@@ -818,6 +818,12 @@ fn choose_fraction_indices_match_windows_excel() {
 }
 
 #[test]
+fn choose_clock_indices_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-choose-clock-indices.xlsx");
+    compare_in_place_formulas(bytes, 2..=330, 2, 0);
+}
+
+#[test]
 fn countblank_reference_arguments_match_windows_excel() {
     let bytes = include_bytes!(
         "../../../public/fixtures/windows-excel-countblank-reference-arguments.xlsx"

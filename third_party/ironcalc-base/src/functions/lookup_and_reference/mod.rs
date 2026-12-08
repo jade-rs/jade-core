@@ -9,6 +9,7 @@ use crate::{
     utils::ParsedReference,
 };
 
+use super::date_and_time::parse_timevalue_clock;
 use super::japanese::to_halfwidth;
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
@@ -42,8 +43,15 @@ fn floor_integer_argument(number: f64) -> f64 {
 
 fn coerce_choose_index(index: CalcResult) -> CalcResult {
     match index {
-        CalcResult::String(text) => parse_mixed_fraction_text(&to_halfwidth(&text))
-            .map_or(CalcResult::String(text), CalcResult::Number),
+        CalcResult::String(text) => {
+            let number = parse_mixed_fraction_text(&to_halfwidth(&text)).or_else(|| {
+                if text.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                parse_timevalue_clock(&text)
+            });
+            number.map_or(CalcResult::String(text), CalcResult::Number)
+        }
         value => value,
     }
 }
