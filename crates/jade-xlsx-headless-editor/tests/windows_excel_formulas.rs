@@ -2258,6 +2258,34 @@ fn windows_excel_complex_operand_types() {
     ));
 }
 
+#[test]
+fn windows_excel_sum_pairs_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-pairs-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sum_pairs_shapes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-pairs-shapes.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sum_pairs_errors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-pairs-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sum_pairs_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-pairs-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
