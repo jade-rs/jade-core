@@ -873,17 +873,11 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             },
         };
-        if text.starts_with(char::is_whitespace) {
+        if !indirect::normalize_reference_padding(&mut text) {
             return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
         }
 
         let (left, right) = if use_a1 {
-            if let Some(separator) = text.rfind('!') {
-                let start = separator + 1;
-                let reference = &text[start..];
-                let spaces = reference.len() - reference.trim_start_matches(' ').len();
-                text.drain(start..start + spaces);
-            }
             match ParsedReference::parse_reference_formula(
                 Some(cell.sheet),
                 &text,

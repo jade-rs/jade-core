@@ -11,6 +11,25 @@ enum Endpoint {
     Column(i32),
 }
 
+pub(super) fn normalize_reference_padding(text: &mut String) -> bool {
+    let padding = |character: char| matches!(character, ' ' | '\n' | '\u{3000}');
+    text.truncate(text.trim_end_matches(padding).len());
+    if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
+        return false;
+    }
+    if let Some(separator) = text.rfind('!') {
+        let start = separator + 1;
+        let reference = &text[start..];
+        let trimmed = reference.trim_start_matches(padding);
+        if trimmed.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let padding_len = reference.len() - trimmed.len();
+        text.drain(start..start + padding_len);
+    }
+    true
+}
+
 fn coordinate(text: &str, current: i32, limit: i32) -> Option<i32> {
     if text.is_empty() {
         return Some(current);
@@ -61,7 +80,6 @@ fn sheet_ref(
     default_sheet: u32,
     find_sheet: impl FnOnce(&str) -> Option<u32>,
 ) -> Option<(u32, &str)> {
-    let text = text.trim_end();
     Some(if let Some((qualifier, local)) = text.rsplit_once('!') {
         let sheet = if let Some(quoted) = qualifier.strip_prefix('\'') {
             let quoted = quoted.strip_suffix('\'')?;
@@ -78,7 +96,7 @@ fn sheet_ref(
             }
             find_sheet(qualifier)?
         };
-        (sheet, local.trim_start_matches(' '))
+        (sheet, local)
     } else {
         (default_sheet, text)
     })

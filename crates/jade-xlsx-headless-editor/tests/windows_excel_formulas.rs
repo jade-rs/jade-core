@@ -2192,6 +2192,13 @@ fn windows_excel_indirect_defined_names() {
 }
 
 #[test]
+fn indirect_reference_padding_matches_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-indirect-reference-padding.xlsx");
+    compare_in_place_formulas(bytes, 2..=248, 2, 0);
+}
+
+#[test]
 fn windows_excel_financial_growth_errors() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-financial-growth-errors.xlsx"
