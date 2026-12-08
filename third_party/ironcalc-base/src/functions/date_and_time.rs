@@ -212,21 +212,22 @@ macro_rules! time_part_fn {
             if args.len() != 1 {
                 return CalcResult::new_args_number_error(cell);
             }
-            self.map_scalar_values(&args[0], cell, |model, value| {
-                let value = match value {
+            self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+                let normalized = match &values[0] {
                     CalcResult::String(text) if !text.is_ascii() && text.contains([':', '：']) => {
-                        CalcResult::String(super::japanese::to_halfwidth(&text))
+                        Some(CalcResult::String(super::japanese::to_halfwidth(text)))
                     }
-                    value => value,
+                    _ => None,
                 };
-                let clock = match &value {
+                let value = normalized.as_ref().unwrap_or(&values[0]);
+                let clock = match value {
                     CalcResult::String(text) if !text.starts_with(char::is_whitespace) => {
                         parse_timevalue_clock(text)
                     }
                     _ => None,
                 };
                 let number =
-                    clock.map_or_else(|| model.cast_to_formatted_argument_number(&value, cell), Ok);
+                    clock.map_or_else(|| model.cast_to_formatted_argument_number(value, cell), Ok);
                 let value = match number {
                     Ok(value) => value,
                     Err(error) => return error,
