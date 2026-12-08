@@ -1757,7 +1757,7 @@ impl<'a> Model<'a> {
             let mut numbers = [0.0; N];
             for (number, value) in numbers.iter_mut().zip(values) {
                 let converted = if coerce_booleans {
-                    model.cast_to_number(value.clone(), cell)
+                    model.cast_to_formatted_argument_number(value, cell)
                 } else {
                     model.cast_to_number_no_bools(value.clone(), cell)
                 };
