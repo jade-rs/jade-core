@@ -832,6 +832,13 @@ fn sqrtpi_reference_arguments_match_windows_excel() {
     compare_in_place_formulas(bytes, 2..=28, 2, 27);
 }
 
+#[test]
+fn sum_index_reference_arguments_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-index-reference-arguments.xlsx"
+    ));
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,

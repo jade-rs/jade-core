@@ -270,7 +270,7 @@ impl<'a> Model<'a> {
             let value = match arg {
                 Node::ReferenceKind { .. }
                 | Node::FunctionKind {
-                    kind: crate::functions::Function::If,
+                    kind: crate::functions::Function::If | crate::functions::Function::Index,
                     ..
                 } => self.evaluate_node_with_reference(arg, cell),
                 _ => self.evaluate_node_in_context(arg, cell),
