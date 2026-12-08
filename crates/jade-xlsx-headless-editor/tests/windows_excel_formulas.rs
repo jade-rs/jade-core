@@ -1951,6 +1951,20 @@ fn windows_excel_address_scientific_text() {
 }
 
 #[test]
+fn windows_excel_address_year_month_1900() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-year-month-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_year_month_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-year-month-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_db_field_selection() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-db-field-selection.xlsx"
