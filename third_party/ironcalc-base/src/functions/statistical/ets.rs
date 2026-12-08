@@ -919,23 +919,23 @@ mod tests {
     #[test]
     fn a_gap_is_completed_and_dates_sorted() {
         let series = Series::new(
-            &numbers(&[3.0, 1.0, 7.0]),
-            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
             true,
             Aggregation::Average,
         )
         .unwrap();
-        // Steps of 2 from 1: 1, 3, 5 (missing), 7.
-        assert_eq!(series.values, vec![1.0, 3.0, 5.0, 7.0]);
+        // Steps of 2 from 1: 1, 3, 5 (missing), 7, 9.
+        assert_eq!(series.values, vec![1.0, 3.0, 5.0, 7.0, 9.0]);
         assert_eq!(series.step_size, 2.0);
         let zeros = Series::new(
-            &numbers(&[3.0, 1.0, 7.0]),
-            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
             false,
             Aggregation::Average,
         )
         .unwrap();
-        assert_eq!(zeros.values, vec![1.0, 3.0, 0.0, 7.0]);
+        assert_eq!(zeros.values, vec![1.0, 3.0, 0.0, 7.0, 9.0]);
     }
 
     #[test]
