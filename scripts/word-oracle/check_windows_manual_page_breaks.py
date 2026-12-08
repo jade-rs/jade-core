@@ -2111,6 +2111,10 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-kept-tab-ideo-hair-para-end',
         'ptab-kept-tab-ideo-nbsp-para-end',
         'ptab-kept-tab-nbsp-ideo-para-end',
+        'ptab-kept-tab-ideo-medium-math-para-end-split',
+        'ptab-kept-tab-punctuation-ideo-para-end-split',
+        'ptab-kept-tab-ideo-sixth-para-end-split',
+        'ptab-kept-tab-third-double-para-end-split',
         'ptab-kept-tab-quarter-para-end',
         'ptab-kept-tab-after-br-hair-ideo',
         'ptab-kept-tab-after-page-hair-ideo',
@@ -2693,7 +2697,17 @@ def check_bordered_proportional_pictures(
         ('proportional-picture-border-chain-lead', '219ddb43ef37919133f60f4fefcda3eb1828dde338a9156d6bb81e9b50499b63',
          (case for case, _, _ in consecutive_leading_picture_column_border_variants())),
     )
+    from generate_windows_picture_tab_run_boundaries import run_boundary_cases
+
     print_layout_captures = (
+        ('proportional-picture-border-mix-ptab-kept-tab-ideo-medium-math-para-end-split', '0e8e526cb394c2eb6b7576fa97d398e622a9bf77c7d1e898696a5ab9045ea0ff',
+         run_boundary_cases('kept-tab-ideo-medium-math-para-end', 'split')),
+        ('proportional-picture-border-mix-ptab-kept-tab-punctuation-ideo-para-end-split', 'f6909945ca9e8c7cfca294db4c694d55f60f0033c5ce66156a4a201ac649df24',
+         run_boundary_cases('kept-tab-punctuation-ideo-para-end', 'split')),
+        ('proportional-picture-border-mix-ptab-kept-tab-ideo-sixth-para-end-split', 'bdd8c8b9a11f4f76fad5a8ed49f47c2189c0ac425b16717808fe677e5e7aab88',
+         run_boundary_cases('kept-tab-ideo-sixth-para-end', 'split')),
+        ('proportional-picture-border-mix-ptab-kept-tab-third-double-para-end-split', '2914afe234a79b0fa93838a72a79bff5e53ef6231c3d2aef1e1c1ca78145a43e',
+         run_boundary_cases('kept-tab-third-double-para-end', 'split')),
         ('proportional-picture-border-mix-ptab-kept-tab-after-br-medium-math-ideo', '175840d7ac5d4165d48da1892907e2892f069b98ba4e6e29fe02c0b230c48a2d',
          (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-br-medium-math-ideo'))),
         ('proportional-picture-border-mix-ptab-kept-tab-after-br-punctuation-ideo', '06aa18748b68367533162846e284d085e277efc0117b14201f32456cd5b684e8',
