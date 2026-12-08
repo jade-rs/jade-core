@@ -200,8 +200,14 @@ fn compute_ipmt(
             } else {
                 rate
             };
-            let balance = future_value - (present_value + future_value) * remaining_discount;
-            let interest = balance * interest_rate;
+            let discounted_balance = (present_value + future_value) * remaining_discount;
+            // Excel treats a subnormal discounted balance as zero.
+            let discounted_balance = if discounted_balance.is_subnormal() {
+                0.0
+            } else {
+                discounted_balance
+            };
+            let interest = (future_value - discounted_balance) * interest_rate;
             if !interest.is_finite() {
                 return Err((Error::NUM, "Invalid result".to_string()));
             }
