@@ -166,6 +166,10 @@ fn acc_find_pcd_ncd(
         }
         trailing = front;
         front = acc_change_month(front, num_months, return_last)?;
+        // The next coupon must fit in Excel's calendar even if settlement does.
+        if front.year() > 9999 {
+            return Err("Coupon date exceeds Excel's supported year range".into());
+        }
     }
 }
 
