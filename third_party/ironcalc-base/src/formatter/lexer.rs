@@ -376,6 +376,40 @@ impl Lexer {
         token
     }
 
+    pub(super) fn fraction_parts(mut self) -> Option<(String, String, String)> {
+        let prefix = self.fraction_affix(true)?;
+        let start = self.position;
+        while let Some('#' | '0' | '?' | ' ') = self.peek_char() {
+            self.read_next_char();
+        }
+        if self.read_next_char() != Some('/') {
+            return None;
+        }
+        while let Some('#' | '?' | '0'..='9') = self.peek_char() {
+            self.read_next_char();
+        }
+        let body = self.chars[start..self.position].iter().collect();
+        let suffix = self.fraction_affix(false)?;
+        Some((body, prefix, suffix))
+    }
+
+    fn fraction_affix(&mut self, prefix: bool) -> Option<String> {
+        let mut affix = String::new();
+        loop {
+            match self.peek_char() {
+                None => return Some(affix),
+                Some('#' | '0' | '?') if prefix => return Some(affix),
+                Some('\\') => return None,
+                _ => {}
+            }
+            match self.next_token() {
+                Token::Literal(c @ (' ' | '$' | '€' | '(' | ')')) => affix.push(c),
+                Token::Currency(text) | Token::Text(text) => affix.push_str(&text),
+                _ => return None,
+            }
+        }
+    }
+
     pub(super) fn has_repeated_currency(&mut self) -> bool {
         let mut has_currency = false;
         loop {
