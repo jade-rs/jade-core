@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::Function;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -9,6 +10,7 @@ use crate::{
 #[derive(PartialEq)]
 pub(in crate::functions) enum StatisticalArgumentMode {
     NumericCollections,
+    Sum,
     Product,
     SumOfSquares,
     ExtremaA,
@@ -167,10 +169,21 @@ impl<'a> Model<'a> {
             Ok(())
         };
         for arg in args {
-            let value = match self
-                .evaluate_node_with_reference(arg, cell)
-                .into_reference_areas()
-            {
+            let preserve_reference = mode != StatisticalArgumentMode::Sum
+                || matches!(
+                    arg,
+                    Node::ReferenceKind { .. }
+                        | Node::FunctionKind {
+                            kind: Function::If | Function::Index,
+                            ..
+                        }
+                );
+            let value = if preserve_reference {
+                self.evaluate_node_with_reference(arg, cell)
+            } else {
+                self.evaluate_node_in_context(arg, cell)
+            };
+            let value = match value.into_reference_areas() {
                 Ok(areas) => {
                     if let Err(error) = self.visit_reference_values(areas, cell, |value| {
                         match value {
@@ -206,7 +219,12 @@ impl<'a> Model<'a> {
                         StatisticalNumberOrigin::Argument,
                     );
                 }
-                value @ CalcResult::Lambda(_) if mode == StatisticalArgumentMode::Product => {
+                value @ CalcResult::Lambda(_)
+                    if matches!(
+                        mode,
+                        StatisticalArgumentMode::Sum | StatisticalArgumentMode::Product
+                    ) =>
+                {
                     f(
                         self.cast_to_number(value, cell)?,
                         StatisticalNumberOrigin::Argument,
