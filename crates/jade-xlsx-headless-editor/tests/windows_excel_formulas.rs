@@ -2394,6 +2394,20 @@ fn windows_excel_complex_notation() {
     ));
 }
 
+#[test]
+fn windows_excel_complex_polar_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-polar-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_complex_polar_axes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-polar-axes.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
