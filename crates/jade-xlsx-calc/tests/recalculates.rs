@@ -974,7 +974,7 @@ fn standardize_broadcasts_values_means_and_deviations() {
             CellValue::Text("{#NUM!,#NUM!;1,3}".into()),
             CellValue::Text("{#N/A,#DIV/0!;#N/A,#DIV/0!}".into()),
             CellValue::Text("{#N/A,#N/A}".into()),
-            CellValue::Text("{1,#VALUE!}".into()),
+            CellValue::Text("{1,-0.5}".into()),
             CellValue::Number(64.0),
             CellValue::Number(2.0 / 1.5),
         ],

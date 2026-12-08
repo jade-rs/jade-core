@@ -2843,6 +2843,19 @@ fn windows_excel_reference_axis_cse() {
     ));
 }
 
+#[test]
+fn windows_excel_standardize() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-standardize.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_standardize_array() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-standardize-array.xlsx");
+    compare_in_place_formulas(bytes, 2..=9, 0, 8);
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
