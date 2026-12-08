@@ -723,6 +723,13 @@ fn bond_duration_arguments_match_windows_excel() {
 }
 
 #[test]
+fn bond_duration_array_arguments_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-bond-duration-array-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=53, 0, 0);
+}
+
+#[test]
 fn windows_excel_coupon_references() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-coupon-references.xlsx"
