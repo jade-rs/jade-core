@@ -2638,6 +2638,13 @@ fn windows_excel_f_density_underflow_bracket() {
     ));
 }
 
+#[test]
+fn windows_excel_isref_operands() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-isref-operands.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
