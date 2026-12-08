@@ -1598,13 +1598,19 @@ impl SkiaPainter {
         }
     }
 
+    fn shape_contextual_paint(&self, font: &Font, text: &str) -> Option<contextual_text::GlyphRun> {
+        contextual_text::shape_for_paint(font, text, || {
+            matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_))
+        })
+    }
+
     /// [`Painter::try_fill_shaped_text`]: shapes `text` with the descriptor's
     /// OpenType features and draws the glyphs the font substitutes, each at
     /// its cluster's x.
     fn fill_shaped(&self, text: &str, clusters: &[(usize, f64)], y: f64) -> bool {
         if text.starts_with(jade_painter::is_arabic) && !clusters.is_empty() {
             let font = self.font_covering(text);
-            let Some(shaped) = contextual_text::shape(&font, text) else {
+            let Some(shaped) = self.shape_contextual_paint(&font, text) else {
                 return false;
             };
             let origin = (0.0, self.baseline_y(&font, y));
@@ -2291,7 +2297,7 @@ impl SkiaPainter {
                     Some(glyph),
                 );
                 pen += glyph.advance(&font, paint);
-            } else if let Some(shaped) = contextual_text::shape(&font, run) {
+            } else if let Some(shaped) = self.shape_contextual_paint(&font, run) {
                 self.draw_contextual_text(&font, run, &shaped, (pen, baseline_y), paint, &[]);
                 pen += shaped.advance(&font);
             } else {
