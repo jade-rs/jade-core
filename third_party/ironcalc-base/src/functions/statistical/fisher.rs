@@ -51,6 +51,24 @@ fn f_two_df_log_tail(x: f64, df2: f64) -> f64 {
     }
 }
 
+fn f_two_denominator_density(x: f64, df1: f64) -> f64 {
+    // The beta density has second shape 1, so its normalization reduces to the first shape.
+    let shape = df1 / 2.0;
+    let weighted_x = shape * x;
+    let log_ratio = if weighted_x < 1.0 {
+        weighted_x.ln() - weighted_x.ln_1p()
+    } else {
+        -weighted_x.recip().ln_1p()
+    };
+    let log_scale = (x + shape.recip()).ln();
+    let density = ((shape - 1.0) * log_ratio - 2.0 * log_scale).exp();
+    if density.is_subnormal() {
+        0.0
+    } else {
+        density
+    }
+}
+
 fn f_large_df_probability(x: f64, df1: f64, df2: f64, central: bool) -> Option<f64> {
     if df1 == 1.0 {
         // The square of a Student t variable has an F(1, df2) law.
@@ -223,6 +241,8 @@ impl<'a> Model<'a> {
                 2.0 => 1.0,
                 _ => 0.0,
             }
+        } else if df2 == 2.0 {
+            f_two_denominator_density(x, df1)
         } else if df1 == 2.0 && df2 >= 1.0e9 {
             let ratio = x / (df2 / 2.0);
             (f_two_df_log_tail(x, df2) - ratio.ln_1p()).exp()
