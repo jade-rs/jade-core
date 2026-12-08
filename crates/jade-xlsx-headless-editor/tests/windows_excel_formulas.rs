@@ -2898,6 +2898,41 @@ fn windows_excel_geometric_harmonic_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_geometric_harmonic_magnitudes_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-harmonic-magnitudes.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_mean_binary_holdout_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-mean-binary-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_harmonic_mean_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-harmonic-mean-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_harmonic_tiny_threshold_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-harmonic-tiny-threshold.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_mean_tiny_pairs_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-mean-tiny-pairs.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
