@@ -3,9 +3,9 @@ mod isomitted;
 mod cell_info;
 
 use crate::{
-    calc_result::CalcResult,
+    calc_result::{CalcResult, Range},
     cast::calc_result_to_array_node,
-    constants::COLUMN_WIDTH_FACTOR,
+    constants::{COLUMN_WIDTH_FACTOR, LAST_COLUMN, LAST_ROW},
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -16,6 +16,35 @@ use crate::{
     model::{Model, ParsedDefinedName},
     types::HorizontalAlignment,
 };
+
+fn cell_address(
+    reference: CellReferenceIndex,
+    remaining_areas: impl Iterator<Item = Range>,
+) -> Option<String> {
+    let point = |cell: CellReferenceIndex| {
+        let column = number_to_column(cell.column)?;
+        Some(format!("${column}${}", cell.row))
+    };
+    let mut address = point(reference)?;
+    for Range { left, right } in remaining_areas {
+        let area = if left.column == 1 && right.column == LAST_COLUMN {
+            format!("${}:${}", left.row, right.row)
+        } else if left.row == 1 && right.row == LAST_ROW {
+            format!(
+                "${}:${}",
+                number_to_column(left.column)?,
+                number_to_column(right.column)?
+            )
+        } else if left == right {
+            point(left)?
+        } else {
+            format!("{}:{}", point(left)?, point(right)?)
+        };
+        address.push(',');
+        address.push_str(&area);
+    }
+    Some(address)
+}
 
 /// What INFO("system") names the operating system: "mac" and "pcdos" as
 /// Excel does, the system's own name elsewhere.
@@ -455,41 +484,33 @@ impl<'a> Model<'a> {
             Ok(s) => s.to_uppercase(),
             Err(e) => return e,
         };
-        let reference = if arg_count == 2 {
-            match self.evaluate_node_with_reference(&args[1], cell) {
-                CalcResult::Range { left, right: _ } => {
-                    // we just take the left cell of the range
-                    left
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    return CalcResult::Error {
-                        error: Error::VALUE,
-                        origin: cell,
-                        message: "Argument must be a reference".to_string(),
-                    }
-                }
-            }
+        let value = if arg_count == 2 {
+            self.evaluate_node_with_reference(&args[1], cell)
         } else {
-            CellReferenceIndex {
-                sheet: cell.sheet,
-                row: cell.row,
-                column: cell.column,
+            CalcResult::Range {
+                left: cell,
+                right: cell,
             }
+        };
+        let mut areas = match value.into_reference_areas() {
+            Ok(areas) => areas,
+            Err(error @ CalcResult::Error { .. }) => return error,
+            Err(_) => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Argument must be a reference".into(),
+                )
+            }
+        };
+        let Some(reference) = areas.next().map(|area| area.left) else {
+            return CalcResult::new_error(Error::VALUE, cell, "Reference has no areas".into());
         };
         match info_type.as_str() {
             "ADDRESS" => {
-                let column = match number_to_column(reference.column) {
-                    Some(c) => c,
-                    None => {
-                        return CalcResult::Error {
-                            error: Error::VALUE,
-                            origin: cell,
-                            message: "Invalid column".to_string(),
-                        }
-                    }
+                let Some(address) = cell_address(reference, areas) else {
+                    return CalcResult::new_error(Error::VALUE, cell, "Invalid column".into());
                 };
-                let address = format!("${}${}", column, reference.row);
                 if reference.sheet == cell.sheet {
                     return CalcResult::String(address);
                 }
