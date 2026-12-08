@@ -576,7 +576,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_power(&mut self) -> Node {
-        let at_formula_start = self.lexer.get_position() == 0;
         let mut next_token = self.lexer.peek_token();
         let starts_with_plus = next_token == TokenType::Addition(token::OpSum::Add);
         let mut minus_count = 0;
@@ -600,12 +599,13 @@ impl<'a> Parser<'a> {
                 right: Box::new(t),
             }
         }
-        next_token = self.lexer.peek_token();
-        if at_formula_start && starts_with_plus && next_token == TokenType::EOF {
-            if let Node::OpSumKind { parenthesized, .. } = &mut t {
-                *parenthesized = true;
-            }
+        if starts_with_plus && minus_count == 0 {
+            t = Node::UnaryKind {
+                kind: token::OpUnary::Plus,
+                right: Box::new(t),
+            };
         }
+        next_token = self.lexer.peek_token();
         while next_token == TokenType::Percent {
             self.lexer.advance_token();
             t = Node::UnaryKind {

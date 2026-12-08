@@ -1140,15 +1140,21 @@ impl<'a> Model<'a> {
                 format!("Variable name \"{name}\" not found."),
             ),
             CompareKind { kind, left, right } => self.handle_comparison(left, right, cell, kind),
+            UnaryKind {
+                kind: OpUnary::Plus,
+                right,
+            } => self.map_scalar_values_with_singleton_references(right, cell, |_, value| value),
             UnaryKind { kind, right } => self.map_scalar_values(right, cell, |model, value| {
                 let number = match model.cast_to_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
-                CalcResult::Number(match kind {
-                    OpUnary::Minus if crate::arithmetic::is_zero_for_sign(number) => number.abs(),
-                    OpUnary::Minus => -number,
-                    OpUnary::Percentage => number / 100.0,
+                CalcResult::Number(if *kind == OpUnary::Percentage {
+                    number / 100.0
+                } else if crate::arithmetic::is_zero_for_sign(number) {
+                    number.abs()
+                } else {
+                    -number
                 })
             }),
             ErrorKind(kind) => CalcResult::new_error(kind.clone(), cell, "".to_string()),
