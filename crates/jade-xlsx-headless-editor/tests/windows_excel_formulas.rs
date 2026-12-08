@@ -1233,6 +1233,13 @@ fn windows_excel_npv_overflow() {
 }
 
 #[test]
+fn windows_excel_discrete_distribution_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-discrete-distribution-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_binom_range() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-binom-range.xlsx"

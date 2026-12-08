@@ -75,19 +75,19 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let sample_s = match self.get_number(&args[0], cell) {
+        let sample_s = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let draws = match self.get_number(&args[1], cell) {
+        let draws = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let successes = match self.get_number(&args[2], cell) {
+        let successes = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let population = match self.get_number(&args[3], cell) {
+        let population = match self.get_formatted_argument_number(&args[3], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
