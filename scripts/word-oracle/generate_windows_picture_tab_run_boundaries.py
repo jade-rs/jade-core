@@ -19,6 +19,10 @@ def generate(output, kind, mode):
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
+    second = (
+        '<w:r><w:rPr><w:color w:val="146B8C"/></w:rPr><w:t xml:space="preserve">'
+        if mode == 'styled' else blank
+    )
     output.mkdir(parents=True, exist_ok=True)
     for name, original, suffix in run_boundary_cases(kind, mode):
         with (
@@ -32,7 +36,11 @@ def generate(output, kind, mode):
                     before = visible + suffix + end
                     if xml.count(before) != 1:
                         raise ValueError(f'{original} does not have the expected Closing run')
-                    after = visible + end + blank + suffix[0] + end + blank + suffix[1] + end
+                    after = visible + end + blank + suffix[0] + end + second + suffix[1] + end
+                    if mode == 'bookmark':
+                        left = visible + end + blank + suffix[0] + end
+                        after = (left + '<w:bookmarkStart w:id="412" w:name="TabSuffix"/>'
+                                 + second + suffix[1] + end + '<w:bookmarkEnd w:id="412"/>')
                     data = xml.replace(before, after).encode()
                 document.writestr(part, data)
 
@@ -40,7 +48,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split',))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
