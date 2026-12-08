@@ -3607,6 +3607,13 @@ fn windows_excel_dbcs_slice_byte_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_loan_payment_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-loan-payment-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
