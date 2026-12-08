@@ -4120,6 +4120,13 @@ fn windows_excel_gauss_phi_native_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_statistical_interpolation_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-interpolation-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
