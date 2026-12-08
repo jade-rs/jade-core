@@ -737,6 +737,13 @@ fn bond_duration_array_arguments_match_windows_excel() {
 }
 
 #[test]
+fn bond_duration_cse_matches_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-bond-duration-cse.xlsx");
+    // Column B refers to every result, including the array followers.
+    compare_in_place_formulas(bytes, 2..=101, 50, 50);
+}
+
+#[test]
 fn windows_excel_coupon_references() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-coupon-references.xlsx"

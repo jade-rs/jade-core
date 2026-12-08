@@ -837,44 +837,66 @@ impl<'a> Model<'a> {
         if !(5..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let operands = (|| {
-            let mut number = |node: &Node, formatted: bool| {
-                let value = match self.evaluate_node_in_context(node, cell) {
-                    CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
-                    CalcResult::Range { .. } => {
-                        return Err(CalcResult::new_error(
+        if self.is_legacy_array_formula(cell) {
+            return self.map_scalar_arguments_with_single_cells(args, cell, |model, values| {
+                model.bond_duration_from_scalars(cell, modified, |_, index| {
+                    values.get(index).cloned().unwrap_or(CalcResult::EmptyArg)
+                })
+            });
+        }
+        self.bond_duration_from_scalars(cell, modified, |model, index| {
+            let Some(node) = args.get(index) else {
+                return CalcResult::EmptyArg;
+            };
+            match model.evaluate_node_in_context(node, cell) {
+                CalcResult::Range { left, right } if left == right => model.evaluate_cell(left),
+                CalcResult::Range { .. } => CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a single-cell reference".into(),
+                ),
+                CalcResult::Array(rows) => {
+                    let Some(first) = rows.first().and_then(|row| row.first()) else {
+                        return CalcResult::new_error(
                             Error::VALUE,
                             cell,
-                            "Expected a single-cell reference".into(),
-                        ));
-                    }
-                    CalcResult::Array(rows) if !self.is_legacy_array_formula(cell) => {
-                        let Some(first) = rows.first().and_then(|row| row.first()) else {
-                            return Err(CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "Expected a value in the array".into(),
-                            ));
-                        };
-                        array_node_to_calc_result(first, cell)
-                    }
-                    value => value,
-                };
-                if formatted {
-                    self.required_formatted_financial_number(value, cell)
+                            "Expected a value in the array".into(),
+                        );
+                    };
+                    array_node_to_calc_result(first, cell)
+                }
+                value => value,
+            }
+        })
+    }
+
+    fn bond_duration_from_scalars(
+        &mut self,
+        cell: CellReferenceIndex,
+        modified: bool,
+        mut evaluate: impl FnMut(&mut Self, usize) -> CalcResult,
+    ) -> CalcResult {
+        let operands = (|| {
+            let mut number = |model: &mut Self, index| {
+                let value = evaluate(model, index);
+                if index < 2 {
+                    model.required_financial_number(value, cell)
                 } else {
-                    self.required_financial_number(value, cell)
+                    model.required_formatted_financial_number(value, cell)
                 }
             };
-            let settlement = number(&args[0], false)?.floor() as i64;
-            let maturity = number(&args[1], false)?.floor() as i64;
-            let rate = number(&args[2], true)?;
-            let yld = number(&args[3], true)?;
-            let frequency = number(&args[4], true)?.floor() as u32;
+            let settlement = number(self, 0)?.floor() as i64;
+            let maturity = number(self, 1)?.floor() as i64;
+            let rate = number(self, 2)?;
+            let yld = number(self, 3)?;
+            let frequency = number(self, 4)?.floor() as u32;
             validate_frequency(frequency, cell)?;
-            let basis = match args.get(5) {
-                None | Some(Node::EmptyArgKind) => 0,
-                Some(node) => u32::try_from(number(node, true)?.floor() as i64).unwrap_or(u32::MAX),
+            let basis = match evaluate(self, 5) {
+                CalcResult::EmptyArg => 0,
+                value => {
+                    let number = self.required_formatted_financial_number(value, cell)?;
+                    u32::try_from(number.floor() as i64).unwrap_or(u32::MAX)
+                }
             };
             validate_basis(basis, cell)?;
             Ok((settlement, maturity, rate, yld, frequency, basis))
