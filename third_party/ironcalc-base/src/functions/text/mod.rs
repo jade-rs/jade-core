@@ -1,5 +1,6 @@
 mod arraytotext;
 mod byte_functions;
+mod case_mapping;
 mod char_code;
 mod common;
 mod filterxml;

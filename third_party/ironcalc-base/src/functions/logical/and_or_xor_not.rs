@@ -74,52 +74,67 @@ impl<'a> Model<'a> {
 
         let mut result = None;
         for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Boolean(value) => result = Some(fold_fn(result, value)),
-                CalcResult::Number(value) => result = Some(fold_fn(result, value != 0.0)),
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Boolean(value) => result = Some(fold_fn(result, value)),
-                                CalcResult::Number(value) => {
-                                    result = Some(fold_fn(result, value != 0.0))
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                CalcResult::EmptyArg => {} // unreachable
-                                CalcResult::Range { .. }
-                                | CalcResult::String { .. }
-                                | CalcResult::EmptyCell => {}
-                                CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                                    return CalcResult::Error {
-                                        error: Error::NIMPL,
-                                        origin: cell,
-                                        message: "Arrays not supported yet".to_string(),
+            let value = match self
+                .evaluate_node_in_context(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    for crate::calc_result::Range { left, right } in areas {
+                        if left.sheet != right.sheet {
+                            return CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Ranges are in different sheets".to_string(),
+                            );
+                        }
+                        for row in left.row..(right.row + 1) {
+                            for column in left.column..(right.column + 1) {
+                                match self.evaluate_cell(CellReferenceIndex {
+                                    sheet: left.sheet,
+                                    row,
+                                    column,
+                                }) {
+                                    CalcResult::Boolean(value) => {
+                                        result = Some(fold_fn(result, value))
+                                    }
+                                    CalcResult::Number(value) => {
+                                        result = Some(fold_fn(result, value != 0.0))
+                                    }
+                                    error @ CalcResult::Error { .. } => return error,
+                                    CalcResult::EmptyArg => {} // unreachable
+                                    CalcResult::Range { .. }
+                                    | CalcResult::ReferenceUnion(_)
+                                    | CalcResult::String { .. }
+                                    | CalcResult::EmptyCell => {}
+                                    CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                                        return CalcResult::Error {
+                                            error: Error::NIMPL,
+                                            origin: cell,
+                                            message: "Arrays not supported yet".to_string(),
+                                        }
                                     }
                                 }
-                            }
-                            if let (Some(current_result), Some(short_circuit_value)) =
-                                (result, short_circuit_value)
-                            {
-                                if current_result == short_circuit_value {
-                                    return CalcResult::Boolean(current_result);
+                                if let (Some(current_result), Some(short_circuit_value)) =
+                                    (result, short_circuit_value)
+                                {
+                                    if current_result == short_circuit_value {
+                                        return CalcResult::Boolean(current_result);
+                                    }
                                 }
                             }
                         }
                     }
+                    continue;
                 }
+                Err(value) => value,
+            };
+            match value {
+                CalcResult::Boolean(value) => result = Some(fold_fn(result, value)),
+                CalcResult::Number(value) => result = Some(fold_fn(result, value != 0.0)),
                 error @ CalcResult::Error { .. } => return error,
+                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
+                    unreachable!("references were scanned above")
+                }
                 CalcResult::EmptyArg => result = Some(result.unwrap_or(false)),
                 // Strings are ignored unless they are "TRUE" or "FALSE" (case insensitive). EXCEPT if the string value
                 // comes from a reference, in which case it is always ignored regardless of its value.

@@ -117,24 +117,18 @@ pub mod update_chart;
 /// Result type returned by command execution.
 pub type CommandResult<T> = Result<T, CommandError>;
 
-/// Paragraph-level footprint of an undo/redo, used to decide whether a history
-/// action can take the fast incremental render path (dirty-from-paragraph seek +
-/// band redraw) that ordinary typing uses, or whether it must fall back to a
-/// conservative full render.
-///
-/// A history action is only eligible for the incremental path when it is
-/// provably equivalent to editing the text of a *single existing paragraph*
-/// without changing the paragraph count or reflowing structure. Anything else
-/// (paragraph split/merge, table structure, multi-paragraph range restore,
-/// document-wide settings) must render fully — correctness over speed.
+/// Paragraph-level footprint of a history edit. The view uses it to determine
+/// which layout checkpoints survive and whether it can repaint a single band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryRenderFootprint {
-    /// The action restored/re-applied text within a single paragraph at
-    /// `index` and did not change the paragraph count. Safe for the same
-    /// incremental dirty/seek/band-redraw path that typing uses.
+    /// Text changed in one existing paragraph without changing the paragraph
+    /// count. Its render setup is the same as ordinary typing.
     SingleParagraph { index: usize },
-    /// The action is structural or spans multiple paragraphs. The caller must
-    /// use the full render path.
+    /// Two adjacent body paragraphs at the end of the document were joined.
+    /// The old or restored last paragraph is empty. No surviving paragraph
+    /// changes index, so a checkpoint before the pair can still be used.
+    TrailingParagraphJoin { index: usize },
+    /// The edit may reflow other content or shift surviving paragraph indices.
     Structural,
 }
 
@@ -426,7 +420,7 @@ impl CommandExecutor {
         if let Some((before, paragraphs, selection_before)) = before {
             if let Some(raw) = before.raw_document.as_ref() {
                 ctx.document
-                    .record_formatting_changes(&paragraphs, raw)
+                    .record_formatting_changes(&paragraphs, &before.document, raw)
                     .map_err(CommandError::Custom)?;
             }
             if let Some(after) = ctx.document.snapshot_including_package() {

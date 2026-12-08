@@ -28,6 +28,16 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     /// See [`set_document_opentype_features_enabled`].
     static DOCUMENT_OPENTYPE_FEATURES: Cell<bool> = const { Cell::new(true) };
+    static FONT_ENVIRONMENT_VERSION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Changes when a configured font lookup input changes on this thread.
+pub fn font_environment_version() -> u64 {
+    FONT_ENVIRONMENT_VERSION.with(Cell::get)
+}
+
+fn bump_font_environment_version() {
+    FONT_ENVIRONMENT_VERSION.with(|version| version.set(version.get().wrapping_add(1)));
 }
 
 /// Whether Word applies Word 2010 typography (`w14:ligatures`, `w14:numForm`,
@@ -69,6 +79,7 @@ pub fn set_document_opentype_features_enabled(enabled: bool) -> bool {
         return false;
     }
     DOCUMENT_OPENTYPE_FEATURES.with(|flag| flag.set(enabled));
+    bump_font_environment_version();
     RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
     true
 }
@@ -122,6 +133,7 @@ where
             return;
         }
         *registry = normalized;
+        bump_font_environment_version();
         RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
         RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
     });
@@ -181,6 +193,7 @@ where
         true
     });
     if explicit_changed || fallback_changed {
+        bump_font_environment_version();
         RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
         RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
     }
@@ -236,6 +249,7 @@ pub fn set_host_font_families(families: Option<Vec<String>>) {
         true
     });
     if changed {
+        bump_font_environment_version();
         RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
         RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
     }

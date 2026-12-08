@@ -479,6 +479,20 @@ jobs:
             target/windows-word-baselines/word-renderer-build.json
           if-no-files-found: error
           retention-days: 14
+      - name: Assert Word picture-tab regressions
+        id: windows-picture-tab-regressions
+        run: |
+          python -m unittest discover -s scripts/word-oracle -p test_windows_picture_tab_selection.py
+          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions only --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
+      - name: Upload failed Word picture-tab regression output
+        if: ${{ failure() && steps.windows-picture-tab-regressions.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-picture-tab-regressions
+          path: |
+            target/windows-picture-tab-regressions
+            !target/windows-picture-tab-regressions/**/word-fonts/**
+          if-no-files-found: ignore
       - name: Assert native shaping platform boundaries
         run: cargo test --manifest-path crates/jade-docx-layout/Cargo.toml --locked --features native-shaping --lib
       - name: Assert Office cached-font discovery against original Word output
@@ -624,7 +638,7 @@ jobs:
           python scripts/word-oracle/check_zwnj_table_coordinates.py --platform windows --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-zwnj-table-coordinates
       - name: Assert versioned Windows page breaks in paragraphs and tables
         run: |
-          python scripts/word-oracle/check_windows_manual_page_breaks.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
+          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions skip --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
           cargo test --manifest-path crates/jade-docx-native-render/Cargo.toml --locked --test manual_page_break --test nested_table_resize
       - name: Assert versioned Windows Word coordinates for column flow and aligned tabs
         run: |

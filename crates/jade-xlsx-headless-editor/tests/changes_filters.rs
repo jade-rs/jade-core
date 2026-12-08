@@ -97,7 +97,7 @@ fn conditions_visibility_caches_and_original_metadata_move_as_one_history_step()
         assert!(hidden(&book, 7));
         assert_eq!(text(&book, "C6"), "30");
         assert_eq!(text(&book, "B6"), "30");
-        assert_eq!(text(&book, "B10"), "70");
+        assert_eq!(text(&book, "B10"), "30");
         let after = book.bytes().to_vec();
         let written = OpcPackage::open(&after).unwrap();
         assert_eq!(
@@ -162,18 +162,19 @@ fn edits_keep_filters_nondynamic_until_reapply_without_changing_the_saved_predic
     .unwrap();
     assert!(!hidden(&book, 1));
     assert_eq!(text(&book, "C6"), "60");
+    assert_eq!(text(&book, "B10"), "60");
     let after = book.auto_filters("Operations").unwrap();
     for (before, after) in filter.iter().zip(&after) {
         assert_eq!(before.reference, after.reference);
         assert_eq!(before.columns, after.columns);
-        assert_eq!(after.filter_mode, Some(false));
+        assert_eq!(after.filter_mode, Some(true));
     }
     book.undo().unwrap();
     assert_eq!(book.bytes(), before);
 }
 
 #[test]
-fn manual_hides_survive_filter_changes_clear_and_history_and_stay_in_full_subtotals() {
+fn manual_hides_are_excluded_while_filtering_and_survive_clear_and_history() {
     for table in [false, true] {
         let mut book = HeadlessWorkbook::open_for_editing(&fixture(table, true)).unwrap();
         book.change_auto_filter("Operations", &values(table, &["Beta", "Gamma"]))
@@ -192,7 +193,7 @@ fn manual_hides_survive_filter_changes_clear_and_history_and_stay_in_full_subtot
         let mut book = HeadlessWorkbook::open_for_editing(&fixture(table, false)).unwrap();
         book.set_axis_size("Operations", Axis::Rows, 2, 2, 0.0)
             .unwrap();
-        assert_eq!(text(&book, "C6"), "50");
+        assert_eq!(text(&book, "C6"), "30");
         assert_eq!(text(&book, "B6"), "30");
         let before = book.bytes().to_vec();
         book.change_auto_filter("Operations", &values(table, &["Gamma"]))
@@ -362,7 +363,7 @@ fn blank_values_and_manual_calculation_keep_filter_state_and_history_consistent(
     assert!(book.calculation_status().requires_recalculation);
     book.recalculate().unwrap();
     assert_eq!(text(&book, "C6"), "0");
-    assert_eq!(text(&book, "B10"), "40");
+    assert_eq!(text(&book, "B10"), "0");
     book.undo().unwrap();
     assert_eq!(book.bytes(), before);
     assert_eq!(book.calculation_status().calculation_mode, "manual");
@@ -375,7 +376,7 @@ fn saved_manual_provenance_survives_reopening_and_direct_calculation_without_rea
     let mut book = HeadlessWorkbook::open_for_editing(&fixture(false, false)).unwrap();
     book.set_axis_size("Operations", Axis::Rows, 2, 2, 0.0)
         .unwrap();
-    assert_eq!(text(&book, "C6"), "50");
+    assert_eq!(text(&book, "C6"), "30");
     let saved = book.export_bytes().unwrap();
     let raw = jade_xlsx_reader::read_xlsx(&saved).unwrap();
     assert!(!raw.sheets[0].filter_row_state.as_ref().unwrap().invalid);
@@ -387,16 +388,16 @@ fn saved_manual_provenance_survives_reopening_and_direct_calculation_without_rea
             .find(|cell| cell.reference == jade_xlsx_reader::CellRef::parse("C6").unwrap())
             .unwrap()
             .value,
-        jade_xlsx_reader::CellValue::Number(50.0)
+        jade_xlsx_reader::CellValue::Number(30.0)
     );
     let mut reopened = HeadlessWorkbook::open_for_editing(&saved).unwrap();
-    assert_eq!(text(&reopened, "C6"), "50");
+    assert_eq!(text(&reopened, "C6"), "30");
     reopened
         .set("Operations", "A3", CellInput::Text("Alpha".into()))
         .unwrap();
-    assert_eq!(text(&reopened, "C6"), "50");
+    assert_eq!(text(&reopened, "C6"), "30");
     let again = HeadlessWorkbook::open_for_editing(&reopened.export_bytes().unwrap()).unwrap();
-    assert_eq!(text(&again, "C6"), "50");
+    assert_eq!(text(&again, "C6"), "30");
     let before = reopened.bytes().to_vec();
     reopened
         .change_auto_filter(
@@ -409,7 +410,7 @@ fn saved_manual_provenance_survives_reopening_and_direct_calculation_without_rea
     assert_eq!(text(&reopened, "C6"), "30");
     reopened.undo().unwrap();
     assert_eq!(reopened.bytes(), before);
-    assert_eq!(text(&reopened, "C6"), "50");
+    assert_eq!(text(&reopened, "C6"), "30");
     reopened.redo().unwrap();
     let mut after = HeadlessWorkbook::open_for_editing(&reopened.export_bytes().unwrap()).unwrap();
     after
@@ -441,7 +442,7 @@ fn an_invalid_visibility_snapshot_preserves_full_subtotal_caches_and_blocks_dest
         .replace("version=\"1\" signature=", "version=\"2\" signature=");
     package.replace("xl/worksheets/sheet1.xml", xml.into_bytes());
     let mut book = HeadlessWorkbook::open_for_editing(&package.write().unwrap()).unwrap();
-    assert_eq!(text(&book, "C6"), "50");
+    assert_eq!(text(&book, "C6"), "30");
     assert_eq!(text(&book, "B6"), "30");
     assert!(book.calculation_status().requires_recalculation);
     assert!(book.auto_filters("Operations").unwrap()[0]
@@ -583,7 +584,7 @@ fn tampered_or_foreign_snapshot_records_do_not_change_manual_hide_provenance_sil
                 .unwrap()
                 .invalid
         );
-        assert_eq!(text(&book, "C6"), "50");
+        assert_eq!(text(&book, "C6"), "30");
         assert!(book.calculation_status().requires_recalculation);
     }
 }

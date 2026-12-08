@@ -3,6 +3,7 @@
 use crate::{
     calc_result::CalcResult,
     cast::array_node_to_string,
+    constants::EXCEL_PRECISION,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -65,17 +66,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut operands = Vec::with_capacity(3);
-        for arg in args {
-            match self.text_arg(arg, cell) {
-                Ok(value) => operands.push(value),
-                Err(error) => return error,
-            }
-        }
-        if operands.len() == 1 {
-            operands.push(TextArg::Scalar(ArrayNode::Number(2.0)));
-        }
-        if operands.len() == 2 {
-            operands.push(TextArg::Scalar(ArrayNode::Boolean(false)));
+        for index in 0..3 {
+            let value = match args.get(index) {
+                Some(arg) if index != 1 || !matches!(arg, Node::EmptyArgKind) => {
+                    match self.text_arg(arg, cell) {
+                        Ok(value) => value,
+                        Err(error) => return error,
+                    }
+                }
+                _ if index == 1 => TextArg::Scalar(ArrayNode::Number(2.0)),
+                _ => TextArg::Scalar(ArrayNode::Boolean(false)),
+            };
+            operands.push(value);
         }
         let refs: Vec<_> = operands.iter().collect();
         broadcast_text(cell, &refs, |i, j| {
@@ -86,7 +88,7 @@ impl<'a> Model<'a> {
                     ArrayNode::Number(n) => Ok(*n),
                     ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
                     ArrayNode::Empty => Ok(0.0),
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE),
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE),
                     ArrayNode::Error(error) => Err(error.clone()),
                 }
             };
@@ -111,7 +113,7 @@ impl<'a> Model<'a> {
                 } else {
                     format!("${text}")
                 }
-            } else if value < 0.0 {
+            } else if value < 0.0 && text.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
                 format!("-{text}")
             } else {
                 text
@@ -155,7 +157,7 @@ impl<'a> Model<'a> {
     }
     /// PROPER(text) — Converts text to title case (first letter of each word uppercase).
     pub(crate) fn fn_proper(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.apply_text_unary(args, cell, proper_case)
+        self.apply_text_unary(args, cell, super::case_mapping::proper_case)
     }
 
     /// REPLACE(old_text, start_num, num_chars, new_text)
@@ -181,26 +183,31 @@ impl<'a> Model<'a> {
                     ArrayNode::Number(n) => Ok(*n),
                     ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
                     ArrayNode::Empty => Ok(0.0),
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE),
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE),
                     ArrayNode::Error(error) => Err(error.clone()),
                 }
             };
             let start = number(values[1])?.floor();
             let count = number(values[2])?.floor();
-            if !start.is_finite() || !count.is_finite() || start < 1.0 || count < 0.0 {
+            let new = array_node_to_string(values[3])?;
+            if !(1.0..=32767.0).contains(&start) || !(0.0..=32767.0).contains(&count) {
                 return Err(Error::VALUE);
             }
-            let new = array_node_to_string(values[3])?;
-            let chars: Vec<_> = old.chars().collect();
-            let start = (start - 1.0).min(chars.len() as f64) as usize;
-            let count = count.min(chars.len() as f64) as usize;
-            let end = start.saturating_add(count).min(chars.len());
-            let result: String = chars[..start]
-                .iter()
-                .copied()
-                .chain(new.chars())
-                .chain(chars[end..].iter().copied())
-                .collect();
+            let offset = start as usize - 1;
+            let count = count as usize;
+            let result = if self.calculation.utf16_text_indices {
+                let mut units: Vec<_> = old.encode_utf16().collect();
+                let start = offset.min(units.len());
+                let end = start.saturating_add(count).min(units.len());
+                units.splice(start..end, new.encode_utf16());
+                String::from_utf16_lossy(&units)
+            } else {
+                let mut chars: Vec<_> = old.chars().collect();
+                let start = offset.min(chars.len());
+                let end = start.saturating_add(count).min(chars.len());
+                chars.splice(start..end, new.chars());
+                chars.into_iter().collect()
+            };
             if result.encode_utf16().count() > 32767 {
                 return Err(Error::VALUE);
             }
@@ -208,97 +215,181 @@ impl<'a> Model<'a> {
         })
     }
 }
-fn proper_case(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut capitalize_next = true;
-    for c in s.chars() {
-        if c.is_alphabetic() {
-            if capitalize_next {
-                result.extend(c.to_uppercase());
-                capitalize_next = false;
-            } else {
-                result.extend(c.to_lowercase());
-            }
-        } else {
-            result.push(c);
-            capitalize_next = true;
-        }
-    }
-    result
-}
-
 fn parse_numbervalue(
     text: String,
     decimal_sep: String,
     group_sep: String,
     cell: CellReferenceIndex,
 ) -> CalcResult {
-    let Some(decimal_sep) = decimal_sep.chars().next() else {
-        return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".to_string());
+    let (Some(decimal_sep), Some(group_sep)) = (
+        decimal_sep.encode_utf16().next(),
+        group_sep.encode_utf16().next(),
+    ) else {
+        return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".into());
     };
-    let group_sep = group_sep.chars().next();
-    if Some(decimal_sep) == group_sep {
+    if decimal_sep == group_sep {
         return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".to_string());
     }
 
-    // Excel ignores spaces throughout the text, including between percent
-    // suffixes. Separator arguments use their first Unicode character.
-    let text: String = text.chars().filter(|c| *c != ' ').collect();
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return CalcResult::Number(0.0);
+    match normalize_numbervalue(&text, decimal_sep, group_sep)
+        .and_then(|text| parse_numbervalue_text(&text))
+    {
+        Some(value) => CalcResult::Number(value),
+        None => CalcResult::new_error(Error::VALUE, cell, "Cannot parse number".into()),
     }
+}
 
-    // Handle percentage suffix
-    let (trimmed, pct_count) = {
-        let mut t = trimmed;
-        let mut count = 0u32;
-        while t.ends_with('%') {
-            t = &t[..t.len() - 1];
-            count += 1;
-        }
-        (t.trim_end(), count)
-    };
-
-    if trimmed.is_empty() {
-        return CalcResult::new_error(Error::VALUE, cell, "Empty string".to_string());
-    }
-
-    let mut cleaned = String::new();
+fn normalize_numbervalue(text: &str, decimal_sep: u16, group_sep: u16) -> Option<String> {
+    let mut cleaned = String::with_capacity(text.len());
     let mut decimal_seen = false;
-    for c in trimmed.chars() {
-        if c == decimal_sep {
+    for c in text.chars() {
+        if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{3000}') {
+            continue;
+        }
+        let unit = u16::try_from(u32::from(c)).ok()?;
+        if unit == decimal_sep || (c == '．' && decimal_sep == u16::from(b'.')) {
             if decimal_seen {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Multiple decimal separators".into(),
-                );
+                return None;
             }
             decimal_seen = true;
             cleaned.push('.');
-        } else if Some(c) == group_sep {
+        } else if unit == group_sep || (c == '，' && group_sep == u16::from(b',')) {
             if decimal_seen {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Group separator after decimal separator".into(),
-                );
+                return None;
             }
-        } else if c.is_ascii_digit() || matches!(c, '+' | '-' | 'e' | 'E') {
-            cleaned.push(c);
         } else {
-            return CalcResult::new_error(Error::VALUE, cell, "Invalid numeric character".into());
+            // The numeric parser also accepts a period after custom
+            // separators have been processed.
+            cleaned.push(match c {
+                '.' | '+' | '-' | 'E' | 'e' | '%' | '(' | ')' | '0'..='9' => c,
+                '．' => '.',
+                '＋' => '+',
+                '－' => '-',
+                'Ｅ' | 'ｅ' => 'E',
+                '％' => '%',
+                '（' => '(',
+                '）' => ')',
+                _ => decimal_digit(unit)?,
+            });
         }
     }
+    Some(cleaned)
+}
 
-    match cleaned.parse::<f64>() {
-        Ok(mut v) if v.is_finite() => {
-            for _ in 0..pct_count {
-                v /= 100.0;
-            }
-            CalcResult::Number(v)
-        }
-        _ => CalcResult::new_error(Error::VALUE, cell, "Cannot parse number".to_string()),
+fn decimal_digit(unit: u16) -> Option<char> {
+    // Non-ASCII digit blocks accepted by Excel's numeric text parser.
+    const ZEROES: &[u16] = &[
+        0x0660, 0x06f0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66,
+        0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x17e0, 0x1810, 0xff10,
+    ];
+    let index = ZEROES
+        .partition_point(|zero| *zero <= unit)
+        .checked_sub(1)?;
+    let digit = unit - ZEROES[index];
+    (digit < 10).then(|| char::from(b'0' + digit as u8))
+}
+
+fn parse_numbervalue_text(text: &str) -> Option<f64> {
+    let core = text.trim_end_matches('%');
+    if core.is_empty() {
+        return Some(0.0);
     }
+    let mut percents = text.len() - core.len();
+    let (core, leading_percent) = if let Some(unsigned) = core.strip_prefix('%') {
+        percents += 1;
+        (unsigned, true)
+    } else {
+        (core, false)
+    };
+
+    let (magnitude, negative) = if let Some(accounting) = core
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+    {
+        let inside_percent = accounting
+            .strip_prefix('%')
+            .or_else(|| accounting.strip_suffix('%'));
+        let magnitude = if let Some(stripped) = inside_percent {
+            if leading_percent {
+                return None;
+            }
+            percents += 1;
+            stripped
+        } else {
+            accounting
+        };
+        (magnitude, true)
+    } else {
+        let negative = core.starts_with('-');
+        let unsigned = core.strip_prefix(['+', '-']).unwrap_or(core);
+        if let Some(magnitude) = unsigned.strip_prefix('%').filter(|_| !leading_percent) {
+            percents += 1;
+            (magnitude, negative)
+        } else {
+            (unsigned, negative)
+        }
+    };
+
+    let mut value = parse_numbervalue_magnitude(magnitude)?;
+    for _ in 0..percents {
+        value /= 100.0;
+        if value < f64::MIN_POSITIVE {
+            return Some(0.0);
+        }
+    }
+    Some(if negative && value != 0.0 {
+        -value
+    } else {
+        value
+    })
+}
+
+fn parse_numbervalue_magnitude(magnitude: &str) -> Option<f64> {
+    let (mantissa, exponent) = match magnitude.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (magnitude, 0),
+    };
+    if exponent > 308 {
+        return None;
+    }
+    let mut digits = 0_i64;
+    let mut decimal = None;
+    let mut first_nonzero = None;
+    let mut significand = 0_u64;
+    let mut significant_digits = 0;
+    for byte in mantissa.bytes() {
+        match byte {
+            b'.' if decimal.is_none() => decimal = Some(digits),
+            b'0'..=b'9' => {
+                if byte != b'0' && first_nonzero.is_none() {
+                    first_nonzero = Some(digits);
+                }
+                if first_nonzero.is_some() && significant_digits < EXCEL_PRECISION {
+                    significand = significand * 10 + u64::from(byte - b'0');
+                    significant_digits += 1;
+                }
+                digits += 1;
+            }
+            _ => return None,
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let Some(first_nonzero) = first_nonzero else {
+        return (exponent >= -308).then_some(0.0);
+    };
+    let order = exponent.checked_add(decimal.unwrap_or(digits) - first_nonzero - 1)?;
+    if !(-309..=307).contains(&order) {
+        return None;
+    }
+    // Excel reads at most 15 significant decimal digits and flushes subnormals
+    // to zero. Parse once to avoid a second rounding from multiplying by 10^n.
+    let scale = order + 1 - significant_digits as i64;
+    let value = format!("{significand}e{scale}").parse::<f64>().ok()?;
+    Some(if value < f64::MIN_POSITIVE {
+        0.0
+    } else {
+        value
+    })
 }

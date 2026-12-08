@@ -3,6 +3,8 @@ use crate::document::{
     BodyElement, Document, Paragraph, Run, RunFieldKind, Table, TableCell, TableRow,
 };
 use crate::parser::DocumentParser;
+use std::borrow::Cow;
+use std::iter::Peekable;
 
 #[derive(Debug)]
 pub enum DocxMappingError {
@@ -44,86 +46,154 @@ pub fn clear_block_xml_ids(elements: &mut [BodyElement]) {
     clear_block_ids(elements);
 }
 
-fn map_body_elements(elements: &mut [BodyElement], xml_parent: &XmlElement, doc: &DocxXmlDocument) {
-    let mut xml_blocks = Vec::new();
-    collect_transparently_wrapped_children(
-        &xml_parent.children,
-        &["w:p", "w:tbl"],
-        &mut xml_blocks,
-    );
-    let mut iter = xml_blocks.into_iter().peekable();
-    let mut editable_math_wrapper = None;
-
-    fn has_modeled_comment(element: &XmlElement, paragraph: &Paragraph) -> bool {
-        element_children(element).any(|child| match child.name.as_str() {
-            "w:commentRangeEnd" | "w:commentReference" => child
-                .attributes
-                .iter()
-                .find(|attribute| attribute.name == "w:id")
-                .is_some_and(|attribute| {
-                    if child.name == "w:commentRangeEnd" {
-                        paragraph
-                            .comment_ranges
-                            .iter()
-                            .any(|range| range.id == attribute.value)
-                    } else {
-                        paragraph
-                            .comment_markers
-                            .iter()
-                            .any(|marker| marker.id == attribute.value)
+/// Resolves editable paragraph IDs with the same block alignment as the XML
+/// binder. Returns `None` when any editable paragraph has no XML counterpart.
+pub fn block_paragraph_xml_ids(
+    blocks: &[BodyElement],
+    xml_parent: &XmlElement,
+    doc: &DocxXmlDocument,
+) -> Option<Vec<XmlNodeId>> {
+    fn collect(
+        blocks: &[BodyElement],
+        xml_parent: Option<&XmlElement>,
+        doc: &DocxXmlDocument,
+        ids: &mut Vec<XmlNodeId>,
+    ) -> Option<()> {
+        let mut xml = xml_parent.map(BodyXmlBlocks::new);
+        let mut blocks = blocks.iter().peekable();
+        while let Some(block) = blocks.next() {
+            let source = xml
+                .as_mut()
+                .and_then(|xml| xml.next(block, blocks.peek().copied(), doc));
+            match block {
+                BodyElement::Paragraph(_) => ids.push(source?.id),
+                BodyElement::Table(table) => {
+                    let mut rows = source.into_iter().flat_map(table_xml_rows);
+                    for row in &table.rows {
+                        let mut cells = rows
+                            .next()
+                            .map(|xml_row| row_xml_cells(xml_row, row.cells.len(), doc));
+                        for cell in &row.cells {
+                            let source = cells.as_mut().and_then(Iterator::next).flatten();
+                            collect(&cell.blocks, source.as_deref(), doc, ids)?;
+                        }
                     }
-                }),
-            name if name == "w:r" || is_transparent_run_container(name) => {
-                has_modeled_comment(child, paragraph)
+                }
+                BodyElement::Math(_) => {}
             }
-            _ => false,
-        })
+        }
+        Some(())
     }
 
+    let mut ids = Vec::new();
+    collect(blocks, Some(xml_parent), doc, &mut ids)?;
+    Some(ids)
+}
+
+fn map_body_elements(elements: &mut [BodyElement], xml_parent: &XmlElement, doc: &DocxXmlDocument) {
+    let mut xml = BodyXmlBlocks::new(xml_parent);
     let mut elements = elements.iter_mut().peekable();
     while let Some(element) = elements.next() {
+        let source = xml.next(element, elements.peek().map(|block| &**block), doc);
         match element {
             BodyElement::Paragraph(paragraph) => {
-                let xml_paragraph = editable_math_wrapper
-                    .take()
-                    .or_else(|| find_next_with_name(&mut iter, "w:p"));
-                if let Some(xml_paragraph) = xml_paragraph {
-                    attach_paragraph_xml_ids(paragraph.as_mut(), xml_paragraph, doc);
+                if let Some(source) = source {
+                    attach_paragraph_xml_ids(paragraph, source, doc);
                 } else {
-                    paragraph.as_mut().node_id = None;
+                    paragraph.node_id = None;
                 }
             }
             BodyElement::Table(table) => {
-                editable_math_wrapper = None;
-                if let Some(xml_table) = find_next_with_name(&mut iter, "w:tbl") {
-                    attach_table_xml_ids(table.as_mut(), xml_table, doc);
+                if let Some(source) = source {
+                    attach_table_xml_ids(table, source, doc);
                 } else {
-                    table.as_mut().node_id = None;
+                    table.node_id = None;
                 }
             }
+            BodyElement::Math(_) => {}
+        }
+    }
+}
+
+struct BodyXmlBlocks<'a> {
+    blocks: Peekable<std::vec::IntoIter<&'a XmlElement>>,
+    editable_math_wrapper: Option<&'a XmlElement>,
+}
+
+impl<'a> BodyXmlBlocks<'a> {
+    fn new(parent: &'a XmlElement) -> Self {
+        let mut blocks = Vec::new();
+        collect_transparently_wrapped_children(&parent.children, &["w:p", "w:tbl"], &mut blocks);
+        Self {
+            blocks: blocks.into_iter().peekable(),
+            editable_math_wrapper: None,
+        }
+    }
+
+    fn next(
+        &mut self,
+        block: &BodyElement,
+        following: Option<&BodyElement>,
+        doc: &DocxXmlDocument,
+    ) -> Option<&'a XmlElement> {
+        match block {
+            BodyElement::Paragraph(_) => self
+                .editable_math_wrapper
+                .take()
+                .or_else(|| find_next_with_name(&mut self.blocks, "w:p")),
+            BodyElement::Table(_) => {
+                self.editable_math_wrapper = None;
+                find_next_with_name(&mut self.blocks, "w:tbl")
+            }
             BodyElement::Math(_) => {
-                editable_math_wrapper = None;
-                let is_math_wrapper = iter.peek().is_some_and(|paragraph| {
+                self.editable_math_wrapper = None;
+                let is_math_wrapper = self.blocks.peek().is_some_and(|paragraph| {
                     paragraph.name == "w:p"
                         && element_children(paragraph).any(|child| child.name == "m:oMathPara")
                 });
                 if is_math_wrapper {
-                    let xml_paragraph = iter.next().expect("peeked math wrapper");
+                    let source = self.blocks.next().expect("peeked math wrapper");
                     let mut slots = Vec::new();
-                    collect_run_slots(&xml_paragraph.children, None, None, doc, &mut slots);
-                    let retains_comments = elements
-                        .peek()
-                        .and_then(|block| block.as_paragraph())
-                        .is_some_and(|paragraph| has_modeled_comment(xml_paragraph, paragraph));
+                    collect_run_slots(&source.children, None, None, doc, &mut slots);
+                    let retains_comments = following
+                        .and_then(BodyElement::as_paragraph)
+                        .is_some_and(|paragraph| has_modeled_comment(source, paragraph));
                     if !slots.is_empty() || retains_comments {
                         // The parser retains an editable paragraph for Word
                         // runs or comment metadata beside the display math.
-                        editable_math_wrapper = Some(xml_paragraph);
+                        self.editable_math_wrapper = Some(source);
                     }
                 }
+                None
             }
         }
     }
+}
+
+fn has_modeled_comment(element: &XmlElement, paragraph: &Paragraph) -> bool {
+    element_children(element).any(|child| match child.name.as_str() {
+        "w:commentRangeEnd" | "w:commentReference" => child
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == "w:id")
+            .is_some_and(|attribute| {
+                if child.name == "w:commentRangeEnd" {
+                    paragraph
+                        .comment_ranges
+                        .iter()
+                        .any(|range| range.id == attribute.value)
+                } else {
+                    paragraph
+                        .comment_markers
+                        .iter()
+                        .any(|marker| marker.id == attribute.value)
+                }
+            }),
+        name if name == "w:r" || is_transparent_run_container(name) => {
+            has_modeled_comment(child, paragraph)
+        }
+        _ => false,
+    })
 }
 
 /// Links one already-parsed paragraph to its final XML subtree, including
@@ -538,9 +608,7 @@ fn is_transparent_block_container(name: &str) -> bool {
 pub fn attach_table_xml_ids(table: &mut Table, xml_table: &XmlElement, doc: &DocxXmlDocument) {
     table.node_id = Some(xml_table.id);
 
-    let mut rows = Vec::new();
-    collect_transparently_wrapped_children(&xml_table.children, &["w:tr"], &mut rows);
-    let mut xml_rows = rows.into_iter();
+    let mut xml_rows = table_xml_rows(xml_table);
     for row in &mut table.rows {
         if let Some(xml_row) = xml_rows.next() {
             map_table_row(row, xml_row, doc);
@@ -554,49 +622,58 @@ pub fn attach_table_xml_ids(table: &mut Table, xml_table: &XmlElement, doc: &Doc
     }
 }
 
+fn table_xml_rows(xml_table: &XmlElement) -> std::vec::IntoIter<&XmlElement> {
+    let mut rows = Vec::new();
+    collect_transparently_wrapped_children(&xml_table.children, &["w:tr"], &mut rows);
+    rows.into_iter()
+}
+
 fn map_table_row(row: &mut TableRow, xml_row: &XmlElement, doc: &DocxXmlDocument) {
     row.node_id = Some(xml_row.id);
-    let mut cells = Vec::new();
-    collect_transparently_wrapped_children(&xml_row.children, &["w:tc"], &mut cells);
-    // Ordinary rows need no legacy reconstruction or property scans.
-    if cells.len() == row.cells.len() {
-        for (cell, xml_cell) in row.cells.iter_mut().zip(cells) {
-            map_table_cell(cell, xml_cell, doc);
-        }
-        return;
-    }
-    let mut xml_cells = cells.into_iter().peekable();
+    let mut sources = row_xml_cells(xml_row, row.cells.len(), doc);
     for cell in &mut row.cells {
-        if let Some(xml_cell) = xml_cells.next() {
-            if horizontal_merge_kind(xml_cell) == Some("restart") {
-                while xml_cells
-                    .peek()
-                    .is_some_and(|next| horizontal_merge_kind(next) == Some("continue"))
-                {
-                    xml_cells.next();
-                }
-                match normalized_legacy_horizontal_merge_cell(
-                    xml_row,
-                    xml_cell.id,
-                    &doc.root().attributes,
-                ) {
-                    Ok(Some(normalized)) => map_table_cell(cell, &normalized, doc),
-                    Ok(None) => map_table_cell(cell, xml_cell, doc),
-                    Err(_) => {
-                        // Never attach a logical block to an unrelated raw cell
-                        // if a malformed legacy group cannot be reconstructed.
-                        cell.node_id = None;
-                        clear_block_ids(cell.blocks.as_mut_slice());
-                    }
-                }
-            } else {
-                map_table_cell(cell, xml_cell, doc);
-            }
+        if let Some(source) = sources.next().flatten() {
+            map_table_cell(cell, &source, doc);
         } else {
             cell.node_id = None;
             clear_block_ids(cell.blocks.as_mut_slice());
         }
     }
+}
+
+fn row_xml_cells<'a>(
+    xml_row: &'a XmlElement,
+    logical_cell_count: usize,
+    doc: &'a DocxXmlDocument,
+) -> impl Iterator<Item = Option<Cow<'a, XmlElement>>> + 'a {
+    let mut cells = Vec::new();
+    collect_transparently_wrapped_children(&xml_row.children, &["w:tc"], &mut cells);
+    let needs_merge_mapping = cells.len() != logical_cell_count;
+    let mut cells = cells.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let cell = cells.next()?;
+        if needs_merge_mapping && horizontal_merge_kind(cell) == Some("restart") {
+            while cells
+                .peek()
+                .is_some_and(|next| horizontal_merge_kind(next) == Some("continue"))
+            {
+                cells.next();
+            }
+            let source = match normalized_legacy_horizontal_merge_cell(
+                xml_row,
+                cell.id,
+                &doc.root().attributes,
+            ) {
+                Ok(Some(normalized)) => Some(Cow::Owned(normalized)),
+                Ok(None) => Some(Cow::Borrowed(cell)),
+                // A broken legacy group cannot be mapped to another raw cell.
+                Err(_) => None,
+            };
+            Some(source)
+        } else {
+            Some(Some(Cow::Borrowed(cell)))
+        }
+    })
 }
 
 fn map_table_cell(cell: &mut TableCell, xml_cell: &XmlElement, doc: &DocxXmlDocument) {
@@ -846,6 +923,8 @@ mod tests {
     use super::*;
     use crate::document::Body;
     use crate::parser::DocumentParser;
+    use std::borrow::Cow;
+    use std::iter::Peekable;
 
     #[test]
     fn complex_result_fragments_share_only_their_own_field_identity() {
@@ -1003,6 +1082,59 @@ mod tests {
                 Some(xml_paragraphs[4].id),
             ]
         );
+    }
+
+    #[test]
+    fn block_paragraph_lookup_preserves_wrapped_nested_and_legacy_cell_order() {
+        const XML: &str = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>
+<w:p><w:r><w:t>Before</w:t></w:r></w:p>
+<w:p><m:oMathPara><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara></w:p>
+<w:tbl><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr>
+<w:tc><w:tcPr><w:hMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>First cell</w:t></w:r></w:p></w:tc>
+<w:tc><w:tcPr><w:hMerge w:val="continue"/></w:tcPr><w:p><m:oMathPara><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara><w:r><w:t>Math tail</w:t></w:r></w:p></w:tc>
+<w:tc><w:p><w:r><w:t>Last cell</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc>
+</w:tr></w:tbl>
+<w:sdt><w:sdtContent><w:p><w:r><w:t>After</w:t></w:r></w:p></w:sdtContent></w:sdt>
+</w:body></w:document>"#;
+        let body = DocumentParser::new()
+            .parse_document_xml(XML)
+            .unwrap()
+            .body
+            .unwrap();
+        let raw = DocxXmlDocument::parse(XML).unwrap();
+        let source = find_body(&raw).unwrap();
+        let ids = block_paragraph_xml_ids(&body.elements, source, &raw).unwrap();
+        let texts: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let paragraph = raw.element(id).unwrap();
+                assert_eq!(paragraph.name, "w:p");
+                let text = element_children(paragraph)
+                    .filter(|element| element.name == "w:r")
+                    .flat_map(element_children)
+                    .find(|element| element.name == "w:t")
+                    .unwrap();
+                match &text.children[0] {
+                    XmlNode::Text(text) => text.as_str(),
+                    _ => panic!("expected run text"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Before",
+                "First cell",
+                "Math tail",
+                "Last cell",
+                "Nested",
+                "After"
+            ]
+        );
+
+        let mut missing = body.elements;
+        missing.push(missing.last().unwrap().clone());
+        assert!(block_paragraph_xml_ids(&missing, source, &raw).is_none());
     }
 
     #[test]

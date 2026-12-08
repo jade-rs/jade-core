@@ -1,9 +1,10 @@
-use chrono::{Datelike, Months, NaiveDate};
+use chrono::{Datelike, Days, Duration, Months, NaiveDate};
 
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     formatter::dates::from_excel_date,
+    functions::lookup_and_reference::array_node_to_calc_result,
     model::Model,
 };
 
@@ -13,6 +14,15 @@ use crate::{
 
 fn naivedate_to_serial(d: NaiveDate) -> i64 {
     crate::formatter::dates::convert_to_serial_number(d) as i64
+}
+
+fn from_coupon_serial(serial: i64) -> Result<NaiveDate, String> {
+    let minimum = i64::from(crate::date_system::minimum_serial());
+    if serial < minimum {
+        // A schedule can extend before the workbook's first date.
+        return Ok(from_excel_date(minimum)? + Duration::days(serial - minimum));
+    }
+    from_excel_date(serial)
 }
 
 fn last_day_of_feb(year: i32) -> u32 {
@@ -121,21 +131,36 @@ fn change_month(date: NaiveDate, num_months: i32, return_last: bool) -> Result<N
 }
 
 // Walks the coupon schedule backwards from maturity to find the previous coupon
-// date (<= settlement) and the next coupon date (> settlement). Port of
-// `findPcdNcd`/`findCouponDates` from ExcelFinancialFunctions, including the
-// end-of-month rule anchored on the maturity date.
+// date (<= settlement) and the next coupon date (> settlement).
 fn find_pcd_ncd(settlement: i64, maturity: i64, frequency: u32) -> Result<(i64, i64), String> {
     let months_per = (12 / frequency) as i32;
     let mat = from_excel_date(maturity)?;
-    let return_last = is_last_day_of_month(mat);
+    let maturity_month_end = last_day_of_month(mat.year(), mat.month());
+    let days_from_month_end = if !crate::date_system::is_1904() && maturity == 59 {
+        // Serial 60 is the month end when maturity is in February 1900.
+        1
+    } else {
+        maturity_month_end - mat.day()
+    };
+    let ordinary_coupon_offset = u32::from(crate::date_system::is_1904());
 
-    let mut front = mat;
-    let mut trailing = mat;
-    while naivedate_to_serial(front) > settlement {
+    let mut front = maturity;
+    let mut trailing = maturity;
+    let mut month_offset = 0;
+    while front > settlement {
         trailing = front;
-        front = change_month(front, -months_per, return_last)?;
+        month_offset -= months_per;
+        // Shift from maturity so a short month cannot move later coupons.
+        let month = change_month(mat, month_offset, false)?;
+        let month_end = last_day_of_month(month.year(), month.month());
+        let day = if days_from_month_end <= ordinary_coupon_offset {
+            month_end - days_from_month_end
+        } else {
+            mat.day().min(month_end - ordinary_coupon_offset)
+        };
+        front = naivedate_to_serial(month.with_day(day).ok_or("Invalid coupon date")?);
     }
-    Ok((naivedate_to_serial(front), naivedate_to_serial(trailing)))
+    Ok((front, trailing))
 }
 
 // Latest coupon date that is <= settlement, anchored by maturity & frequency.
@@ -151,7 +176,11 @@ fn next_coupon_date(settlement: i64, maturity: i64, frequency: u32) -> Result<i6
 // Number of coupon payments strictly after settlement up to and including maturity.
 fn coupon_count(settlement: i64, maturity: i64, frequency: u32) -> Result<u32, String> {
     let months_per = 12 / frequency as i32;
-    let next = from_excel_date(next_coupon_date(settlement, maturity, frequency)?)?;
+    let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
+    if !crate::date_system::is_1904() && prev <= 0 {
+        return Err("Previous coupon predates the 1900 calendar".to_string());
+    }
+    let next = from_excel_date(next)?;
     let mat = from_excel_date(maturity)?;
 
     let next_months = next.year() * 12 + next.month() as i32;
@@ -173,13 +202,39 @@ fn coupon_days_e(
     match basis {
         0 | 2 | 4 => Ok(360.0 / frequency as f64),
         1 => {
-            let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
-            let next = from_excel_date(next_coupon_date(settlement, maturity, frequency)?)?;
-            Ok(actual_days(prev, next))
+            let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
+            Ok(actual_days(
+                from_coupon_serial(prev)?,
+                from_excel_date(next)?,
+            ))
         }
         3 => Ok(365.0 / frequency as f64),
         _ => Err("Invalid basis".to_string()),
     }
+}
+
+fn coupon_days_formula(
+    settlement: i64,
+    maturity: i64,
+    frequency: u32,
+    basis: u32,
+) -> Result<f64, String> {
+    if basis != 1 {
+        return coupon_days_e(settlement, maturity, frequency, basis);
+    }
+    // COUPDAYS shifts forward one period from the previous coupon.
+    let prev = from_coupon_serial(prev_coupon_date(settlement, maturity, frequency)?)?;
+    let month_end =
+        crate::date_system::is_1904() && is_last_day_of_month(from_excel_date(maturity)?);
+    let period_end = change_month(prev, (12 / frequency) as i32, month_end)?;
+    Ok(actual_days(prev, period_end))
+}
+
+fn coupon_basis_date(serial: i64, basis: u32) -> Result<NaiveDate, String> {
+    let date = from_coupon_serial(serial)?;
+    // The 1904 coupon calculation applies 30/360 to dates one day later.
+    let adjust = crate::date_system::is_1904() && matches!(basis, 0 | 4);
+    Ok(date + Days::new(u64::from(adjust)))
 }
 
 // Accrued days from the previous coupon to settlement (A).
@@ -189,9 +244,21 @@ fn coupon_days_a(
     frequency: u32,
     basis: u32,
 ) -> Result<f64, String> {
-    let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
-    let set = from_excel_date(settlement)?;
+    let prev = prev_coupon_date(settlement, maturity, frequency)?;
+    if matches!(basis, 1..=3) {
+        return Ok((settlement - coupon_display_serial(prev)) as f64);
+    }
+    let prev = coupon_basis_date(prev, basis)?;
+    let set = coupon_basis_date(settlement, basis)?;
     Ok(basis_days(prev, set, basis))
+}
+
+fn coupon_display_serial(serial: i64) -> i64 {
+    if crate::date_system::is_1904() {
+        serial
+    } else {
+        serial.max(0)
+    }
 }
 
 // ============================================================
@@ -687,43 +754,63 @@ where
 
 fn parse_coupon_args(
     model: &mut Model<'_>,
-    args: &[Node],
+    args: &[CalcResult],
     cell: CellReferenceIndex,
 ) -> Result<(i64, i64, u32, u32), CalcResult> {
-    let arg_count = args.len();
-    if !(3..=4).contains(&arg_count) {
-        return Err(CalcResult::new_args_number_error(cell));
-    }
-    let settlement = {
-        let f = model.get_number_no_bools(&args[0], cell)?;
-        f.floor() as i64
+    let mut date = |index: usize| {
+        model
+            .cast_to_number_no_bools(args[index].clone(), cell)
+            .map(|serial| serial.floor() as i64)
     };
-    let maturity = {
-        let f = model.get_number_no_bools(&args[1], cell)?;
-        f.floor() as i64
-    };
-    let frequency = {
-        let f = model.get_number_no_bools(&args[2], cell)?;
-        f.floor() as u32
-    };
-    let basis = if arg_count == 4 {
-        {
-            let f = model.get_number_no_bools(&args[3], cell)?;
-            f.floor() as u32
-        }
-    } else {
-        0
+    let settlement = date(0)?;
+    let maturity = date(1)?;
+    let frequency = model
+        .required_formatted_financial_number(args[2].clone(), cell)?
+        .floor() as u32;
+    let basis = match args.get(3) {
+        None | Some(CalcResult::EmptyArg) => 0.0,
+        Some(value) => model
+            .required_formatted_financial_number(value.clone(), cell)?
+            .floor(),
     };
     validate_frequency(frequency, cell)?;
-    validate_basis(basis, cell)?;
-    if settlement >= maturity {
+    if !(0.0..=4.0).contains(&basis) {
         return Err(CalcResult::new_error(
             Error::NUM,
             cell,
-            "settlement must be before maturity".to_string(),
+            "basis must be 0–4".to_string(),
         ));
     }
-    Ok((settlement, maturity, frequency, basis))
+    if settlement < 0
+        || settlement >= maturity
+        || maturity > i64::from(crate::date_system::maximum_serial())
+    {
+        return Err(CalcResult::new_error(
+            Error::NUM,
+            cell,
+            "Expected valid dates with settlement before maturity".to_string(),
+        ));
+    }
+    Ok((settlement, maturity, frequency, basis as u32))
+}
+
+fn coupon_days_remaining(
+    settlement: i64,
+    maturity: i64,
+    frequency: u32,
+    basis: u32,
+) -> Result<f64, String> {
+    let (prev, next) = find_pcd_ncd(settlement, maturity, frequency)?;
+    if matches!(basis, 1..=3) {
+        return Ok((next - settlement) as f64);
+    }
+    let settlement = coupon_basis_date(settlement, basis)?;
+    let next = coupon_basis_date(next, basis)?;
+    if basis == 0 {
+        let prev = coupon_basis_date(prev, basis)?;
+        return Ok(days_30_360_us_both(prev, next) - days_30_360_us(prev, settlement));
+    }
+    Ok(basis_days(settlement, next, basis))
 }
 
 // ============================================================
@@ -733,45 +820,91 @@ fn parse_coupon_args(
 impl<'a> Model<'a> {
     // DURATION(settlement, maturity, coupon, yld, frequency, [basis])
     pub(crate) fn fn_duration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(5..=6).contains(&arg_count) {
+        self.calculate_bond_duration(args, cell, false)
+    }
+
+    // MDURATION(settlement, maturity, coupon, yld, frequency, [basis])
+    pub(crate) fn fn_mduration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.calculate_bond_duration(args, cell, true)
+    }
+
+    fn calculate_bond_duration(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        modified: bool,
+    ) -> CalcResult {
+        if !(5..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(e) => return e,
-        };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(e) => return e,
-        };
-        let rate = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let yld = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let frequency = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.floor() as u32,
-            Err(e) => return e,
-        };
-        let basis = if arg_count == 6 {
-            match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f.floor() as u32,
-                Err(e) => return e,
+        if self.is_legacy_array_formula(cell) {
+            return self.map_scalar_arguments_with_single_cells(args, cell, |model, values| {
+                model.bond_duration_from_scalars(cell, modified, |_, index| {
+                    values.get(index).cloned().unwrap_or(CalcResult::EmptyArg)
+                })
+            });
+        }
+        self.bond_duration_from_scalars(cell, modified, |model, index| {
+            let Some(node) = args.get(index) else {
+                return CalcResult::EmptyArg;
+            };
+            match model.evaluate_node_in_context(node, cell) {
+                CalcResult::Range { left, right } if left == right => model.evaluate_cell(left),
+                CalcResult::Range { .. } => CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a single-cell reference".into(),
+                ),
+                CalcResult::Array(rows) => {
+                    let Some(first) = rows.first().and_then(|row| row.first()) else {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected a value in the array".into(),
+                        );
+                    };
+                    array_node_to_calc_result(first, cell)
+                }
+                value => value,
             }
-        } else {
-            0
-        };
+        })
+    }
 
-        if let Err(e) = validate_frequency(frequency, cell) {
-            return e;
-        }
-        if let Err(e) = validate_basis(basis, cell) {
-            return e;
-        }
+    fn bond_duration_from_scalars(
+        &mut self,
+        cell: CellReferenceIndex,
+        modified: bool,
+        mut evaluate: impl FnMut(&mut Self, usize) -> CalcResult,
+    ) -> CalcResult {
+        let operands = (|| {
+            let mut number = |model: &mut Self, index| {
+                let value = evaluate(model, index);
+                if index < 2 {
+                    model.required_financial_number(value, cell)
+                } else {
+                    model.required_formatted_financial_number(value, cell)
+                }
+            };
+            let settlement = number(self, 0)?.floor() as i64;
+            let maturity = number(self, 1)?.floor() as i64;
+            let rate = number(self, 2)?;
+            let yld = number(self, 3)?;
+            let frequency = number(self, 4)?.floor() as u32;
+            validate_frequency(frequency, cell)?;
+            let basis = match evaluate(self, 5) {
+                CalcResult::EmptyArg => 0,
+                value => {
+                    let number = self.required_formatted_financial_number(value, cell)?;
+                    u32::try_from(number.floor() as i64).unwrap_or(u32::MAX)
+                }
+            };
+            validate_basis(basis, cell)?;
+            Ok((settlement, maturity, rate, yld, frequency, basis))
+        })();
+        let (settlement, maturity, rate, yld, frequency, basis) = match operands {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
         if rate < 0.0 || yld < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -823,28 +956,8 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
         }
 
-        CalcResult::Number(num / den / frequency as f64)
-    }
-
-    // MDURATION(settlement, maturity, coupon, yld, frequency, [basis])
-    pub(crate) fn fn_mduration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(5..=6).contains(&arg_count) {
-            return CalcResult::new_args_number_error(cell);
-        }
-        // Reuse DURATION, then apply the Modified Duration adjustment.
-        let yld = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let frequency = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.floor() as u32,
-            Err(e) => return e,
-        };
-        match self.fn_duration(args, cell) {
-            CalcResult::Number(d) => CalcResult::Number(d / (1.0 + yld / frequency as f64)),
-            other => other,
-        }
+        let duration = num / den / frequency as f64;
+        CalcResult::Number(if modified { duration / v } else { duration })
     }
 
     // PRICE(settlement, maturity, rate, yld, redemption, frequency, [basis])
@@ -1298,107 +1411,66 @@ impl<'a> Model<'a> {
         }
     }
 
-    // COUPDAYBS(settlement, maturity, frequency, [basis])
-    // Days from the beginning of the coupon period to settlement.
-    pub(crate) fn fn_coupdaybs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (settlement, maturity, frequency, basis) = match parse_coupon_args(self, args, cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        match coupon_days_a(settlement, maturity, frequency, basis) {
-            Ok(v) => CalcResult::Number(v),
-            Err(e) => map_date_err(e, cell),
+    fn calculate_coupon(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        calculate: impl Fn(i64, i64, u32, u32) -> Result<f64, String>,
+    ) -> CalcResult {
+        if !(3..=4).contains(&args.len()) {
+            return CalcResult::new_args_number_error(cell);
         }
+        self.map_scalar_arguments_with_single_cells(args, cell, |model, values| {
+            let (settlement, maturity, frequency, basis) =
+                match parse_coupon_args(model, values, cell) {
+                    Ok(args) => args,
+                    Err(error) => return error,
+                };
+            match calculate(settlement, maturity, frequency, basis) {
+                Ok(result) => CalcResult::Number(result),
+                Err(error) => map_date_err(error, cell),
+            }
+        })
+    }
+
+    pub(crate) fn fn_coupdaybs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.calculate_coupon(args, cell, coupon_days_a)
     }
 
     // COUPDAYS(settlement, maturity, frequency, [basis])
     // Total days in the coupon period that contains settlement.
     pub(crate) fn fn_coupdays(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (settlement, maturity, frequency, basis) = match parse_coupon_args(self, args, cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        match coupon_days_e(settlement, maturity, frequency, basis) {
-            Ok(v) => CalcResult::Number(v),
-            Err(e) => map_date_err(e, cell),
-        }
+        self.calculate_coupon(args, cell, coupon_days_formula)
     }
 
     // COUPDAYSNC(settlement, maturity, frequency, [basis])
     // Days from settlement to the next coupon date.
     pub(crate) fn fn_coupdaysnc(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (settlement, maturity, frequency, basis) = match parse_coupon_args(self, args, cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let next = match next_coupon_date(settlement, maturity, frequency) {
-            Ok(v) => v,
-            Err(e) => return map_date_err(e, cell),
-        };
-        let set_date = match from_excel_date(settlement) {
-            Ok(d) => d,
-            Err(e) => return map_date_err(e, cell),
-        };
-        let next_date = match from_excel_date(next) {
-            Ok(d) => d,
-            Err(e) => return map_date_err(e, cell),
-        };
-        if basis == 0 {
-            // ExcelFinancialFunctions enforces coupDaysNC = coupDays - coupDaysBS
-            // for the US 30/360 basis: the total 30/360 days in the coupon period
-            // (ModifyBothDates) minus the days from its start to settlement
-            // (ModifyStartDate). This is *not* simply 30/360(settlement, next).
-            let prev = match prev_coupon_date(settlement, maturity, frequency) {
-                Ok(v) => v,
-                Err(e) => return map_date_err(e, cell),
-            };
-            let prev_date = match from_excel_date(prev) {
-                Ok(d) => d,
-                Err(e) => return map_date_err(e, cell),
-            };
-            let total = days_30_360_us_both(prev_date, next_date);
-            let to_settlement = days_30_360_us(prev_date, set_date);
-            return CalcResult::Number(total - to_settlement);
-        }
-        CalcResult::Number(basis_days(set_date, next_date, basis))
+        self.calculate_coupon(args, cell, coupon_days_remaining)
     }
 
     // COUPNCD(settlement, maturity, frequency, [basis])
     // Next coupon date after settlement (returned as an Excel serial date).
     pub(crate) fn fn_coupncd(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (settlement, maturity, frequency, _basis) = match parse_coupon_args(self, args, cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        match next_coupon_date(settlement, maturity, frequency) {
-            Ok(serial) => CalcResult::Number(serial as f64),
-            Err(e) => map_date_err(e, cell),
-        }
+        self.calculate_coupon(args, cell, |settlement, maturity, frequency, _| {
+            next_coupon_date(settlement, maturity, frequency).map(|serial| serial as f64)
+        })
     }
 
     // COUPNUM(settlement, maturity, frequency, [basis])
     // Number of coupons payable between settlement and maturity.
     pub(crate) fn fn_coupnum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (settlement, maturity, frequency, _basis) = match parse_coupon_args(self, args, cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        match coupon_count(settlement, maturity, frequency) {
-            Ok(n) => CalcResult::Number(n as f64),
-            Err(e) => map_date_err(e, cell),
-        }
+        self.calculate_coupon(args, cell, |settlement, maturity, frequency, _| {
+            coupon_count(settlement, maturity, frequency).map(f64::from)
+        })
     }
 
     // COUPPCD(settlement, maturity, frequency, [basis])
     // Most recent coupon date at or before settlement (returned as an Excel serial date).
     pub(crate) fn fn_couppcd(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (settlement, maturity, frequency, _basis) = match parse_coupon_args(self, args, cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        match prev_coupon_date(settlement, maturity, frequency) {
-            Ok(serial) => CalcResult::Number(serial as f64),
-            Err(e) => map_date_err(e, cell),
-        }
+        self.calculate_coupon(args, cell, |settlement, maturity, frequency, _| {
+            prev_coupon_date(settlement, maturity, frequency)
+                .map(|serial| coupon_display_serial(serial) as f64)
+        })
     }
 }

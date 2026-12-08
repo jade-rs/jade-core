@@ -108,8 +108,8 @@ pub fn sheet_runs(
                     }
                 }
             },
-            Event::Text(text) if in_value => value.push_str(&text.decode()?),
-            Event::CData(text) if in_value => value.push_str(&text.decode()?),
+            Event::Text(text) if in_value => value.push_str(&text.xml10_content()?),
+            Event::CData(text) if in_value => value.push_str(&text.xml10_content()?),
             Event::GeneralRef(reference) if in_value => {
                 if let Some(character) = reference.resolve_char_ref()? {
                     value.push(character);
@@ -223,12 +223,12 @@ impl RunParser {
             }
             Event::Text(text) if self.in_text => {
                 if let Some(run) = self.run.as_mut() {
-                    run.text.push_str(&text.decode()?);
+                    run.text.push_str(&text.xml10_content()?);
                 }
             }
             Event::CData(text) if self.in_text => {
                 if let Some(run) = self.run.as_mut() {
-                    run.text.push_str(&text.decode()?);
+                    run.text.push_str(&text.xml10_content()?);
                 }
             }
             Event::GeneralRef(reference) if self.in_text => {

@@ -92,6 +92,81 @@ fn entered_scalar_aggregate_keeps_array_evaluation_beside_imported_normal_formul
     );
 }
 
+#[test]
+fn entering_nested_textsplit_and_xlookup_keeps_excel_array_evaluation() {
+    let mut workbook = book();
+    workbook
+        .set_cells(
+            SHEET,
+            &[
+                ("AA1".into(), CellInput::Number(10.0)),
+                ("AA2".into(), CellInput::Number(20.0)),
+                ("AA3".into(), CellInput::Text(":".into())),
+                ("AA4".into(), CellInput::Text("/".into())),
+                (
+                    "AB1".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT({"a:b";"c:d"},":"),1)"#.into()),
+                ),
+                (
+                    "AB2".into(),
+                    CellInput::Formula("ISREF(XLOOKUP({2},{1;2},AA1:AA2,-99))".into()),
+                ),
+                (
+                    "AB3".into(),
+                    CellInput::Formula("ARRAYTOTEXT(XLOOKUP(9,{1;2},{10;20},{90,91}),1)".into()),
+                ),
+                (
+                    "AB4".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT("a:b",":"),1)"#.into()),
+                ),
+                (
+                    "AB5".into(),
+                    CellInput::Formula("ISREF(XLOOKUP(2,{1;2},AA1:AA2,-99))".into()),
+                ),
+                (
+                    "AB6".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT("a:b",AA3:AA4),1)"#.into()),
+                ),
+                (
+                    "AB7".into(),
+                    CellInput::Formula(r#"ARRAYTOTEXT(TEXTSPLIT("a:b",{":","/"}),1)"#.into()),
+                ),
+            ],
+        )
+        .unwrap();
+
+    let bytes = workbook.save_bytes().unwrap();
+    let saved = HeadlessWorkbook::open_for_editing(&bytes).unwrap();
+    let sheet = &saved.workbook().sheets[0];
+    for address in ["AB1", "AB2", "AB3", "AB6"] {
+        let at = CellRef::parse(address).unwrap();
+        assert!(sheet.array_formulas.iter().any(|formula| {
+            formula.anchor == at
+                && formula.range == range(address)
+                && formula.kind == jade_xlsx_reader::ArrayFormulaKind::Dynamic
+        }));
+    }
+    for address in ["AB4", "AB5", "AB7"] {
+        let at = CellRef::parse(address).unwrap();
+        assert!(!sheet
+            .array_formulas
+            .iter()
+            .any(|formula| formula.anchor == at));
+    }
+    assert_eq!(
+        column(&saved, &["AB1", "AB2", "AB3", "AB4", "AB5", "AB6", "AB7"]),
+        [
+            r#"{"a";"c"}"#,
+            "FALSE",
+            "{90,91}",
+            r#"{"a","b"}"#,
+            "TRUE",
+            r#"{"a","b"}"#,
+            r#"{"a","b"}"#,
+        ]
+    );
+}
+
 fn book() -> HeadlessWorkbook {
     HeadlessWorkbook::open_for_editing(include_bytes!(
         "../../../public/fixtures/grid-operations-workbook.xlsx"
@@ -123,6 +198,119 @@ fn array_ranges(book: &HeadlessWorkbook) -> Vec<(CellRef, CellRange)> {
 
 fn range(reference: &str) -> CellRange {
     CellRange::parse(reference).unwrap()
+}
+
+#[test]
+fn entered_index_vector_selections_save_scalar_and_spill_modes() {
+    let mut workbook = book();
+    let formulas = [
+        ("J1", "TYPE(HOUR(INDEX({2;3},1)))"),
+        ("J2", "TYPE(MINUTE(INDEX({2;3},1)))"),
+        ("J3", "TYPE(SECOND(INDEX({2;3},1)))"),
+        ("J4", "TYPE(HOUR(INDEX({2,3},1)))"),
+        ("J5", "TYPE(HOUR({2}))"),
+        ("J7", "INDEX({2;3},0)"),
+    ];
+    workbook
+        .set_cells(
+            SHEET,
+            &formulas
+                .map(|(address, formula)| (address.into(), CellInput::Formula(formula.into()))),
+        )
+        .unwrap();
+    let saved = workbook.export_bytes().unwrap();
+    let reopened = HeadlessWorkbook::open_for_editing(&saved).unwrap();
+    assert_eq!(
+        column(&reopened, &["J1", "J2", "J3", "J4", "J5", "J7", "J8"]),
+        ["1", "1", "1", "1", "64", "2", "3"]
+    );
+    assert_eq!(
+        array_ranges(&reopened),
+        [(CellRef::parse("J7").unwrap(), range("J7:J8"))]
+    );
+}
+
+#[test]
+fn entered_indirect_retains_ordinary_intersection_and_actual_spills() {
+    const CASES: &str = "Cases";
+    let mut workbook = HeadlessWorkbook::open(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-reference-arguments.xlsx"
+    ))
+    .unwrap();
+    workbook
+        .set_defined_name(&jade_xlsx_reader::DefinedName {
+            name: "F1048577".into(),
+            formula: "Cases!$F$9:$F$10".into(),
+            local_sheet_index: None,
+            hidden: false,
+        })
+        .unwrap();
+    let ordinary_rows = [100, 104, 116, 117, 118, 120, 121];
+    let mut edits: Vec<_> = ordinary_rows
+        .iter()
+        .map(|row| {
+            let formula = workbook
+                .cell(CASES, &format!("B{row}"))
+                .unwrap()
+                .formula
+                .unwrap();
+            (format!("C{row}"), CellInput::Formula(formula))
+        })
+        .collect();
+    edits.extend(
+        [
+            ("J1", "INDIRECT(\"F9:F10\")"),
+            ("J4", "ROW(INDIRECT(\"F9:F10\"))"),
+            ("J7", "SUM(INDIRECT(\"F9:F10\"))"),
+            ("J10", "SUM(INDIRECT(IF(F119:F120,\"F10\",\"F9\")))"),
+            ("J12", "SUM(INDIRECT(@F115:F116))"),
+            ("J16", "ROW(INDIRECT(\"F1048577\"))"),
+        ]
+        .map(|(address, formula)| (address.into(), CellInput::Formula(formula.into()))),
+    );
+    workbook.set_cells(CASES, &edits).unwrap();
+
+    let saved = workbook.export_bytes().unwrap();
+    let reopened = HeadlessWorkbook::open_for_editing(&saved).unwrap();
+    for row in ordinary_rows {
+        let expected = reopened.cell(CASES, &format!("B{row}")).unwrap();
+        let actual = reopened.cell(CASES, &format!("C{row}")).unwrap();
+        assert_eq!(
+            (actual.kind, actual.number, actual.text),
+            (expected.kind, expected.number, expected.text),
+            "C{row}"
+        );
+    }
+    for (address, expected) in [
+        ("J1", "8"),
+        ("J2", "2"),
+        ("J4", "9"),
+        ("J5", "10"),
+        ("J7", "10"),
+        ("J10", "2"),
+        ("J12", "#VALUE!"),
+        ("J16", "9"),
+        ("J17", "10"),
+    ] {
+        assert_eq!(reopened.cell(CASES, address).unwrap().display, expected);
+    }
+    let explicit_intersection = reopened.cell(CASES, "J12").unwrap().formula.unwrap();
+    assert!(explicit_intersection.contains('@') || explicit_intersection.contains("SINGLE("));
+    let ranges: Vec<_> = reopened.workbook().sheets[0]
+        .array_formulas
+        .iter()
+        .map(|array| (array.anchor, array.range))
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            ("J1", "J1:J2"),
+            ("J4", "J4:J5"),
+            ("J10", "J10"),
+            ("J16", "J16:J17"),
+        ]
+        .map(|(anchor, cells)| (CellRef::parse(anchor).unwrap(), range(cells)))
+    );
 }
 
 #[test]

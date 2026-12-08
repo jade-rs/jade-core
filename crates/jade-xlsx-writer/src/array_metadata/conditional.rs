@@ -1,7 +1,7 @@
 //! Plan additions against every stored metadata layout, then splice once.
 use super::{
     append, apply, escape, nodes, valid_count, valid_namespace, worksheet_metadata_links, Node,
-    OpcPackage, Result, Splice,
+    OpcPackage, Result, Splice, DYNAMIC_ARRAY_EXTENSION,
 };
 use std::{
     cell::RefCell,
@@ -325,7 +325,7 @@ pub(super) fn append_dynamic(
         let Some(sheet) = package.part_str(&part)? else {
             return Ok(None);
         };
-        let Some(links) = worksheet_metadata_links(&sheet)? else {
+        let Some(links) = worksheet_metadata_links(&sheet, "cm")? else {
             return Ok(None);
         };
         if links
@@ -336,7 +336,7 @@ pub(super) fn append_dynamic(
         }
     }
     let xmlns = format!(" xmlns=\"{}\"", escape(&tree[root].namespace));
-    let record = format!("<bk{xmlns}><extLst><ext uri=\"{{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}}\"><dynamicArrayProperties xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk>");
+    let record = format!("<bk{xmlns}><extLst><ext uri=\"{DYNAMIC_ARRAY_EXTENSION}\"><dynamicArrayProperties xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk>");
     let metadata_type = format!("<metadataType{xmlns} name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/>");
     let budget = xml.len().saturating_mul(4).max(65536);
     let mut combined = BTreeMap::new();

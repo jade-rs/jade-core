@@ -12,39 +12,72 @@ const HEX_MAX: i64 = 1_099_511_627_776;
 const HEX_MAX_HALF: i64 = 549_755_813_888;
 // Binary numbers are 10 bits and the most significant bit is the sign
 
-fn from_binary_to_decimal(value: f64) -> Result<i64, String> {
-    let value = format!("{value}");
+fn radix_to_decimal(digits: &str, radix: u32, cell: CellReferenceIndex) -> Result<i64, CalcResult> {
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    let invalid = || CalcResult::new_error(Error::NUM, cell, "Invalid radix digits".into());
+    if digits.len() > 10 || digits.starts_with(['+', '-']) {
+        return Err(invalid());
+    }
 
-    let result = match i64::from_str_radix(&value, 2) {
-        Ok(b) => b,
-        Err(_) => {
-            return Err("cannot parse into binary".to_string());
-        }
-    };
-    if !(0..=1023).contains(&result) {
-        // 2^10
-        return Err("too large".to_string());
-    } else if result > 511 {
-        // 2^9
-        return Ok(result - 1024);
-    };
-    Ok(result)
+    let value = i64::from_str_radix(digits, radix).map_err(|_| invalid())?;
+    let modulus = i64::from(radix).pow(10);
+    Ok(if value >= modulus / 2 {
+        value - modulus
+    } else {
+        value
+    })
 }
 
 impl<'a> Model<'a> {
+    fn radix_places(
+        &mut self,
+        value: Option<&CalcResult>,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<i32>, CalcResult> {
+        let Some(value) = value.filter(|value| !matches!(value, CalcResult::EmptyArg)) else {
+            return Ok(None);
+        };
+        let places = self.cast_to_number_no_bools(value.clone(), cell)?.trunc() as i32;
+        if !(1..=10).contains(&places) {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Places must be between 1 and 10".into(),
+            ));
+        }
+        Ok(Some(places))
+    }
+
+    fn radix_digits(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<String, CalcResult> {
+        if matches!(value, CalcResult::Boolean(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected radix digits".into(),
+            ));
+        }
+        self.cast_to_string(value.clone(), cell)
+    }
+
     // BIN2DEC(number)
     pub(crate) fn fn_bin2dec(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            match from_binary_to_decimal(value) {
+            match radix_to_decimal(&value, 2, cell) {
                 Ok(n) => CalcResult::Number(n as f64),
-                Err(message) => CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => error,
             }
         })
     }
@@ -55,30 +88,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
-            };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
-            let value = match from_binary_to_decimal(value) {
+            let value = match radix_to_decimal(&value, 2, cell) {
                 Ok(n) => n,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
             if value < 0 {
                 CalcResult::String(format!("{:0width$X}", HEX_MAX + value, width = 9))
@@ -109,31 +129,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
-            };
-            let value = match from_binary_to_decimal(value) {
+            let value = match radix_to_decimal(&value, 2, cell) {
                 Ok(n) => n,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
             if value < 0 {
                 CalcResult::String(format!("{:0width$o}", OCT_MAX + value, width = 9))
             } else {
@@ -162,27 +169,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
             let value_raw = match model.cast_to_number_no_bools(values[0].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
-            };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
             let mut value = value_raw.trunc() as i64;
             if !(-512..=511).contains(&value) {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
@@ -207,27 +201,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
             let value_raw = match model.cast_to_number_no_bools(values[0].clone(), cell) {
                 Ok(f) => f.trunc(),
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
-            };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
             let mut value = value_raw.trunc() as i64;
             if !(-HEX_MAX_HALF..=HEX_MAX_HALF - 1).contains(&value) {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
@@ -252,27 +233,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
             let value_raw = match model.cast_to_number_no_bools(values[0].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
-            };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
             let mut value = value_raw.trunc() as i64;
 
             if !(-OCT_MAX_HALF..=OCT_MAX_HALF - 1).contains(&value) {
@@ -299,47 +267,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let mut value = match radix_to_decimal(&value, 16, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
-            if value.len() > 10 {
-                return CalcResult::new_error(Error::NUM, cell, "Value too large".to_string());
-            }
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
-            let mut value = match i64::from_str_radix(&value, 16) {
-                Ok(f) => f,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Error parsing hex number".to_string(),
-                    );
-                }
-            };
-            if value < 0 {
-                return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
-            }
-
-            if value >= HEX_MAX_HALF {
-                value -= HEX_MAX;
-            }
             if !(-512..=511).contains(&value) {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
             }
@@ -348,7 +287,7 @@ impl<'a> Model<'a> {
             }
             let result = format!("{value:b}");
             if let Some(places) = places {
-                if places <= 0 || (value > 0 && places < result.len() as i32) {
+                if value < 512 && places < result.len() as i32 {
                     return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
                 }
                 let result = format!("{:0width$b}", value, width = places as usize);
@@ -364,30 +303,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            if value.len() > 10 {
-                return CalcResult::new_error(Error::NUM, cell, "Value too large".to_string());
-            }
-            let mut value = match i64::from_str_radix(&value, 16) {
-                Ok(f) => f,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Error parsing hex number".to_string(),
-                    );
-                }
+            let value = match radix_to_decimal(&value, 16, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
-            if value < 0 {
-                return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
-            }
-
-            if value >= HEX_MAX_HALF {
-                value -= HEX_MAX;
-            }
             CalcResult::Number(value as f64)
         })
     }
@@ -397,47 +320,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let mut value = match radix_to_decimal(&value, 16, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
-            if value.len() > 10 {
-                return CalcResult::new_error(Error::NUM, cell, "Value too large".to_string());
-            }
-            let mut value = match i64::from_str_radix(&value, 16) {
-                Ok(f) => f,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Error parsing hex number".to_string(),
-                    );
-                }
-            };
-            if value < 0 {
-                return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
-            }
-
-            if value > HEX_MAX_HALF {
-                value -= HEX_MAX;
-            }
             if !(-OCT_MAX_HALF..=OCT_MAX_HALF - 1).contains(&value) {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
             }
@@ -446,7 +340,7 @@ impl<'a> Model<'a> {
             }
             let result = format!("{value:o}");
             if let Some(places) = places {
-                if places <= 0 || (value > 0 && places < result.len() as i32) {
+                if value < OCT_MAX_HALF && places < result.len() as i32 {
                     return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
                 }
                 let result = format!("{:0width$o}", value, width = places as usize);
@@ -461,44 +355,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let mut value = match radix_to_decimal(&value, 8, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
-            let mut value = match i64::from_str_radix(&value, 8) {
-                Ok(f) => f,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Error parsing hex number".to_string(),
-                    );
-                }
-            };
-            if value < 0 {
-                return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
-            }
-
-            if value >= OCT_MAX_HALF {
-                value -= OCT_MAX;
-            }
             if !(-512..=511).contains(&value) {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
             }
@@ -522,27 +390,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let mut value = match i64::from_str_radix(&value, 8) {
-                Ok(f) => f,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Error parsing hex number".to_string(),
-                    );
-                }
+            let value = match radix_to_decimal(&value, 8, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
-            if value < 0 {
-                return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
-            }
-
-            if value >= OCT_MAX_HALF {
-                value -= OCT_MAX
-            }
             CalcResult::Number(value as f64)
         })
     }
@@ -552,46 +407,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let places = match model.radix_places(values.get(1), cell) {
+                Ok(places) => places,
+                Err(error) => return error,
+            };
+            let value = match model.radix_digits(&values[0], cell) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let places = if args.len() == 2 {
-                match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                    Ok(f) => Some(f.trunc() as i32),
-                    Err(s) => return s,
-                }
-            } else {
-                None
+            let mut value = match radix_to_decimal(&value, 8, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
-            // There is not a default value for places
-            // But if there is a value it needs to be positive and less than 11
-            if let Some(p) = places {
-                if p <= 0 || p > 10 {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Not enough places".to_string(),
-                    );
-                }
-            }
-            let mut value = match i64::from_str_radix(&value, 8) {
-                Ok(f) => f,
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Error parsing hex number".to_string(),
-                    );
-                }
-            };
-            if value < 0 {
-                return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
-            }
-
-            if value >= OCT_MAX_HALF {
-                value -= OCT_MAX;
-            }
 
             if !(-HEX_MAX_HALF..=HEX_MAX_HALF - 1).contains(&value) {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());

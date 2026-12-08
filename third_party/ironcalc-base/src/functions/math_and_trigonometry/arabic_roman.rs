@@ -3,87 +3,41 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
-/// Parse Roman (classic or Excel variants) → number
-fn from_roman(s: &str) -> Result<u32, String> {
-    if s.is_empty() {
-        return Err("empty numeral".into());
+fn from_roman(text: &str) -> Result<i32, Error> {
+    if text.encode_utf16().take(256).count() > 255 {
+        return Err(Error::VALUE);
     }
-    fn val(c: char) -> Option<u32> {
-        Some(match c {
-            'I' => 1,
-            'V' => 5,
-            'X' => 10,
-            'L' => 50,
-            'C' => 100,
-            'D' => 500,
-            'M' => 1000,
-            _ => return None,
-        })
-    }
+    let text = text.trim_matches([' ', '\t', '\n', '\r']);
+    let (text, sign) = if let Some(rest) = text.strip_prefix('-') {
+        if rest.is_empty() {
+            return Err(Error::NUM);
+        }
+        (rest, -1)
+    } else {
+        (text, 1)
+    };
 
-    // Accept the union of subtractive pairs used by the tables above (Excel-compatible).
-    fn allowed_subtractive(a: char, b: char) -> bool {
-        matches!(
-            (a, b),
-            // classic:
-            ('I','V')|('I','X')|('X','L')|('X','C')|('C','D')|('C','M')
-            // Excel forms:
-            |('V','L')|('L','D')|('L','M') // VL, LD, LM
-            |('X','D')|('X','M')          // XD, XM
-            |('V','M')                    // VM
-            |('I','L')|('I','C')|('I','D')|('I','M') // IL, IC, ID, IM
-            |('V','D')|('V','C') // VD, VC
-        )
-    }
-
-    let chars: Vec<char> = s.chars().map(|c| c.to_ascii_uppercase()).collect();
-    let mut total = 0u32;
-    let mut i = 0usize;
-
-    // Repetition rules similar to classic Romans:
-    // V, L, D cannot repeat; I, X, C, M max 3 in a row.
-    let mut last_char: Option<char> = None;
-    let mut run_len = 0usize;
-
-    while i < chars.len() {
-        let c = chars[i];
-        let v = val(c).ok_or_else(|| format!("invalid character '{c}'"))?;
-
-        if Some(c) == last_char {
-            run_len += 1;
-            match c {
-                'V' | 'L' | 'D' => return Err(format!("invalid repetition of '{c}'")),
-                _ if run_len >= 3 => return Err(format!("invalid repetition of '{c}'")),
-                _ => {}
-            }
+    let mut total = 0;
+    let mut greatest_to_right = 0;
+    for letter in text.bytes().rev() {
+        let value = match letter.to_ascii_uppercase() {
+            b'I' => 1,
+            b'V' => 5,
+            b'X' => 10,
+            b'L' => 50,
+            b'C' => 100,
+            b'D' => 500,
+            b'M' => 1000,
+            _ => return Err(Error::VALUE),
+        };
+        if value < greatest_to_right {
+            total -= value;
         } else {
-            last_char = Some(c);
-            run_len = 0;
+            greatest_to_right = value;
+            total += value;
         }
-
-        if i + 1 < chars.len() {
-            let c2 = chars[i + 1];
-            let v2 = val(c2).ok_or_else(|| format!("invalid character '{c2}'"))?;
-            if v < v2 {
-                if !allowed_subtractive(c, c2) {
-                    return Err(format!("invalid subtractive pair '{c}{c2}'"));
-                }
-                // Disallow stacked subtractives like IIV, XXL:
-                if run_len > 0 {
-                    return Err(format!("malformed numeral near position {i}"));
-                }
-                total += v2 - v;
-                i += 2;
-                last_char = None;
-                run_len = 0;
-                continue;
-            }
-        }
-
-        total += v;
-        i += 1;
     }
-    Ok(total)
+    Ok(sign * total)
 }
 
 /// Classic Roman (strict) encoder used as a base for all forms.
@@ -209,87 +163,60 @@ impl<'a> Model<'a> {
         if args.is_empty() || args.len() > 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let number = match self.get_number(&args[0], cell) {
-            Ok(f) => f.floor(),
-            Err(s) => return s,
-        };
 
-        if number == 0.0 {
-            return CalcResult::String(String::new());
-        }
-        if !(0.0..=3999.0).contains(&number) {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Number must be between 0 and 3999".to_string(),
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let number = match model.cast_to_number(values[0].clone(), cell) {
+                Ok(number) => number.trunc(),
+                Err(error) => return error,
             };
-        }
-        let form = if args.len() == 2 {
-            let mut t = match self.get_number(&args[1], cell) {
-                Ok(f) => f as i32,
-                Err(s) => return s,
+            let form = match values.get(1) {
+                None | Some(CalcResult::Boolean(true)) => 0,
+                Some(CalcResult::Boolean(false)) => 4,
+                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                    Ok(value) => value.trunc() as i32,
+                    Err(error) => return error,
+                },
             };
-            // If the value is a boolean TRUE/FALSE, convert to 0/4
-            if t == 0 || t == 1 {
-                if let CalcResult::Boolean(b) = self.evaluate_node_in_context(&args[1], cell) {
-                    if b {
-                        // classic form
-                        t = 0;
-                    } else {
-                        // simplified form
-                        t = 4;
-                    }
-                }
+
+            if !(0.0..=3999.0).contains(&number) || !(0..=4).contains(&form) {
+                return CalcResult::new_error(Error::VALUE, cell, "Invalid ROMAN arguments".into());
             }
-            t
-        } else {
-            0
-        };
-        if !(0..=4).contains(&form) {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Form must be between 0 and 4".to_string(),
-            };
-        }
-        let roman_numeral = match to_roman_with_form(number as u32, form) {
-            Ok(s) => s,
-            Err(e) => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: format!("Could not convert to Roman numeral: {e}"),
-                }
+            if number == 0.0 {
+                return CalcResult::String(String::new());
             }
-        };
-        CalcResult::String(roman_numeral)
+
+            match to_roman_with_form(number as u32, form) {
+                Ok(roman_numeral) => CalcResult::String(roman_numeral),
+                Err(error) => CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    format!("Could not convert to Roman numeral: {error}"),
+                ),
+            }
+        })
     }
 
     pub(crate) fn fn_arabic(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let roman_numeral = match self.evaluate_node_in_context(&args[0], cell) {
-            CalcResult::String(s) => s,
-            error @ CalcResult::Error { .. } => return error,
-            _ => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Argument must be a text string".to_string(),
+        self.map_scalar_arguments_with_references(args, cell, true, |_, values, _| {
+            let roman_numeral = match &values[0] {
+                CalcResult::String(text) => text,
+                CalcResult::EmptyCell => return CalcResult::Number(0.0),
+                error @ CalcResult::Error { .. } => return error.clone(),
+                _ => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Argument must be a text string".into(),
+                    );
                 }
+            };
+            match from_roman(roman_numeral) {
+                Ok(value) => CalcResult::Number(f64::from(value)),
+                Err(error) => CalcResult::new_error(error, cell, "Invalid Roman numeral".into()),
             }
-        };
-        if roman_numeral.is_empty() {
-            return CalcResult::Number(0.0);
-        }
-        match from_roman(&roman_numeral) {
-            Ok(value) => CalcResult::Number(value as f64),
-            Err(e) => CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: format!("Invalid Roman numeral: {e}"),
-            },
-        }
+        })
     }
 }

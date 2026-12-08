@@ -15,6 +15,10 @@
 use super::ParagraphLayout;
 use std::ops::{Deref, DerefMut};
 
+const MAX_REUSABLE_PARAGRAPHS: usize = 32;
+const MAX_REUSABLE_TEXT_CAPACITY: usize = 1024;
+const MAX_REUSABLE_LINE_CAPACITY: usize = 8;
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ParagraphRegistry {
     /// The registered paragraphs, `items[..len]`. While a tail is parked in
@@ -27,6 +31,8 @@ pub(super) struct ParagraphRegistry {
     /// An emptied `displaced` kept for the next park, so that each
     /// keystroke's park does not allocate it again.
     spare: Vec<ParagraphLayout>,
+    /// Cleared layouts whose text and line allocations can serve the next pass.
+    reusable: Vec<ParagraphLayout>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +105,28 @@ impl ParagraphRegistry {
         } else {
             self.truncate_parked(len);
         }
+    }
+
+    pub(super) fn recycle_and_truncate(&mut self, len: usize) {
+        // Parked layouts past the registered length still belong to their suffix.
+        let end = len
+            .saturating_add(MAX_REUSABLE_PARAGRAPHS - self.reusable.len())
+            .min(self.len);
+        if len < end {
+            for paragraph in &mut self.items[len..end] {
+                let text = paragraph.text.capacity();
+                let lines = paragraph.lines.capacity();
+                if (text != 0 || lines != 0)
+                    && text <= MAX_REUSABLE_TEXT_CAPACITY
+                    && lines <= MAX_REUSABLE_LINE_CAPACITY
+                {
+                    paragraph.text.clear();
+                    paragraph.lines.clear();
+                    self.reusable.push(std::mem::take(paragraph));
+                }
+            }
+        }
+        self.truncate(len);
     }
 
     #[cold]
@@ -182,15 +210,23 @@ impl ParagraphRegistry {
         }
     }
 
-    /// The paragraph at `index`, the registry first grown to it with `fill`.
+    /// The paragraph at `index`, the registry first grown with empty layouts from `fill`.
     #[inline]
     pub(super) fn grow_to(
         &mut self,
         index: usize,
-        fill: impl FnMut() -> ParagraphLayout,
+        mut fill: impl FnMut() -> ParagraphLayout,
     ) -> &mut ParagraphLayout {
         if self.len <= index {
-            self.resize_with(index + 1, fill);
+            if self.len < index {
+                self.resize_with(index, &mut fill);
+            }
+            let mut paragraph = fill();
+            if let Some(reused) = self.reusable.pop() {
+                paragraph.text = reused.text;
+                paragraph.lines = reused.lines;
+            }
+            self.push(paragraph);
         }
         &mut self.items[index]
     }

@@ -659,6 +659,7 @@ fn a_spill_appends_dynamic_metadata_without_replacing_existing_records() {
     assert!(appended.contains(r#"<metadataType name="XLRICHVALUE"/>"#));
     assert!(appended.contains(r#"<bk><rc t="1" v="0"/></bk>"#));
     assert!(appended.contains(r#"<foreign xmlns="urn:foreign" value="keep"/>"#));
+    assert!(appended.contains(r#"uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}""#));
     assert_eq!(
         jade_xlsx_reader::array_metadata::first_dynamic_array_cell_metadata(&appended).unwrap(),
         Some(2)

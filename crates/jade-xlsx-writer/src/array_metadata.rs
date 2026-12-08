@@ -6,6 +6,11 @@ use crate::{
 use jade_opc::OpcPackage;
 use quick_xml::{events::Event, name::ResolveResult, NsReader, Reader};
 mod conditional;
+mod value;
+pub(crate) use value::{append_existing_rich_errors, append_rich_errors, RICH_NAMESPACE};
+
+// Excel expects this extension URI in lowercase when reopening written metadata.
+const DYNAMIC_ARRAY_EXTENSION: &str = "{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}";
 
 #[derive(Default)]
 struct Node {
@@ -155,9 +160,9 @@ pub(crate) fn conditional_indexes(xml: &str) -> Result<bool> {
                 || node.name == "extLst"
                     && next.namespace == node.namespace
                     && next.name == "ext"
-                    && next.attr("uri").is_some_and(|uri| {
-                        uri.eq_ignore_ascii_case("{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}")
-                    })
+                    && next
+                        .attr("uri")
+                        .is_some_and(|uri| uri.eq_ignore_ascii_case(DYNAMIC_ARRAY_EXTENSION))
             {
                 pending.push(child);
             }
@@ -181,7 +186,7 @@ pub(crate) fn unused_cell_metadata_index(
             let Some(xml) = package.part_str(&part)? else {
                 return Ok(None);
             };
-            let Some(links) = worksheet_metadata_links(&xml)? else {
+            let Some(links) = worksheet_metadata_links(&xml, "cm")? else {
                 return Ok(None);
             };
             for link in links {
@@ -220,7 +225,7 @@ fn grid_children(tree: &[Node], parent: usize, namespace: &str, name: &str) -> V
     result
 }
 
-fn worksheet_metadata_links(xml: &str) -> Result<Option<Vec<Option<usize>>>> {
+fn worksheet_metadata_links(xml: &str, attribute: &str) -> Result<Option<Vec<Option<usize>>>> {
     let tree = nodes(xml)?;
     if tree[0].children.len() != 1 {
         return Ok(None);
@@ -234,8 +239,8 @@ fn worksheet_metadata_links(xml: &str) -> Result<Option<Vec<Option<usize>>>> {
     for data in grid_children(&tree, root, namespace, "sheetData") {
         for row in grid_children(&tree, data, namespace, "row") {
             for cell in grid_children(&tree, row, namespace, "c") {
-                if tree[cell].attr("cm").is_some() {
-                    links.push(tree[cell].index("cm"));
+                if tree[cell].attr(attribute).is_some() {
+                    links.push(tree[cell].index(attribute));
                 }
             }
         }
@@ -379,7 +384,7 @@ pub(crate) fn append_dynamic(
         let Some(sheet) = package.part_str(&part)? else {
             return Ok(None);
         };
-        let Some(links) = worksheet_metadata_links(&sheet)? else {
+        let Some(links) = worksheet_metadata_links(&sheet, "cm")? else {
             return Ok(None);
         };
         if links
@@ -397,7 +402,7 @@ pub(crate) fn append_dynamic(
         return Ok(None);
     };
     let xmlns = format!(" xmlns=\"{}\"", escape(ns));
-    let record = format!("<bk{xmlns}><extLst><ext uri=\"{{BDBB8CDC-FA1E-496E-A857-3C3F30C029C3}}\"><dynamicArrayProperties xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk>");
+    let record = format!("<bk{xmlns}><extLst><ext uri=\"{DYNAMIC_ARRAY_EXTENSION}\"><dynamicArrayProperties xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk>");
     let cell = format!(
         "<bk{xmlns}><rc t=\"{type_index}\" v=\"{}\"/></bk>",
         records.len()
