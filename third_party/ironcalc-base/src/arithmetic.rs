@@ -23,8 +23,11 @@ pub(crate) fn checked_power(base: f64, exponent: f64) -> Result<f64, Error> {
         });
     }
     let fractional = exponent.fract() != 0.0;
-    let negative = if base < 0.0 && fractional {
-        // Excel accepts unit fractions with an odd signed 32-bit denominator.
+    let power = exponent.abs();
+    let integer_power = !fractional && power < f64::from(u32::MAX);
+    let negative = if base < 0.0 && !integer_power {
+        // Outside the integer path, Excel accepts only unit fractions with
+        // an odd signed 32-bit denominator for negative bases.
         let denominator = to_excel_precision(exponent.abs().recip(), 15);
         if denominator >= f64::from(i32::MAX) || denominator % 2.0 != 1.0 {
             return Err(Error::NUM);
@@ -35,11 +38,23 @@ pub(crate) fn checked_power(base: f64, exponent: f64) -> Result<f64, Error> {
     };
 
     let magnitude = base.abs();
-    let power = exponent.abs();
     let mut value = if power == 0.5 {
         magnitude.sqrt()
     } else if fractional {
         (magnitude.ln() * power).exp()
+    } else if integer_power {
+        // Excel uses exponentiation by squaring below the unsigned 32-bit limit.
+        let mut result = 1.0;
+        let mut factor = magnitude;
+        let mut remaining = power as u32;
+        while remaining != 0 {
+            if remaining & 1 != 0 {
+                result *= factor;
+            }
+            factor *= factor;
+            remaining >>= 1;
+        }
+        result
     } else {
         magnitude.powf(power)
     };
