@@ -2694,6 +2694,13 @@ fn windows_excel_amordegrc_life_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_intercept_rounding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-intercept-rounding.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
