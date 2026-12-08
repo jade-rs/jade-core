@@ -35,10 +35,21 @@ impl fmt::Display for Suffix {
     }
 }
 
+type ComplexOperands = ((f64, f64), (f64, f64), Suffix);
+
 struct Complex {
     x: f64,
     y: f64,
     suffix: Suffix,
+}
+
+impl Complex {
+    fn into_result(self, cell: CellReferenceIndex) -> CalcResult {
+        if !self.x.is_finite() || !self.y.is_finite() {
+            return CalcResult::new_error(Error::NUM, cell, "Invalid operation".into());
+        }
+        CalcResult::String(self.to_string())
+    }
 }
 
 impl fmt::Display for Complex {
@@ -74,10 +85,6 @@ impl fmt::Display for Complex {
             write!(f, "{x_str}{y_str}{suffix}")
         }
     }
-}
-
-fn parse_complex_number(s: &str) -> Result<(f64, f64, Suffix), String> {
-    parse_complex_number_with_suffix(s).map(|(x, y, suffix)| (x, y, suffix.unwrap_or(Suffix::I)))
 }
 
 fn parse_complex_number_with_suffix(s: &str) -> Result<(f64, f64, Option<Suffix>), String> {
@@ -194,26 +201,73 @@ impl<'a> Model<'a> {
         value: CalcResult,
         cell: CellReferenceIndex,
     ) -> Result<(f64, f64, Suffix), CalcResult> {
-        let value = self.cast_to_string(value, cell)?;
-        if value.is_empty() {
-            return Ok((0.0, 0.0, Suffix::I));
-        }
-        match parse_complex_number(&value) {
-            Ok(s) => Ok(s),
-            Err(message) => Err(CalcResult::new_error(Error::NUM, cell, message)),
-        }
+        self.cast_complex_number_with_suffix(value, cell)
+            .map(|(x, y, suffix)| (x, y, suffix.unwrap_or(Suffix::I)))
     }
+
+    fn cast_complex_number_with_suffix(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<(f64, f64, Option<Suffix>), CalcResult> {
+        match value {
+            CalcResult::EmptyCell | CalcResult::EmptyArg => return Ok((0.0, 0.0, None)),
+            CalcResult::Boolean(_) => {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a complex number".into(),
+                ));
+            }
+            _ => {}
+        }
+        let text = self.cast_to_string(value, cell)?;
+        parse_complex_number_with_suffix(&text)
+            .map_err(|message| CalcResult::new_error(Error::NUM, cell, message))
+    }
+
+    fn cast_complex_operands(
+        &mut self,
+        values: &[CalcResult],
+        cell: CellReferenceIndex,
+    ) -> Result<ComplexOperands, CalcResult> {
+        let (x1, y1, left) = self.cast_complex_number_with_suffix(values[0].clone(), cell)?;
+        let (x2, y2, right) = self.cast_complex_number_with_suffix(values[1].clone(), cell)?;
+        if left
+            .as_ref()
+            .zip(right.as_ref())
+            .is_some_and(|(l, r)| l != r)
+        {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Different suffixes".into(),
+            ));
+        }
+        Ok(((x1, y1), (x2, y2), left.or(right).unwrap_or(Suffix::I)))
+    }
+
     // COMPLEX(real_num, i_num, [suffix])
     pub(crate) fn fn_complex(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let mut cast_component = |value: &CalcResult| {
+                if matches!(value, CalcResult::Boolean(_)) {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expecting number".into(),
+                    ));
+                }
+                model.cast_to_conversion_number(value, cell)
+            };
+            let x = match cast_component(&values[0]) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_number(values[1].clone(), cell) {
+            let y = match cast_component(&values[1]) {
                 Ok(s) => s,
                 Err(s) => return s,
             };
@@ -239,7 +293,7 @@ impl<'a> Model<'a> {
             };
 
             let complex = Complex { x, y, suffix };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -294,7 +348,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
             let complex = Complex { x, y: -y, suffix };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imcos(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -302,13 +356,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let (x, y, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
                 Ok(s) => s,
-                Err(s) => return s,
-            };
-            let (x, y, suffix) = match parse_complex_number(&value) {
-                Ok(s) => s,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
 
             let complex = Complex {
@@ -316,7 +366,7 @@ impl<'a> Model<'a> {
                 y: -x.sin() * y.sinh(),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imcosh(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -324,13 +374,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let (x, y, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
                 Ok(s) => s,
-                Err(s) => return s,
-            };
-            let (x, y, suffix) = match parse_complex_number(&value) {
-                Ok(s) => s,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
 
             let complex = Complex {
@@ -338,7 +384,7 @@ impl<'a> Model<'a> {
                 y: x.sinh() * y.sin(),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imcot(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -346,13 +392,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let (x, y, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
                 Ok(s) => s,
-                Err(s) => return s,
-            };
-            let (x, y, suffix) = match parse_complex_number(&value) {
-                Ok(s) => s,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
 
             if x == 0.0 && y != 0.0 {
@@ -361,14 +403,14 @@ impl<'a> Model<'a> {
                     y: -1.0 / y.tanh(),
                     suffix,
                 };
-                return CalcResult::String(complex.to_string());
+                return complex.into_result(cell);
             } else if y == 0.0 {
                 let complex = Complex {
                     x: 1.0 / x.tan(),
                     y: 0.0,
                     suffix,
                 };
-                return CalcResult::String(complex.to_string());
+                return complex.into_result(cell);
             }
 
             let x_cot = 1.0 / x.tan();
@@ -378,12 +420,8 @@ impl<'a> Model<'a> {
             let x = (x_cot * y_coth * y_coth - x_cot) / t;
             let y = (-x_cot * x_cot * y_coth - y_coth) / t;
 
-            if x.is_infinite() || y.is_infinite() || x.is_nan() || y.is_nan() {
-                return CalcResult::new_error(Error::NUM, cell, "Invalid operation".to_string());
-            }
-
             let complex = Complex { x, y, suffix };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -392,13 +430,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let (x, y, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
                 Ok(s) => s,
-                Err(s) => return s,
-            };
-            let (x, y, suffix) = match parse_complex_number(&value) {
-                Ok(s) => s,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
             let x_cos = x.cos();
             let x_sin = x.sin();
@@ -413,7 +447,7 @@ impl<'a> Model<'a> {
                 y: -x_cos * y_sinh / t,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -422,13 +456,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_string(values[0].clone(), cell) {
+            let (x, y, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
                 Ok(s) => s,
-                Err(s) => return s,
-            };
-            let (x, y, suffix) = match parse_complex_number(&value) {
-                Ok(s) => s,
-                Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
+                Err(error) => return error,
             };
             let x_cosh = x.cosh();
             let x_sinh = x.sinh();
@@ -443,7 +473,7 @@ impl<'a> Model<'a> {
                 y: -x_cosh * y_sin / t,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -452,17 +482,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let (x1, y1, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
-                Ok(s) => s,
+            let ((x1, y1), (x2, y2), suffix) = match model.cast_complex_operands(values, cell) {
+                Ok(operands) => operands,
                 Err(error) => return error,
             };
-            let (x2, y2, suffix2) = match model.cast_complex_number(values[1].clone(), cell) {
-                Ok(s) => s,
-                Err(error) => return error,
-            };
-            if suffix != suffix2 {
-                return CalcResult::new_error(Error::VALUE, cell, "Different suffixes".to_string());
-            }
             let t = x2 * x2 + y2 * y2;
             if t == 0.0 {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid".to_string());
@@ -472,7 +495,7 @@ impl<'a> Model<'a> {
                 y: (-x1 * y2 + y1 * x2) / t,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -491,7 +514,7 @@ impl<'a> Model<'a> {
                 y: x.exp() * y.sin(),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imln(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -512,7 +535,7 @@ impl<'a> Model<'a> {
                 y: a,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imlog10(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -533,7 +556,7 @@ impl<'a> Model<'a> {
                 y: a * f64::log10(f64::exp(1.0)),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imlog2(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -554,7 +577,7 @@ impl<'a> Model<'a> {
                 y: a * f64::log2(f64::exp(1.0)),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -587,7 +610,7 @@ impl<'a> Model<'a> {
             //         y: y0,
             //         suffix,
             //     };
-            //     return CalcResult::String(complex.to_string());
+            //     return complex.into_result(cell);
             // };
 
             let r = f64::sqrt(x * x + y * y);
@@ -596,12 +619,8 @@ impl<'a> Model<'a> {
             let x = r.powf(n) * f64::cos(a * n);
             let y = r.powf(n) * f64::sin(a * n);
 
-            if x.is_infinite() || y.is_infinite() || x.is_nan() || y.is_nan() {
-                return CalcResult::new_error(Error::NUM, cell, "Invalid operation".to_string());
-            }
-
             let complex = Complex { x, y, suffix };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -642,7 +661,7 @@ impl<'a> Model<'a> {
                 y: x_sin * y_sinh / t,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imsech(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -667,7 +686,7 @@ impl<'a> Model<'a> {
                 y: -x_sinh * y_sin / t,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imsin(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -685,7 +704,7 @@ impl<'a> Model<'a> {
                 y: x.cos() * y.sinh(),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imsinh(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -703,7 +722,7 @@ impl<'a> Model<'a> {
                 y: x.cosh() * y.sin(),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imsqrt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -724,7 +743,7 @@ impl<'a> Model<'a> {
                 y: r * f64::sin(a / 2.0),
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
     pub(crate) fn fn_imsub(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -732,23 +751,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let (x1, y1, suffix) = match model.cast_complex_number(values[0].clone(), cell) {
-                Ok(s) => s,
+            let ((x1, y1), (x2, y2), suffix) = match model.cast_complex_operands(values, cell) {
+                Ok(operands) => operands,
                 Err(error) => return error,
             };
-            let (x2, y2, suffix2) = match model.cast_complex_number(values[1].clone(), cell) {
-                Ok(s) => s,
-                Err(error) => return error,
-            };
-            if suffix != suffix2 {
-                return CalcResult::new_error(Error::VALUE, cell, "Different suffixes".to_string());
-            }
             let complex = Complex {
                 x: x1 - x2,
                 y: y1 - y2,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 
@@ -853,14 +865,12 @@ impl<'a> Model<'a> {
                 return error;
             }
         }
-        CalcResult::String(
-            Complex {
-                x,
-                y,
-                suffix: suffix.unwrap_or(Suffix::I),
-            }
-            .to_string(),
-        )
+        Complex {
+            x,
+            y,
+            suffix: suffix.unwrap_or(Suffix::I),
+        }
+        .into_result(cell)
     }
 
     pub(crate) fn fn_imtan(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -883,7 +893,7 @@ impl<'a> Model<'a> {
                 y: (y_tanh + x_tan * x_tan * y_tanh) / t,
                 suffix,
             };
-            CalcResult::String(complex.to_string())
+            complex.into_result(cell)
         })
     }
 }
@@ -892,7 +902,12 @@ impl<'a> Model<'a> {
 mod tests {
     use crate::functions::engineering::complex::Suffix;
 
-    use super::parse_complex_number as parse;
+    use super::parse_complex_number_with_suffix;
+
+    fn parse(text: &str) -> Result<(f64, f64, Suffix), String> {
+        parse_complex_number_with_suffix(text)
+            .map(|(x, y, suffix)| (x, y, suffix.unwrap_or(Suffix::I)))
+    }
 
     #[test]
     fn test_parse_complex() {

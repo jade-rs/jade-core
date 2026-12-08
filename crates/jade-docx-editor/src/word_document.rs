@@ -2621,6 +2621,13 @@ struct SplitTailCopies {
     copies: HashMap<XmlNodeId, XmlNodeId>,
 }
 
+struct TerminalParagraphMarkCopy {
+    source: XmlNodeId,
+    parent: XmlNodeId,
+    position: usize,
+    tail: XmlElement,
+}
+
 #[derive(Clone, Copy)]
 struct MixedRunDrawing {
     child: usize,
@@ -7797,6 +7804,90 @@ impl WordDocument {
             .is_some_and(|document| document.bookmarks.is_empty())
             && has_no_hosted_surfaces(previous)
             && self.paragraph(index).is_some_and(has_no_hosted_surfaces)
+    }
+
+    /// Restores the two saved model paragraphs of a final-body join. The
+    /// caller rolls back the original XML journal, so keep their original
+    /// paragraph and run IDs and leave the raw XML untouched here.
+    pub(crate) fn restore_trailing_body_join(
+        &mut self,
+        index: usize,
+        first: &Paragraph,
+        last: &Paragraph,
+    ) -> bool {
+        if self.paragraph_surfaces.len() != index + 1
+            || self.body_surface_indices.last() != Some(&index)
+            || !self.can_restore_body_paragraph_in_place(index, first)
+            || !self.can_restore_body_paragraph_in_place(index, last)
+            || [first, last].iter().any(|paragraph| {
+                paragraph
+                    .properties
+                    .as_ref()
+                    .is_some_and(|properties| properties.section.is_some())
+            })
+        {
+            return false;
+        }
+        let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.last() else {
+            return false;
+        };
+        let [PathEntry::Element(body_index)] = path.as_slice() else {
+            return false;
+        };
+        let body_index = *body_index;
+
+        let Some(raw) = self.raw_document.as_ref() else {
+            return false;
+        };
+        let (Some(first_id), Some(last_id)) = (first.node_id, last.node_id) else {
+            return false;
+        };
+        let Some(survivor) = self.paragraph(index) else {
+            return false;
+        };
+        if survivor
+            .properties
+            .as_ref()
+            .is_some_and(|properties| properties.section.is_some())
+        {
+            return false;
+        }
+        let Some(survivor_id) = survivor.node_id else {
+            return false;
+        };
+        // Look up the surviving XML node. The original journal records
+        // what was removed; looking up its absent ID would walk the XML tree.
+        if (survivor_id != first_id && survivor_id != last_id) || raw.element(survivor_id).is_none()
+        {
+            return false;
+        }
+
+        let Some(document) = self.document_mut() else {
+            return false;
+        };
+        let (Some(body), Some(section)) = (document.body.as_mut(), document.sections.last_mut())
+        else {
+            return false;
+        };
+        if body.elements.len() != body_index + 1
+            || section.end != body.elements.len()
+            || section.start > body_index
+        {
+            return false;
+        }
+        let Some(BodyElement::Paragraph(survivor)) = body.elements.last_mut() else {
+            return false;
+        };
+        **survivor = first.clone();
+        body.elements
+            .push(BodyElement::from_paragraph(last.clone()));
+        section.end += 1;
+        self.paragraph_surfaces.push(ParagraphSurface::Body {
+            path: vec![PathEntry::Element(body_index + 1)],
+        });
+        self.body_surface_indices.push(index + 1);
+        self.text_metrics_cache.get_mut().invalidate_all();
+        true
     }
 
     pub(crate) fn body_paragraph_count(&self) -> usize {
@@ -40885,6 +40976,11 @@ impl WordDocument {
                     Some((idx, ParagraphSurface::Body { path })) => (idx, path),
                     _ => return false,
                 };
+                let mark_copy = if references_before || objects_before != 0 {
+                    None
+                } else {
+                    self.prepare_terminal_paragraph_mark_copy(surface_index, &original_path, offset)
+                };
 
                 // A complex field's code runs are empty in the model; the
                 // split keeps them so the field stays whole on its side.
@@ -40926,21 +41022,29 @@ impl WordDocument {
                     (result.source_node_id, head_runs)
                 };
 
-                let (new_node_id_created, tail_run_copies) =
+                let (new_node_id_created, tail_run_copies, head_xml_unchanged) =
                     match (self.raw_document.as_mut(), source_node_id) {
                         (Some(raw), Some(source_node_id)) => {
-                            match Self::split_paragraph_element(
+                            let copied_mark = mark_copy
+                                .filter(|copy| copy.source == source_node_id)
+                                .and_then(|copy| {
+                                    Self::insert_terminal_paragraph_mark_copy(raw, copy)
+                                });
+                            if let Some(new_id) = copied_mark {
+                                (Some(new_id), SplitTailCopies::default(), true)
+                            } else if let Some((new_id, copies)) = Self::split_paragraph_element(
                                 raw,
                                 source_node_id,
                                 offset,
                                 objects_before,
                                 Some(&head_runs),
                             ) {
-                                Some((new_node_id, copies)) => (Some(new_node_id), copies),
-                                None => (None, SplitTailCopies::default()),
+                                (Some(new_id), copies, false)
+                            } else {
+                                (None, SplitTailCopies::default(), false)
                             }
                         }
-                        _ => (None, SplitTailCopies::default()),
+                        _ => (None, SplitTailCopies::default(), false),
                     };
 
                 if !self.update_paragraph_surfaces_after_body_split(surface_index, &original_path) {
@@ -40963,7 +41067,11 @@ impl WordDocument {
                 // A split moves drawings without changing them: rewriting
                 // them from the model dropped a text box's VML fallback.
                 if let Some(surface_idx) = self.surface_index_for_body(body_index) {
-                    self.sync_paragraph_text_preserving_drawings(surface_idx);
+                    if head_xml_unchanged {
+                        self.mark_paragraph_text_metrics_dirty(surface_idx);
+                    } else {
+                        self.sync_paragraph_text_preserving_drawings(surface_idx);
+                    }
                 }
                 if let Some(surface_idx) = self.surface_index_for_body(body_index + 1) {
                     self.sync_paragraph_text_preserving_drawings(surface_idx);
@@ -41970,6 +42078,197 @@ impl WordDocument {
             }
         }
         ids
+    }
+
+    /// An end split leaves a single literal text run in place. Its raw run
+    /// must be complete and bound, and its paragraph mark must have no
+    /// section or revision to remove from the head.
+    fn prepare_terminal_paragraph_mark_copy(
+        &self,
+        surface_index: usize,
+        path: &[PathEntry],
+        offset: usize,
+    ) -> Option<TerminalParagraphMarkCopy> {
+        let [PathEntry::Element(element)] = path else {
+            return None;
+        };
+        let body = self.document.as_ref()?.body.as_ref()?;
+        if element + 1 != body.elements.len()
+            || surface_index + 1 != self.paragraph_count()
+            || self.revision_session().is_some()
+        {
+            return None;
+        }
+        let paragraph = body.elements[*element].as_paragraph()?;
+        if !paragraph.comment_ranges.is_empty()
+            || !paragraph.comment_markers.is_empty()
+            || paragraph
+                .properties
+                .as_ref()
+                .is_some_and(|props| props.section.is_some() || props.has_format_change)
+        {
+            return None;
+        }
+        let source = paragraph.node_id?;
+        let raw = self.raw_document.as_ref()?;
+        let parent = raw.parent_id(source)?;
+        if raw.element(parent)?.name != "w:body" {
+            return None;
+        }
+        let position = raw.path(source)?.as_slice().last().copied()? + 1;
+        let original = raw.element(source)?;
+        if original.name != "w:p" {
+            return None;
+        }
+        let (paragraph_properties, raw_runs) = match original.children.as_slice() {
+            [XmlNode::Element(props), runs @ ..] if props.name == "w:pPr" => {
+                if !Self::only_leaf_properties(
+                    props,
+                    &[
+                        "w:pStyle",
+                        "w:spacing",
+                        "w:ind",
+                        "w:jc",
+                        "w:keepNext",
+                        "w:widowControl",
+                    ],
+                ) {
+                    return None;
+                }
+                (&original.children[..1], runs)
+            }
+            runs => (&original.children[..0], runs),
+        };
+        match (paragraph.runs.as_slice(), raw_runs) {
+            ([], []) if offset == 0 => {}
+            ([run], [XmlNode::Element(raw_run)])
+                if Self::terminal_split_keeps_literal_run(run, offset, raw_run) => {}
+            _ => return None,
+        }
+        Some(TerminalParagraphMarkCopy {
+            source,
+            parent,
+            position,
+            tail: XmlElement {
+                id: original.id,
+                name: original.name.clone(),
+                attributes: original.attributes.clone(),
+                children: paragraph_properties.to_vec(),
+            },
+        })
+    }
+
+    fn only_leaf_properties(properties: &XmlElement, names: &[&str]) -> bool {
+        properties.children.iter().all(|child| {
+            matches!(child, XmlNode::Element(property)
+                if property.children.is_empty() && names.contains(&property.name.as_str()))
+        })
+    }
+
+    fn terminal_split_keeps_literal_run(run: &Run, offset: usize, raw: &XmlElement) -> bool {
+        if offset == 0
+            || offset != run.text.len()
+            || run.node_id != Some(raw.id)
+            || raw.name != "w:r"
+            || run.text_controls.is_some()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+            || run.field.is_some()
+            || run.hyperlink.is_some()
+            || run.revision.is_some()
+            || run.revision_node_id.is_some()
+            || !run.comment_reference_ids.is_empty()
+            || !run.footnote_reference_ids.is_empty()
+            || !run.endnote_reference_ids.is_empty()
+            || run.note_separator.is_some()
+            || run.has_footnote_ref
+            || run.has_endnote_ref
+            || run.text.chars().any(|character| {
+                character.is_control()
+                    || matches!(
+                        character,
+                        '\u{00AD}' | '\u{2011}' | crate::document::COLUMN_BREAK_CHAR
+                    )
+            })
+        {
+            return false;
+        }
+        let (properties, text) = match raw.children.as_slice() {
+            [XmlNode::Element(text)] => (&raw.children[..0], text),
+            [XmlNode::Element(props), XmlNode::Element(text)]
+                if props.name == "w:rPr"
+                    && props.attributes.is_empty()
+                    && !props.children.is_empty() =>
+            {
+                (props.children.as_slice(), text)
+            }
+            _ => return false,
+        };
+        let canonical_space = match text.attributes.as_slice() {
+            [] => !Self::needs_preserve(&run.text),
+            [attribute] if attribute.name == "xml:space" && attribute.value == "preserve" => {
+                Self::needs_preserve(&run.text)
+            }
+            _ => false,
+        };
+        text.name == "w:t"
+            && run.text_node_id == Some(text.id)
+            && canonical_space
+            && matches!(text.children.as_slice(), [XmlNode::Text(value)] if value == &run.text)
+            && Self::terminal_split_run_properties_match(run.properties.as_ref(), properties)
+    }
+
+    fn terminal_split_run_properties_match(
+        properties: Option<&RunProperties>,
+        raw: &[XmlNode],
+    ) -> bool {
+        let mut stated = properties.cloned().unwrap_or_default();
+        stated.keep_only_stated_font_properties();
+        // The writer gets these from the preserved XML children, or leaves
+        // them inherited. Any explicit children still fail `is_empty` below.
+        stated.language = None;
+        stated.east_asia_language = None;
+        stated.authored_east_asia_font_hint = None;
+        stated.authored_east_asia_font_name = None;
+        for child in raw {
+            let XmlNode::Element(property) = child else {
+                return false;
+            };
+            if !property.children.is_empty() {
+                return false;
+            }
+            match (property.name.as_str(), property.attributes.as_slice()) {
+                ("w:b", []) if stated.bold.take() == Some(true) => {}
+                ("w:i", []) if stated.italic.take() == Some(true) => {}
+                ("w:sz", [value]) if value.name == "w:val" => {
+                    let Ok(half_points) = value.value.parse::<u16>() else {
+                        return false;
+                    };
+                    if !matches!(value.value.as_bytes(), [b'1'..=b'9', ..])
+                        || !(1..=WORD_MAX_HALF_POINTS as u16).contains(&half_points)
+                        || stated.font_size.take() != Some(f32::from(half_points) / 2.0)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        stated.change.is_none() && stated.is_empty()
+    }
+
+    fn insert_terminal_paragraph_mark_copy(
+        raw: &mut DocxXmlDocument,
+        copy: TerminalParagraphMarkCopy,
+    ) -> Option<XmlNodeId> {
+        let tail = raw
+            .insert_node(copy.parent, copy.position, XmlNode::Element(copy.tail))
+            .ok()??;
+        if let Some(element) = raw.element_mut(tail) {
+            Self::refresh_paragraph_identity(element);
+        }
+        Some(tail)
     }
 
     /// Splits the `w:p` at `paragraph_id` at text `offset`: the element keeps
