@@ -534,9 +534,11 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
         capture = json.loads(bundle.read('word/capture.json').decode('utf-8-sig'))
         require(capture['product_version'] == WORD_VERSION, 'Incorrect Word version')
         revisions_view = capture.get('revisions_view')
-        require(revisions_view in (None, 'final-no-markup'), f'Unsupported Word revision view: {revisions_view}')
+        require(revisions_view in (None, 'final-no-markup', 'original-no-markup'), f'Unsupported Word revision view: {revisions_view}')
         if revisions_view == 'final-no-markup':
             native_options = (*native_options, '--final-view')
+        elif revisions_view == 'original-no-markup':
+            native_options = (*native_options, '--original-view')
         for original in capture['documents']:
             name = original['name']
             require(name in remaining, f'{name}: unknown or duplicate fixture')
@@ -2203,6 +2205,12 @@ PICTURE_TAB_REGRESSION_GROUPS = frozenset(
         'ptab-kept-tab-after-col-sixth-ideo-del-space',
         'ptab-kept-tab-after-page-ideo-sixth-del-space',
         'ptab-kept-tab-after-page-sixth-ideo-del-space',
+        'ptab-kept-tab-after-br-ideo-sixth-orig-ins-space',
+        'ptab-kept-tab-after-br-sixth-ideo-orig-ins-space',
+        'ptab-kept-tab-after-col-ideo-sixth-orig-ins-space',
+        'ptab-kept-tab-after-col-sixth-ideo-orig-ins-space',
+        'ptab-kept-tab-after-page-ideo-sixth-orig-ins-space',
+        'ptab-kept-tab-after-page-sixth-ideo-orig-ins-space',
         'ptab-kept-tab-quarter-para-end',
         'ptab-kept-tab-after-br-hair-ideo',
         'ptab-kept-tab-after-page-hair-ideo',
@@ -2964,6 +2972,18 @@ def check_bordered_proportional_pictures(
          run_boundary_cases('kept-tab-after-page-ideo-sixth', 'del-space')),
         ('proportional-picture-border-mix-ptab-kept-tab-after-page-sixth-ideo-del-space', 'b6bd27457984e29ec7b1eb5658bb6f6ee562ed194944f76011f66aaffea9b50d',
          run_boundary_cases('kept-tab-after-page-sixth-ideo', 'del-space')),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-br-ideo-sixth-orig-ins-space', '33dede4ed5a9057b9f9b358f30e6b79f56d5db181d0d94ed61fff3a6229dc2c0',
+         run_boundary_cases('kept-tab-after-br-ideo-sixth', 'orig-ins-space')),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-br-sixth-ideo-orig-ins-space', '62bfa642c9316197e7c64843fa3648e27030644318bd4fe75c46ad531746b1c7',
+         run_boundary_cases('kept-tab-after-br-sixth-ideo', 'orig-ins-space')),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-col-ideo-sixth-orig-ins-space', '25491dcabeb8ae059c40649f13aa9c9496b37e8cb846623e719a2bce5ee8e81b',
+         run_boundary_cases('kept-tab-after-col-ideo-sixth', 'orig-ins-space')),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-col-sixth-ideo-orig-ins-space', '0a8dc5d81e965df960a341dbe6bc6b1f1f30d414e21544b64ca5cf3cf1decc27',
+         run_boundary_cases('kept-tab-after-col-sixth-ideo', 'orig-ins-space')),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-page-ideo-sixth-orig-ins-space', '375e7e0b4b3483754229effe1be5d3260f615ea7490c535adbc0c17b682ac00b',
+         run_boundary_cases('kept-tab-after-page-ideo-sixth', 'orig-ins-space')),
+        ('proportional-picture-border-mix-ptab-kept-tab-after-page-sixth-ideo-orig-ins-space', 'efbe86bfce9c9c0925745ce044e82ddced292ed087fb98e629651890010f85d4',
+         run_boundary_cases('kept-tab-after-page-sixth-ideo', 'orig-ins-space')),
         ('proportional-picture-border-mix-ptab-kept-tab-after-br-medium-math-ideo', '175840d7ac5d4165d48da1892907e2892f069b98ba4e6e29fe02c0b230c48a2d',
          (case for case, *_ in picture_position_tab_ending_variants('kept-tab-after-br-medium-math-ideo'))),
         ('proportional-picture-border-mix-ptab-kept-tab-after-br-punctuation-ideo', '06aa18748b68367533162846e284d085e277efc0117b14201f32456cd5b684e8',

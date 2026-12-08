@@ -2,7 +2,7 @@
 //! Usage: word_coordinates document.docx output.json [mac|windows] [vector.pdf]
 //! [--unclipped-tables | --painted-table-headers] [--password-file file]
 //! [--fonts-directory directory] [--line-details] [--without-formatting-marks]
-//! [--final-view] [--without-page-image] [--word-pdf-patterns]
+//! [--final-view|--original-view] [--without-page-image] [--word-pdf-patterns]
 use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
 use jade_docx_native_render::{
     system_fonts, FontFace, NativeDocument, PdfExportOptions, PdfRenderingMode,
@@ -55,6 +55,9 @@ fn collect_coordinates() {
     args.retain(|arg| arg != "--without-formatting-marks");
     let final_view = args.iter().any(|arg| arg == "--final-view");
     args.retain(|arg| arg != "--final-view");
+    let original_view = args.iter().any(|arg| arg == "--original-view");
+    args.retain(|arg| arg != "--original-view");
+    assert!(!(final_view && original_view), "choose one revision view");
     let word_pdf_patterns = args.iter().any(|arg| arg == "--word-pdf-patterns");
     args.retain(|arg| arg != "--word-pdf-patterns");
     let without_page_image = args.iter().any(|arg| arg == "--without-page-image");
@@ -123,8 +126,8 @@ fn collect_coordinates() {
         system_fonts::word_document_faces(&bytes, &fallback)
     };
     let mut doc = NativeDocument::open_with_font_faces(&bytes, 816.0, 1056.0, &faces).unwrap();
-    if final_view {
-        doc.set_revision_display(false, false, Default::default())
+    if final_view || original_view {
+        doc.set_revision_display(false, original_view, Default::default())
             .unwrap();
     }
     if without_formatting_marks {

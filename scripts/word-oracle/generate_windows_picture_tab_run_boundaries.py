@@ -48,6 +48,7 @@ def generate(output, kind, mode):
         'link-sdt': (link + rich, end_control + end_link + target),
         'sdt-link': (rich + link, end_link + end_control + target),
         'ins-break': ('<w:ins w:id="531" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:ins>'),
+        'orig-ins-space': ('<w:ins w:id="533" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:ins>'),
         'del-space': ('<w:del w:id="532" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:del>'),
     }
     opening, closing = wrappers.get(mode, ('', ''))
@@ -82,7 +83,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
