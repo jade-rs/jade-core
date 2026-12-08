@@ -1021,25 +1021,70 @@ pub(crate) fn parse_formatted_number(
     Ok((f, None))
 }
 
+fn strip_sign(text: &str) -> (Option<bool>, &str) {
+    match text.as_bytes().first() {
+        Some(b'+') => (Some(false), text[1..].trim_start_matches(' ')),
+        Some(b'-') => (Some(true), text[1..].trim_start_matches(' ')),
+        _ => (None, text),
+    }
+}
+
+fn strip_accounting(text: &str) -> (bool, &str) {
+    match text
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        Some(inner) => (true, inner.trim_matches(' ')),
+        None => (false, text),
+    }
+}
+
+pub(crate) fn parse_prefixed_percent_number_text(original: &str, locale: &Locale) -> Option<f64> {
+    let (outer_accounting, text) = strip_accounting(original.trim_matches(' '));
+    let (leading_sign, text) = strip_sign(text);
+    let text = text.strip_prefix(['%', '％'])?.trim_start_matches(' ');
+    let (inner_accounting, text) = strip_accounting(text);
+    let (inner_sign, text) = strip_sign(text);
+    let signs = [
+        outer_accounting,
+        inner_accounting,
+        leading_sign.is_some(),
+        inner_sign.is_some(),
+    ];
+    if signs.into_iter().filter(|signed| *signed).count() > 1 || text.starts_with(['+', '-']) {
+        return None;
+    }
+
+    let digits: String = text
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            _ => c,
+        })
+        .collect();
+    let group = locale.numbers.symbols.group.chars().next().unwrap_or(',');
+    let decimal = locale.numbers.symbols.decimal.chars().next().unwrap_or('.');
+    let number = parse_number(&digits, decimal, group, Some(EXCEL_PRECISION))
+        .ok()
+        .map(|(number, _)| number)
+        .or_else(|| parse_mixed_fraction_text(&digits))?
+        / 100.0;
+    if !number.is_finite() {
+        return None;
+    }
+    if number.is_subnormal() {
+        return Some(0.0);
+    }
+    let negative =
+        outer_accounting || inner_accounting || leading_sign.or(inner_sign) == Some(true);
+    Some(if negative { -number } else { number })
+}
+
 /// Parse the number text accepted by BASE, DECIMAL, and the bit functions.
 /// Cell input uses the general formatting parser above.
 pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> Option<f64> {
-    fn strip_sign(text: &str) -> (Option<bool>, &str) {
-        match text.as_bytes().first() {
-            Some(b'+') => (Some(false), text[1..].trim_start_matches(' ')),
-            Some(b'-') => (Some(true), text[1..].trim_start_matches(' ')),
-            _ => (None, text),
-        }
-    }
-
-    fn strip_accounting(text: &str) -> (bool, &str) {
-        match text
-            .strip_prefix('(')
-            .and_then(|text| text.strip_suffix(')'))
-        {
-            Some(inner) => (true, inner.trim_matches(' ')),
-            None => (false, text),
-        }
+    if let Some(number) = parse_prefixed_percent_number_text(original, locale) {
+        return Some(number);
     }
 
     let group_separator = locale.numbers.symbols.group.chars().next().unwrap_or(',');

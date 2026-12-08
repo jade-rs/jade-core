@@ -12,7 +12,7 @@ use crate::{
     },
     formatter::format::{
         format_number, parse_conversion_number_text, parse_date, parse_formatted_number,
-        parse_mixed_fraction_text,
+        parse_mixed_fraction_text, parse_prefixed_percent_number_text,
     },
     functions::{
         date_and_time::parse_timevalue_clock,
@@ -1286,6 +1286,9 @@ impl<'a> Model<'a> {
                         return CalcResult::Number(value);
                     }
                 };
+                if let Some(number) = parse_prefixed_percent_number_text(&text, model.locale) {
+                    return CalcResult::Number(number);
+                }
                 if let Some(time) = value_time_fraction(&text) {
                     return CalcResult::Number(time);
                 }
