@@ -6008,11 +6008,8 @@ mod tests {
         let document = jade_docx_reader::DocumentParser::new()
             .parse_document_xml(xml)
             .unwrap();
-        let first = SectionLayoutGeometry::resolve(
-            &document,
-            document.sections[0].properties.as_ref(),
-            1,
-        );
+        let first =
+            SectionLayoutGeometry::resolve(&document, document.sections[0].properties.as_ref(), 1);
         let final_section =
             SectionLayoutGeometry::resolve(&document, document.default_section.as_ref(), 2);
         assert_eq!(first.column_layout.len(), 1);
@@ -6127,9 +6124,14 @@ mod tests {
         assert_eq!(fragments[0].page, 1);
         assert_eq!(fragments[0].row_heights.len(), 3);
         assert!(fragments[0].row_heights[1] > fragments[0].row_heights[0] * 4.0);
-        assert!(fragments[0].y + fragments[0].row_heights.iter().sum::<f64>() > points_to_px(105.0));
+        assert!(
+            fragments[0].y + fragments[0].row_heights.iter().sum::<f64>() > points_to_px(105.0)
+        );
         assert_eq!(
-            layout.get_lines().filter(|line| line.text == "Header").count(),
+            layout
+                .get_lines()
+                .filter(|line| line.text == "Header")
+                .count(),
             1
         );
 

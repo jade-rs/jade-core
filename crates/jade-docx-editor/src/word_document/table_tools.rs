@@ -1200,10 +1200,18 @@ impl WordDocument {
         if run.text.is_empty()
             || run.revision.is_some()
             || run.field.is_some()
-            || run.properties.as_ref().is_some_and(|props| props.ruby.is_some())
+            || run
+                .properties
+                .as_ref()
+                .is_some_and(|props| props.ruby.is_some())
             || !paragraph.comment_ranges.is_empty()
             || !paragraph.comment_markers.is_empty()
-            || separator.contains(['\r', '\n', PAGE_BREAK_CHAR, crate::document::COLUMN_BREAK_CHAR])
+            || separator.contains([
+                '\r',
+                '\n',
+                PAGE_BREAK_CHAR,
+                crate::document::COLUMN_BREAK_CHAR,
+            ])
         {
             return false;
         }
@@ -1221,7 +1229,10 @@ impl WordDocument {
         {
             return false;
         }
-        let Some(run) = self.paragraph_mut(surface).and_then(|para| para.runs.last_mut()) else {
+        let Some(run) = self
+            .paragraph_mut(surface)
+            .and_then(|para| para.runs.last_mut())
+        else {
             return false;
         };
         let end = run.text.len();

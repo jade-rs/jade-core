@@ -1756,7 +1756,10 @@ fn vertical_block_placements(
             // Share the available width across paragraph gaps to keep the measured columns in view.
             let reduction = overflow.min(spacing) / spacing;
             let mut preceding_spacing = 0.0;
-            for (placement, block) in placements[first..index].iter_mut().zip(&blocks[first..index]) {
+            for (placement, block) in placements[first..index]
+                .iter_mut()
+                .zip(&blocks[first..index])
+            {
                 if let CellBlockKind::Paragraph(paragraph) = &block.kind {
                     if placement.width > 0.0 {
                         preceding_spacing += paragraph.spacing_before;
@@ -5136,8 +5139,7 @@ where
                 let advanced = if force_page_break {
                     self.force_table_page_break()?
                 } else {
-                    can_advance
-                        && self.ensure_table_row_space(required_height, use_column_frame)?
+                    can_advance && self.ensure_table_row_space(required_height, use_column_frame)?
                 };
                 if advanced {
                     if wrap_before_table && opening_float.is_some() {
@@ -9741,7 +9743,13 @@ where
         };
 
         let style = self.resolve_applied_run_style_cached(line.break_properties.as_deref());
-        self.draw_control_mark(&self.host.painter(), symbol, x, line_top + line_height, &style)
+        self.draw_control_mark(
+            &self.host.painter(),
+            symbol,
+            x,
+            line_top + line_height,
+            &style,
+        )
     }
 
     fn draw_lr_tbv_line(
