@@ -343,6 +343,7 @@ pub(crate) fn build_criteria<'a>(
     locale: &'a Locale,
 ) -> Box<dyn Fn(&CalcResult) -> bool + 'a> {
     match value {
+        CalcResult::ReferenceUnion(_) => Box::new(|_| false),
         CalcResult::String(s) if s == "=" => {
             Box::new(|result| matches!(result, CalcResult::EmptyCell))
         }

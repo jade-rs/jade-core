@@ -171,6 +171,11 @@ fn prefix_bound_variables(node: &mut Node, bound: &mut Vec<String>) {
                 prefix_bound_variables(arg, bound);
             }
         }
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                prefix_bound_variables(area, bound);
+            }
+        }
         Node::OpRangeKind { left, right }
         | Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
@@ -687,6 +692,25 @@ fn stringify(
                 )
             )
         }
+        ReferenceUnion(areas) => format!(
+            "({})",
+            areas
+                .iter()
+                .map(|area| stringify(
+                    area,
+                    context,
+                    displace_data,
+                    export_to_excel,
+                    locale,
+                    language
+                ))
+                .collect::<Vec<_>>()
+                .join(if locale.numbers.symbols.decimal == "." {
+                    ","
+                } else {
+                    ";"
+                })
+        ),
         OpRangeKind { left, right } => format!(
             "{}:{}",
             stringify(
@@ -864,6 +888,7 @@ fn stringify(
                 | TableNameKind(_)
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
+                | ReferenceUnion(_)
                 | Range3DKind { .. } => stringify(
                     left,
                     context,
@@ -910,6 +935,7 @@ fn stringify(
                 | TableNameKind(_)
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
+                | ReferenceUnion(_)
                 | Range3DKind { .. } => stringify(
                     right,
                     context,
@@ -1017,6 +1043,7 @@ fn stringify(
                     | WrongReferenceKind { .. }
                     | WrongRangeKind { .. }
                     | Range3DKind { .. }
+                    | ReferenceUnion(_)
                     | OpRangeKind { .. }
                     | OpConcatenateKind { .. }
                     | OpProductKind { .. }
@@ -1253,7 +1280,9 @@ pub(crate) fn delete_sheet_in_3d_ranges(
             let left_changed = delete_sheet_in_3d_ranges(left, deleted, sheet_names);
             delete_sheet_in_3d_ranges(right, deleted, sheet_names) || left_changed
         }
-        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+        Node::ReferenceUnion(args)
+        | Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. } => {
             let mut changed = false;
             for arg in args {
                 changed |= delete_sheet_in_3d_ranges(arg, deleted, sheet_names);
@@ -1339,6 +1368,11 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
         }
 
         // Go next level
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                rename_sheet_in_node(area, sheet_index, new_name);
+            }
+        }
         Node::OpRangeKind { left, right } => {
             rename_sheet_in_node(left, sheet_index, new_name);
             rename_sheet_in_node(right, sheet_index, new_name);
@@ -1443,6 +1477,11 @@ pub(crate) fn rename_defined_name_in_node(
             }
         }
         // Go next level
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                rename_defined_name_in_node(area, name, scope, new_name);
+            }
+        }
         Node::OpRangeKind { left, right } => {
             rename_defined_name_in_node(left, name, scope, new_name);
             rename_defined_name_in_node(right, name, scope, new_name);

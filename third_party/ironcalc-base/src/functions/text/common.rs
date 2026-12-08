@@ -1195,6 +1195,7 @@ impl<'a> Model<'a> {
             },
             error @ CalcResult::Error { .. } => error,
             CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
+            CalcResult::ReferenceUnion(_) => CalcResult::reference_union_value_error(cell),
             CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
                 CalcResult::Error {
                     error: Error::NIMPL,

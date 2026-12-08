@@ -150,16 +150,16 @@ impl<'a> Model<'a> {
 
     /// `=AREAS(reference)`
     ///
-    /// Returns the number of areas in a reference. IronCalc does not support
-    /// multi-area references, so this always returns 1.
+    /// Returns the number of areas in a reference.
     pub(crate) fn fn_areas(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let result = self.evaluate_node_in_context(&args[0], cell);
-        if result.is_error() {
-            return result;
+        match self.evaluate_node_with_reference(&args[0], cell) {
+            CalcResult::Range { .. } => CalcResult::Number(1.0),
+            CalcResult::ReferenceUnion(areas) => CalcResult::Number(areas.len() as f64),
+            error @ CalcResult::Error { .. } => error,
+            _ => CalcResult::new_error(Error::VALUE, cell, "Expected a reference".into()),
         }
-        CalcResult::Number(1.0)
     }
 }

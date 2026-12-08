@@ -381,7 +381,7 @@ impl<'a> Model<'a> {
                                 CalcResult::Number(f) => ArrayNode::Number(f),
                                 CalcResult::Boolean(b) => ArrayNode::Boolean(b),
                                 CalcResult::Error { error, .. } => ArrayNode::Error(error),
-                                CalcResult::Range { .. } => {
+                                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
                                     // if we do things right this can never happen.
                                     // the evaluation of a cell should never return a range
                                     ArrayNode::Number(0.0)
@@ -400,6 +400,7 @@ impl<'a> Model<'a> {
                 }
                 Ok(NumberOrArray::Array(array))
             }
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Array(s) => Ok(NumberOrArray::Array(s)),
             error @ CalcResult::Error { .. } => Err(error),
             CalcResult::Lambda(_) => Err(CalcResult::new_error(
@@ -422,6 +423,7 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right } => {
                 Ok(ValueOrArray::Array(self.evaluate_range(left, right)))
             }
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Array(arr) => Ok(ValueOrArray::Array(arr)),
             other => Ok(ValueOrArray::Value(other)),
         }
@@ -529,6 +531,7 @@ impl<'a> Model<'a> {
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(0.0),
             error @ CalcResult::Error { .. } => Err(error),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
@@ -606,6 +609,7 @@ impl<'a> Model<'a> {
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok("".to_string()),
             error @ CalcResult::Error { .. } => Err(error),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
@@ -650,6 +654,7 @@ impl<'a> Model<'a> {
             CalcResult::Boolean(b) => Ok(b),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(false),
             error @ CalcResult::Error { .. } => Err(error),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
@@ -707,14 +712,18 @@ impl<'a> Model<'a> {
                 if value.is_error() {
                     return Err(value);
                 }
-                if let CalcResult::Range { left, right } = value {
-                    Ok(Range { left, right })
-                } else {
-                    Err(CalcResult::Error {
-                        error: Error::VALUE,
-                        origin: cell,
-                        message: "Expected reference".to_string(),
-                    })
+                match value {
+                    CalcResult::Range { left, right } => Ok(Range { left, right }),
+                    CalcResult::ReferenceUnion(_) => Err(CalcResult::new_error(
+                        Error::REF,
+                        cell,
+                        "Expected a single reference area".into(),
+                    )),
+                    _ => Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expected reference".into(),
+                    )),
                 }
             }
         }

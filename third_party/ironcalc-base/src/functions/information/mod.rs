@@ -99,7 +99,8 @@ impl<'a> Model<'a> {
             | Node::RangeKind { .. }
             | Node::OpRangeKind { .. }
             | Node::Range3DKind { .. } => CalcResult::Boolean(true),
-            node @ Node::FunctionKind {
+            node @ Node::ReferenceUnion(_)
+            | node @ Node::FunctionKind {
                 kind:
                     crate::functions::Function::If
                     | crate::functions::Function::Index
@@ -108,7 +109,7 @@ impl<'a> Model<'a> {
                 ..
             } => CalcResult::Boolean(matches!(
                 self.evaluate_node_with_reference(node, cell),
-                CalcResult::Range { .. }
+                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_)
             )),
             Node::FunctionKind { kind, args: _ } => CalcResult::Boolean(kind.returns_reference()),
             _ => CalcResult::Boolean(false),
@@ -235,7 +236,7 @@ impl<'a> Model<'a> {
             CalcResult::String(_) => CalcResult::Number(2.0),
             CalcResult::Number(_) => CalcResult::Number(1.0),
             CalcResult::Boolean(_) => CalcResult::Number(4.0),
-            CalcResult::Error { .. } => CalcResult::Number(16.0),
+            CalcResult::Error { .. } | CalcResult::ReferenceUnion(_) => CalcResult::Number(16.0),
             CalcResult::Range { .. } | CalcResult::Array(_) => CalcResult::Number(64.0),
             CalcResult::EmptyCell => CalcResult::Number(1.0),
             CalcResult::EmptyArg => {
@@ -315,12 +316,21 @@ impl<'a> Model<'a> {
             arg @ (Node::ReferenceKind { .. }
             | Node::RangeKind { .. }
             | Node::Range3DKind { .. }
+            | Node::ReferenceUnion(_)
+            | Node::ImplicitIntersection {
+                automatic: true, ..
+            }
             | Node::FunctionKind { .. }) => {
                 // A reference: the sheet it is on. A function giving one
                 // (INDIRECT, OFFSET) counts; one giving a value names a sheet.
-                if let CalcResult::Range { left, .. } = self.evaluate_node_with_reference(arg, cell)
-                {
-                    return CalcResult::Number(left.sheet as f64 + 1.0);
+                match self.evaluate_node_with_reference(arg, cell) {
+                    CalcResult::Range { left, .. } => {
+                        return CalcResult::Number(left.sheet as f64 + 1.0)
+                    }
+                    CalcResult::ReferenceUnion(areas) => {
+                        return CalcResult::Number(areas[0].left.sheet as f64 + 1.0)
+                    }
+                    _ => {}
                 }
                 let sheet_name = match self.get_string(arg, cell) {
                     Ok(s) => s,
@@ -353,15 +363,21 @@ impl<'a> Model<'a> {
         if arg_count != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |_, value| match value {
-            CalcResult::Number(_) | CalcResult::Error { .. } => value,
-            CalcResult::Boolean(value) => CalcResult::Number(if value { 1.0 } else { 0.0 }),
-            CalcResult::Lambda(_) => CalcResult::new_error(
-                Error::NIMPL,
-                cell,
-                "Lambda conversion not supported yet".into(),
-            ),
-            _ => CalcResult::Number(0.0),
+        self.map_scalar_values(&args[0], cell, |model, value| {
+            let value = match value {
+                CalcResult::ReferenceUnion(areas) => model.evaluate_cell(areas[0].left),
+                value => value,
+            };
+            match value {
+                CalcResult::Number(_) | CalcResult::Error { .. } => value,
+                CalcResult::Boolean(value) => CalcResult::Number(if value { 1.0 } else { 0.0 }),
+                CalcResult::Lambda(_) => CalcResult::new_error(
+                    Error::NIMPL,
+                    cell,
+                    "Lambda conversion not supported yet".into(),
+                ),
+                _ => CalcResult::Number(0.0),
+            }
         })
     }
 
@@ -376,6 +392,7 @@ impl<'a> Model<'a> {
                 CalcResult::Range { left, right } => {
                     CalcResult::Number((right.sheet as f64 - left.sheet as f64).abs() + 1.0)
                 }
+                CalcResult::ReferenceUnion(_) => CalcResult::Number(1.0),
                 error @ CalcResult::Error { .. } => error,
                 _ => CalcResult::Error {
                     error: Error::VALUE,
@@ -568,7 +585,7 @@ impl<'a> Model<'a> {
                     CalcResult::Number(_) => "v",
                     CalcResult::Boolean(_) => "v",
                     CalcResult::Error { .. } => "v",
-                    CalcResult::Range { .. } => "v",
+                    CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => "v",
                     CalcResult::EmptyArg => "v",
                     CalcResult::Array(_) | CalcResult::Lambda(_) => "v",
                 };

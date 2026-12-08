@@ -101,6 +101,17 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
                 };
             }
         }
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                add_implicit_intersection(area, false);
+            }
+            if add {
+                *node = Node::ImplicitIntersection {
+                    automatic: true,
+                    child: Box::new(node.clone()),
+                };
+            }
+        }
         Node::OpRangeKind { left, right } => {
             if add {
                 *node = Node::ImplicitIntersection {
@@ -222,6 +233,11 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
         | Node::TableNameKind(_)
         | Node::LambdaDefKind { .. }
         | Node::LambdaCallKind { .. } => {}
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                remove_redundant_implicit_intersection(area, false);
+            }
+        }
         Node::ImplicitIntersection { child, .. } => {
             if add {
                 // Would `add_implicit_intersection` re-insert this operator on
@@ -293,6 +309,7 @@ pub(crate) fn needs_excel_array_persistence(node: &Node) -> bool {
                     && [1, 2].into_iter().any(split_delimiter_reference))
                 || args.iter().any(needs_excel_array_persistence)
         }
+        Node::ReferenceUnion(areas) => areas.iter().any(needs_excel_array_persistence),
         Node::NamedFunctionKind { args, .. } => args.iter().any(needs_excel_array_persistence),
         Node::LambdaCallKind { lambda, args } => {
             needs_excel_array_persistence(lambda) || args.iter().any(needs_excel_array_persistence)
@@ -392,7 +409,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
             column2,
             ..
         } => StaticResult::Range(row2 - row1, column2 - column1),
-        Node::OpRangeKind { .. } => {
+        Node::ReferenceUnion(_) | Node::OpRangeKind { .. } => {
             // TODO: We could do a bit better here
             StaticResult::Unknown
         }

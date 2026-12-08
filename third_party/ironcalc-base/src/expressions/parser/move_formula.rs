@@ -396,6 +396,18 @@ fn to_string_moved(
                 to_string_moved(range, &unmoved, locale, language)
             )
         }
+        ReferenceUnion(areas) => format!(
+            "({})",
+            areas
+                .iter()
+                .map(|area| to_string_moved(area, move_context, locale, language))
+                .collect::<Vec<_>>()
+                .join(if locale.numbers.symbols.decimal == "." {
+                    ","
+                } else {
+                    ";"
+                })
+        ),
         OpRangeKind { left, right } => format!(
             "{}:{}",
             to_string_moved(left, move_context, locale, language),

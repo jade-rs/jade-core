@@ -1398,7 +1398,7 @@ impl<'a> Model<'a> {
                 "Invalid weekend".to_string(),
             )),
             e @ CalcResult::Error { .. } => Err(e),
-            CalcResult::Range { .. } => Err(CalcResult::Error {
+            CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => Err(CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,
                 message: "Invalid weekend".to_string(),
