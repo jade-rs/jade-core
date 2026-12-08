@@ -985,7 +985,6 @@ fn execute_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    let (text, _) = run_text;
     if glyphs.is_empty() {
         return Ok(());
     }
