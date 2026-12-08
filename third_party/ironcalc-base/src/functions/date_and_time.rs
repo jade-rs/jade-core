@@ -408,12 +408,16 @@ fn localized_date_time_clock<'a>(text: &'a str, locale: &crate::locale::Locale) 
 }
 
 fn parse_time_component_text(text: &str, locale: &crate::locale::Locale) -> Option<i64> {
-    let text = text.trim();
-    let clock = localized_date_time_clock(text, locale).unwrap_or(text);
-    let serial = parse_component_clock_seconds(clock)
-        .map(|seconds| seconds / SECONDS_PER_DAY_F64)
-        .or_else(|| parse_time_string(clock))
-        .or_else(|| parse_time_string(text))?;
+    if text.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let serial = if let Some(clock) = localized_date_time_clock(text, locale) {
+        parse_component_clock_seconds(clock)
+            .map(|seconds| seconds / SECONDS_PER_DAY_F64)
+            .or_else(|| parse_time_string(clock))?
+    } else {
+        parse_timevalue_clock(text)?
+    };
     Some(rounded_seconds_of_day(serial))
 }
 
