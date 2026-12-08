@@ -1909,6 +1909,13 @@ fn windows_excel_address_r1c1_offsets() {
 }
 
 #[test]
+fn windows_excel_address_mixed_fractions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-mixed-fractions.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_db_field_selection() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-db-field-selection.xlsx"
