@@ -95,7 +95,16 @@ fn accepts_scalar_argument_without_intersection(
     array_context: bool,
 ) -> bool {
     indirect_intersects_range(kind, argument)
-        || (matches!(kind, Function::Value | Function::Lenb) && array_context)
+        || (array_context
+            && matches!(
+                kind,
+                Function::Value
+                    | Function::Leftb
+                    | Function::Lenb
+                    | Function::Midb
+                    | Function::Replaceb
+                    | Function::Rightb
+            ))
 }
 
 fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {

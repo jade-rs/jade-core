@@ -6070,3 +6070,17 @@ fn windows_excel_lenb_array_operands_1904() {
         "../../../public/fixtures/windows-excel-lenb-array-operands-1904.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_dbcs_nested_arrays_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-nested-arrays-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_nested_arrays_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-nested-arrays-1904.xlsx"
+    ));
+}
