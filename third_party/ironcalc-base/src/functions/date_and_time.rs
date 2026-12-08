@@ -2356,120 +2356,144 @@ impl<'a> Model<'a> {
         self.workday_arguments(args, cell, true)
     }
 
+    pub(super) fn cast_year_fraction_date(
+        &mut self,
+        value: CalcResult,
+        from_reference: bool,
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        match value {
+            CalcResult::EmptyArg => Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Missing date".into(),
+            )),
+            CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected numeric date".into(),
+            )),
+            value => {
+                let offset = if !from_reference && matches!(value, CalcResult::String(_)) {
+                    // The serial is validated in the workbook epoch before text is shifted.
+                    i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE)
+                } else {
+                    0
+                };
+                self.cast_date_difference_serial(value, false, cell)
+                    .map(|serial| serial - offset)
+            }
+        }
+    }
+
+    pub(super) fn year_fraction(
+        start: i64,
+        end: i64,
+        basis: f64,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let invalid_basis = || CalcResult::new_error(Error::NUM, cell, "Invalid basis".into());
+        if !(0.0..5.0).contains(&basis) {
+            return invalid_basis();
+        }
+        let basis = basis as i32;
+        let calendar_offset =
+            i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let days = (end - start) as f64;
+        let invalid_date =
+            || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+        let fraction = match basis {
+            0 | 4 => {
+                if start == end {
+                    return CalcResult::Number(0.0);
+                }
+                let (Some(early), Some(late)) = (
+                    excel_serial_to_ymd(start + calendar_offset),
+                    excel_serial_to_ymd(end + calendar_offset),
+                ) else {
+                    return invalid_date();
+                };
+                let count = if basis == 4 {
+                    days360_eu(early, late)
+                } else {
+                    // YEARFRAC uses the bond convention, so the fictional
+                    // 29 February 1900 is not a Gregorian February month-end.
+                    let (y1, m1, mut d1) = early;
+                    let (y2, m2, mut d2) = late;
+                    let start_is_feb_end = m1 == 2 && d1 == last_day_of_feb(y1);
+                    let end_is_feb_end = m2 == 2 && d2 == last_day_of_feb(y2);
+                    if (start_is_feb_end && end_is_feb_end) || (d2 == 31 && d1 >= 30) {
+                        d2 = 30;
+                    }
+                    if d1 == 31 || start_is_feb_end {
+                        d1 = 30;
+                    }
+                    f64::from(
+                        (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + d2 as i32 - d1 as i32,
+                    )
+                };
+                count / 360.0
+            }
+            1 => {
+                let (Some((y1, m1, d1)), Some((y2, m2, d2))) = (
+                    excel_serial_to_ymd(start + calendar_offset),
+                    excel_serial_to_ymd(end + calendar_offset),
+                ) else {
+                    return invalid_date();
+                };
+                let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m1, d1) >= (m2, d2));
+                let days_in_year = if !within_a_year {
+                    let total: i64 = (y1..=y2)
+                        .map(|y| if is_leap_year(y) { 366 } else { 365 })
+                        .sum();
+                    total as f64 / f64::from(y2 - y1 + 1)
+                } else if (is_leap_year(y1) && (y1 == y2 || m1 <= 2))
+                    || (is_leap_year(y2) && (m2, d2) >= (2, 29))
+                {
+                    366.0
+                } else {
+                    365.0
+                };
+                days / days_in_year
+            }
+            2 => days / 360.0,
+            3 => days / 365.0,
+            _ => return invalid_basis(),
+        };
+        CalcResult::Number(fraction)
+    }
+
     pub(crate) fn fn_yearfrac(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let calculate = |model: &mut Self, values: &[CalcResult], origins: &[bool]| {
-            let calendar_offset =
-                i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
-            let date = |model: &mut Self, index: usize| match &values[index] {
-                CalcResult::EmptyArg => Err(CalcResult::new_error(
-                    Error::NA,
-                    cell,
-                    "Missing date".into(),
-                )),
-                CalcResult::Boolean(_) => Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Expected numeric date".into(),
-                )),
-                value => model
-                    .cast_date_difference_serial(value.clone(), false, cell)
-                    .map(|serial| {
-                        // Excel validates a text value before applying the 1904 offset.
-                        if !origins[index] && matches!(value, CalcResult::String(_)) {
-                            serial - calendar_offset
-                        } else {
-                            serial
-                        }
-                    }),
-            };
-            let serial_a = match date(model, 0) {
-                Ok(serial) => serial,
-                Err(error) => return error,
-            };
-            let serial_b = match date(model, 1) {
-                Ok(serial) => serial,
-                Err(error) => return error,
-            };
-            let invalid_basis = || CalcResult::new_error(Error::NUM, cell, "Invalid basis".into());
-            let basis = match values.get(2) {
-                None => 0,
-                Some(value) => {
-                    match model.cast_to_formatted_argument_number_no_bools(value, cell) {
-                        Ok(number) if (0.0..5.0).contains(&number) => number as i32,
-                        Ok(_) => return invalid_basis(),
+        self.map_scalar_arguments_with_reference_origins(
+            args,
+            cell,
+            args.len(),
+            |model, values, origins| {
+                let serial_a =
+                    match model.cast_year_fraction_date(values[0].clone(), origins[0], cell) {
+                        Ok(serial) => serial,
                         Err(error) => return error,
-                    }
-                }
-            };
-
-            let (start, end) = (serial_a.min(serial_b), serial_a.max(serial_b));
-            let days = (end - start) as f64;
-            let invalid_date =
-                || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            let fraction = match basis {
-                0 | 4 => {
-                    if start == end {
-                        return CalcResult::Number(0.0);
-                    }
-                    let (Some(early), Some(late)) = (
-                        excel_serial_to_ymd(start + calendar_offset),
-                        excel_serial_to_ymd(end + calendar_offset),
-                    ) else {
-                        return invalid_date();
                     };
-                    let count = if basis == 4 {
-                        days360_eu(early, late)
-                    } else {
-                        // YEARFRAC uses the bond convention, so the fictional
-                        // 29 February 1900 is not a Gregorian February month-end.
-                        let (y1, m1, mut d1) = early;
-                        let (y2, m2, mut d2) = late;
-                        let start_is_feb_end = m1 == 2 && d1 == last_day_of_feb(y1);
-                        let end_is_feb_end = m2 == 2 && d2 == last_day_of_feb(y2);
-                        if (start_is_feb_end && end_is_feb_end) || (d2 == 31 && d1 >= 30) {
-                            d2 = 30;
+                let serial_b =
+                    match model.cast_year_fraction_date(values[1].clone(), origins[1], cell) {
+                        Ok(serial) => serial,
+                        Err(error) => return error,
+                    };
+                let basis = match values.get(2) {
+                    None => 0.0,
+                    Some(value) => {
+                        match model.cast_to_formatted_argument_number_no_bools(value, cell) {
+                            Ok(number) => number,
+                            Err(error) => return error,
                         }
-                        if d1 == 31 || start_is_feb_end {
-                            d1 = 30;
-                        }
-                        f64::from(
-                            (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + d2 as i32 - d1 as i32,
-                        )
-                    };
-                    count / 360.0
-                }
-                1 => {
-                    let (Some((y1, m1, d1)), Some((y2, m2, d2))) = (
-                        excel_serial_to_ymd(start + calendar_offset),
-                        excel_serial_to_ymd(end + calendar_offset),
-                    ) else {
-                        return invalid_date();
-                    };
-                    let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m1, d1) >= (m2, d2));
-                    let days_in_year = if !within_a_year {
-                        let total: i64 = (y1..=y2)
-                            .map(|y| if is_leap_year(y) { 366 } else { 365 })
-                            .sum();
-                        total as f64 / f64::from(y2 - y1 + 1)
-                    } else if (is_leap_year(y1) && (y1 == y2 || m1 <= 2))
-                        || (is_leap_year(y2) && (m2, d2) >= (2, 29))
-                    {
-                        366.0
-                    } else {
-                        365.0
-                    };
-                    days / days_in_year
-                }
-                2 => days / 360.0,
-                3 => days / 365.0,
-                _ => return invalid_basis(),
-            };
-            CalcResult::Number(fraction)
-        };
-        self.map_scalar_arguments_with_reference_origins(args, cell, args.len(), calculate)
+                    }
+                };
+                Self::year_fraction(serial_a.min(serial_b), serial_a.max(serial_b), basis, cell)
+            },
+        )
     }
 }
 

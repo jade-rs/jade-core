@@ -1947,12 +1947,12 @@ impl<'a> Model<'a> {
         if !(3..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let issue_serial = match self.get_number(&args[0], cell) {
-            Ok(c) => c.floor() as i64,
+        let issue_serial = match self.get_accrintm_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let settlement_serial = match self.get_number(&args[1], cell) {
-            Ok(c) => c.floor() as i64,
+        let settlement_serial = match self.get_accrintm_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
         let rate = match self.get_accrued_interest_number(&args[2], cell) {
@@ -1986,10 +1986,23 @@ impl<'a> Model<'a> {
                 "issue must not be after settlement".to_string(),
             );
         }
-        match self.get_yearfrac(issue_serial, settlement_serial, basis, cell) {
-            Ok(yf) => CalcResult::Number(par * rate * yf),
-            Err(error) => error,
+        match Self::year_fraction(issue_serial, settlement_serial, basis, cell) {
+            CalcResult::Number(fraction) => CalcResult::Number(par * rate * fraction),
+            error => error,
         }
+    }
+
+    fn get_accrintm_date(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        let (value, from_reference) = self.evaluate_operand_with_reference_origin(node, cell);
+        let value = match value {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        self.cast_year_fraction_date(value, from_reference, cell)
     }
 
     fn get_security_date(
