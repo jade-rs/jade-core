@@ -983,6 +983,20 @@ fn three_dimensional_reference_geometry_matches_windows_excel() {
 }
 
 #[test]
+fn isref_three_dimensional_references_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-isref-three-dimensional.xlsx");
+    compare_in_place_formulas(bytes, 2..=56, 1, 0);
+}
+
+#[test]
+fn isref_three_dimensional_references_in_cse_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-isref-three-dimensional-cse.xlsx");
+    compare_in_place_formulas(bytes, 2..=56, 1, 55);
+}
+
+#[test]
 fn windows_excel_choose_grid() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-choose-grid.xlsx"

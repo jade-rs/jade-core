@@ -4789,7 +4789,7 @@ impl Model<'_> {
     ) -> CalcResult {
         use crate::functions::Function::*;
         match kind {
-            // SHEETS counts the sheets, SHEET gives the first, ISREF is TRUE.
+            // These functions inspect the sheet span without visiting its cells.
             Sheets | Sheet | Isref => return self.evaluate_function(kind, args, cell),
             Sum | Average | Averagea | Count | Counta | Max | MaxA | Min | MinA | Product
             | Stdev | Stdeva | StDevP | StDevPCompat | Stdevpa | StDevS | VarCompat | VarA
