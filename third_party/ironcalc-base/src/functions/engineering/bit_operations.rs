@@ -44,15 +44,7 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 2];
             for (number, value) in numbers.iter_mut().zip(values) {
-                let parsed = match value {
-                    CalcResult::String(text) => {
-                        model.formatted_scalar_number(text).ok_or_else(|| {
-                            CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
-                        })
-                    }
-                    value => model.cast_to_number(value.clone(), cell),
-                };
-                *number = match parsed {
+                *number = match model.cast_to_localized_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
