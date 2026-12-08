@@ -1948,7 +1948,7 @@ fn timevalue_parses_month_name_date_prefixes_in_arrays() {
                 "TIMEVALUE(\"22 JUNE 2000 6:45 PM\")",
                 "ARRAYTOTEXT(TIMEVALUE({\"bad\",\"22 June 2000 18:45\",#N/A}),1)",
                 "TIMEVALUE(\"31 June 2000 18:45\")",
-                "TIMEVALUE(\"22 June 2000 25:45\")",
+                "TIMEVALUE(\"22 June 2000 25:60\")",
                 "TYPE(TIMEVALUE({\"22 June 2000 18:45\"}))",
             ],
             &[

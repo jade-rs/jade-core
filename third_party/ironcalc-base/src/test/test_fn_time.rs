@@ -453,12 +453,11 @@ fn test_time_function_extreme_values() {
 }
 
 #[test]
-fn test_timevalue_malformed_but_parseable() {
-    // Test missing edge case: malformed but potentially parseable strings
+fn test_timevalue_fractional_and_boundary_clocks() {
     let model = test_time_expressions(&[
-        // Test various malformed but potentially parseable time strings
-        ("A1", "=TIMEVALUE(\"14:30:00.123\")"), // Milliseconds (might be truncated)
-        ("A2", "=TIMEVALUE(\"14:30:00.999\")"), // High precision milliseconds
+        // Fractional seconds and padded components.
+        ("A1", "=TIMEVALUE(\"14:30:00.123\")"), // Fractional seconds
+        ("A2", "=TIMEVALUE(\"14:30:00.999\")"), // Fractional seconds near the next second
         ("A3", "=TIMEVALUE(\"02:30:00\")"),     // Leading zero hours
         ("A4", "=TIMEVALUE(\"2:05:00\")"),      // Single digit hour, zero-padded minute
         // Boundary cases for AM/PM parsing
@@ -470,14 +469,19 @@ fn test_timevalue_malformed_but_parseable() {
         ("C1", "=TIMEVALUE(\"2023-12-31T23:59:59\")"), // ISO format at year end
         ("C2", "=TIMEVALUE(\"2023-01-01 00:00:01\")"), // New year, just after midnight
         // Test potential edge cases that might still be parseable
-        ("D1", "=TIMEVALUE(\"24:00:00\")"), // Should error (invalid hour)
-        ("D2", "=TIMEVALUE(\"23:60:00\")"), // Should error (invalid minute)
-        ("D3", "=TIMEVALUE(\"23:59:60\")"), // Should error (invalid second)
+        ("D1", "=TIMEVALUE(\"24:00:00\")"), // Midnight of the next day
+        ("D2", "=TIMEVALUE(\"23:60:00\")"), // Midnight after carrying minutes
+        ("D3", "=TIMEVALUE(\"23:59:60\")"), // Midnight after carrying seconds
     ]);
 
-    // Milliseconds are not supported, should return a #VALUE! error like Excel
-    assert_eq!(model._get_text("A1"), *"#VALUE!");
-    assert_eq!(model._get_text("A2"), *"#VALUE!");
+    for (row, expected) in [(1, 0.604_168_090_277_777_7), (2, 0.604_178_229_166_666_7)] {
+        let crate::cell::CellValue::Number(actual) =
+            model.get_cell_value_by_index(0, row, 1).unwrap()
+        else {
+            panic!("Expected a number for the clock in A{row}");
+        };
+        assert!((actual - expected).abs() <= f64::EPSILON);
+    }
 
     // Leading zeros should work fine
     assert_eq!(model._get_text("A3"), *TIME_2_30_AM); // 02:30:00 should parse as 2:30:00

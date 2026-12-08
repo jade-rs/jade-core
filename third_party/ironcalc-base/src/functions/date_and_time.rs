@@ -374,6 +374,16 @@ fn parse_time_datetime(text: &str) -> Option<f64> {
     None
 }
 
+fn split_worksheet_date_clock(text: &str) -> Option<(&str, &str)> {
+    let clock_head = text
+        .split_once(':')
+        .map(|(head, _)| head)
+        .or_else(|| split_clock_meridiem(text).map(|(clock, _)| clock))?;
+    let boundary = clock_head.trim_end().rfind(' ')?;
+    let (date, clock) = text.split_at(boundary);
+    Some((date.trim_end(), clock.trim_start()))
+}
+
 fn localized_date_time_clock<'a>(text: &'a str, locale: &crate::locale::Locale) -> Option<&'a str> {
     let text = text.trim();
     let colon = text.find(':')?;
@@ -1665,18 +1675,24 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            let time = parse_timevalue_clock(&text)
-                .map(f64::fract)
-                .or_else(|| parse_time_datetime(text.trim()))
-                .or_else(|| {
-                    localized_date_time_clock(&text, model.locale).and_then(parse_time_string)
-                })
-                .or_else(|| {
-                    if text.contains(':') || split_clock_meridiem(text.trim()).is_some() {
+            let normalized = super::japanese::to_halfwidth(&text);
+            let normalized = normalized.trim();
+            let time = parse_timevalue_clock(&text).map(f64::fract).or_else(|| {
+                if let Some((date, clock)) = split_worksheet_date_clock(normalized) {
+                    if date.contains('年') && date.contains('月') {
                         return None;
                     }
-                    model.conversion_temporal_number(&text).map(|_| 0.0)
-                });
+                    let serial = f64::from(model.datevalue_calendar_serial(date)?);
+                    return Some((serial + parse_timevalue_clock(clock)?).fract());
+                }
+                if normalized.contains(':') {
+                    return parse_time_datetime(normalized);
+                }
+                if split_clock_meridiem(normalized).is_some() {
+                    return None;
+                }
+                model.conversion_temporal_number(normalized).map(|_| 0.0)
+            });
             match time {
                 Some(value) => CalcResult::Number(value),
                 None => CalcResult::Error {
@@ -1691,21 +1707,16 @@ impl<'a> Model<'a> {
     fn datevalue_serial(&self, text: &str) -> Option<i32> {
         let text = super::japanese::to_halfwidth(text);
         let text = text.trim();
-        let clock_head = text
-            .split_once(':')
-            .map(|(head, _)| head)
-            .or_else(|| split_clock_meridiem(text).map(|(clock, _)| clock));
-        let (date, extra_days) = match clock_head.and_then(|head| head.trim_end().rfind(' ')) {
-            Some(boundary) => {
-                let (date, clock) = text.split_at(boundary);
-                (
-                    date.trim_end(),
-                    parse_timevalue_clock(clock)?.floor() as i32,
-                )
-            }
+        let (date, extra_days) = match split_worksheet_date_clock(text) {
+            Some((date, clock)) => (date, parse_timevalue_clock(clock)?.floor() as i32),
             None => (text, 0),
         };
-        let serial = parse_datevalue_text(date, self.locale).ok().or_else(|| {
+        self.datevalue_calendar_serial(date)?
+            .checked_add(extra_days)
+    }
+
+    fn datevalue_calendar_serial(&self, date: &str) -> Option<i32> {
+        parse_datevalue_text(date, self.locale).ok().or_else(|| {
             let year_and_month = date.split_once(['/', '-']).is_some_and(|(year, month)| {
                 year.len() == 4
                     && year.bytes().all(|byte| byte.is_ascii_digit())
@@ -1718,8 +1729,7 @@ impl<'a> Model<'a> {
             } else {
                 None
             }
-        })?;
-        serial.checked_add(extra_days)
+        })
     }
 
     pub(crate) fn fn_datevalue(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
