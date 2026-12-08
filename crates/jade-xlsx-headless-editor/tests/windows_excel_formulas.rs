@@ -3988,6 +3988,13 @@ fn windows_excel_prefix_percent_text() {
     ));
 }
 
+#[test]
+fn windows_excel_text_unquoted_literals() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-unquoted-literals.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

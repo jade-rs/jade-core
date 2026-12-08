@@ -490,6 +490,14 @@ impl<'a> Model<'a> {
                 return Err(error.clone());
             }
             let code = array_node_to_string(format)?;
+            // TEXT accepts these unquoted letters and spaces as a literal-only format.
+            let literal_format = !code.trim_matches(' ').is_empty()
+                && code.bytes().all(|byte| {
+                    byte == b' ' || b"cfijklopqtuvwxz".contains(&byte.to_ascii_lowercase())
+                });
+            if literal_format && code.len() > 83 {
+                return Err(Error::VALUE);
+            }
             let number = match value {
                 ArrayNode::Number(number) => *number,
                 ArrayNode::Empty => 0.0,
@@ -504,6 +512,14 @@ impl<'a> Model<'a> {
                 }
                 ArrayNode::Error(error) => return Err(error.clone()),
             };
+            if literal_format {
+                let text = if number < 0.0 {
+                    format!("-{code}")
+                } else {
+                    code
+                };
+                return Ok(ArrayNode::String(text));
+            }
             let formatted = format_number(number, &code, self.locale);
             if formatted.error.is_some() || formatted.text.encode_utf16().count() > 32767 {
                 Err(Error::VALUE)
