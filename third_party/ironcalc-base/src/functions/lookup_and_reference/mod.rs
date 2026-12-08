@@ -4,7 +4,7 @@ use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
-use crate::formatter::format::{parse_conversion_number_text, parse_mixed_fraction_text};
+use crate::formatter::format::parse_mixed_fraction_text;
 use crate::implicit_intersection::implicit_intersection;
 use crate::{
     expressions::parser::Node, expressions::token::Error, model::Model, utils::ParsedReference,
@@ -583,9 +583,7 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right } => Some(LookupTable::Range { left, right }),
             CalcResult::Array(array) => Some(LookupTable::Array(array)),
             error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(text)
-                if parse_conversion_number_text(&text, self.locale).is_none() =>
-            {
+            CalcResult::String(text) if self.formatted_scalar_number(&text).is_none() => {
                 return CalcResult::new_error(Error::VALUE, cell, "Range expected".into());
             }
             _ => None,
