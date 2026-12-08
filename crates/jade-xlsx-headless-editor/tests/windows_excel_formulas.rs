@@ -3905,6 +3905,20 @@ fn windows_excel_db_ddb_underflow_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_beta_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_wide_intervals() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-wide-intervals.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
