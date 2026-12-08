@@ -1450,6 +1450,13 @@ fn windows_excel_chisq_tails() {
 }
 
 #[test]
+fn windows_excel_chisq_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-chisq-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_chisq_controls() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-chisq-controls.xlsx"
