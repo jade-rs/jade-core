@@ -93,7 +93,7 @@ impl<'a> Model<'a> {
                     }
                 }
                 CalcResult::String(s) => {
-                    if let Some(value) = self.text_position_number(&s) {
+                    if let Some(value) = self.formatted_scalar_number(&s) {
                         if let Some(res) = handle_number(value) {
                             return res;
                         }
@@ -171,7 +171,7 @@ impl<'a> Model<'a> {
                                     }
                                 }
                                 CalcResult::String(s) => {
-                                    if let Some(value) = self.text_position_number(&s) {
+                                    if let Some(value) = self.formatted_scalar_number(&s) {
                                         if let Some(res) = handle_number(value) {
                                             return res;
                                         }
@@ -213,7 +213,7 @@ impl<'a> Model<'a> {
                                     }
                                 }
                                 ArrayNode::String(s) => {
-                                    if let Some(value) = self.text_position_number(&s) {
+                                    if let Some(value) = self.formatted_scalar_number(&s) {
                                         if let Some(res) = handle_number(value) {
                                             return res;
                                         }
