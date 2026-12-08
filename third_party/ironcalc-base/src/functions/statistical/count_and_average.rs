@@ -284,7 +284,7 @@ impl<'a> Model<'a> {
         let mut result = 0.0;
         for arg in args {
             let value = match self
-                .evaluate_node_in_context(arg, cell)
+                .evaluate_node_with_reference(arg, cell)
                 .into_reference_areas()
             {
                 Ok(areas) => {
@@ -301,16 +301,13 @@ impl<'a> Model<'a> {
                 Err(value) => value,
             };
             match value {
-                CalcResult::Number(_) => {
+                CalcResult::Number(_) | CalcResult::Boolean(_) | CalcResult::EmptyArg => {
                     result += 1.0;
                 }
-                CalcResult::Boolean(_) if !matches!(arg, Node::ReferenceKind { .. }) => {
-                    result += 1.0;
-                }
-                CalcResult::String(s)
-                    if !matches!(arg, Node::ReferenceKind { .. }) && s.parse::<f64>().is_ok() =>
-                {
-                    result += 1.0;
+                value @ CalcResult::String(_) => {
+                    if self.cast_to_conversion_number(&value, cell).is_ok() {
+                        result += 1.0;
+                    }
                 }
                 // In an array only numbers count, as in a range.
                 CalcResult::Array(array) => {
@@ -354,7 +351,7 @@ impl<'a> Model<'a> {
                 Err(value) => value,
             };
             match value {
-                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
+                CalcResult::EmptyCell => {}
                 CalcResult::Array(a) => {
                     for row in a {
                         for node in row {
