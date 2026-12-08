@@ -1485,6 +1485,13 @@ fn windows_excel_f_denominator_density() {
 }
 
 #[test]
+fn windows_excel_f_numeric_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-numeric-text.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_f_inverse_boundaries() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-f-inverse-boundaries.xlsx"

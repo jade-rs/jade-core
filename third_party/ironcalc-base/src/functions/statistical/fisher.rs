@@ -176,16 +176,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_number_with_finite_text(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_number_with_finite_text(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_number_with_finite_text(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -271,16 +271,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_number_with_finite_text(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_number_with_finite_text(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_number_with_finite_text(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -333,15 +333,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_number_with_finite_text(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_number_with_finite_text(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_number_with_finite_text(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -378,15 +378,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_number_with_finite_text(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_number_with_finite_text(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_number_with_finite_text(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
