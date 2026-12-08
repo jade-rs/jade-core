@@ -6294,3 +6294,17 @@ fn windows_excel_type_inspection_nested_ranges_1904() {
         "../../../public/fixtures/windows-excel-type-inspection-nested-ranges-1904.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_n_t_reference_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-n-t-reference-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_n_t_reference_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-n-t-reference-origin-1904.xlsx"
+    ));
+}
