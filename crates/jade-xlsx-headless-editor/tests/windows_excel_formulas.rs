@@ -4257,6 +4257,13 @@ fn windows_excel_forecast_ets_formatted_options() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_ets_season_length() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-season-length.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

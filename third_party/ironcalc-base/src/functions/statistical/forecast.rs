@@ -108,9 +108,9 @@ impl<'a> Model<'a> {
         };
         let completion = self.ets_option(args, completion_at, 1.0, cell)?;
         let aggregation = self.ets_option(args, completion_at + 1, 1.0, cell)?;
-        if !(0.0..=8760.0).contains(&seasonality) || seasonality.fract() != 0.0 {
+        if !(0.0..=8784.0).contains(&seasonality) || seasonality.fract() != 0.0 {
             return Err(number_error(
-                "Seasonality must be an integer between 0 and 8760",
+                "Seasonality must be an integer between 0 and 8784",
             ));
         }
         if completion != 0.0 && completion != 1.0 {
@@ -139,9 +139,6 @@ impl<'a> Model<'a> {
         } else {
             seasonality as usize
         };
-        if season >= 2 && season >= series.values.len() {
-            return Err(number_error("Seasonality is longer than the data"));
-        }
         let smoothed = ets::smooth(&series.values, season);
         Ok((series, smoothed))
     }
