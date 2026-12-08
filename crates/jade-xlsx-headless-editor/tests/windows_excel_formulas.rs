@@ -4299,6 +4299,13 @@ fn windows_excel_datestring_epoch_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_numberstring_large_magnitudes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numberstring-large-magnitudes.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
