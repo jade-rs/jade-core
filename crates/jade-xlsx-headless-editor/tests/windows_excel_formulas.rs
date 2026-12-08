@@ -2408,6 +2408,20 @@ fn windows_excel_complex_polar_axes() {
     ));
 }
 
+#[test]
+fn windows_excel_negative_binomial_wide_cdf() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-wide-cdf.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_wide_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-wide-underflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
