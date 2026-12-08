@@ -2659,6 +2659,20 @@ fn windows_excel_type_values() {
     ));
 }
 
+#[test]
+fn windows_excel_sln_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sln-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_syd_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-syd-operands.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

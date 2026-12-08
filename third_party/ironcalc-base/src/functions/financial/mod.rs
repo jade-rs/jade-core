@@ -1211,15 +1211,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let cost = match model.cast_to_number(values[0].clone(), cell) {
+            let cost = match model.cast_to_number_with_finite_text(values[0].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let salvage = match model.cast_to_number(values[1].clone(), cell) {
+            let salvage = match model.cast_to_number_with_finite_text(values[1].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let life = match model.cast_to_number(values[2].clone(), cell) {
+            let life = match model.cast_to_number_with_finite_text(values[2].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
@@ -1240,33 +1240,38 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let cost = match model.cast_to_number(values[0].clone(), cell) {
+            let cost = match model.cast_to_number_with_finite_text(values[0].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let salvage = match model.cast_to_number(values[1].clone(), cell) {
+            let salvage = match model.cast_to_number_with_finite_text(values[1].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let life = match model.cast_to_number(values[2].clone(), cell) {
+            let life = match model.cast_to_number_with_finite_text(values[2].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let per = match model.cast_to_number(values[3].clone(), cell) {
+            let per = match model.cast_to_number_with_finite_text(values[3].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            if life == 0.0 {
-                return CalcResult::new_error(Error::NUM, cell, "Division by 0".to_string());
-            }
-            if per > life || per <= 0.0 {
+            if salvage < 0.0 || per > life || per <= 0.0 {
                 return CalcResult::new_error(
                     Error::NUM,
                     cell,
-                    "per should be <= life".to_string(),
+                    "Invalid depreciation arguments".into(),
                 );
             }
-            let result = ((cost - salvage) * (life - per + 1.0) * 2.0) / (life * (life + 1.0));
+            let denominator = life * (life + 1.0);
+            if denominator.is_infinite() {
+                return CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "Depreciation denominator overflow".into(),
+                );
+            }
+            let result = ((cost - salvage) * (life - per + 1.0) * 2.0) / denominator;
 
             CalcResult::Number(result)
         })

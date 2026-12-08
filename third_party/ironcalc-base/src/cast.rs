@@ -513,6 +513,14 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
     ) -> Result<f64, CalcResult> {
         let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_number_with_finite_text(value, cell)
+    }
+
+    pub(crate) fn cast_to_number_with_finite_text(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
         let is_text = matches!(value, CalcResult::String(_));
         let number = self.cast_to_number(value, cell)?;
         if is_text && !number.is_finite() {
