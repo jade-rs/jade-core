@@ -1239,9 +1239,15 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |_, value| match value {
-            CalcResult::String(_) | CalcResult::Error { .. } => value,
-            _ => CalcResult::String("".to_string()),
+        self.map_scalar_values_at_reference_origin(&args[0], cell, |model, value| {
+            let value = match value {
+                CalcResult::ReferenceUnion(areas) => model.evaluate_cell(areas[0].left),
+                value => value,
+            };
+            match value {
+                CalcResult::String(_) | CalcResult::Error { .. } => value,
+                _ => CalcResult::String(String::new()),
+            }
         })
     }
 
