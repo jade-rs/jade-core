@@ -1947,11 +1947,11 @@ impl<'a> Model<'a> {
         if !(3..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let issue_serial = match self.get_accrintm_date(&args[0], cell) {
+        let issue_serial = match self.get_accrued_interest_date(&args[0], cell) {
             Ok(serial) => serial,
             Err(s) => return s,
         };
-        let settlement_serial = match self.get_accrintm_date(&args[1], cell) {
+        let settlement_serial = match self.get_accrued_interest_date(&args[1], cell) {
             Ok(serial) => serial,
             Err(s) => return s,
         };
@@ -1992,7 +1992,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn get_accrintm_date(
+    fn get_accrued_interest_date(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,

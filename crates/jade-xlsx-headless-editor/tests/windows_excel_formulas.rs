@@ -4968,6 +4968,20 @@ fn windows_excel_trimmean_untrimmed_order() {
     ));
 }
 
+#[test]
+fn windows_excel_accrint_date_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-date-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_date_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-date-origin-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
