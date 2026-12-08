@@ -29,7 +29,8 @@ def generate(output, kind, mode):
         'small': '<w:rPr><w:sz w:val="16"/></w:rPr>',
         'large': '<w:rPr><w:sz w:val="36"/></w:rPr>',
     }
-    second = f'<w:r>{properties.get(mode, "")}<w:t xml:space="preserve">'
+    text_tag = "w:delText" if mode == "del-space" else "w:t"
+    second = f'<w:r>{properties.get(mode, "")}<{text_tag} xml:space="preserve">'
     link = '<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
     target = ('<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
               '<w:bookmarkEnd w:id="419"/>')
@@ -47,6 +48,7 @@ def generate(output, kind, mode):
         'link-sdt': (link + rich, end_control + end_link + target),
         'sdt-link': (rich + link, end_link + end_control + target),
         'ins-break': ('<w:ins w:id="531" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:ins>'),
+        'del-space': ('<w:del w:id="532" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:del>'),
     }
     opening, closing = wrappers.get(mode, ('', ''))
     output.mkdir(parents=True, exist_ok=True)
@@ -63,7 +65,7 @@ def generate(output, kind, mode):
                     if xml.count(before) != 1:
                         raise ValueError(f'{original} does not have the expected Closing run')
                     left = visible + end + blank + suffix[0] + end
-                    tail = second + suffix[1] + end
+                    tail = second + suffix[1] + f'</{text_tag}></w:r>'
                     leading, _, remaining = xml.partition(before)
                     if wraps_break:
                         break_content, run_end, remaining = remaining.partition('</w:r>')
@@ -80,7 +82,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
