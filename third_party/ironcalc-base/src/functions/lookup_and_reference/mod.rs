@@ -932,17 +932,17 @@ impl<'a> Model<'a> {
             Ok(c) => c,
             Err(s) => return s,
         };
-        let rows = match self.get_number(&args[1], cell) {
+        let rows = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let columns = match self.get_number(&args[2], cell) {
+        let columns = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
         let mut extent = |index: usize, default: i32| match args.get(index) {
             None | Some(Node::EmptyArgKind) => Ok(f64::from(default)),
-            Some(arg) => self.get_number(arg, cell),
+            Some(arg) => self.get_formatted_argument_number(arg, cell),
         };
         let height = match extent(3, reference.right.row - reference.left.row + 1) {
             Ok(value) => value,
