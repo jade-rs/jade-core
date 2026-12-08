@@ -348,28 +348,28 @@ impl<'a> Model<'a> {
         if !(5..=7).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let cost = match self.get_number(&args[0], cell) {
+        let cost = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let salvage = match self.get_number(&args[1], cell) {
+        let salvage = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let life = match self.get_number(&args[2], cell) {
+        let life = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let start_period = match self.get_number(&args[3], cell) {
+        let start_period = match self.get_formatted_argument_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let end_period = match self.get_number(&args[4], cell) {
+        let end_period = match self.get_formatted_argument_number(&args[4], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         let factor = if arg_count > 5 {
-            match self.get_number(&args[5], cell) {
+            match self.get_formatted_argument_number(&args[5], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
