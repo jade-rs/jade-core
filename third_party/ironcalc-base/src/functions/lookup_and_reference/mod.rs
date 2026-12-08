@@ -9,7 +9,6 @@ use crate::{
     utils::ParsedReference,
 };
 
-use super::binary_search::binary_search_on_array;
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
@@ -121,7 +120,7 @@ impl LookupTable {
 }
 
 /// Finds the 0-based index of `lookup_value` within `search_vector`.
-/// When `is_sorted` is true a binary search is used (assuming ascending order)
+/// When `is_sorted` is true a binary search over compatible keys is used
 /// returning the largest value smaller than or equal to the target; otherwise a
 /// linear search for an exact match (supporting wildcards for text) is used.
 /// Returns `None` when the value is not found.
@@ -131,7 +130,7 @@ fn lookup_index(
     is_sorted: bool,
 ) -> Option<usize> {
     if is_sorted {
-        binary_search_on_array(lookup_value, search_vector)
+        lookup_approximate_index(lookup_value, search_vector)
     } else {
         let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
             if let CalcResult::String(s) = lookup_value {
@@ -472,10 +471,11 @@ impl<'a> Model<'a> {
         if !(3..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let lookup_value = self.evaluate_node_in_context(&args[0], cell);
-        if lookup_value.is_error() {
-            return lookup_value;
-        }
+        let lookup_value = match self.evaluate_node_in_context(&args[0], cell) {
+            error @ CalcResult::Error { .. } => return error,
+            CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
+            target => target,
+        };
         let table = match self.evaluate_node_with_reference(&args[1], cell) {
             CalcResult::Range { left, right } => Some(LookupTable::Range { left, right }),
             CalcResult::Array(array) => Some(LookupTable::Array(array)),
