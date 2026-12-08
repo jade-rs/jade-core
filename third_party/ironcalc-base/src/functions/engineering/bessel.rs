@@ -114,7 +114,7 @@ impl<'a> Model<'a> {
                 if matches!(value, CalcResult::Boolean(_)) {
                     return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
                 }
-                *number = match model.cast_to_number(value.clone(), cell) {
+                *number = match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
