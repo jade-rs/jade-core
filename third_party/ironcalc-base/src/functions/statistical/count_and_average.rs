@@ -93,18 +93,33 @@ impl<'a> Model<'a> {
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
+        count_array_text: bool,
         mut f: F,
     ) -> Result<(), CalcResult>
     where
         F: FnMut(f64),
     {
+        let mut collection_error = None;
+        let mut defer_collection_error = |error| {
+            if matches!(
+                error,
+                CalcResult::Error {
+                    error: Error::CIRC,
+                    ..
+                }
+            ) {
+                return Err(error);
+            }
+            collection_error.get_or_insert(error);
+            Ok(())
+        };
         for arg in args {
             let value = match self
-                .evaluate_node_in_context(arg, cell)
+                .evaluate_node_with_reference(arg, cell)
                 .into_reference_areas()
             {
                 Ok(areas) => {
-                    self.visit_reference_values(areas, cell, |value| {
+                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
                         match value {
                             CalcResult::Number(value) => f(value),
                             CalcResult::Boolean(value) => f(f64::from(value)),
@@ -113,61 +128,49 @@ impl<'a> Model<'a> {
                             _ => {}
                         }
                         Ok(())
-                    })?;
+                    }) {
+                        defer_collection_error(error)?;
+                    }
                     continue;
                 }
                 Err(value) => value,
             };
             match value {
-                CalcResult::Number(value) => {
-                    f(value);
-                }
-                CalcResult::Boolean(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
-                    f(if value { 1.0 } else { 0.0 });
-                }
-                CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
-                    if let Some(parsed) = self.cast_number(&value) {
-                        f(parsed);
-                    } else {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Argument cannot be cast into number".to_string(),
-                        ));
-                    }
-                }
+                value @ (CalcResult::Number(_)
+                | CalcResult::Boolean(_)
+                | CalcResult::String(_)
+                | CalcResult::EmptyArg) => f(self.cast_to_conversion_number(&value, cell)?),
                 CalcResult::Array(array) => {
-                    for row in array {
-                        for value in row {
-                            match value {
-                                ArrayNode::Number(value) => {
-                                    f(value);
-                                }
-                                ArrayNode::Boolean(b) => {
-                                    f(if b { 1.0 } else { 0.0 });
-                                }
-                                ArrayNode::String(_) => {
-                                    f(0.0);
-                                }
-                                ArrayNode::Error(error) => {
-                                    return Err(CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: "Error in array".to_string(),
-                                    });
-                                }
-                                ArrayNode::Empty => {}
+                    for value in array.into_iter().flatten() {
+                        match value {
+                            ArrayNode::Number(value) => f(value),
+                            ArrayNode::String(_) if count_array_text => f(0.0),
+                            ArrayNode::Error(error) => {
+                                defer_collection_error(CalcResult::new_error(
+                                    error,
+                                    cell,
+                                    "Error in array".into(),
+                                ))?;
+                                break;
                             }
+                            _ => {}
                         }
                     }
                 }
                 error @ CalcResult::Error { .. } => return Err(error),
-                // Everything else is ignored
+                CalcResult::Lambda(_) if count_array_text => {
+                    return Err(CalcResult::new_error(
+                        Error::NIMPL,
+                        cell,
+                        "Lambda argument is not supported".into(),
+                    ));
+                }
                 _ => {}
             }
         }
 
-        Ok(())
+        // Errors in scalar arguments take precedence over errors in a range or array.
+        collection_error.map_or(Ok(()), Err)
     }
 
     pub(crate) fn fn_average(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -199,80 +202,14 @@ impl<'a> Model<'a> {
         }
         let mut count = 0.0;
         let mut sum = 0.0;
-        for arg in args {
-            let value = match self
-                .evaluate_node_in_context(arg, cell)
-                .into_reference_areas()
-            {
-                Ok(areas) => {
-                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
-                        match value {
-                            CalcResult::String(_) => count += 1.0,
-                            CalcResult::Number(value) => {
-                                count += 1.0;
-                                sum += value;
-                            }
-                            CalcResult::Boolean(value) => {
-                                count += 1.0;
-                                sum += f64::from(value);
-                            }
-                            error @ CalcResult::Error { .. } => return Err(error),
-                            _ => {}
-                        }
-                        Ok(())
-                    }) {
-                        return error;
-                    }
-                    continue;
-                }
-                Err(value) => value,
-            };
-            match value {
-                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
-                    unreachable!("references were scanned above")
-                }
-                CalcResult::Number(value) => {
-                    count += 1.0;
-                    sum += value;
-                }
-                CalcResult::String(s) => {
-                    if let Node::ReferenceKind { .. } = arg {
-                        // Do nothing
-                        count += 1.0;
-                    } else if let Ok(t) = s.parse::<f64>() {
-                        sum += t;
-                        count += 1.0;
-                    } else {
-                        return CalcResult::Error {
-                            error: Error::VALUE,
-                            origin: cell,
-                            message: "Argument cannot be cast into number".to_string(),
-                        };
-                    }
-                }
-                CalcResult::Boolean(b) => {
-                    count += 1.0;
-                    if b {
-                        sum += 1.0;
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                    return CalcResult::Error {
-                        error: Error::NIMPL,
-                        origin: cell,
-                        message: "Arrays not supported yet".to_string(),
-                    }
-                }
-            };
+        if let Err(error) = self.for_each_value_a(args, cell, true, |value| {
+            count += 1.0;
+            sum += value;
+        }) {
+            return error;
         }
         if count == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Division by Zero".to_string(),
-            };
+            return CalcResult::new_error(Error::DIV, cell, "Division by Zero".into());
         }
         CalcResult::Number(sum / count)
     }
@@ -615,7 +552,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut mina: Option<f64> = None;
-        if let Err(e) = self.for_each_value_a(args, cell, |f| {
+        if let Err(e) = self.for_each_value_a(args, cell, false, |f| {
             if let Some(m) = mina {
                 mina = Some(m.min(f));
             } else {
@@ -624,15 +561,7 @@ impl<'a> Model<'a> {
         }) {
             return e;
         }
-        if let Some(mina) = mina {
-            CalcResult::Number(mina)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "No numeric values for MINA".to_string(),
-            }
-        }
+        CalcResult::Number(mina.unwrap_or(0.0))
     }
 
     pub(crate) fn fn_maxa(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -640,7 +569,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut maxa: Option<f64> = None;
-        if let Err(e) = self.for_each_value_a(args, cell, |f| {
+        if let Err(e) = self.for_each_value_a(args, cell, false, |f| {
             if let Some(m) = maxa {
                 maxa = Some(m.max(f));
             } else {
@@ -649,15 +578,7 @@ impl<'a> Model<'a> {
         }) {
             return e;
         }
-        if let Some(maxa) = maxa {
-            CalcResult::Number(maxa)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "No numeric values for MAXA".to_string(),
-            }
-        }
+        CalcResult::Number(maxa.unwrap_or(0.0))
     }
 
     pub(crate) fn fn_skew(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
