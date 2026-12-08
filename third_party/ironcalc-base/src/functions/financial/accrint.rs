@@ -318,16 +318,16 @@ impl<'a> Model<'a> {
         if !(6..=8).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let issue_serial = match self.get_number(&args[0], cell) {
-            Ok(c) => c.floor() as i64,
+        let issue_serial = match self.get_accrued_interest_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let first_interest_serial = match self.get_number(&args[1], cell) {
-            Ok(c) => c.floor() as i64,
+        let first_interest_serial = match self.get_accrued_interest_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let settlement_serial = match self.get_number(&args[2], cell) {
-            Ok(c) => c.floor() as i64,
+        let settlement_serial = match self.get_accrued_interest_date(&args[2], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
         let rate = match self.get_accrued_interest_number(&args[3], cell) {
@@ -387,15 +387,18 @@ impl<'a> Model<'a> {
             );
         }
 
-        let issue = match from_excel_date(issue_serial) {
+        // Excel applies the workbook epoch again when looking up coupon dates.
+        let calendar_offset =
+            i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let issue = match from_excel_date(issue_serial + calendar_offset) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
-        let first_interest = match from_excel_date(first_interest_serial) {
+        let first_interest = match from_excel_date(first_interest_serial + calendar_offset) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
-        let settlement = match from_excel_date(settlement_serial) {
+        let settlement = match from_excel_date(settlement_serial + calendar_offset) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
