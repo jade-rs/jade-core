@@ -3410,6 +3410,20 @@ fn windows_excel_product_sumsq_reference_arguments_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_compounding_operand_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-compounding-operand-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_effect_period_power_boundary_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-effect-period-power-boundary.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
