@@ -85,7 +85,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_formatted_argument_number(&value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -129,7 +129,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_formatted_argument_number(&value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
