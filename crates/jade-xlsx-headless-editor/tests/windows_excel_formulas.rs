@@ -2603,6 +2603,27 @@ fn windows_excel_asinh_midpoints() {
     ));
 }
 
+#[test]
+fn windows_excel_underflow_f_distribution() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-underflow-f-distribution.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_underflow_arithmetic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-underflow-arithmetic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_f_density_underflow_bracket() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-density-underflow-bracket.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

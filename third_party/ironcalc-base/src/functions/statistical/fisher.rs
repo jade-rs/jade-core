@@ -60,6 +60,12 @@ fn f_two_denominator_density(x: f64, df1: f64) -> f64 {
     } else {
         -weighted_x.recip().ln_1p()
     };
+    // Excel evaluates the scaled beta term before dividing by x. If the
+    // term rounds to zero, the division cannot recover a nonzero density.
+    let log_kernel = shape * log_ratio + shape.ln() - weighted_x.ln_1p();
+    if log_kernel.exp() == 0.0 {
+        return 0.0;
+    }
     let log_scale = (x + shape.recip()).ln();
     let density = ((shape - 1.0) * log_ratio - 2.0 * log_scale).exp();
     if density.is_subnormal() {
