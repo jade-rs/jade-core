@@ -54,22 +54,14 @@ impl fmt::Display for Complex {
         let x = to_precision(self.x, 15);
         let y = to_precision(self.y, 15);
         let suffix = &self.suffix;
-        // it is a bit weird what Excel does but it seems it uses general notation for
-        // numbers > 1e-20 and scientific notation for the rest
-        let y_str = if y.abs() <= 9e-20 {
-            format!("{y:E}")
-        } else if y == 1.0 {
-            "".to_string()
+        let y_str = if y == 1.0 {
+            String::new()
         } else if y == -1.0 {
             "-".to_string()
         } else {
-            format!("{y}")
+            format_complex_component(y)
         };
-        let x_str = if x.abs() <= 9e-20 {
-            format!("{x:E}")
-        } else {
-            format!("{x}")
-        };
+        let x_str = format_complex_component(x);
         if y == 0.0 && x == 0.0 {
             write!(f, "0")
         } else if y == 0.0 {
@@ -81,6 +73,20 @@ impl fmt::Display for Complex {
         } else {
             write!(f, "{x_str}{y_str}{suffix}")
         }
+    }
+}
+
+fn format_complex_component(value: f64) -> String {
+    let fixed = value.to_string();
+    if fixed.trim_start_matches('-').len() <= 21 {
+        return fixed;
+    }
+
+    let scientific = format!("{value:E}");
+    if scientific.contains("E-") {
+        scientific
+    } else {
+        scientific.replacen('E', "E+", 1)
     }
 }
 

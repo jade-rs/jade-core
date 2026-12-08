@@ -2387,6 +2387,13 @@ fn windows_excel_complex_grammar_edges() {
     ));
 }
 
+#[test]
+fn windows_excel_complex_notation() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-notation.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
