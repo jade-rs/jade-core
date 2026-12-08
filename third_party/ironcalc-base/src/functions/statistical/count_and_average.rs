@@ -419,21 +419,36 @@ impl<'a> Model<'a> {
         CalcResult::Number(median)
     }
 
+    pub(super) fn mean_values(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<f64>, CalcResult> {
+        let mut values = Vec::new();
+        self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::NumericCollections,
+            |value| values.push(value),
+        )?;
+        Ok(values)
+    }
+
     pub(crate) fn fn_harmean(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values: Vec<f64> = Vec::new();
-        if let Err(e) = self.for_each_value(args, cell, |f| values.push(f)) {
-            return e;
-        }
+        let values = match self.mean_values(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
 
         if values.is_empty() {
             return CalcResult::Error {
-                error: Error::DIV,
+                error: Error::NA,
                 origin: cell,
-                message: "Division by Zero".to_string(),
+                message: "HARMEAN requires at least one numeric value".to_string(),
             };
         }
 

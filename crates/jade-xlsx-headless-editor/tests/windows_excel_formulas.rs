@@ -2891,6 +2891,13 @@ fn windows_excel_fixed_array_defaults() {
     ));
 }
 
+#[test]
+fn windows_excel_geometric_harmonic_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-harmonic-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
