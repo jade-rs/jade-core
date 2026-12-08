@@ -350,8 +350,8 @@ pub(crate) fn byte_length(text: &str) -> usize {
     text.chars().map(byte_width).sum()
 }
 
-/// The characters whose bytes fall wholly inside `first..first + count`
-/// (bytes counted from 1).
+/// Extract a byte range and substitute a space where its boundary splits a
+/// double-width BMP character. Byte positions count from 1.
 fn byte_slice(text: &str, first: usize, count: usize) -> String {
     let last = first.saturating_add(count);
     let mut position = 1;
@@ -360,6 +360,8 @@ fn byte_slice(text: &str, first: usize, count: usize) -> String {
         let end = position + byte_width(c);
         if position >= first && end <= last {
             out.push(c);
+        } else if c.len_utf16() == 1 && position < last && end > first {
+            out.push(' ');
         }
         position = end;
     }
@@ -522,7 +524,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// LEFTB, RIGHTB, MIDB: the characters wholly inside a byte range.
+    /// LEFTB, RIGHTB, MIDB: a byte range with padding at split boundaries.
     pub(crate) fn dbcs_slice(
         &mut self,
         args: &[Node],
