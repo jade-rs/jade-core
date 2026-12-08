@@ -7,7 +7,7 @@
 use crate::locale::Locale;
 
 use super::{
-    format::{format_number, select_conditional_section, Formatted},
+    format::{conditional_number_value, format_number, select_conditional_section, Formatted},
     lexer::{split_sections, Compare, Lexer, Token},
 };
 
@@ -53,6 +53,7 @@ pub(crate) fn format_fraction(value: f64, format: &str, locale: &Locale) -> Opti
         // Pass only that section so it cannot be selected again by sign.
         return Some(format_number(signed_value, &sections[index], locale));
     };
+    let signed_value = conditional_number_value(signed_value, metadata[index].1.as_ref());
     let mut text = pattern.render(signed_value.abs());
     if signed_value < 0.0 {
         text.insert(0, '-');

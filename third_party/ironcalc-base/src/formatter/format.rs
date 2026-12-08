@@ -40,6 +40,20 @@ pub(super) fn select_conditional_section(
     fallback
 }
 
+pub(super) fn conditional_number_value(value: f64, condition: Option<&(Compare, f64)>) -> f64 {
+    let matches_negative_only = match condition {
+        Some((Compare::LessThan, limit)) => *limit <= 0.0 && value < *limit,
+        Some((Compare::LessOrEqualThan, limit)) => *limit < 0.0 && value <= *limit,
+        Some((Compare::Equal, limit)) => *limit < 0.0 && value == *limit,
+        _ => false,
+    };
+    if matches_negative_only {
+        value.abs()
+    } else {
+        value
+    }
+}
+
 fn scientific_parts(value: f64, precision: usize, integer_digits: i32) -> Option<(f64, i32)> {
     let step = integer_digits.max(1);
     // Preserve input precision until the coefficient's decimal position is
@@ -106,9 +120,7 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
     let part;
     let conditional = parts.iter().take(2).any(|part| part.condition().is_some());
     if conditional && (2..=4).contains(&parts.len()) {
-        // Explicit conditions replace the positive/negative/zero routing.
-        // Keep the signed value: the second section is no longer an implicit
-        // negative-number section whose magnitude should be formatted.
+        // Select using the signed input before formatting the chosen section.
         let conditions = parts.iter().map(ParsePart::condition).collect::<Vec<_>>();
         let Some(selected) = select_conditional_section(&conditions, value) else {
             return Formatted {
@@ -548,6 +560,7 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             }
         }
         ParsePart::Number(p) => {
+            value = conditional_number_value(value, p.condition.as_ref());
             let mut text = "".to_string();
             if p.currency_literal_only && value < 0.0 {
                 text.push('-');
