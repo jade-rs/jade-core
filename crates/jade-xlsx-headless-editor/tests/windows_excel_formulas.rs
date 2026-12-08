@@ -519,6 +519,13 @@ fn textsplit_array_inputs_match_windows_excel() {
 }
 
 #[test]
+fn windows_excel_count_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-count-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_order_statistics() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-order-statistics.xlsx"
