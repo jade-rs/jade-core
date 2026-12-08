@@ -1277,6 +1277,26 @@ impl<'a> Model<'a> {
         })
     }
 
+    fn compounding_argument(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::EmptyArg => Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Missing argument".into(),
+            )),
+            CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting number".into(),
+            )),
+            _ => self.cast_to_formatted_argument_number(value, cell),
+        }
+    }
+
     // NOMINAL(effective_rate, npery)
     // Formula is:
     // $$ n\times\left(\left(1+r\right)^{\frac{1}{n}}-1\right) $$
@@ -1288,11 +1308,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let effect_rate = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let effect_rate = match model.compounding_argument(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let npery = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+            let npery = match model.compounding_argument(&values[1], cell) {
                 Ok(f) => f.floor(),
                 Err(s) => return s,
             };
@@ -1322,18 +1342,34 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let nominal_rate = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let nominal_rate = match model.compounding_argument(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let npery = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+            let npery = match model.compounding_argument(&values[1], cell) {
                 Ok(f) => f.floor(),
                 Err(s) => return s,
             };
             if nominal_rate <= 0.0 || npery < 1.0 {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid arguments".to_string());
             }
-            let result = (1.0 + nominal_rate / npery).powf(npery) - 1.0;
+            let base = 1.0 + nominal_rate / npery;
+            let result = if npery < f64::from(u32::MAX) {
+                // Excel uses successive squaring until the period count reaches 2^32 - 1.
+                let mut power = npery as u32;
+                let mut factor = base;
+                let mut growth = 1.0;
+                while power != 0 {
+                    if power & 1 != 0 {
+                        growth *= factor;
+                    }
+                    power >>= 1;
+                    factor *= factor;
+                }
+                growth - 1.0
+            } else {
+                base.powf(npery) - 1.0
+            };
             if !result.is_finite() {
                 return CalcResult::new_error(
                     Error::NUM,
