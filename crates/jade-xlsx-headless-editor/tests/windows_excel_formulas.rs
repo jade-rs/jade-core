@@ -6098,3 +6098,17 @@ fn windows_excel_text_search_nested_arrays_1904() {
         "../../../public/fixtures/windows-excel-text-search-nested-arrays-1904.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_text_slice_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-slice-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_slice_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-slice-nested-ranges-1904.xlsx"
+    ));
+}

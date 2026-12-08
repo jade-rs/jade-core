@@ -101,13 +101,19 @@ fn accepts_scalar_argument_without_intersection(
                 Function::Value
                     | Function::Find
                     | Function::Findb
+                    | Function::Left
                     | Function::Leftb
                     | Function::Lenb
+                    | Function::Mid
                     | Function::Midb
+                    | Function::Replace
                     | Function::Replaceb
+                    | Function::Rept
+                    | Function::Right
                     | Function::Rightb
                     | Function::Search
                     | Function::Searchb
+                    | Function::Substitute
             ))
 }
 
