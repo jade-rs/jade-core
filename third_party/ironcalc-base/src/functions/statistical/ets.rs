@@ -235,6 +235,9 @@ impl Series {
                 .windows(2)
                 .filter(|pair| pair[1] - pair[0] == 1)
                 .count();
+            if one_step_intervals * 2 == positions.len() - 1 {
+                return Err(EtsError::Number);
+            }
             let one_step_majority = one_step_intervals > (positions.len() - 1) / 2;
             // A majority of one-step intervals establishes the calendar cadence.
             if one_step_majority && missing > length * 3 / 10 {
