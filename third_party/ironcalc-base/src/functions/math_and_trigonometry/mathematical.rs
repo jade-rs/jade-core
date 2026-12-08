@@ -943,16 +943,24 @@ impl<'a> Model<'a> {
             if !x.is_finite() || !y.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid coordinates".into());
             }
-            if x == 0.0 && y == 0.0 {
-                return CalcResult::Error {
-                    error: Error::DIV,
-                    origin: cell,
-                    message: "Arguments can't be both zero".to_string(),
-                };
+            let x_is_zero = crate::arithmetic::is_zero_for_sign(x);
+            if (x_is_zero && crate::arithmetic::is_zero_for_sign(y))
+                || (!x_is_zero && x.is_subnormal())
+            {
+                return CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "Zero or subnormal coordinates".into(),
+                );
             }
-            let angle = f64::atan2(y, x);
-            // Excel's principal interval excludes -pi, including signed-zero y.
-            CalcResult::Number(if angle == -PI { PI } else { angle })
+            let angle = if x_is_zero {
+                FRAC_PI_2.copysign(y)
+            } else if x < 0.0 && y == 0.0 {
+                PI
+            } else {
+                f64::atan2(y, x)
+            };
+            CalcResult::Number(flush_trig_underflow(angle))
         })
     }
 
