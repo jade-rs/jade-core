@@ -164,16 +164,18 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
             let arg_count = args.len();
             let signature = get_function_args_signature(kind, arg_count);
             for index in 0..arg_count {
-                if matches!(signature[index], Signature::Scalar)
-                    && matches!(
-                        run_static_analysis_on_node(&args[index]),
-                        StaticResult::Range(_, _) | StaticResult::Unknown
-                    )
-                {
-                    add_implicit_intersection(&mut args[index], true);
-                } else {
-                    add_implicit_intersection(&mut args[index], false);
-                }
+                let child_add = matches!(signature[index], Signature::Scalar)
+                    && if *kind == Function::If {
+                        // The condition is scalar in legacy formulas. A branch
+                        // keeps its reference when the caller expects an array.
+                        index == 0 || add
+                    } else {
+                        matches!(
+                            run_static_analysis_on_node(&args[index]),
+                            StaticResult::Range(_, _) | StaticResult::Unknown
+                        )
+                    };
+                add_implicit_intersection(&mut args[index], child_add);
             }
             // There are some function that will never add an automatic II:
             let new_function = matches!(kind, Function::Let | Function::Lambda);
@@ -275,7 +277,8 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
             for index in 0..arg_count {
                 // Scalar arguments are an intersecting context; vector arguments
                 // (ranges/arrays) are not.
-                let child_add = matches!(signature[index], Signature::Scalar);
+                let child_add = matches!(signature[index], Signature::Scalar)
+                    && (*kind != Function::If || index == 0 || add);
                 remove_redundant_implicit_intersection(&mut args[index], child_add);
             }
         }
@@ -307,6 +310,7 @@ pub(crate) fn needs_excel_array_persistence(node: &Node) -> bool {
                 && [0, 3, 4, 5].into_iter().any(array_operand))
                 || (*kind == Function::Textsplit
                     && [1, 2].into_iter().any(split_delimiter_reference))
+                || (*kind == Function::If && array_operand(0))
                 || args.iter().any(needs_excel_array_persistence)
         }
         Node::ReferenceUnion(areas) => areas.iter().any(needs_excel_array_persistence),
