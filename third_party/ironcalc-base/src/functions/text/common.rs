@@ -602,14 +602,22 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            // Excel trims ASCII spaces only; tabs, NBSP and other Unicode
-            // whitespace remain part of the text.
-            CalcResult::String(
-                text.split(' ')
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
+            // An interior run of ASCII and ideographic spaces retains its first space.
+            let mut result = String::with_capacity(text.len());
+            let mut separator = None;
+            for character in text.chars() {
+                if matches!(character, ' ' | '\u{3000}') {
+                    if !result.is_empty() {
+                        separator.get_or_insert(character);
+                    }
+                } else {
+                    if let Some(separator) = separator.take() {
+                        result.push(separator);
+                    }
+                    result.push(character);
+                }
+            }
+            CalcResult::String(result)
         })
     }
     pub(crate) fn fn_lower(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
