@@ -1862,7 +1862,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let start_serial = match model.cast_to_number(values[0].clone(), cell) {
+            let start_serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(c) if c.is_finite() => days360_serial(c),
                 Ok(_) => {
                     return CalcResult::new_error(
@@ -1873,7 +1873,7 @@ impl<'a> Model<'a> {
                 }
                 Err(s) => return s,
             };
-            let end_serial = match model.cast_to_number(values[1].clone(), cell) {
+            let end_serial = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(c) if c.is_finite() => days360_serial(c),
                 Ok(_) => {
                     return CalcResult::new_error(

@@ -4435,6 +4435,20 @@ fn windows_excel_seriessum_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_days360_formatted_arguments_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days360-formatted-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days360_formatted_arguments_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days360-formatted-arguments-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
