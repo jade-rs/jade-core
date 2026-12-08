@@ -903,7 +903,7 @@ impl<'a> Model<'a> {
             values => values,
         };
         let guess = if arg_count == 2 {
-            match self.get_number(&args[1], cell) {
+            match self.get_formatted_argument_number(&args[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
