@@ -810,6 +810,14 @@ fn choose_single_cell_indices_match_windows_excel() {
     compare_in_place_formulas(bytes, 2..=148, 8, 147);
 }
 
+#[test]
+fn countblank_reference_arguments_match_windows_excel() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-countblank-reference-arguments.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=35, 8, 34);
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,

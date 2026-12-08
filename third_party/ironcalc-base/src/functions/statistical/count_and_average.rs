@@ -352,42 +352,28 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_countblank(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        // COUNTBLANK requires only one argument
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
+        let (left, right) = match self.evaluate_node_with_reference(&args[0], cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => (left, right),
+            error @ CalcResult::Error { .. } => return error,
+            _ => return CalcResult::new_error(Error::VALUE, cell, "Expected a reference".into()),
+        };
+
         let mut result = 0.0;
-        for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::ReferenceUnion(_) => {
-                    return CalcResult::reference_union_value_error(cell)
+        for row in left.row..=right.row {
+            for column in left.column..=right.column {
+                match self.evaluate_cell(CellReferenceIndex {
+                    sheet: left.sheet,
+                    row,
+                    column,
+                }) {
+                    CalcResult::EmptyCell | CalcResult::EmptyArg => result += 1.0,
+                    CalcResult::String(s) if s.is_empty() => result += 1.0,
+                    _ => {}
                 }
-                CalcResult::EmptyCell | CalcResult::EmptyArg => result += 1.0,
-                CalcResult::String(s) if s.is_empty() => result += 1.0,
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::EmptyCell | CalcResult::EmptyArg => result += 1.0,
-                                CalcResult::String(s) if s.is_empty() => result += 1.0,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            };
+            }
         }
         CalcResult::Number(result)
     }
