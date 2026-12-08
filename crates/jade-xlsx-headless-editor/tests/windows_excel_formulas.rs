@@ -4106,6 +4106,13 @@ fn windows_excel_text_bracketed_currency() {
     ));
 }
 
+#[test]
+fn windows_excel_gauss_phi_native_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gauss-phi-native-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
