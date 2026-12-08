@@ -490,11 +490,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
+            let value = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            let significance = match model.cast_to_number(values[1].clone(), cell) {
+            let significance = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -511,7 +511,17 @@ impl<'a> Model<'a> {
                     CalcResult::new_error(Error::DIV, cell, "Divide by 0".into())
                 };
             }
+            if significance.is_subnormal() {
+                return if ceiling && value == 0.0 {
+                    CalcResult::Number(0.0)
+                } else {
+                    CalcResult::new_error(Error::DIV, cell, "Divide by 0".into())
+                };
+            }
             let ratio = to_excel_precision(value / significance, EXCEL_PRECISION);
+            if ratio.is_subnormal() {
+                return CalcResult::Number(0.0);
+            }
             let result = if ceiling { ratio.ceil() } else { ratio.floor() } * significance;
             if result.is_finite() {
                 CalcResult::Number(result)
@@ -569,7 +579,7 @@ impl<'a> Model<'a> {
                 if index == 1 && matches!(value, CalcResult::EmptyArg) {
                     continue;
                 }
-                numbers[index] = match model.cast_to_number(value.clone(), cell) {
+                numbers[index] = match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
@@ -579,10 +589,14 @@ impl<'a> Model<'a> {
             }
             let [value, significance, mode] = numbers;
             let significance = significance.abs();
-            if significance == 0.0 {
+            if significance == 0.0 || (!allow_mode && significance.is_subnormal()) {
                 return CalcResult::Number(0.0);
             }
             let ratio = to_excel_precision(value / significance, EXCEL_PRECISION);
+            // The PRECISE functions return zero when the quotient overflows or underflows.
+            if !allow_mode && (!ratio.is_finite() || ratio.is_subnormal()) {
+                return CalcResult::Number(0.0);
+            }
             let round_up = ceiling ^ (value < 0.0 && mode != 0.0);
             let result = if round_up {
                 ratio.ceil()
@@ -625,11 +639,11 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
             }
 
-            let value = match model.cast_to_number(value, cell) {
+            let value = match model.cast_to_formatted_argument_number(&value, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let multiple = match model.cast_to_number(multiple, cell) {
+            let multiple = match model.cast_to_formatted_argument_number(&multiple, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
