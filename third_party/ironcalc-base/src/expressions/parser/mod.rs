@@ -42,9 +42,9 @@ use crate::types::Table;
 
 use super::lexer;
 use super::token;
-use super::token::OpUnary;
 use super::token::TableReference;
 use super::token::TokenType;
+use super::token::{DefinedNameQualifier, OpUnary};
 use super::types::*;
 use super::utils::number_to_column;
 
@@ -238,7 +238,7 @@ pub enum Node {
         args: Vec<Node>,
     },
     ArrayKind(Vec<Vec<ArrayNode>>),
-    DefinedNameKind(DefinedNameS),
+    DefinedNameKind(DefinedNameS, Option<DefinedNameQualifier>),
     TableNameKind(String),
     NamedVariableKind {
         name: String,
@@ -446,17 +446,20 @@ impl<'a> Parser<'a> {
     //  * Some((Some(index), formula)): If there is a defined name local to that sheet
     //  * Some(None): If there is a global defined name
     fn get_defined_name(&self, name: &str, sheet: u32) -> Option<(Option<u32>, String)> {
-        for (df_name, df_scope, df_formula) in &self.defined_names {
-            if name.to_lowercase() == df_name.to_lowercase() && df_scope == &Some(sheet) {
-                return Some((*df_scope, df_formula.to_owned()));
-            }
-        }
-        for (df_name, df_scope, df_formula) in &self.defined_names {
-            if name.to_lowercase() == df_name.to_lowercase() && df_scope.is_none() {
-                return Some((None, df_formula.to_owned()));
-            }
-        }
-        None
+        let name = name.to_lowercase();
+        [Some(sheet), None].into_iter().find_map(|scope| {
+            self.defined_name_in_scope(&name, scope)
+                .map(|formula| (scope, formula.to_owned()))
+        })
+    }
+
+    fn defined_name_in_scope(&self, lower_name: &str, scope: Option<u32>) -> Option<&str> {
+        self.defined_names
+            .iter()
+            .find_map(|(defined, owner, formula)| {
+                (*owner == scope && defined.to_lowercase() == lower_name)
+                    .then_some(formula.as_str())
+            })
     }
 
     fn parse_expr(&mut self) -> Node {
@@ -930,6 +933,38 @@ impl<'a> Parser<'a> {
                 };
                 self.three_d(node, three_d)
             }
+            TokenType::QualifiedDefinedName { name, qualifier } => {
+                let (scope, formula) = match &qualifier {
+                    DefinedNameQualifier::Sheet(sheet) => {
+                        let index = self.get_sheet_index_by_name(sheet).or_else(|| {
+                            let folded = sheet.to_lowercase();
+                            self.worksheets
+                                .iter()
+                                .position(|candidate| candidate.to_lowercase() == folded)
+                                .map(|index| index as u32)
+                        });
+                        let Some(sheet) = index else {
+                            return Node::ErrorKind(token::Error::REF);
+                        };
+                        self.get_defined_name(&name, sheet)
+                            .unwrap_or_else(|| (Some(sheet), String::new()))
+                    }
+                    DefinedNameQualifier::Workbook => {
+                        let formula = self
+                            .defined_name_in_scope(&name.to_lowercase(), None)
+                            .unwrap_or_default()
+                            .to_owned();
+                        (None, formula)
+                    }
+                };
+                let qualifier = match scope {
+                    Some(sheet) => {
+                        DefinedNameQualifier::Sheet(self.worksheets[sheet as usize].clone())
+                    }
+                    None => DefinedNameQualifier::Workbook,
+                };
+                Node::DefinedNameKind((name, scope, formula), Some(qualifier))
+            }
             TokenType::Ident(name) => {
                 let next_token = self.lexer.peek_token();
                 // If this identifier is the last token before the cursor (its
@@ -1055,7 +1090,7 @@ impl<'a> Parser<'a> {
 
                 // Could be a defined name or a table
                 if let Some((scope, formula)) = self.get_defined_name(&name, context_sheet_index) {
-                    return Node::DefinedNameKind((name, scope, formula));
+                    return Node::DefinedNameKind((name, scope, formula), None);
                 }
                 let name_lower = name.to_lowercase();
                 for table_name in self.tables.keys() {

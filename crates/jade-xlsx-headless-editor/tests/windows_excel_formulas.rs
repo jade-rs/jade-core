@@ -39,6 +39,33 @@ fn windows_excel_range_endpoint_errors() {
     ));
 }
 
+#[test]
+fn windows_excel_qualified_defined_names() {
+    const FIXTURE: &[u8] =
+        include_bytes!("../../../public/fixtures/windows-excel-qualified-defined-names.xlsx");
+    compare_imported_and_reauthored_formulas(FIXTURE);
+
+    let mut workbook = HeadlessWorkbook::open(FIXTURE).unwrap();
+    let rows = workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = (2..=rows)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let edits: Vec<_> = (2..=rows)
+        .map(|row| {
+            let formula = workbook
+                .cell("Cases", &format!("A{row}"))
+                .unwrap()
+                .text
+                .unwrap();
+            (format!("C{row}"), CellInput::Formula(formula))
+        })
+        .collect();
+    workbook.set_cells("Cases", &edits).unwrap();
+    compare_exported_formula_results(&workbook, &expected, 'C', RELATIVE_NUMBER_TOLERANCE, |_| {
+        0.0
+    });
+}
+
 fn compare_imported_and_reauthored_formulas(bytes: &[u8]) {
     compare_formulas(bytes);
     compare_imported_formulas(bytes);

@@ -135,7 +135,7 @@ impl<'a> Model<'a> {
                 last_sheet,
                 ..
             } => CalcResult::Boolean(first_sheet == last_sheet),
-            node @ Node::DefinedNameKind(_)
+            node @ Node::DefinedNameKind(..)
             | node @ Node::ReferenceUnion(_)
             | node @ Node::FunctionKind {
                 kind:

@@ -215,6 +215,12 @@ pub enum TableReference {
     RangeReference((String, String)),
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub enum DefinedNameQualifier {
+    Sheet(String),
+    Workbook,
+}
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub enum TokenType {
     Illegal(LexerError),
@@ -254,6 +260,10 @@ pub enum TokenType {
         sheet: Option<String>,
         left: ParsedReference,
         right: ParsedReference,
+    },
+    QualifiedDefinedName {
+        name: String,
+        qualifier: DefinedNameQualifier,
     },
     StructuredReference {
         table_name: String,

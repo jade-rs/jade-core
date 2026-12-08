@@ -537,7 +537,7 @@ impl<'a> Model<'a> {
                     },
                 }
             }
-            Node::DefinedNameKind((name, scope, _)) => {
+            Node::DefinedNameKind((name, scope, _), _) => {
                 match self.get_parsed_defined_name(name, *scope) {
                     Ok(Some(ParsedDefinedName::CellReference(reference))) => CalcResult::Range {
                         left: reference,
@@ -1075,7 +1075,7 @@ impl<'a> Model<'a> {
                 self.call_lambda(lambda_result, args, cell)
             }
             ArrayKind(s) => CalcResult::Array(s.to_owned()),
-            DefinedNameKind((name, scope, _)) => {
+            DefinedNameKind((name, scope, _), _) => {
                 if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, *scope) {
                     match parsed_defined_name {
                         ParsedDefinedName::CellReference(reference) => {
