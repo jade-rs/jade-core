@@ -6,13 +6,84 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
+const NEGATIVE_BINOMIAL_SMALL_COUNT: f64 = 16.0;
+const NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT: f64 = 9_007_199_254_740_992.0;
+
+fn negative_binomial_small_failures(
+    failures: u32,
+    successes: f64,
+    p: f64,
+    cumulative: bool,
+) -> Option<f64> {
+    let q = 1.0 - p;
+    let mut mass = (successes * p.ln()).exp();
+    if !mass.is_normal() {
+        return None;
+    }
+    let expected_failures = q * successes;
+    let mut probability = mass;
+    for count in 1..=failures {
+        mass *= (expected_failures + q * f64::from(count - 1)) / f64::from(count);
+        probability += mass;
+    }
+    Some(if cumulative {
+        probability.min(1.0)
+    } else {
+        mass
+    })
+}
+
+fn negative_binomial_small_successes(
+    failures: f64,
+    successes: u32,
+    p: f64,
+    cumulative: bool,
+) -> Option<f64> {
+    // The CDF is the probability of at least s successes in f+s trials.
+    let trials = failures + f64::from(successes);
+    let failure_probability = 1.0 - p;
+    let mut mass = (trials * (-p).ln_1p()).exp();
+    if !mass.is_normal() {
+        return None;
+    }
+    let expected = failures * p;
+    let ratio = |count: u32| {
+        let remaining = f64::from(successes) + 1.0 - f64::from(count);
+        (expected + remaining * p) / (failure_probability * f64::from(count))
+    };
+    let complement = cumulative && trials * p > f64::from(successes);
+    let stop = if complement { successes - 1 } else { successes };
+    let mut lower_probability = mass;
+    for count in 1..=stop {
+        mass *= ratio(count);
+        lower_probability += mass;
+    }
+    if !cumulative {
+        // The last trial must be one of the successes.
+        return Some(mass * (f64::from(successes) / trials));
+    }
+    if complement {
+        return Some(1.0 - lower_probability);
+    }
+    let mut probability = mass;
+    for count in (successes + 1)..=(successes + 128) {
+        let rate = ratio(count);
+        mass *= rate;
+        if rate < 1.0 && mass <= f64::EPSILON * probability * (1.0 - rate) {
+            return Some(probability);
+        }
+        probability += mass;
+    }
+    None
+}
+
 fn negative_binomial_mass(failures: f64, successes: f64, p: f64) -> Option<f64> {
     let total = failures + successes;
     // The central expansion requires exactly representable integer counts.
-    if total >= 9_007_199_254_740_992.0 {
+    if total >= NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT {
         return None;
     }
-    if failures.min(successes) < 16.0 {
+    if failures.min(successes) < NEGATIVE_BINOMIAL_SMALL_COUNT {
         if total > 1024.0 {
             return None;
         }
@@ -450,6 +521,32 @@ impl<'a> Model<'a> {
                 (failures * log_failure + probability_s.ln()).exp()
             };
             return CalcResult::Number(result);
+        }
+
+        let total = failures + number_s;
+        if total > 1024.0 {
+            let stable_probability = if number_s < NEGATIVE_BINOMIAL_SMALL_COUNT {
+                negative_binomial_small_successes(
+                    failures,
+                    number_s as u32,
+                    probability_s,
+                    cumulative,
+                )
+            } else if failures < NEGATIVE_BINOMIAL_SMALL_COUNT
+                && total < NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT
+            {
+                negative_binomial_small_failures(
+                    failures as u32,
+                    number_s,
+                    probability_s,
+                    cumulative,
+                )
+            } else {
+                None
+            };
+            if let Some(result) = stable_probability {
+                return CalcResult::Number(result);
+            }
         }
 
         // Guard against absurdly large failures that won't fit in u64
