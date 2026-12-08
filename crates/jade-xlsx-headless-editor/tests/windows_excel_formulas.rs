@@ -818,6 +818,13 @@ fn countblank_reference_arguments_match_windows_excel() {
     compare_in_place_formulas(bytes, 2..=35, 8, 34);
 }
 
+#[test]
+fn index_argument_error_order_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-argument-error-order.xlsx"
+    ));
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
