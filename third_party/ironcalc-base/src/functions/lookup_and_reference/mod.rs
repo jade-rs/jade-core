@@ -1,12 +1,13 @@
 use crate::arithmetic::bcast_idx;
+use crate::calc_result::{CalcResult, Range};
 use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::formatter::format::{parse_conversion_number_text, parse_mixed_fraction_text};
+use crate::implicit_intersection::implicit_intersection;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
-    utils::ParsedReference,
+    expressions::parser::Node, expressions::token::Error, model::Model, utils::ParsedReference,
 };
 
 use super::date_and_time::parse_timevalue_clock;
@@ -866,21 +867,51 @@ impl<'a> Model<'a> {
         self.array_extent(args, cell, |_, columns| columns)
     }
 
+    fn indirect_argument(&mut self, node: &Node, cell: CellReferenceIndex) -> CalcResult {
+        match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } => {
+                // Legacy array formulas use the first cell; regular formulas intersect the range.
+                let at = if left.sheet == right.sheet && self.is_legacy_array_formula(cell) {
+                    Some(left)
+                } else {
+                    implicit_intersection(&cell, &Range { left, right })
+                };
+                match at {
+                    Some(at) => self.evaluate_cell(at),
+                    None => CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "No single-cell intersection".into(),
+                    ),
+                }
+            }
+            CalcResult::Array(values) => match values.first().and_then(|row| row.first()) {
+                Some(value) => array_node_to_calc_result(value, cell),
+                None => CalcResult::new_error(Error::VALUE, cell, "Empty INDIRECT argument".into()),
+            },
+            value => value,
+        }
+    }
+
     // INDIRECT(ref_text, [a1])
     pub(crate) fn fn_indirect(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() > 2 || args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-        let mut text = match self.get_string(&args[0], cell) {
+        let reference_text = self.indirect_argument(&args[0], cell);
+        let mut text = match self.cast_to_string(reference_text, cell) {
             Ok(text) => text,
             Err(error) => return error,
         };
         let use_a1 = match args.get(1) {
             None => true,
-            Some(mode) => match self.get_boolean(mode, cell) {
-                Ok(value) => value,
-                Err(error) => return error,
-            },
+            Some(mode) => {
+                let mode = self.indirect_argument(mode, cell);
+                match self.cast_to_bool(mode, cell) {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                }
+            }
         };
         if !indirect::normalize_reference_padding(&mut text) {
             return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
