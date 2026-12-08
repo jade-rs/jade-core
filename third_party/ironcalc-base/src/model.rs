@@ -1212,6 +1212,15 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         automatic: bool,
     ) -> CalcResult {
+        use crate::functions::Function;
+
+        if let Node::FunctionKind {
+            kind: kind @ (Function::Row | Function::Column),
+            args,
+        } = child
+        {
+            return self.reference_coordinates(args, cell, *kind == Function::Row, true);
+        }
         match self.evaluate_node_with_reference(child, cell) {
             CalcResult::Range { left, right } => {
                 match implicit_intersection(&cell, &Range { left, right }) {
