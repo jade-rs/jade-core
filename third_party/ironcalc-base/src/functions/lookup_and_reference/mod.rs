@@ -23,6 +23,22 @@ mod trimrange;
 mod wrapcols_wraprows;
 pub(super) mod xmatch;
 
+fn floor_integer_argument(number: f64) -> f64 {
+    // Excel rounds up just below an integer, with a narrower interval on the negative side.
+    const POSITIVE_THRESHOLD: f64 = 2049.0 / (1_u64 << 33) as f64;
+    let threshold = if number > 0.0 {
+        POSITIVE_THRESHOLD
+    } else {
+        POSITIVE_THRESHOLD / 2.0
+    };
+    let ceiling = number.ceil();
+    if number >= ceiling - threshold {
+        ceiling
+    } else {
+        number.floor()
+    }
+}
+
 /// Converts a single array element into a scalar [`CalcResult`].
 pub(super) fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> CalcResult {
     match node {
@@ -347,13 +363,13 @@ impl<'a> Model<'a> {
         }
 
         let row_num = match self.get_index_number(&args[1], cell) {
-            Ok(number) => number,
+            Ok(number) => floor_integer_argument(number),
             Err(error) => return error,
         };
         let two_arg = args.len() == 2;
         let col_num = if let Some(column) = args.get(2) {
             match self.get_index_number(column, cell) {
-                Ok(number) => number,
+                Ok(number) => floor_integer_argument(number),
                 Err(error) => return error,
             }
         } else {
@@ -361,7 +377,7 @@ impl<'a> Model<'a> {
         };
         let area_num = if let Some(area) = args.get(3) {
             match self.get_index_number(area, cell) {
-                Ok(number) => number.floor() as i64,
+                Ok(number) => floor_integer_argument(number) as i64,
                 Err(error) => return error,
             }
         } else {
@@ -373,8 +389,8 @@ impl<'a> Model<'a> {
         if area_num < 1 {
             return CalcResult::new_error(Error::VALUE, cell, "Argument must be >= 1".into());
         }
-        let row_num = row_num.floor() as usize;
-        let col_num = col_num.floor() as usize;
+        let row_num = row_num as usize;
+        let col_num = col_num as usize;
         let area_num = area_num as usize;
 
         let source = match source {
