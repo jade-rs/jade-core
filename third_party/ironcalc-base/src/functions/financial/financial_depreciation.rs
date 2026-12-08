@@ -9,6 +9,16 @@ use crate::{
 
 use super::accrint::acc_days_between;
 
+struct AmorArguments {
+    cost: f64,
+    date_purchased: i64,
+    first_period: i64,
+    salvage: f64,
+    period: f64,
+    rate: f64,
+    basis: i32,
+}
+
 // ---------------------------------------------------------------------------
 // VDB / AMORDEGRC / AMORLINC
 //
@@ -426,75 +436,92 @@ impl<'a> Model<'a> {
         CalcResult::Number(result)
     }
 
-    // AMORLINC(cost, date_purchased, first_period, salvage, period, rate, [basis])
-    //
-    // French linear depreciation: a (possibly prorated) first period followed
-    // by a constant `rate * cost` charge each subsequent period.
-    pub(crate) fn fn_amorlinc(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(6..=7).contains(&arg_count) {
-            return CalcResult::new_args_number_error(cell);
+    fn amor_arguments(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> Result<AmorArguments, CalcResult> {
+        if !(6..=7).contains(&args.len()) {
+            return Err(CalcResult::new_args_number_error(cell));
         }
-        let cost = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let date_purchased_serial = match self.get_number(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(s) => return s,
-        };
-        let first_period_serial = match self.get_number(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(s) => return s,
-        };
-        let salvage = match self.get_number(&args[3], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let period = match self.get_number(&args[4], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let rate = match self.get_number(&args[5], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let basis = if arg_count > 6 {
-            match self.get_number_no_bools(&args[6], cell) {
-                Ok(f) => f.trunc() as i32,
-                Err(s) => return s,
+        let mut values = [0.0; 7];
+        for (index, arg) in args.iter().enumerate() {
+            let argument = self.evaluate_node_in_context(arg, cell);
+            if matches!(argument, CalcResult::EmptyArg) && index < 6 {
+                return Err(CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Missing argument".into(),
+                ));
             }
-        } else {
-            0
-        };
-        if cost < 0.0
+            if matches!(argument, CalcResult::Boolean(_)) {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expecting number".into(),
+                ));
+            }
+            values[index] = self.cast_to_number_with_finite_text(argument, cell)?;
+        }
+        let [cost, purchase, first, salvage, period, rate, basis] = values;
+        let date_purchased = purchase.floor() as i64;
+        let first_period = first.floor() as i64;
+        if cost <= 0.0
             || salvage < 0.0
-            || salvage >= cost
+            || salvage > cost
             || period < 0.0
             || rate <= 0.0
-            || date_purchased_serial >= first_period_serial
+            || date_purchased >= first_period
         {
-            return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Invalid depreciation arguments".into(),
+            ));
         }
-        if !(0..=4).contains(&basis) || basis == 2 {
-            return CalcResult::new_error(Error::NUM, cell, "invalid basis".to_string());
+        if !(0.0..5.0).contains(&basis) || basis.trunc() == 2.0 {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Invalid basis".into(),
+            ));
         }
-        let date_purchased = match from_excel_date(date_purchased_serial) {
-            Ok(d) => d,
-            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
-        };
-        let first_period = match from_excel_date(first_period_serial) {
-            Ok(d) => d,
-            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
-        };
-        match amor_linc(
+        Ok(AmorArguments {
             cost,
             date_purchased,
             first_period,
             salvage,
             period,
             rate,
-            basis,
+            basis: basis as i32,
+        })
+    }
+
+    // AMORLINC(cost, date_purchased, first_period, salvage, period, rate, [basis])
+    //
+    // French linear depreciation: a (possibly prorated) first period followed
+    // by a constant `rate * cost` charge each subsequent period.
+    pub(crate) fn fn_amorlinc(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        let values = match self.amor_arguments(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
+        let date_purchased = match from_excel_date(values.date_purchased) {
+            Ok(d) => d,
+            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
+        };
+        let first_period = match from_excel_date(values.first_period) {
+            Ok(d) => d,
+            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
+        };
+        match amor_linc(
+            values.cost,
+            date_purchased,
+            first_period,
+            values.salvage,
+            values.period,
+            values.rate,
+            values.basis,
         ) {
             Ok(f) => CalcResult::Number(f),
             Err(s) => CalcResult::new_error(Error::NUM, cell, s),
@@ -507,79 +534,29 @@ impl<'a> Model<'a> {
     // coefficient that depends on the asset life and the result of each period
     // is rounded to the nearest integer.
     pub(crate) fn fn_amordegrc(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(6..=7).contains(&arg_count) {
-            return CalcResult::new_args_number_error(cell);
+        let values = match self.amor_arguments(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
+        if (1.0 / values.rate).ceil() < 3.0 {
+            return CalcResult::new_error(Error::NUM, cell, "Asset life is too short".into());
         }
-        let cost = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let date_purchased_serial = match self.get_number(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(s) => return s,
-        };
-        let first_period_serial = match self.get_number(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
-            Err(s) => return s,
-        };
-        let salvage = match self.get_number(&args[3], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let period = match self.get_number(&args[4], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let rate = match self.get_number(&args[5], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let basis = if arg_count > 6 {
-            match self.get_number_no_bools(&args[6], cell) {
-                Ok(f) => f.trunc() as i32,
-                Err(s) => return s,
-            }
-        } else {
-            0
-        };
-        if cost < 0.0
-            || salvage < 0.0
-            || salvage >= cost
-            || period < 0.0
-            || rate <= 0.0
-            || date_purchased_serial >= first_period_serial
-        {
-            return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
-        }
-        if !(0..=4).contains(&basis) || basis == 2 {
-            return CalcResult::new_error(Error::NUM, cell, "invalid basis".to_string());
-        }
-        // Asset life must not fall in the (0, 3] or (4, 5] ranges.
-        let asset_life = 1.0 / rate;
-        if (0.0..=3.0).contains(&asset_life) || (4.0..=5.0).contains(&asset_life) {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "asset life cannot be in [0,3] or [4,5]".to_string(),
-            );
-        }
-        let date_purchased = match from_excel_date(date_purchased_serial) {
+        let date_purchased = match from_excel_date(values.date_purchased) {
             Ok(d) => d,
             Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
         };
-        let first_period = match from_excel_date(first_period_serial) {
+        let first_period = match from_excel_date(values.first_period) {
             Ok(d) => d,
             Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
         };
         match amor_degrc(
-            cost,
+            values.cost,
             date_purchased,
             first_period,
-            salvage,
-            period,
-            rate,
-            basis,
+            values.salvage,
+            values.period,
+            values.rate,
+            values.basis,
         ) {
             Ok(f) => CalcResult::Number(f),
             Err(s) => CalcResult::new_error(Error::NUM, cell, s),

@@ -103,10 +103,10 @@ fn fn_amorlinc_first_period() {
 #[test]
 fn fn_amorlinc_errors() {
     let mut model = new_empty_model();
-    // salvage >= cost
+    // salvage > cost
     model._set(
         "A1",
-        "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 2400, 1, 0.15, 1)",
+        "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 2500, 1, 0.15, 1)",
     );
     // basis 2 (Actual/360) is not allowed
     model._set(

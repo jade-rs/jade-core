@@ -2673,6 +2673,27 @@ fn windows_excel_syd_operands() {
     ));
 }
 
+#[test]
+fn windows_excel_amorlinc_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amorlinc-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amordegrc_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amordegrc-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amordegrc_life_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amordegrc-life-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
