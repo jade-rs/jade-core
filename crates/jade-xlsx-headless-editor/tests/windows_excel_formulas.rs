@@ -2223,6 +2223,13 @@ fn windows_excel_binomial_numeric_trials() {
     ));
 }
 
+#[test]
+fn windows_excel_negative_binomial_numeric_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-numeric-text.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
