@@ -3926,6 +3926,13 @@ fn windows_excel_unichar_noncharacters() {
     ));
 }
 
+#[test]
+fn windows_excel_concatenate_length_limit() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-concatenate-length-limit.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

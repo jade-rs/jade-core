@@ -2835,16 +2835,18 @@ fn concatenate_broadcasts_arrays_without_flattening_like_concat() {
 }
 
 #[test]
-fn concatenate_does_not_return_text_beyond_the_cell_limit() {
+fn concatenate_clips_to_the_cell_limit_without_splitting_surrogates() {
     assert_formulas(
         &[
             "LEN(CONCATENATE(REPT(\"日\",32766),\"本\"))",
-            "CONCATENATE(REPT(\"日\",32767),\"本\")",
+            "LEN(CONCATENATE(REPT(\"日\",32767),\"本\"))",
+            "RIGHT(CONCATENATE(REPT(\"日\",32767),\"本\"),1)",
             "CONCATENATE(REPT(\"😀\",16383),\"😀\")",
         ],
         &[
             CellValue::Number(32767.0),
-            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(32767.0),
+            CellValue::Text("日".into()),
             CellValue::Error("#VALUE!".into()),
         ],
         false,
