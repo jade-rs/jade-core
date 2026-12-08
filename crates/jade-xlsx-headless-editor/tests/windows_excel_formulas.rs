@@ -4135,6 +4135,13 @@ fn windows_excel_statistical_interpolation_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_accrued_interest_number_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrued-interest-number-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
