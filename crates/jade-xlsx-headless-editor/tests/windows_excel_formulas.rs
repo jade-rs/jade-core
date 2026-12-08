@@ -5433,6 +5433,20 @@ fn windows_excel_unary_and_parity_localized_values_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_average_terminal_cancellation_holdout() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-average-terminal-cancellation-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_average_terminal_cancellation() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-average-terminal-cancellation.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
