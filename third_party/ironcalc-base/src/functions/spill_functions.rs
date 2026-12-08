@@ -1070,7 +1070,7 @@ impl<'a> Model<'a> {
         // name: a function's.
         let bare = match function {
             Node::NamedVariableKind { name, id: None } => Some(name),
-            Node::DefinedNameKind((name, _, _)) => Some(name),
+            Node::DefinedNameKind((name, _, _), None) => Some(name),
             _ => None,
         };
         if let Some(name) = bare {

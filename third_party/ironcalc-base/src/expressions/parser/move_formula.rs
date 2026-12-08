@@ -1,5 +1,5 @@
 use super::{
-    stringify::{stringify_reference, three_d_qualifier, DisplaceData},
+    stringify::{stringify_defined_name, stringify_reference, three_d_qualifier, DisplaceData},
     ArrayNode, Node, Reference,
 };
 use crate::{
@@ -524,7 +524,7 @@ fn to_string_moved(
             // Enclose the whole matrix in braces
             format!("{{{matrix_string}}}")
         }
-        DefinedNameKind((name, ..)) => name.to_string(),
+        DefinedNameKind((name, ..), qualifier) => stringify_defined_name(name, qualifier.as_ref()),
         TableNameKind(name) => name.to_string(),
         NamedVariableKind { name, id: _ } => name.to_string(),
         CompareKind { kind, left, right } => format!(

@@ -182,14 +182,14 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
             add_implicit_intersection_in_context(right, add, coordinate_array);
         }
 
-        Node::DefinedNameKind(v) => {
+        Node::DefinedNameKind(definition, qualifier) => {
             if add {
                 // A definition may return a range through OFFSET, INDIRECT
                 // or another name. Its source spelling does not establish
                 // its shape. Intersection leaves scalar definitions intact.
                 *node = Node::ImplicitIntersection {
                     automatic: true,
-                    child: Box::new(Node::DefinedNameKind(v.to_owned())),
+                    child: Box::new(Node::DefinedNameKind(definition.clone(), qualifier.clone())),
                 }
             }
         }
@@ -291,7 +291,7 @@ fn remove_redundant_implicit_intersection_in_context(
         | Node::ReferenceKind { .. }
         | Node::RangeKind { .. }
         | Node::OpRangeKind { .. }
-        | Node::DefinedNameKind(_)
+        | Node::DefinedNameKind(..)
         | Node::NamedVariableKind { .. }
         | Node::TableNameKind(_)
         | Node::LambdaDefKind { .. }
@@ -501,7 +501,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
         | Node::CompareKind { left, right, .. } => static_analysis_op_nodes(left, right),
 
         // defined names
-        Node::DefinedNameKind(_) => {
+        Node::DefinedNameKind(..) => {
             // TODO: We could do better if we tracked the defined names
             StaticResult::Unknown
         }

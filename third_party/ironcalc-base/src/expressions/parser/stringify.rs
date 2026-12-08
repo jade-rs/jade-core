@@ -2,6 +2,7 @@ use super::{super::utils::quote_name, Node, Reference};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::move_formula::to_string_array_node;
 use crate::expressions::parser::static_analysis::remove_redundant_implicit_intersection;
+use crate::expressions::token::DefinedNameQualifier;
 use crate::expressions::token::{OpSum, OpUnary};
 use crate::functions::Function;
 use crate::language::{get_language, Language};
@@ -198,7 +199,7 @@ fn prefix_bound_variables(node: &mut Node, bound: &mut Vec<String>) {
         | Node::WrongRangeKind { .. }
         | Node::Range3DKind { .. }
         | Node::ArrayKind(_)
-        | Node::DefinedNameKind(_)
+        | Node::DefinedNameKind(..)
         | Node::TableNameKind(_)
         | Node::ErrorKind(_)
         | Node::ParseErrorKind { .. }
@@ -884,7 +885,7 @@ fn stringify(
                 | ReferenceKind { .. }
                 | RangeKind { .. }
                 | WrongReferenceKind { .. }
-                | DefinedNameKind(_)
+                | DefinedNameKind(..)
                 | TableNameKind(_)
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
@@ -931,7 +932,7 @@ fn stringify(
                 | ReferenceKind { .. }
                 | RangeKind { .. }
                 | WrongReferenceKind { .. }
-                | DefinedNameKind(_)
+                | DefinedNameKind(..)
                 | TableNameKind(_)
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
@@ -1030,7 +1031,7 @@ fn stringify(
             format!("{{{matrix_string}}}")
         }
         TableNameKind(value) => value.to_string(),
-        DefinedNameKind((name, ..)) => name.to_string(),
+        DefinedNameKind((name, ..), qualifier) => stringify_defined_name(name, qualifier.as_ref()),
         NamedVariableKind { name, id: _ } => name.to_string(),
         UnaryKind { kind, right } => match kind {
             OpUnary::Minus => {
@@ -1052,7 +1053,7 @@ fn stringify(
                     | LambdaDefKind { .. }
                     | LambdaCallKind { .. }
                     | ArrayKind(_)
-                    | DefinedNameKind(_)
+                    | DefinedNameKind(..)
                     | TableNameKind(_)
                     | NamedVariableKind { .. }
                     | ImplicitIntersection { .. }
@@ -1310,12 +1311,23 @@ pub(crate) fn delete_sheet_in_3d_ranges(
         | Node::WrongReferenceKind { .. }
         | Node::WrongRangeKind { .. }
         | Node::ArrayKind(_)
-        | Node::DefinedNameKind(_)
+        | Node::DefinedNameKind(..)
         | Node::TableNameKind(_)
         | Node::NamedVariableKind { .. }
         | Node::ErrorKind(_)
         | Node::ParseErrorKind { .. }
         | Node::EmptyArgKind => false,
+    }
+}
+
+pub(super) fn stringify_defined_name(
+    name: &str,
+    qualifier: Option<&DefinedNameQualifier>,
+) -> String {
+    match qualifier {
+        Some(DefinedNameQualifier::Workbook) => format!("[0]!{name}"),
+        Some(DefinedNameQualifier::Sheet(sheet)) => format!("{}!{name}", quote_name(sheet)),
+        None => name.to_owned(),
     }
 }
 
@@ -1444,7 +1456,12 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
         Node::ErrorKind(_) => {}
         Node::ParseErrorKind { .. } => {}
         Node::ArrayKind(_) => {}
-        Node::DefinedNameKind(_) => {}
+        Node::DefinedNameKind((_, scope, _), Some(DefinedNameQualifier::Sheet(sheet)))
+            if *scope == Some(sheet_index) =>
+        {
+            *sheet = new_name.to_owned();
+        }
+        Node::DefinedNameKind(..) => {}
         Node::TableNameKind(_) => {}
         Node::NamedVariableKind { .. } => {}
         Node::EmptyArgKind => {}
@@ -1471,7 +1488,7 @@ pub(crate) fn rename_defined_name_in_node(
 ) {
     match node {
         // Rename
-        Node::DefinedNameKind((n, s, _)) => {
+        Node::DefinedNameKind((n, s, _), _) => {
             if name.to_lowercase() == n.to_lowercase() && *s == scope {
                 *n = new_name.to_string();
             }
