@@ -1800,25 +1800,25 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let cost = match self.get_number(&args[0], cell) {
+        let cost = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let salvage = match self.get_number(&args[1], cell) {
+        let salvage = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let life = match self.get_number(&args[2], cell) {
+        let life = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let period = match self.get_number(&args[3], cell) {
+        let period = match self.get_formatted_argument_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // The rate at which the balance declines.
         let factor = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
+            match self.get_formatted_argument_number(&args[4], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -1839,24 +1839,24 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let cost = match self.get_number(&args[0], cell) {
+        let cost = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let salvage = match self.get_number(&args[1], cell) {
+        let salvage = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let life = match self.get_number(&args[2], cell) {
+        let life = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let period = match self.get_number(&args[3], cell) {
+        let period = match self.get_formatted_argument_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         let month = if arg_count > 4 {
-            match self.get_number(&args[4], cell) {
+            match self.get_formatted_argument_number(&args[4], cell) {
                 Ok(f) => f.trunc(),
                 Err(s) => return s,
             }
