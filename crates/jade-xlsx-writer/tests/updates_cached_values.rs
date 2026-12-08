@@ -80,6 +80,80 @@ fn a_number_result_replaces_the_stale_value_and_keeps_the_formula() {
 }
 
 #[test]
+fn extreme_numeric_caches_keep_excel_readable_values_and_precision() {
+    let pairs = [("C1", 1e253), ("B2", 1e254), ("C2", 2.22507385850721e-308)];
+    let (_, written) = write(
+        pairs
+            .iter()
+            .map(|(reference, value)| update(reference, CachedValue::Number(*value)))
+            .collect(),
+    );
+    let xml = sheet_xml(&written);
+    assert!(xml.contains(&format!("<v>{}</v>", "1".to_owned() + &"0".repeat(253))));
+    assert!(xml.contains("<v>1e254</v>"), "{xml}");
+    assert!(xml.contains("<v>2.22507385850721e-308</v>"), "{xml}");
+
+    let workbook = read_xlsx(&written).expect("read back");
+    for (address, value) in pairs {
+        let reference = CellRef::parse(address).unwrap();
+        let cell = workbook.sheets[0]
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .find(|cell| cell.reference == reference)
+            .unwrap();
+        assert_eq!(cell.value, CellValue::Number(value));
+    }
+}
+
+#[test]
+fn formula_text_caches_mark_leading_and_trailing_space_for_excel() {
+    let original = workbook_with_sheet(FORMULA_SHEET);
+    let written = write_cached_values(
+        &original,
+        &[SheetCachedValues {
+            part_name: SHEET.to_string(),
+            cells: vec![
+                update("A2", CachedValue::Text(" leading".into())),
+                update("C2", CachedValue::Text("trailing ".into())),
+            ],
+        }],
+        false,
+    )
+    .expect("write");
+    let xml = sheet_xml(&written);
+    assert!(
+        xml.contains(r#"<v xml:space="preserve"> leading</v>"#),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(r#"<v xml:space="preserve">trailing </v>"#),
+        "{xml}"
+    );
+
+    let written = jade_xlsx_writer::write_xlsx(
+        &original,
+        &[jade_xlsx_writer::SheetEdits {
+            part_name: SHEET.to_string(),
+            cells: vec![jade_xlsx_writer::CellEdit {
+                reference: CellRef::parse("C1").expect("C1"),
+                value: jade_xlsx_writer::NewValue::FormulaCached {
+                    formula: "\" padded \"".into(),
+                    cached: CellValue::Text(" padded ".into()),
+                },
+                style_index: None,
+            }],
+        }],
+    )
+    .expect("write formula cache");
+    let xml = sheet_xml(&written);
+    assert!(
+        xml.contains(r#"<v xml:space="preserve"> padded </v>"#),
+        "{xml}"
+    );
+}
+
+#[test]
 fn a_text_result_gains_the_str_type_and_a_number_result_sheds_it() {
     let (_, written) = write(vec![
         update("A2", CachedValue::Number(1.0)),
@@ -125,6 +199,138 @@ fn bool_and_error_results_carry_their_types() {
     let xml = sheet_xml(&written);
     assert!(xml.contains(r#"t="b"><f>SUM(A1:B1)</f><v>1</v>"#), "{xml}");
     assert!(xml.contains(r#"t="e"><f>1+1</f><v>#DIV/0!</v>"#), "{xml}");
+}
+
+#[test]
+fn a_calc_error_uses_rich_metadata_and_a_value_error_fallback() {
+    let (_, written) = write(vec![update("C1", CachedValue::Error("#CALC!".into()))]);
+    let xml = sheet_xml(&written);
+    assert!(xml.contains(r#"r="C1" s="2" t="e" vm="1""#), "{xml}");
+    assert!(xml.contains("<v>#VALUE!</v>"), "{xml}");
+    let workbook = read_xlsx(&written).expect("read rich error");
+    assert_eq!(
+        workbook.sheets[0].rows[0].cells[2].value,
+        CellValue::Error("#CALC!".into())
+    );
+
+    let changed = write_cached_values(
+        &written,
+        &[SheetCachedValues {
+            part_name: SHEET.to_owned(),
+            cells: vec![
+                update("C1", CachedValue::Error("#VALUE!".into())),
+                update("A2", CachedValue::Error("#CALC!".into())),
+            ],
+        }],
+        false,
+    )
+    .expect("refresh");
+    let xml = sheet_xml(&changed);
+    assert!(xml.contains(r#"r="C1" s="2" t="e"><f>"#), "{xml}");
+    assert!(xml.contains(r#"r="A2" t="e" vm="1""#), "{xml}");
+    let workbook = read_xlsx(&changed).expect("read both errors");
+    assert_eq!(
+        workbook.sheets[0].rows[0].cells[2].value,
+        CellValue::Error("#VALUE!".into())
+    );
+    assert_eq!(
+        workbook.sheets[0].rows[1].cells[0].value,
+        CellValue::Error("#CALC!".into())
+    );
+}
+
+#[test]
+fn an_ineligible_calc_cache_does_not_create_metadata() {
+    let (_, written) = write(vec![update("A1", CachedValue::Error("#CALC!".into()))]);
+    assert!(sheet_xml(&written).contains(r#"<c r="A1"><v>2</v></c>"#));
+    let package = OpcPackage::open(&written).expect("open");
+    assert!(package
+        .part_names()
+        .iter()
+        .all(|name| !name.contains("richData")));
+}
+
+#[test]
+fn a_spill_error_uses_its_own_rich_metadata_and_clears_it_when_replaced() {
+    let (_, written) = write(vec![
+        update("C1", CachedValue::Error("#SPILL!".into())),
+        update("C2", CachedValue::Error("#CALC!".into())),
+    ]);
+    let xml = sheet_xml(&written);
+    assert!(!xml.contains("<v>#SPILL!</v>"), "{xml}");
+    assert_eq!(xml.matches("<v>#VALUE!</v>").count(), 2, "{xml}");
+    let workbook = read_xlsx(&written).expect("read both rich errors");
+    assert_eq!(
+        workbook.sheets[0]
+            .cell_at(CellRef::parse("C1").unwrap())
+            .unwrap()
+            .value,
+        CellValue::Error("#SPILL!".into())
+    );
+    assert_eq!(
+        workbook.sheets[0]
+            .cell_at(CellRef::parse("C2").unwrap())
+            .unwrap()
+            .value,
+        CellValue::Error("#CALC!".into())
+    );
+
+    let changed = write_cached_values(
+        &written,
+        &[SheetCachedValues {
+            part_name: SHEET.to_owned(),
+            cells: vec![
+                update("C1", CachedValue::Number(5.0)),
+                update("C2", CachedValue::Error("#CALC!".into())),
+            ],
+        }],
+        false,
+    )
+    .expect("refresh");
+    let xml = sheet_xml(&changed);
+    assert!(
+        xml.contains(r#"<c r="C1" s="2"><f>SUM(A1:B1)</f><v>5</v></c>"#),
+        "{xml}"
+    );
+    assert_eq!(xml.matches(" vm=").count(), 1, "{xml}");
+}
+
+#[test]
+fn a_missing_spill_record_is_added_after_the_existing_native_calc_record() {
+    let original = include_bytes!("../../../public/fixtures/windows-excel-textsplit.xlsx");
+    let calc_metadata = |bytes: &[u8]| {
+        jade_xlsx_reader::rich_value_error::value_error_metadata(
+            &OpcPackage::open(bytes).expect("open"),
+            "xl/workbook.xml",
+        )
+        .expect("read error metadata")
+    };
+    assert_eq!(
+        calc_metadata(original).into_iter().collect::<Vec<_>>(),
+        [(1, "#CALC!")]
+    );
+
+    let written = write_cached_values(
+        original,
+        &[SheetCachedValues {
+            part_name: SHEET.to_owned(),
+            cells: vec![update("B2", CachedValue::Error("#SPILL!".into()))],
+        }],
+        false,
+    )
+    .expect("refresh");
+    assert_eq!(
+        calc_metadata(&written).into_iter().collect::<Vec<_>>(),
+        [(1, "#CALC!"), (2, "#SPILL!")]
+    );
+    let workbook = read_xlsx(&written).expect("read both cached errors");
+    for (address, error) in [("B2", "#SPILL!"), ("B79", "#CALC!")] {
+        let cell = workbook.sheets[0]
+            .cell_at(CellRef::parse(address).unwrap())
+            .unwrap();
+        assert!(cell.formula.is_some());
+        assert_eq!(cell.value, CellValue::Error(error.into()));
+    }
 }
 
 #[test]

@@ -160,6 +160,7 @@ impl<'a> Model<'a> {
                 kind: _,
                 left,
                 right,
+                ..
             } => {
                 let left_units = self.compute_node_units(left, cell);
                 let right_units = self.compute_node_units(right, cell);
@@ -287,7 +288,7 @@ impl<'a> Model<'a> {
             Node::StringKind(_) => None,
             Node::WrongReferenceKind { .. } => None,
             Node::WrongRangeKind { .. } => None,
-            Node::OpRangeKind { .. } => None,
+            Node::OpRangeKind { .. } | Node::ReferenceUnion(_) => None,
             Node::Range3DKind { .. } => None,
             Node::OpConcatenateKind { .. } => None,
             Node::ErrorKind(_) => None,
@@ -295,7 +296,7 @@ impl<'a> Model<'a> {
             Node::EmptyArgKind => None,
             Node::NamedFunctionKind { .. } => None,
             Node::ArrayKind(_) => None,
-            Node::DefinedNameKind(_) => None,
+            Node::DefinedNameKind(..) => None,
             Node::TableNameKind(_) => None,
             Node::NamedVariableKind { .. } => None,
             Node::CompareKind { .. } => None,

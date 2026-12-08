@@ -23,7 +23,7 @@ fn fn_arguments() {
 
     model._set("E1", "=RATE()");
     model._set("E2", "=RATE(1,1)");
-    model._set("E3", "=RATE(1,1,1,1,1,1)");
+    model._set("E3", "=RATE(1,1,1,1,1,1,1)");
 
     model.evaluate();
 
@@ -96,6 +96,15 @@ fn fn_irr_npv_arguments() {
 }
 
 #[test]
+fn fn_xnpv_requires_dates() {
+    let mut model = new_empty_model();
+    model._set("A1", "=XNPV(0.1,{1})");
+    model.evaluate();
+
+    assert_eq!(model._get_text("A1"), "#ERROR!");
+}
+
+#[test]
 fn fn_mirr() {
     let mut model = new_empty_model();
     model._set("A2", "-120000");
@@ -121,7 +130,6 @@ fn fn_mirr() {
 
 #[test]
 fn fn_mirr_div_0() {
-    // This test produces #DIV/0! in Excel (but it is incorrect)
     let mut model = new_empty_model();
     model._set("A2", "-30");
     model._set("A3", "-20");
@@ -135,11 +143,7 @@ fn fn_mirr_div_0() {
     model._set("B1", "=MIRR(A2:A7, A8, A9)");
 
     model.evaluate();
-    assert_eq!(
-        model.get_cell_value_by_ref("Sheet1!B1"),
-        Ok(CellValue::Number(-1.0))
-    );
-    assert_eq!(model._get_text("B1"), "-100%");
+    assert_eq!(model._get_text("B1"), "#DIV/0!");
 }
 
 #[test]

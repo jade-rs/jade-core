@@ -986,10 +986,29 @@ fn execute_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    let (text, _) = run_text;
     if glyphs.is_empty() {
         return Ok(());
     }
+    if style.effects.is_none() && !style.shadow && !style.emboss && !style.imprint {
+        return paint_text_run_glyphs(context, run_text, x, y, style, fonts, glyphs, font_state);
+    }
+    execute_text_run_with_effects(context, run_text, x, y, style, fonts, glyphs, font_state)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_text_run_with_effects<P: Painter>(
+    context: &P,
+    run_text: (&str, bool),
+    x: f64,
+    y: f64,
+    style: &TextStyle,
+    fonts: &[Rc<str>],
+    glyphs: &[crate::draw_command::GlyphRunStep],
+    font_state: &mut FontStateTracker,
+) -> Result<(), P::Error> {
+    let (text, _) = run_text;
     if let Some(enclosure) = style
         .effects
         .as_ref()
@@ -1580,7 +1599,7 @@ fn paint_text_run_glyphs<P: Painter>(
     // visible paragraph expansion/contraction when cache-replayed commands are
     // drawn at positions computed from individual glyph measurements.
     if (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
-        && try_fill_featured_glyph_run(context, text, x, y, fonts, glyphs, font_state)?
+        && try_fill_featured_glyph_run(context, run_text, x, y, fonts, glyphs, font_state)?
     {
         record_replay_batch_run(glyphs.len() as u64);
         return Ok(());
@@ -1632,28 +1651,47 @@ fn draw_text_run_glyphs<P: Painter>(
 #[inline(never)]
 fn try_fill_featured_glyph_run<P: Painter>(
     context: &P,
-    text: &str,
+    run_text: (&str, bool),
     x: f64,
     y: f64,
     fonts: &[Rc<str>],
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<bool, P::Error> {
-    let characters: Vec<PlacedCharacter<'_>> = glyphs
-        .iter()
-        .filter_map(|glyph| {
-            Some(PlacedCharacter {
-                start: glyph.text_start as usize,
-                end: glyph.text_end as usize,
-                font: fonts.get(glyph.font_index as usize)?.as_ref(),
-                x_offset: glyph.x_offset,
-            })
+    const LOCAL_CAPACITY: usize = 32;
+    let characters = glyphs.iter().filter_map(|glyph| {
+        Some(PlacedCharacter {
+            start: glyph.text_start as usize,
+            end: glyph.text_end as usize,
+            font: fonts.get(glyph.font_index as usize)?.as_ref(),
+            x_offset: glyph.x_offset,
         })
-        .collect();
+    });
+    let mut inline;
+    let heap;
+    let characters = if glyphs.len() <= LOCAL_CAPACITY {
+        inline = [const {
+            PlacedCharacter {
+                start: 0,
+                end: 0,
+                font: "",
+                x_offset: 0.0,
+            }
+        }; LOCAL_CAPACITY];
+        let mut count = 0;
+        for (character, slot) in characters.zip(&mut inline) {
+            *slot = character;
+            count += 1;
+        }
+        &inline[..count]
+    } else {
+        heap = characters.collect::<Vec<_>>();
+        heap.as_slice()
+    };
     if characters.is_empty() {
         return Ok(false);
     }
-    try_fill_featured_text(context, text, x, y, &characters, &mut |context, font| {
+    try_fill_featured_text_with_arabic(context, run_text, x, y, characters, &mut |context, font| {
         font_state.set_font_if_changed(context, font);
     })
 }
@@ -1726,7 +1764,26 @@ pub(crate) fn try_fill_featured_text<P: Painter>(
     characters: &[PlacedCharacter<'_>],
     set_font: &mut dyn FnMut(&P, &str),
 ) -> Result<bool, P::Error> {
-    if !text_has_arabic(text)
+    try_fill_featured_text_with_arabic(
+        context,
+        (text, text_has_arabic(text)),
+        x,
+        y,
+        characters,
+        set_font,
+    )
+}
+
+fn try_fill_featured_text_with_arabic<P: Painter>(
+    context: &P,
+    run_text: (&str, bool),
+    x: f64,
+    y: f64,
+    characters: &[PlacedCharacter<'_>],
+    set_font: &mut dyn FnMut(&P, &str),
+) -> Result<bool, P::Error> {
+    let (text, has_arabic) = run_text;
+    if !has_arabic
         && !characters
             .iter()
             .any(|character| jade_painter::font_features::has_features(character.font))
@@ -1751,7 +1808,8 @@ pub(crate) fn try_fill_featured_text<P: Painter>(
                 .is_some_and(|next| next.end == first.start);
         let mut end = index + 1;
         while end < characters.len()
-            && characters[end].font == first.font
+            && (std::ptr::eq(characters[end].font, first.font)
+                || characters[end].font == first.font)
             && is_arabic(&characters[end]) == arabic
             && if rtl {
                 characters[end].end == characters[end - 1].start
@@ -1859,6 +1917,9 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<bool, P::Error> {
+    if glyphs.len() < context.min_glyph_run_batch_len() {
+        return Ok(false);
+    }
     let Some(first_glyph) = glyphs.first() else {
         return Ok(false);
     };

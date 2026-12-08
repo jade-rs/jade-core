@@ -1,5 +1,7 @@
+use crate::cast::calc_result_to_array_node;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::lookup_and_reference::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -104,12 +106,23 @@ fn invert_matrix(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 // ─── Data collection ─────────────────────────────────────────────────────────
 
 struct RegressionData {
-    /// Y values (n × 1)
+    /// Targets and predictors in observation order.
     y: Vec<f64>,
-    /// X matrix (n rows × p cols); p = 0 if auto-generated {1..n}
     x: Vec<Vec<f64>>,
-    /// Number of X columns
     p: usize,
+    layout: RegressionLayout,
+}
+
+enum RegressionLayout {
+    Cells { width: usize },
+    Rows,
+    Columns,
+}
+
+fn transpose_samples(matrix: &[Vec<f64>], width: usize) -> Vec<Vec<f64>> {
+    (0..width)
+        .map(|column| matrix.iter().map(|row| row[column]).collect())
+        .collect()
 }
 
 impl<'a> Model<'a> {
@@ -121,8 +134,9 @@ impl<'a> Model<'a> {
         x_arg: Option<&Node>,
         cell: CellReferenceIndex,
     ) -> Result<RegressionData, CalcResult> {
-        // Collect Y
         let y_raw = self.collect_matrix_from_node(y_arg, cell)?;
+        let rows = y_raw.len();
+        let width = y_raw.first().map_or(0, Vec::len);
         let y: Vec<f64> = y_raw.into_iter().flatten().collect();
         let n = y.len();
 
@@ -134,30 +148,98 @@ impl<'a> Model<'a> {
             ));
         }
 
-        let (x, p) = match x_arg {
-            None => {
-                // Auto-generate x = 1, 2, ..., n (single column)
+        let (x, layout) = match x_arg {
+            None | Some(Node::EmptyArgKind) => {
                 let x_auto: Vec<Vec<f64>> = (1..=n).map(|i| vec![i as f64]).collect();
-                (x_auto, 1)
+                (x_auto, RegressionLayout::Cells { width })
             }
             Some(x_node) => {
                 let x_mat = self.collect_matrix_from_node(x_node, cell)?;
-                let rows = x_mat.len();
-                let p = if rows > 0 { x_mat[0].len() } else { 0 };
-
-                if rows != n {
+                let x_has_width = |expected| x_mat.iter().all(|row| row.len() == expected);
+                // Matching shapes pair their cells. Vector targets also allow
+                // several predictors along their observation axis.
+                if x_mat.len() == rows && x_has_width(width) {
+                    let x = x_mat.into_iter().flatten().map(|v| vec![v]).collect();
+                    (x, RegressionLayout::Cells { width })
+                } else if width == 1
+                    && x_mat.len() == rows
+                    && !x_mat[0].is_empty()
+                    && x_has_width(x_mat[0].len())
+                {
+                    (x_mat, RegressionLayout::Rows)
+                } else if rows == 1 && !x_mat.is_empty() && x_has_width(n) {
+                    (transpose_samples(&x_mat, n), RegressionLayout::Columns)
+                } else {
                     return Err(CalcResult::new_error(
                         Error::REF,
                         cell,
-                        "Regression: known_y and known_x must have the same number of rows"
-                            .to_string(),
+                        "Regression: incompatible known_y and known_x shapes".to_string(),
                     ));
                 }
-                (x_mat, p)
             }
         };
 
-        Ok(RegressionData { y, x, p })
+        let p = x[0].len();
+        Ok(RegressionData { y, x, p, layout })
+    }
+
+    fn project_regression(
+        &mut self,
+        data: RegressionData,
+        new_x: Option<&Node>,
+        cell: CellReferenceIndex,
+        project: impl Fn(&[f64]) -> f64,
+    ) -> CalcResult {
+        let (samples, width) = match new_x {
+            None | Some(Node::EmptyArgKind) => {
+                let width = match data.layout {
+                    RegressionLayout::Cells { width } => width,
+                    RegressionLayout::Rows => 1,
+                    RegressionLayout::Columns => data.x.len(),
+                };
+                (data.x, width)
+            }
+            Some(node) => {
+                let matrix = match self.collect_matrix_from_node(node, cell) {
+                    Ok(matrix) => matrix,
+                    Err(error) => return error,
+                };
+                let Some(width) = matrix.first().map(Vec::len).filter(|&width| width > 0) else {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expected new_x values".into(),
+                    );
+                };
+                match data.layout {
+                    RegressionLayout::Cells { .. } => {
+                        let samples = matrix.into_iter().flatten().map(|v| vec![v]).collect();
+                        (samples, width)
+                    }
+                    RegressionLayout::Rows if width == data.p => (matrix, 1),
+                    RegressionLayout::Columns if matrix.len() == data.p => {
+                        (transpose_samples(&matrix, width), width)
+                    }
+                    _ => {
+                        return CalcResult::new_error(
+                            Error::REF,
+                            cell,
+                            "Regression: new_x has the wrong number of predictors".into(),
+                        );
+                    }
+                }
+            }
+        };
+        CalcResult::Array(
+            samples
+                .chunks(width)
+                .map(|row| {
+                    row.iter()
+                        .map(|sample| ArrayNode::Number(project(sample)))
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     /// Collect all values from a node as a 2D matrix (rows × cols).
@@ -166,59 +248,48 @@ impl<'a> Model<'a> {
         arg: &Node,
         cell: CellReferenceIndex,
     ) -> Result<Vec<Vec<f64>>, CalcResult> {
-        match self.evaluate_node_in_context(arg, cell) {
-            CalcResult::Range { left, right } => {
-                let n_rows = (right.row - left.row + 1) as usize;
-                let n_cols = (right.column - left.column + 1) as usize;
-                let mut matrix = vec![vec![0.0_f64; n_cols]; n_rows];
-                for (r, row) in matrix.iter_mut().enumerate() {
-                    for (c, val) in row.iter_mut().enumerate() {
-                        let ref_idx = crate::expressions::types::CellReferenceIndex {
-                            sheet: left.sheet,
-                            row: left.row + r as i32,
-                            column: left.column + c as i32,
-                        };
-                        match self.evaluate_cell(ref_idx) {
-                            CalcResult::Number(v) => *val = v,
-                            CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                            err @ CalcResult::Error { .. } => return Err(err),
-                            _ => {
-                                return Err(CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Regression: non-numeric value in data range".to_string(),
-                                ))
-                            }
-                        }
-                    }
-                }
-                Ok(matrix)
-            }
-            CalcResult::Array(arr) => {
-                let mut matrix = Vec::new();
-                for row in arr {
-                    let mut mrow = Vec::new();
-                    for item in row {
-                        match item {
-                            crate::expressions::parser::ArrayNode::Number(v) => mrow.push(v),
-                            crate::expressions::parser::ArrayNode::Empty => mrow.push(0.0),
-                            crate::expressions::parser::ArrayNode::Error(e) => {
-                                return Err(CalcResult::new_error(e, cell, "".to_string()))
-                            }
-                            _ => mrow.push(0.0),
-                        }
-                    }
-                    matrix.push(mrow);
-                }
-                Ok(matrix)
-            }
-            CalcResult::Number(n) => Ok(vec![vec![n]]),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![]),
-            _ => Err(CalcResult::new_error(
+        let non_numeric = || {
+            CalcResult::new_error(
                 Error::VALUE,
                 cell,
-                "Expected numeric range or array".to_string(),
-            )),
+                "Regression data must contain only numbers".into(),
+            )
+        };
+        match self.evaluate_node_in_context(arg, cell) {
+            CalcResult::Range { left, right } => (left.row..=right.row)
+                .map(|row| {
+                    (left.column..=right.column)
+                        .map(|column| {
+                            match self.evaluate_cell(CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            }) {
+                                CalcResult::Number(value) => Ok(value),
+                                error @ CalcResult::Error {
+                                    error: Error::CIRC, ..
+                                } => Err(error),
+                                _ => Err(non_numeric()),
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+            CalcResult::Array(matrix) => matrix
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| match value {
+                            ArrayNode::Number(value) => Ok(value),
+                            _ => Err(non_numeric()),
+                        })
+                        .collect()
+                })
+                .collect(),
+            CalcResult::Number(n) => Ok(vec![vec![n]]),
+            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![]),
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Err(non_numeric()),
         }
     }
 }
@@ -472,19 +543,43 @@ impl<'a> Model<'a> {
             Ok(b) => b,
             Err(e) => return e,
         };
-        let stats = match eval_optional_bool(self, args.get(3), cell, false) {
+        let fit = |model: &mut Self, stats| {
+            let data = model.collect_regression_data(&args[0], x_arg, cell)?;
+            linear_regression(&data.y, &data.x, data.p, const_term, stats).ok_or_else(|| {
+                CalcResult::new_error(Error::NUM, cell, "LINEST: singular matrix".into())
+            })
+        };
+        let flags = args.get(3).map_or(CalcResult::EmptyArg, |node| {
+            self.evaluate_node_in_context(node, cell)
+        });
+        let stats = match flags {
+            CalcResult::Array(mut flags) if !self.is_legacy_array_formula(cell) => {
+                // Each lifted flag returns the first coefficient, regardless of its value.
+                let mut coefficient = None;
+                for flag in flags.iter_mut().flatten() {
+                    *flag = match self.cast_to_bool(array_node_to_calc_result(flag, cell), cell) {
+                        Ok(_) => coefficient
+                            .get_or_insert_with(|| {
+                                fit(self, false)
+                                    .map(|reg| ArrayNode::Number(reg.coeffs[0]))
+                                    .unwrap_or_else(calc_result_to_array_node)
+                            })
+                            .clone(),
+                        Err(error) => calc_result_to_array_node(error),
+                    };
+                }
+                return CalcResult::Array(flags);
+            }
+            value => cast_regression_bool(self, value, cell),
+        };
+        let stats = match stats {
             Ok(b) => b,
             Err(e) => return e,
         };
 
-        let data = match self.collect_regression_data(&args[0], x_arg, cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        match linear_regression(&data.y, &data.x, data.p, const_term, stats) {
-            Some(reg) => build_output_array(reg, stats),
-            None => CalcResult::new_error(Error::NUM, cell, "LINEST: singular matrix".to_string()),
+        match fit(self, stats) {
+            Ok(reg) => build_output_array(reg, stats),
+            Err(error) => error,
         }
     }
 
@@ -543,13 +638,9 @@ impl<'a> Model<'a> {
         }
 
         let x_arg = args.get(1);
-        let const_term = if args.len() >= 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(b) => b,
-                Err(e) => return e,
-            }
-        } else {
-            true
+        let const_term = match eval_optional_bool(self, args.get(3), cell, true) {
+            Ok(b) => b,
+            Err(e) => return e,
         };
 
         let data = match self.collect_regression_data(&args[0], x_arg, cell) {
@@ -571,25 +662,9 @@ impl<'a> Model<'a> {
         // Rebuild beta in internal order: [β_0, β_1, ..., β_p]
         let beta = reconstruct_beta(&reg.coeffs, const_term, data.p);
 
-        // Collect new_x values (or use known_x if omitted)
-        let new_x_mat = if args.len() >= 3 {
-            match self.collect_matrix_from_node(&args[2], cell) {
-                Ok(m) => m,
-                Err(e) => return e,
-            }
-        } else {
-            data.x.clone()
-        };
-
-        let predicted: Vec<Vec<ArrayNode>> = new_x_mat
-            .iter()
-            .map(|row| {
-                let pred = predict(&beta, row, const_term);
-                vec![ArrayNode::Number(pred)]
-            })
-            .collect();
-
-        CalcResult::Array(predicted)
+        self.project_regression(data, args.get(2), cell, |sample| {
+            predict(&beta, sample, const_term)
+        })
     }
 
     // GROWTH(known_y's, [known_x's], [new_x's], [const])
@@ -600,13 +675,9 @@ impl<'a> Model<'a> {
         }
 
         let x_arg = args.get(1);
-        let const_term = if args.len() >= 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(b) => b,
-                Err(e) => return e,
-            }
-        } else {
-            true
+        let const_term = match eval_optional_bool(self, args.get(3), cell, true) {
+            Ok(b) => b,
+            Err(e) => return e,
         };
 
         let mut data = match self.collect_regression_data(&args[0], x_arg, cell) {
@@ -638,48 +709,44 @@ impl<'a> Model<'a> {
 
         let beta_log = reconstruct_beta(&reg.coeffs, const_term, data.p);
 
-        let new_x_mat = if args.len() >= 3 {
-            match self.collect_matrix_from_node(&args[2], cell) {
-                Ok(m) => m,
-                Err(e) => return e,
-            }
-        } else {
-            data.x.clone()
-        };
-
-        let predicted: Vec<Vec<ArrayNode>> = new_x_mat
-            .iter()
-            .map(|row| {
-                let log_pred = predict(&beta_log, row, const_term);
-                vec![ArrayNode::Number(log_pred.exp())]
-            })
-            .collect();
-
-        CalcResult::Array(predicted)
+        self.project_regression(data, args.get(2), cell, |sample| {
+            predict(&beta_log, sample, const_term).exp()
+        })
     }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Evaluate an optional boolean argument, returning `default` when the argument
-/// is absent or an empty cell/arg (which Excel treats as omitted).
 fn eval_optional_bool(
     model: &mut Model<'_>,
     arg: Option<&Node>,
     cell: CellReferenceIndex,
     default: bool,
 ) -> Result<bool, CalcResult> {
-    let node = match arg {
-        None => return Ok(default),
-        Some(n) => n,
+    let Some(node) = arg.filter(|node| !matches!(node, Node::EmptyArgKind)) else {
+        return Ok(default);
     };
-    match model.evaluate_node_in_context(node, cell) {
-        CalcResult::EmptyArg | CalcResult::EmptyCell => Ok(default),
-        CalcResult::Boolean(b) => Ok(b),
-        CalcResult::Number(n) => Ok(n != 0.0),
-        err @ CalcResult::Error { .. } => Err(err),
-        _ => Ok(default),
+    let value = model.evaluate_node_in_context(node, cell);
+    cast_regression_bool(model, value, cell)
+}
+
+fn cast_regression_bool(
+    model: &mut Model<'_>,
+    value: CalcResult,
+    cell: CellReferenceIndex,
+) -> Result<bool, CalcResult> {
+    if !model.is_legacy_array_formula(cell) {
+        return model.cast_to_bool(value, cell);
     }
+    let value = match value {
+        CalcResult::Range { left, right } if left.sheet == right.sheet => model.evaluate_cell(left),
+        CalcResult::Array(array) => match array.first().and_then(|row| row.first()) {
+            Some(value) => array_node_to_calc_result(value, cell),
+            None => CalcResult::new_error(Error::VALUE, cell, "Empty regression option".into()),
+        },
+        value => value,
+    };
+    model.cast_to_bool(value, cell)
 }
 
 /// Reconstruct internal beta vector [β_0, β_1, ..., β_p] from Excel-order coefficients.

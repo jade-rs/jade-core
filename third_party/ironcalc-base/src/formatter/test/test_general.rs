@@ -95,12 +95,12 @@ fn format_parser_retains_empty_sections_without_counting_literal_semicolons() {
 }
 
 #[test]
-fn conditional_fraction_sections_keep_color_and_signed_value() {
+fn conditional_fraction_sections_keep_color_and_use_the_negative_section() {
     let locale = get_default_locale();
     let format = "[Red][>=1]0/0;[Blue][<0]0/0;0.00";
     for (value, expected, color) in [
         (1.5, "3/2", Some(2)),
-        (-1.5, "-3/2", Some(4)),
+        (-1.5, "3/2", Some(4)),
         (0.5, "0.50", None),
     ] {
         let formatted = format_number(value, format, locale);

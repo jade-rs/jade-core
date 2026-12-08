@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 
 #[cfg(test)]
 mod topology_tests;
@@ -10,6 +11,102 @@ pub(super) enum Measure {
     GroupHead,
     /// Every element whole, stopping once the height is past `past`.
     Whole { past: f64 },
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct BandPlacement {
+    first: usize,
+    last: usize,
+    page: usize,
+    column: usize,
+    section: usize,
+    paragraph: usize,
+    y: u64,
+    baseline: u64,
+    trailing_spacing: Option<((usize, usize), u64, u64, bool)>,
+    page_origin: u64,
+    page_started: bool,
+    body_top: u64,
+    body_bottom: u64,
+    column_x: u64,
+    column_width: u64,
+    device_scale: u64,
+}
+
+struct BandMeasurement {
+    placement: BandPlacement,
+    counter: NumberingCounter,
+    deleted: HashMap<String, Vec<u32>>,
+    height: f64,
+}
+
+#[derive(Default)]
+pub(super) struct BandMeasurements(VecDeque<BandMeasurement>);
+
+impl BandMeasurements {
+    pub(super) fn record(
+        &mut self,
+        placement: BandPlacement,
+        counter: &NumberingCounter,
+        deleted: &HashMap<String, Vec<u32>>,
+        height: f64,
+    ) {
+        self.0.push_back(BandMeasurement {
+            placement,
+            counter: counter.clone(),
+            deleted: deleted.clone(),
+            height,
+        });
+    }
+
+    pub(super) fn for_text_groups(mut self, elements: &[BodyElement]) -> Option<Self> {
+        self.0.retain(|measurement| {
+            elements[measurement.placement.first..=measurement.placement.last]
+                .iter()
+                .all(|element| {
+                    element.as_paragraph().is_some_and(|paragraph| {
+                        paragraph.properties.as_ref().is_none_or(|props| {
+                            props.frame.is_none()
+                                && props.drop_cap.is_none()
+                                && props.mark_revision.is_none()
+                        }) && paragraph.comment_ranges.is_empty()
+                            && paragraph.comment_markers.is_empty()
+                            && paragraph.runs.iter().all(|run| {
+                                run.image.is_none()
+                                    && run.text_box.is_none()
+                                    && run.math.is_none()
+                                    && run.field.is_none()
+                                    && run.note_separator.is_none()
+                                    && run.comment_reference_ids.is_empty()
+                                    && run.footnote_reference_ids.is_empty()
+                                    && run.endnote_reference_ids.is_empty()
+                                    && !run.has_footnote_ref
+                                    && !run.has_endnote_ref
+                            })
+                    })
+                })
+        });
+        (!self.0.is_empty()).then_some(self)
+    }
+
+    pub(super) fn take_height(
+        &mut self,
+        placement: &BandPlacement,
+        counter: &NumberingCounter,
+        deleted: &HashMap<String, Vec<u32>>,
+    ) -> Option<f64> {
+        while self.0.front()?.placement.first < placement.first {
+            self.0.pop_front();
+        }
+        self.0
+            .pop_front_if(|measurement| measurement.placement.first == placement.first)
+            .filter(|measurement| {
+                measurement.placement == *placement
+                    && measurement.counter == *counter
+                    && measurement.deleted == *deleted
+            })
+            .map(|measurement| measurement.height)
+    }
 }
 
 /// Source topology only. Explicit breaks and section boundaries retain priority.
@@ -31,11 +128,10 @@ pub(super) fn group_end(
         if index == start && !keep_next {
             return None;
         }
-        if paragraph
-            .runs
-            .iter()
-            .any(|run| run.text.contains(PAGE_BREAK_CHAR))
-        {
+        if paragraph.runs.iter().any(|run| {
+            run.text
+                .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+        }) {
             return if index > start { Some(index - 1) } else { None };
         }
         if !keep_next {
@@ -70,6 +166,40 @@ impl<P: Painter> CanvasRenderer<P>
 where
     P::Error: PainterError,
 {
+    pub(super) fn band_keep_next_placement(
+        &self,
+        first: usize,
+        last: usize,
+        section: usize,
+        body_top: f64,
+    ) -> BandPlacement {
+        BandPlacement {
+            first,
+            last,
+            page: self.current_page_number,
+            column: self.column_index,
+            section,
+            paragraph: self.paragraph_counter,
+            y: self.current_y.to_bits(),
+            baseline: self.last_line_baseline.to_bits(),
+            trailing_spacing: self.trailing_spacing_after.map(|tail| {
+                (
+                    tail.flow,
+                    tail.end_y.to_bits(),
+                    tail.amount.to_bits(),
+                    tail.border_box_crossed_flow,
+                )
+            }),
+            page_origin: self.page_offset_y.to_bits(),
+            page_started: self.current_page_started_this_pass,
+            body_top: body_top.to_bits(),
+            body_bottom: self.effective_body_bottom().to_bits(),
+            column_x: self.current_column_x().to_bits(),
+            column_width: self.current_column_width().to_bits(),
+            device_scale: self.host.device_pixel_ratio().to_bits(),
+        }
+    }
+
     pub(super) fn keep_next_group_owner(&self, paragraph: usize) -> usize {
         self.keep_next_group_surfaces
             .range(..=paragraph)
@@ -120,7 +250,7 @@ where
         let mut measurer = self
             .keep_next_measurer
             .take()
-            .unwrap_or_else(|| Box::new(Self::with_preconfigured_host(None, false)));
+            .unwrap_or_else(|| Box::new(Self::with_preconfigured_host(None, false, Some(self))));
         // Direct body measurement bypasses the normal render-entry reset.
         // The previous group has returned and dropped all scratch borrows.
         measurer.render_pass_arena.borrow_mut().reset();
@@ -339,6 +469,7 @@ where
             Measure::GroupHead => None,
         };
         measurer.keep_next_tail_bottom = None;
+        measurer.keep_next_wraps_authored_picture_field = false;
         measurer.paragraph_join = None;
         measurer.paragraph_join_last = None;
         let result = (|| {

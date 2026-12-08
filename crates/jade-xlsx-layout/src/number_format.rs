@@ -1162,6 +1162,47 @@ pub fn is_date_format(code: &str) -> bool {
     is_date_pattern(&pattern)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateFormatKind {
+    Calendar,
+    Clock,
+    CalendarAndClock,
+}
+
+/// Calendar and time fields across the numeric sections of a format.
+pub fn date_format_kind(code: &str) -> Option<DateFormatKind> {
+    let mut calendar = false;
+    let mut clock = false;
+    for section in split_sections(code).iter().take(3) {
+        let (_, pattern) = take_color(section);
+        if !is_date_pattern(&pattern) {
+            continue;
+        }
+        for token in tokenize_date(&pattern, "") {
+            match token {
+                DateToken::Year(_)
+                | DateToken::Month(_)
+                | DateToken::Day(_)
+                | DateToken::Era(_)
+                | DateToken::EraYear(_)
+                | DateToken::JapaneseWeekday(_) => calendar = true,
+                DateToken::Hour(_)
+                | DateToken::Minute(_)
+                | DateToken::Second(_)
+                | DateToken::Elapsed(_, _)
+                | DateToken::Meridiem { .. } => clock = true,
+                _ => {}
+            }
+        }
+    }
+    match (calendar, clock) {
+        (true, true) => Some(DateFormatKind::CalendarAndClock),
+        (true, false) => Some(DateFormatKind::Calendar),
+        (false, true) => Some(DateFormatKind::Clock),
+        (false, false) => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum DateToken {
     Year(usize),

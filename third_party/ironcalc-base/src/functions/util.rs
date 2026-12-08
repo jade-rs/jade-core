@@ -1,13 +1,38 @@
+use std::cmp::Ordering;
+
 #[cfg(target_arch = "wasm32")]
 use regex_lite as regex;
 
 use crate::{
     calc_result::CalcResult,
-    expressions::token::{is_english_error_string, Error},
-    formatter::format::parse_date,
+    expressions::token::{get_error_by_english_name, is_english_error_string, Error},
+    formatter::format::{parse_date, parse_formatted_number},
     locale::Locale,
-    number_format::to_excel_precision,
+    number_format::comparison_precision,
 };
+
+pub(crate) const EXCEL_TRIG_ANGLE_LIMIT: f64 = 134_217_728.0;
+
+pub(crate) fn excel_sin_cos(angle: f64) -> (f64, f64) {
+    use std::f64::consts::FRAC_PI_2;
+
+    if angle.abs() >= EXCEL_TRIG_ANGLE_LIMIT {
+        return angle.sin_cos();
+    }
+
+    // Low part of π/2 rounded to the 64-bit significand used by Excel.
+    // Reduce against both parts before computing the sine and cosine.
+    const HALF_PI_LOW: f64 = 1130.0 / (1_u128 << 64) as f64;
+    let quadrant = (angle / FRAC_PI_2).round();
+    let reduced = (-quadrant).mul_add(FRAC_PI_2, angle) - quadrant * HALF_PI_LOW;
+    let (sine, cosine) = reduced.sin_cos();
+    match (quadrant as i32).rem_euclid(4) {
+        0 => (sine, cosine),
+        1 => (cosine, -sine),
+        2 => (-sine, -cosine),
+        _ => (-cosine, sine),
+    }
+}
 
 /// If `s` looks like a date literal in the given locale, return its Excel
 /// serial number as `f64`. Pure numeric strings are rejected here because the
@@ -36,27 +61,16 @@ fn error_sort_rank(e: &Error) -> u8 {
     }
 }
 
-/// This test for exact match (modulo case).
-///   * strings are not cast into bools or numbers
-///   * empty cell is not cast into empty string or zero
-pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
-    match (left, right) {
-        (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            if (value2 - value1).abs() < f64::EPSILON {
-                return true;
-            }
-            false
-        }
-        (CalcResult::String(value1), CalcResult::String(value2)) => {
-            let value1 = value1.to_uppercase();
-            let value2 = value2.to_uppercase();
-            value1 == value2
-        }
-        (CalcResult::Boolean(value1), CalcResult::Boolean(value2)) => value1 == value2,
-        (CalcResult::EmptyCell, CalcResult::EmptyCell) => true,
-        // NOTE: Errors and Ranges are not covered
-        (_, _) => false,
+/// Lookup functions compare stored numbers, including digits past the formula
+/// comparison precision. Keep the existing coercions for other operand types.
+pub(crate) fn compare_lookup_values(left: &CalcResult, right: &CalcResult) -> i32 {
+    if matches!(
+        (left, right),
+        (CalcResult::Number(_), CalcResult::Number(_))
+    ) {
+        return left.cmp(right) as i32;
     }
+    compare_values(left, right)
 }
 
 // In Excel there are two ways of comparing cell values.
@@ -67,15 +81,9 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
 pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
     match (left, right) {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            let value1 = to_excel_precision(*value1, 15);
-            let value2 = to_excel_precision(*value2, 15);
-            if (value2 - value1).abs() < f64::EPSILON {
-                return 0;
-            }
-            if value1 < value2 {
-                return -1;
-            }
-            1
+            let left = CalcResult::Number(comparison_precision(*value1));
+            let right = CalcResult::Number(comparison_precision(*value2));
+            left.cmp(&right) as i32
         }
         (CalcResult::Number(_value1), CalcResult::String(_value2)) => -1,
         (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => -1,
@@ -172,70 +180,66 @@ pub(crate) fn wildcard_regex_pattern(wildcard: &str, exact: bool) -> String {
     reg.to_string()
 }
 
+fn criteria_wildcard_regex(wildcard: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(&format!("(?s){}", wildcard_regex_pattern(wildcard, true)))
+}
+
 // NUMBERS ///
 //*********///
 
-// It could be either the number or a string representation of the number
-// In the rest of the cases calc_result needs to be a number (cannot be the string "23", for instance)
-fn result_is_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => {
-            if (f - target).abs() < f64::EPSILON {
-                return true;
+fn compare_criteria_numbers(value: f64, target: f64) -> Option<Ordering> {
+    // Values this far apart keep their order after rounding to 15 significant digits.
+    if value != target && (value - target).abs() <= value.abs().max(target.abs()) * 1e-14 {
+        return comparison_precision(value).partial_cmp(&comparison_precision(target));
+    }
+    value.partial_cmp(&target)
+}
+
+fn parse_criteria_number(text: &str, locale: &Locale) -> Option<f64> {
+    let text = text.trim_matches(' ');
+    let (text, accounting) = match text
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        Some(text) => {
+            let text = text.trim_matches(' ');
+            if text.starts_with(['+', '-']) {
+                return None;
             }
-            false
+            (text, true)
         }
-        CalcResult::String(s) => {
-            if let Ok(f) = s.parse::<f64>() {
-                if (f - target).abs() < f64::EPSILON {
-                    return true;
-                }
-                return false;
-            }
-            false
+        None => (text, false),
+    };
+    let number = text.parse::<f64>().ok().or_else(|| {
+        let percentage = text.ends_with('%');
+        if !percentage && !text.contains(locale.numbers.symbols.group.as_str()) {
+            return None;
         }
-        _ => false,
-    }
+        let (number, format) = parse_formatted_number(text, &[], locale).ok()?;
+        (percentage || format.is_some_and(|format| format.starts_with("#,##"))).then_some(number)
+    })?;
+    Some(if accounting { -number } else { number })
 }
 
-fn result_is_less_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f < target,
-        _ => false,
-    }
+pub(super) fn result_is_equal_to_number(
+    calc_result: &CalcResult,
+    target: f64,
+    locale: &Locale,
+) -> bool {
+    let value = match calc_result {
+        CalcResult::Number(value) => *value,
+        CalcResult::String(text) => match parse_criteria_number(text, locale) {
+            Some(value) => value,
+            None => return false,
+        },
+        _ => return false,
+    };
+    compare_criteria_numbers(value, target) == Some(Ordering::Equal)
 }
 
-fn result_is_less_or_equal_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f <= target,
-        _ => false,
-    }
-}
-
-fn result_is_greater_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f > target,
-        _ => false,
-    }
-}
-
-fn result_is_greater_or_equal_than_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => *f >= target,
-        _ => false,
-    }
-}
-
-fn result_is_not_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => {
-            if (f - target).abs() > f64::EPSILON {
-                return true;
-            }
-            false
-        }
-        _ => true,
-    }
+pub(super) fn result_is_not_equal_to_number(calc_result: &CalcResult, target: f64) -> bool {
+    !matches!(calc_result, CalcResult::Number(value)
+        if compare_criteria_numbers(*value, target) == Some(Ordering::Equal))
 }
 
 // BOOLEANS ///
@@ -282,49 +286,7 @@ fn result_is_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
 }
 
 fn result_is_not_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            if target != s.to_lowercase() {
-                return true;
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn result_is_less_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => target.cmp(&s.to_lowercase()) == std::cmp::Ordering::Greater,
-        _ => false,
-    }
-}
-
-fn result_is_less_or_equal_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            let lower_case = &s.to_lowercase();
-            target.cmp(lower_case) == std::cmp::Ordering::Less || lower_case == target
-        }
-        _ => false,
-    }
-}
-
-fn result_is_greater_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => target.cmp(&s.to_lowercase()) == std::cmp::Ordering::Less,
-        _ => false,
-    }
-}
-
-fn result_is_greater_or_equal_than_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            let lower_case = &s.to_lowercase();
-            target.cmp(lower_case) == std::cmp::Ordering::Greater || lower_case == target
-        }
-        _ => false,
-    }
+    !result_is_equal_to_string(calc_result, target)
 }
 
 // ERRORS ///
@@ -354,11 +316,37 @@ fn result_is_not_equal_to_empty(calc_result: &CalcResult) -> bool {
     !matches!(calc_result, CalcResult::EmptyCell)
 }
 
-fn result_is_equal_to_empty(calc_result: &CalcResult) -> bool {
-    match calc_result {
-        CalcResult::Number(f) => (f - 0.0).abs() < f64::EPSILON,
-        _ => false,
+fn build_ordered_criteria<'a>(
+    target: &str,
+    locale: &Locale,
+    matches: fn(Ordering) -> bool,
+) -> Box<dyn Fn(&CalcResult) -> bool + 'a> {
+    if target.is_empty() {
+        return Box::new(|_| false);
     }
+    if let Some(number) =
+        parse_criteria_number(target, locale).or_else(|| parse_date_criterion(target, locale))
+    {
+        return Box::new(move |value| {
+            matches!(value, CalcResult::Number(value)
+                if compare_criteria_numbers(*value, number).is_some_and(matches))
+        });
+    }
+    if let Some(error) = get_error_by_english_name(target) {
+        let rank = error_sort_rank(&error);
+        return Box::new(
+            move |value| matches!(value, CalcResult::Error { error, .. } if matches(error_sort_rank(error).cmp(&rank))),
+        );
+    }
+    let target = target.to_lowercase();
+    if let Ok(boolean) = target.parse::<bool>() {
+        return Box::new(
+            move |value| matches!(value, CalcResult::Boolean(value) if matches(value.cmp(&boolean))),
+        );
+    }
+    Box::new(
+        move |value| matches!(value, CalcResult::String(value) if matches(value.to_lowercase().cmp(&target))),
+    )
 }
 
 /// This returns a function (closure) of signature fn(&CalcResult) -> bool
@@ -378,38 +366,24 @@ pub(crate) fn build_criteria<'a>(
     locale: &'a Locale,
 ) -> Box<dyn Fn(&CalcResult) -> bool + 'a> {
     match value {
+        CalcResult::ReferenceUnion(_) => Box::new(|_| false),
+        CalcResult::String(s) if s == "=" => {
+            Box::new(|result| matches!(result, CalcResult::EmptyCell))
+        }
         CalcResult::String(s) => {
             if let Some(v) = s.strip_prefix("<=") {
-                // TODO: I am not implementing <= ERROR or <= BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
-                    Box::new(move |x| result_is_less_or_equal_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_less_or_equal_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_less_or_equal_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_le)
             } else if let Some(v) = s.strip_prefix(">=") {
-                // TODO: I am not implementing >= ERROR or >= BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
-                    Box::new(move |x| result_is_greater_or_equal_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_greater_or_equal_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_greater_or_equal_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_ge)
             } else if let Some(v) = s.strip_prefix("<>") {
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
+                if let Some(f) = parse_criteria_number(v, locale) {
                     Box::new(move |x| result_is_not_equal_to_number(x, f))
                 } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
                     Box::new(move |x| result_is_not_equal_to_bool(x, b))
                 } else if is_english_error_string(v) {
                     Box::new(move |x| result_is_not_equal_to_error(x, v))
                 } else if v.contains('*') || v.contains('?') {
-                    if let Ok(reg) = from_wildcard_to_regex(&v.to_lowercase(), true) {
+                    if let Ok(reg) = criteria_wildcard_regex(&v.to_lowercase()) {
                         Box::new(move |x| !result_matches_regex(x, &reg))
                     } else {
                         Box::new(move |_| false)
@@ -422,53 +396,37 @@ pub(crate) fn build_criteria<'a>(
                     Box::new(move |x| result_is_not_equal_to_string(x, &v.to_lowercase()))
                 }
             } else if let Some(v) = s.strip_prefix('<') {
-                // TODO: I am not implementing < ERROR or < BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
-                    Box::new(move |x| result_is_less_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_less_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_less_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_lt)
             } else if let Some(v) = s.strip_prefix('>') {
-                // TODO: I am not implementing > ERROR or > BOOLEAN
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
-                    Box::new(move |x| result_is_greater_than_number(x, f))
-                } else if v.is_empty() {
-                    Box::new(move |_x| false)
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_greater_than_number(x, f))
-                } else {
-                    Box::new(move |x| result_is_greater_than_string(x, &v.to_lowercase()))
-                }
+                build_ordered_criteria(v, locale, Ordering::is_gt)
             } else {
                 let v = if let Some(a) = s.strip_prefix('=') {
                     a
                 } else {
                     s
                 };
-                if let Ok(f) = v.trim_matches(' ').parse::<f64>() {
-                    Box::new(move |x| result_is_equal_to_number(x, f))
+                if let Some(f) = parse_criteria_number(v, locale) {
+                    Box::new(move |x| result_is_equal_to_number(x, f, locale))
                 } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
                     Box::new(move |x| result_is_equal_to_bool(x, b))
                 } else if is_english_error_string(v) {
                     Box::new(move |x| result_is_equal_to_error(x, v))
                 } else if v.contains('*') || v.contains('?') {
-                    if let Ok(reg) = from_wildcard_to_regex(&v.to_lowercase(), true) {
+                    if let Ok(reg) = criteria_wildcard_regex(&v.to_lowercase()) {
                         Box::new(move |x| result_matches_regex(x, &reg))
                     } else {
                         Box::new(move |_| false)
                     }
                 } else if let Some(f) = parse_date_criterion(v, locale) {
-                    Box::new(move |x| result_is_equal_to_number(x, f))
+                    Box::new(move |x| result_is_equal_to_number(x, f, locale))
                 } else {
                     Box::new(move |x| result_is_equal_to_string(x, &v.to_lowercase()))
                 }
             }
         }
-        CalcResult::Number(target) => Box::new(move |x| result_is_equal_to_number(x, *target)),
+        CalcResult::Number(target) => {
+            Box::new(move |x| result_is_equal_to_number(x, *target, locale))
+        }
         CalcResult::Boolean(b) => Box::new(move |x| result_is_equal_to_bool(x, *b)),
         CalcResult::Error { error, .. } => {
             // An error will match an error (never a string that is an error)
@@ -476,6 +434,8 @@ pub(crate) fn build_criteria<'a>(
         }
         CalcResult::Range { left: _, right: _ } => Box::new(move |_x| false),
         CalcResult::Array(_) | CalcResult::Lambda(_) => Box::new(move |_x| false),
-        CalcResult::EmptyCell | CalcResult::EmptyArg => Box::new(result_is_equal_to_empty),
+        CalcResult::EmptyCell | CalcResult::EmptyArg => {
+            Box::new(|result| result_is_equal_to_number(result, 0.0, locale))
+        }
     }
 }

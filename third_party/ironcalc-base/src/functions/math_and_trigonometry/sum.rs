@@ -13,63 +13,115 @@ fn is_same_shape_or_1d(rows1: i32, cols1: i32, rows2: i32, cols2: i32) -> bool {
         || (rows2 == 1 && cols1 == 1 && cols2 == rows1)
 }
 
+fn excel_square(value: f64) -> f64 {
+    let square = value * value;
+    if square.is_subnormal() {
+        0.0
+    } else {
+        square
+    }
+}
+
+fn paired_argument_length(value: &CalcResult) -> u64 {
+    match value {
+        CalcResult::Range { left, right } => {
+            let rows = (right.row - left.row + 1) as u64;
+            let columns = (right.column - left.column + 1) as u64;
+            rows * columns
+        }
+        CalcResult::Array(rows) => rows.iter().map(|row| row.len() as u64).sum(),
+        _ => 1,
+    }
+}
+
 impl<'a> Model<'a> {
-    // SUMX2MY2(array_x, array_y) - Returns the sum of the difference of squares
     pub(crate) fn fn_sumx2my2(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let result = match self.fn_get_two_matrices(args, cell) {
-            Ok(s) => s,
-            Err(s) => return s,
-        };
-
-        let (_, _, values_left, values_right) = result;
-
-        let mut sum = 0.0;
-        for (x_opt, y_opt) in values_left.into_iter().zip(values_right) {
-            let x = x_opt.unwrap_or(0.0);
-            let y = y_opt.unwrap_or(0.0);
-            sum += x * x - y * y;
-        }
-
-        CalcResult::Number(sum)
+        self.sum_paired_values(args, cell, |x, y| excel_square(x) - excel_square(y))
+            .unwrap_or_else(|error| error)
     }
 
-    // SUMX2PY2(array_x, array_y) - Returns the sum of the sum of squares
     pub(crate) fn fn_sumx2py2(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let result = match self.fn_get_two_matrices(args, cell) {
-            Ok(s) => s,
-            Err(s) => return s,
-        };
-
-        let (_rows, _cols, values_left, values_right) = result;
-
-        let mut sum = 0.0;
-        for (x_opt, y_opt) in values_left.into_iter().zip(values_right) {
-            let x = x_opt.unwrap_or(0.0);
-            let y = y_opt.unwrap_or(0.0);
-            sum += x * x + y * y;
-        }
-
-        CalcResult::Number(sum)
+        self.sum_paired_values(args, cell, |x, y| excel_square(x) + excel_square(y))
+            .unwrap_or_else(|error| error)
     }
 
-    // SUMXMY2(array_x, array_y) - Returns the sum of squares of differences
     pub(crate) fn fn_sumxmy2(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let result = match self.fn_get_two_matrices(args, cell) {
-            Ok(s) => s,
-            Err(s) => return s,
+        self.sum_paired_values(args, cell, |x, y| excel_square(x - y))
+            .unwrap_or_else(|error| error)
+    }
+
+    fn sum_paired_values(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        contribution: impl Fn(f64, f64) -> f64,
+    ) -> Result<CalcResult, CalcResult> {
+        let [first, second] = args else {
+            return Err(CalcResult::new_args_number_error(cell));
         };
-
-        let (_, _, values_left, values_right) = result;
-
-        let mut sum = 0.0;
-        for (x_opt, y_opt) in values_left.into_iter().zip(values_right) {
-            let x = x_opt.unwrap_or(0.0);
-            let y = y_opt.unwrap_or(0.0);
-            let diff = x - y;
-            sum += diff * diff;
+        let left = self.evaluate_paired_argument(first, cell);
+        if let error @ CalcResult::Error { .. } = left {
+            return Err(error);
+        }
+        let right = self.evaluate_paired_argument(second, cell);
+        if let error @ CalcResult::Error { .. } = right {
+            return Err(error);
         }
 
-        CalcResult::Number(sum)
+        if paired_argument_length(&left) != paired_argument_length(&right) {
+            return Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Paired arrays must have the same number of entries".into(),
+            ));
+        }
+
+        let left = self.paired_numeric_values(left, cell)?;
+        let right = self.paired_numeric_values(right, cell)?;
+        let mut sum = 0.0;
+        let mut any_number = false;
+        for (left, right) in left.into_iter().zip(right) {
+            if let (Some(x), Some(y)) = (left, right) {
+                any_number = true;
+                sum += contribution(x, y);
+            }
+        }
+        if !any_number {
+            return Err(CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "No pairs of numeric entries".into(),
+            ));
+        }
+
+        Ok(CalcResult::from_number(sum, cell))
+    }
+
+    fn evaluate_paired_argument(&mut self, arg: &Node, cell: CellReferenceIndex) -> CalcResult {
+        let value = match self.evaluate_node_in_context(arg, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        match value {
+            CalcResult::Number(_) | CalcResult::Array(_) | CalcResult::Error { .. } => value,
+            CalcResult::Range { left, right } if left.sheet == right.sheet => value,
+            _ => CalcResult::new_error(Error::VALUE, cell, "Expected numeric data".into()),
+        }
+    }
+
+    fn paired_numeric_values(
+        &mut self,
+        arg: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<Option<f64>>, CalcResult> {
+        match arg {
+            CalcResult::Number(value) => Ok(vec![Some(value)]),
+            CalcResult::Range { left, right } => self.values_from_range(left, right),
+            CalcResult::Array(values) => self
+                .values_from_array(values)
+                .map_err(|error| CalcResult::new_error(error, cell, String::new())),
+            error => Err(error),
+        }
     }
 
     // Helper function to extract and validate two matrices (ranges or arrays) with compatible shapes.

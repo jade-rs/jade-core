@@ -413,7 +413,24 @@ impl DocumentParser {
     ) -> Result<Document, Box<dyn std::error::Error>> {
         let xml_content = crate::word_namespaces::normalize(xml_content)?;
         let xml_content = crate::field_runs::normalize(&xml_content)?;
-        let mut reader = SliceXmlReader::new(&xml_content);
+        self.parse_normalized_semantic_document(&xml_content, identify_simple_numbered_refs)
+    }
+
+    /// Parses the initial render model from XML already processed by
+    /// [`crate::word_namespaces::normalize`] and [`crate::field_runs::normalize`].
+    pub fn parse_normalized_document_xml_for_initial_render(
+        &self,
+        xml_content: &str,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        self.parse_normalized_semantic_document(xml_content, true)
+    }
+
+    fn parse_normalized_semantic_document(
+        &self,
+        xml_content: &str,
+        identify_simple_numbered_refs: bool,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        let mut reader = SliceXmlReader::new(xml_content);
         if !identify_simple_numbered_refs || !xml_content.contains("w:fldSimple") {
             return self.parse_document_events(&mut reader, None);
         }
@@ -453,7 +470,17 @@ impl DocumentParser {
             }
         }
         let xml_content = crate::field_runs::normalize(&normalized)?;
-        let mut reader = RawTreeTeeReader::new(&xml_content);
+        self.parse_normalized_document_xml_with_raw_tree(&xml_content)
+    }
+
+    /// Builds the render model and the raw tree from the same XML stream,
+    /// already processed by [`crate::word_namespaces::normalize`] and
+    /// [`crate::field_runs::normalize`].
+    pub fn parse_normalized_document_xml_with_raw_tree(
+        &self,
+        xml_content: &str,
+    ) -> Result<(Document, Result<DocxXmlDocument, DocxXmlError>), Box<dyn std::error::Error>> {
+        let mut reader = RawTreeTeeReader::new(xml_content);
         let document = self.parse_document_events(&mut reader, None)?;
         Ok((document, reader.finish()))
     }
@@ -5149,7 +5176,7 @@ impl DocumentParser {
         section_ranges
     }
 
-    fn split_run_by_soft_breaks(run: Run) -> Vec<Run> {
+    fn split_run_by_soft_breaks(mut run: Run) -> Vec<Run> {
         if !run.text.contains('\n') {
             return vec![run];
         }
@@ -5159,38 +5186,33 @@ impl DocumentParser {
         }
 
         let mut segments = Vec::new();
-        let mut template = run.clone();
-        template.node_id = None;
-        template.text_node_id = None;
+        run.node_id = None;
+        run.text_node_id = None;
 
         let mut start = 0;
         for (offset, ch) in run.text.char_indices() {
             if ch == '\n' {
                 if start < offset {
-                    segments.push(template.with_text_range(start..offset));
+                    segments.push(run.with_text_range(start..offset));
                 }
                 let end = offset + ch.len_utf8();
-                segments.push(template.with_text_range(offset..end));
+                segments.push(run.with_text_range(offset..end));
                 start = end;
             }
         }
 
         if start < run.text.len() {
-            segments.push(template.with_text_range(start..run.text.len()));
+            segments.push(run.with_text_range(start..run.text.len()));
         }
 
-        if segments.is_empty() {
-            vec![run]
-        } else {
-            for segment in segments.iter_mut().skip(1) {
-                segment.comment_reference_ids.clear();
-                segment.footnote_reference_ids.clear();
-                segment.endnote_reference_ids.clear();
-                segment.has_footnote_ref = false;
-                segment.has_endnote_ref = false;
-            }
-            segments
+        for segment in segments.iter_mut().skip(1) {
+            segment.comment_reference_ids.clear();
+            segment.footnote_reference_ids.clear();
+            segment.endnote_reference_ids.clear();
+            segment.has_footnote_ref = false;
+            segment.has_endnote_ref = false;
         }
+        segments
     }
 
     fn parse_hyperlink_attributes(attrs: Attributes<'_>) -> RunHyperlink {

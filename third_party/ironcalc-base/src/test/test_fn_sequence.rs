@@ -76,12 +76,11 @@ fn test_sequence_rows_exceeds_sheet_limit() {
 }
 
 #[test]
-fn test_sequence_cols_exceeds_sheet_limit() {
-    // LAST_COLUMN is 16_384; one beyond that must return #VALUE!
+fn test_sequence_spill_exceeds_sheet_width() {
     let mut model = new_empty_model();
     model._set("A1", "=SEQUENCE(1,16385)");
     model.evaluate();
-    assert_eq!(model._get_text("A1"), "#VALUE!");
+    assert_eq!(model._get_text("A1"), "#SPILL!");
 }
 
 #[test]

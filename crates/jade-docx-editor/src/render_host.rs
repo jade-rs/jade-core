@@ -402,6 +402,11 @@ pub trait CanvasRenderHost {
         false
     }
 
+    /// Sets rejected-band repaint mode and returns its previous value.
+    fn set_band_retry_painting(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
     /// Records that the given 0-based page was (re)painted in the current render
     /// pass, so its backing now holds valid pixels. Paired with the backing being
     /// invalidated on shrink/inflate. Default no-op.
@@ -411,6 +416,15 @@ pub trait CanvasRenderHost {
     /// for the current layout, so `page_has_rendered_pixels` reports `false`
     /// until a render repaints it. Default no-op.
     fn forget_page_pixels(&mut self, _page_index: usize) {}
+
+    /// Observe the raster under the installed band clip before any paint.
+    fn begin_page_raster_band(&mut self) {}
+
+    /// Take the final observation after restoring the band's outer clip.
+    fn end_page_raster_band(&mut self) {}
+
+    /// Commit the captured dirty rows on success or discard them.
+    fn finish_page_raster_band(&mut self, _valid: bool) {}
 
     /// Diagnostic counters exposed through `debugRendererStats`:
     /// `(context_rebuilds, context_rebuild_skips, canvas_inflates,

@@ -34,13 +34,14 @@ use crate::document::{
     SeqNumberFormat, Shading, Spacing, TabStop, Table, TableBorders, TableCell, TableCellMargins,
     TableColumn, TableLayoutMode, TableRow, TableRowAlignment, TableRowHeightRule, TextBoxBorder,
     TextBoxBorderStyle, TextBoxInsets, TextBoxLineEnd, TextBoxShape, TextBoxVerticalAlignment,
-    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, PAGE_BREAK_CHAR,
+    ThemeColorTransform, TocEntry, TocOptions, WrapMode, WrapPolygon, COLUMN_BREAK_STR,
+    PAGE_BREAK_CHAR, PAGE_BREAK_STR,
 };
 use crate::docx_xml::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids,
-    attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
-    paragraph_run_alternates, selected_run_alternate, DocxXmlDocument, DocxXmlError, XmlAttribute,
-    XmlElement, XmlNode, XmlNodeId,
+    attach_text_box_xml_ids, block_paragraph_xml_ids, clear_block_xml_ids, is_ruby_run,
+    is_transparent_run_container, paragraph_run_alternates, selected_run_alternate,
+    DocxXmlDocument, DocxXmlError, XmlAttribute, XmlElement, XmlNode, XmlNodeId,
 };
 use crate::field_datetime::{format_word_date, parse_core_property_datetime};
 use crate::number_format::format_note_marker;
@@ -257,34 +258,26 @@ impl BuiltinParagraphStyle {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RemovedRunProperties(Vec<(XmlNodeId, Vec<(usize, XmlNode)>)>);
 
-/// The child tags of the `properties` element (`w:rPr`, `w:pPr`) of the
-/// `element` (`w:r`, `w:p`) at `node_id`.
-fn declared_property_tags<'a>(
-    raw: Option<&'a DocxXmlDocument>,
+/// Checks whether the run at `node_id` declares a property in its `w:rPr`.
+fn declared_run_properties(
+    raw: Option<&DocxXmlDocument>,
     node_id: Option<XmlNodeId>,
-    element: &str,
-    properties: &str,
-) -> Vec<&'a str> {
-    node_id
+) -> impl Fn(&str) -> bool + '_ {
+    let children = node_id
         .and_then(|id| raw.and_then(|raw| raw.element(id)))
-        .filter(|node| node.name == element)
+        .filter(|node| node.name == "w:r")
         .and_then(|node| {
             node.children.iter().find_map(|child| match child {
-                XmlNode::Element(child) if child.name == properties => Some(child),
+                XmlNode::Element(child) if child.name == "w:rPr" => Some(child.children.as_slice()),
                 _ => None,
             })
         })
-        .map(|properties| {
-            properties
-                .children
-                .iter()
-                .filter_map(|child| match child {
-                    XmlNode::Element(element) => Some(element.name.as_str()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    move |tag| {
+        children
+            .iter()
+            .any(|child| matches!(child, XmlNode::Element(element) if element.name == tag))
+    }
 }
 
 /// Replaces the paragraph properties `old` resolves to with what `new`
@@ -506,7 +499,7 @@ fn rebase_run_style_properties(
     macro_rules! rebase {
         ($($field:ident => $direct:expr),* $(,)?) => {
             $(
-                if !$direct && run.$field == old.$field {
+                if run.$field == old.$field && run.$field != new.$field && !$direct {
                     run.$field = new.$field.clone();
                 }
             )*
@@ -519,13 +512,13 @@ fn rebase_run_style_properties(
     macro_rules! release {
         ($($field:ident => $direct:expr),* $(,)?) => {
             $(
-                if !$direct && run.$field == old.$field {
+                if run.$field.is_some() && run.$field == old.$field && !$direct {
                     run.$field = None;
                 }
             )*
         };
     }
-    let direct = run.direct_font_properties.clone();
+    let direct = &run.direct_font_properties;
     let font_direct = |provenance: bool, tag: &str| {
         if direct.known {
             provenance
@@ -573,7 +566,10 @@ fn rebase_run_style_properties(
         fonts => font_direct(direct.fonts.is_some(), "w:rFonts"),
     );
     // Underline's kind and color travel with the `w:u` that set it.
-    if !declared("w:u")
+    if (run.underline.is_some()
+        || run.underline_kind.is_some()
+        || run.underline_color.is_some()
+        || run.underline_theme_color.is_some())
         && (
             &run.underline,
             &run.underline_kind,
@@ -585,6 +581,7 @@ fn rebase_run_style_properties(
             &old.underline_color,
             &old.underline_theme_color,
         )
+        && !declared("w:u")
     {
         run.underline = None;
         run.underline_kind = None;
@@ -601,7 +598,7 @@ fn rebase_run_style_properties(
 /// fonts on screen only. Runs whose direct fonts are not known keep the
 /// comparison.
 fn release_inherited_fonts(run: &mut RunProperties, declared: impl Fn(&str) -> bool) {
-    let direct = run.direct_font_properties.clone();
+    let direct = &run.direct_font_properties;
     if !direct.known {
         return;
     }
@@ -660,7 +657,7 @@ fn release_inherited_fonts(run: &mut RunProperties, declared: impl Fn(&str) -> b
     if direct.text_scale.is_none() {
         run.text_scale = None;
     }
-    if !declared("w:lang") {
+    if (run.language.is_some() || run.east_asia_language.is_some()) && !declared("w:lang") {
         run.language = None;
         run.east_asia_language = None;
     }
@@ -2624,6 +2621,13 @@ struct SplitTailCopies {
     copies: HashMap<XmlNodeId, XmlNodeId>,
 }
 
+struct TerminalParagraphMarkCopy {
+    source: XmlNodeId,
+    parent: XmlNodeId,
+    position: usize,
+    tail: XmlElement,
+}
+
 #[derive(Clone, Copy)]
 struct MixedRunDrawing {
     child: usize,
@@ -3096,11 +3100,11 @@ impl WordDocument {
                 parse_roundtrip_xml || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
             let mut parsed_doc = if parse_roundtrip_xml {
                 let (parsed_doc, raw_document) =
-                    parser.parse_document_xml_with_raw_tree(&doc_part.content)?;
+                    parser.parse_normalized_document_xml_with_raw_tree(&doc_part.content)?;
                 document.raw_document = raw_document.ok();
                 parsed_doc
             } else {
-                parser.parse_document_xml_for_initial_render(&doc_part.content)?
+                parser.parse_normalized_document_xml_for_initial_render(&doc_part.content)?
             };
             if let Some(body) = parsed_doc.body.as_mut() {
                 Self::capture_direct_run_fonts(&mut body.elements);
@@ -5035,22 +5039,29 @@ impl WordDocument {
         }
     }
 
-    fn apply_run_font_defaults_to_elements(elements: &mut [BodyElement], styles: &StylesPart) {
+    fn apply_run_font_defaults_to_elements(
+        elements: &mut [BodyElement],
+        styles: &StylesPart,
+    ) -> bool {
+        let mut fonts_changed = false;
         for element in elements.iter_mut() {
             match element {
                 BodyElement::Paragraph(paragraph) => {
-                    Self::apply_run_font_defaults_to_paragraph(paragraph.as_mut(), styles);
+                    fonts_changed |=
+                        Self::apply_run_font_defaults_to_paragraph(paragraph.as_mut(), styles);
                 }
                 BodyElement::Table(table) => {
                     for row in &mut table.rows {
                         for cell in &mut row.cells {
-                            Self::apply_run_font_defaults_to_elements(&mut cell.blocks, styles);
+                            fonts_changed |=
+                                Self::apply_run_font_defaults_to_elements(&mut cell.blocks, styles);
                         }
                     }
                 }
                 BodyElement::Math(_) => {}
             }
         }
+        fonts_changed
     }
 
     fn apply_theme_to_elements(elements: &mut [BodyElement], theme: &ThemePart) {
@@ -5085,46 +5096,10 @@ impl WordDocument {
         let Some(styles) = self.styles_part.take() else {
             return;
         };
-        // The fonts of every run the defaults reach: the paragraph's own and
-        // those in its text boxes. Compared on the paragraph's runs alone, a
-        // text box run the defaults gave a theme font (`minorEastAsia`) was
-        // never resolved to its face, and its East Asian text had none.
-        fn collect_run_fonts(paragraph: &Paragraph, out: &mut Vec<Option<RunFonts>>) {
-            for run in &paragraph.runs {
-                out.push(
-                    run.properties
-                        .as_ref()
-                        .and_then(|props| props.fonts.clone()),
-                );
-                if let Some(text_box) = run.text_box.as_ref() {
-                    collect_block_run_fonts(&text_box.blocks, out);
-                }
-            }
-        }
-        fn collect_block_run_fonts(blocks: &[BodyElement], out: &mut Vec<Option<RunFonts>>) {
-            for block in blocks {
-                match block {
-                    BodyElement::Paragraph(paragraph) => collect_run_fonts(paragraph, out),
-                    BodyElement::Table(table) => {
-                        for cell in table.rows.iter().flat_map(|row| row.cells.iter()) {
-                            collect_block_run_fonts(&cell.blocks, out);
-                        }
-                    }
-                    BodyElement::Math(_) => {}
-                }
-            }
-        }
-        let run_fonts = |paragraph: &Paragraph| {
-            let mut fonts = Vec::new();
-            collect_run_fonts(paragraph, &mut fonts);
-            fonts
-        };
-        let filled = self
+        let fonts_changed = self
             .paragraph_mut(paragraph_index)
             .is_some_and(|paragraph| {
-                let before = run_fonts(paragraph);
-                Self::apply_run_font_defaults_to_paragraph(paragraph, &styles);
-                run_fonts(paragraph) != before
+                Self::apply_run_font_defaults_to_paragraph(paragraph, &styles)
             });
         self.styles_part = Some(styles);
         // The defaults name theme fonts (`w:eastAsiaTheme` and the like),
@@ -5132,7 +5107,7 @@ impl WordDocument {
         // text typed into an empty paragraph draws in a fallback face. This
         // runs on every keystroke and the theme is parsed from its XML, so
         // only for a run whose fonts the defaults just filled in.
-        if !filled {
+        if !fonts_changed {
             return;
         }
         if let Some(theme) = self.loaded_theme_part() {
@@ -5162,7 +5137,10 @@ impl WordDocument {
         }
     }
 
-    fn apply_run_font_defaults_to_paragraph(paragraph: &mut Paragraph, styles: &StylesPart) {
+    fn apply_run_font_defaults_to_paragraph(
+        paragraph: &mut Paragraph,
+        styles: &StylesPart,
+    ) -> bool {
         let paragraph_style_id = paragraph
             .properties
             .as_ref()
@@ -5175,20 +5153,23 @@ impl WordDocument {
         let mut fallback_props = RunProperties::default();
         let mut has_fallback = false;
         if let Some(defaults) = doc_default_run_props {
-            Self::merge_run_props_override(&mut fallback_props, defaults);
+            Self::merge_font_fallback_props(&mut fallback_props, defaults);
             has_fallback = true;
         }
         if let Some(style_props) = style_run_props.as_ref() {
-            Self::merge_run_props_override(&mut fallback_props, style_props);
+            Self::merge_font_fallback_props(&mut fallback_props, style_props);
             has_fallback = true;
         }
         // Most runs use the same paragraph defaults. Borrow their font-only
         // fallback, and build a separate value only for a character style.
-        let fallback_font_props = Self::clone_font_fallback_props(&fallback_props);
+        let fallback_font_props =
+            Self::has_font_fallback_props(&fallback_props).then_some(&fallback_props);
 
+        let mut fonts_changed = false;
         for run in &mut paragraph.runs {
             if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_run_font_defaults_to_elements(&mut text_box.blocks, styles);
+                fonts_changed |=
+                    Self::apply_run_font_defaults_to_elements(&mut text_box.blocks, styles);
             }
 
             if !has_fallback {
@@ -5200,12 +5181,13 @@ impl WordDocument {
                 .as_ref()
                 .and_then(|props| props.style.as_deref())
                 .and_then(|style_id| styles.resolve_character_run_properties(style_id));
+            let mut character_fallback;
             let run_fallback_props = if let Some(character_style_props) = character_style_props {
-                let mut props = fallback_props.clone();
-                Self::merge_run_props_override(&mut props, &character_style_props);
-                Self::clone_font_fallback_props(&props).map(std::borrow::Cow::Owned)
+                character_fallback = fallback_props.clone();
+                Self::merge_font_fallback_props(&mut character_fallback, &character_style_props);
+                Self::has_font_fallback_props(&character_fallback).then_some(&character_fallback)
             } else {
-                fallback_font_props.as_ref().map(std::borrow::Cow::Borrowed)
+                fallback_font_props
             };
             let Some(run_fallback_props) = run_fallback_props else {
                 continue;
@@ -5221,15 +5203,17 @@ impl WordDocument {
                     if !props.direct_font_properties.known {
                         props.capture_direct_font_properties();
                     }
-                    Self::fill_missing_font_props(props, &run_fallback_props);
+                    fonts_changed |= Self::fill_missing_font_props(props, run_fallback_props);
                 }
                 None => {
-                    let mut fallback_font_props = run_fallback_props.into_owned();
+                    let mut fallback_font_props = run_fallback_props.clone();
                     fallback_font_props.direct_font_properties.known = true;
+                    fonts_changed |= fallback_font_props.fonts.is_some();
                     run.properties = Some(fallback_font_props);
                 }
             }
         }
+        fonts_changed
     }
 
     /// A shape that sets no effects of its own draws the theme effect style
@@ -5500,38 +5484,22 @@ impl WordDocument {
         theme.apply_to_run_properties(props);
     }
 
-    fn clone_font_fallback_props(fallback: &RunProperties) -> Option<RunProperties> {
-        let has_fonts = fallback
-            .fonts
-            .as_ref()
-            .is_some_and(|fonts| !fonts.is_empty());
-        if fallback.font_size.is_none()
-            && fallback.font_family.is_none()
-            && fallback.kerning.is_none()
-            && fallback.text_scale.is_none()
-            && fallback.language.is_none()
-            && fallback.east_asia_language.is_none()
-            && fallback.authored_east_asia_font_hint.is_none()
-            && fallback.authored_east_asia_font_name.is_none()
-            && !has_fonts
-        {
-            return None;
-        }
-        Some(RunProperties {
-            font_size: fallback.font_size,
-            font_family: fallback.font_family.clone(),
-            kerning: fallback.kerning,
-            text_scale: fallback.text_scale,
-            fonts: fallback.fonts.clone(),
-            language: fallback.language.clone(),
-            east_asia_language: fallback.east_asia_language.clone(),
-            authored_east_asia_font_hint: fallback.authored_east_asia_font_hint,
-            authored_east_asia_font_name: fallback.authored_east_asia_font_name,
-            ..RunProperties::default()
-        })
+    fn has_font_fallback_props(fallback: &RunProperties) -> bool {
+        fallback.font_size.is_some()
+            || fallback.font_family.is_some()
+            || fallback.kerning.is_some()
+            || fallback.text_scale.is_some()
+            || fallback.language.is_some()
+            || fallback.east_asia_language.is_some()
+            || fallback.authored_east_asia_font_hint.is_some()
+            || fallback.authored_east_asia_font_name.is_some()
+            || fallback
+                .fonts
+                .as_ref()
+                .is_some_and(|fonts| !fonts.is_empty())
     }
 
-    fn merge_run_props_override(target: &mut RunProperties, source: &RunProperties) {
+    fn merge_font_fallback_props(target: &mut RunProperties, source: &RunProperties) {
         if source.font_size.is_some() {
             target.font_size = source.font_size;
         }
@@ -5567,7 +5535,7 @@ impl WordDocument {
         }
     }
 
-    fn fill_missing_font_props(target: &mut RunProperties, fallback: &RunProperties) {
+    fn fill_missing_font_props(target: &mut RunProperties, fallback: &RunProperties) -> bool {
         if target.font_size.is_none() {
             target.font_size = fallback.font_size;
         }
@@ -5594,12 +5562,13 @@ impl WordDocument {
         }
         match (&mut target.fonts, fallback.fonts.as_ref()) {
             (Some(target_fonts), Some(fallback_fonts)) => {
-                Self::fill_missing_run_fonts(target_fonts, fallback_fonts);
+                Self::fill_missing_run_fonts(target_fonts, fallback_fonts)
             }
             (None, Some(fallback_fonts)) => {
                 target.fonts = Some(fallback_fonts.clone());
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -5874,37 +5843,39 @@ impl WordDocument {
     /// theme reference under a font the run names itself would win over that
     /// name (a theme attribute shadows the name), and a heading style's
     /// `w:asciiTheme` drew text the run sets in ＭＳ 明朝 in the theme's face.
-    fn fill_missing_run_fonts(target: &mut RunFonts, fallback: &RunFonts) {
+    fn fill_missing_run_fonts(target: &mut RunFonts, fallback: &RunFonts) -> bool {
         fn fill(
             name: &mut Option<Rc<str>>,
             theme: &mut Option<Rc<str>>,
             fallback_name: &Option<Rc<str>>,
             fallback_theme: &Option<Rc<str>>,
-        ) {
+        ) -> bool {
             if name.is_none() && theme.is_none() {
                 *name = fallback_name.clone();
                 *theme = fallback_theme.clone();
+                return name.is_some() || theme.is_some();
             }
+            false
         }
-        fill(
+        let mut fonts_changed = fill(
             &mut target.ascii,
             &mut target.ascii_theme,
             &fallback.ascii,
             &fallback.ascii_theme,
         );
-        fill(
+        fonts_changed |= fill(
             &mut target.h_ansi,
             &mut target.h_ansi_theme,
             &fallback.h_ansi,
             &fallback.h_ansi_theme,
         );
-        fill(
+        fonts_changed |= fill(
             &mut target.east_asia,
             &mut target.east_asia_theme,
             &fallback.east_asia,
             &fallback.east_asia_theme,
         );
-        fill(
+        fonts_changed |= fill(
             &mut target.complex,
             &mut target.complex_theme,
             &fallback.complex,
@@ -5912,7 +5883,9 @@ impl WordDocument {
         );
         if target.hint.is_none() {
             target.hint = fallback.hint.clone();
+            fonts_changed |= target.hint.is_some();
         }
+        fonts_changed
     }
 
     /// Gives every shape that can hold text but has no `txbxContent` one empty
@@ -7095,7 +7068,7 @@ impl WordDocument {
         Self::visit_tables_in_elements(&body.elements, &mut visit)
     }
 
-    fn visit_tables_in_elements<'a, B>(
+    pub(crate) fn visit_tables_in_elements<'a, B>(
         elements: &'a [BodyElement],
         visit: &mut impl FnMut(&'a Table) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
@@ -7831,6 +7804,90 @@ impl WordDocument {
             .is_some_and(|document| document.bookmarks.is_empty())
             && has_no_hosted_surfaces(previous)
             && self.paragraph(index).is_some_and(has_no_hosted_surfaces)
+    }
+
+    /// Restores the two saved model paragraphs of a final-body join. The
+    /// caller rolls back the original XML journal, so keep their original
+    /// paragraph and run IDs and leave the raw XML untouched here.
+    pub(crate) fn restore_trailing_body_join(
+        &mut self,
+        index: usize,
+        first: &Paragraph,
+        last: &Paragraph,
+    ) -> bool {
+        if self.paragraph_surfaces.len() != index + 1
+            || self.body_surface_indices.last() != Some(&index)
+            || !self.can_restore_body_paragraph_in_place(index, first)
+            || !self.can_restore_body_paragraph_in_place(index, last)
+            || [first, last].iter().any(|paragraph| {
+                paragraph
+                    .properties
+                    .as_ref()
+                    .is_some_and(|properties| properties.section.is_some())
+            })
+        {
+            return false;
+        }
+        let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.last() else {
+            return false;
+        };
+        let [PathEntry::Element(body_index)] = path.as_slice() else {
+            return false;
+        };
+        let body_index = *body_index;
+
+        let Some(raw) = self.raw_document.as_ref() else {
+            return false;
+        };
+        let (Some(first_id), Some(last_id)) = (first.node_id, last.node_id) else {
+            return false;
+        };
+        let Some(survivor) = self.paragraph(index) else {
+            return false;
+        };
+        if survivor
+            .properties
+            .as_ref()
+            .is_some_and(|properties| properties.section.is_some())
+        {
+            return false;
+        }
+        let Some(survivor_id) = survivor.node_id else {
+            return false;
+        };
+        // Look up the surviving XML node. The original journal records
+        // what was removed; looking up its absent ID would walk the XML tree.
+        if (survivor_id != first_id && survivor_id != last_id) || raw.element(survivor_id).is_none()
+        {
+            return false;
+        }
+
+        let Some(document) = self.document_mut() else {
+            return false;
+        };
+        let (Some(body), Some(section)) = (document.body.as_mut(), document.sections.last_mut())
+        else {
+            return false;
+        };
+        if body.elements.len() != body_index + 1
+            || section.end != body.elements.len()
+            || section.start > body_index
+        {
+            return false;
+        }
+        let Some(BodyElement::Paragraph(survivor)) = body.elements.last_mut() else {
+            return false;
+        };
+        **survivor = first.clone();
+        body.elements
+            .push(BodyElement::from_paragraph(last.clone()));
+        section.end += 1;
+        self.paragraph_surfaces.push(ParagraphSurface::Body {
+            path: vec![PathEntry::Element(body_index + 1)],
+        });
+        self.body_surface_indices.push(index + 1);
+        self.text_metrics_cache.get_mut().invalidate_all();
+        true
     }
 
     pub(crate) fn body_paragraph_count(&self) -> usize {
@@ -32616,7 +32673,7 @@ impl WordDocument {
             }],
             Vec::new(),
         ))];
-        for level in &abstract_num.levels {
+        for level in abstract_num.levels.iter() {
             children.push(XmlNode::Element(Self::build_numbering_level_xml(
                 raw, level,
             )));
@@ -35824,22 +35881,15 @@ impl WordDocument {
         let mut before = Vec::new();
         let mut after = Vec::new();
         let mut seen = 0usize;
-        let mut index = 0usize;
+        let mut children = children.into_iter();
         let mut after_ppr: Option<XmlNode> = None;
 
-        while index < children.len() {
-            let child = children[index].clone();
-            if matches!(&child, XmlNode::Element(element) if element.name == "w:pPr") {
-                before.push(child.clone());
-                after_ppr = Some(child);
-                index += 1;
-                continue;
-            }
-
-            if let Some((field_nodes, field_len, consumed)) = group_fields
-                .then(|| Self::take_field_group(&children[index..]))
+        while !children.as_slice().is_empty() {
+            if let Some((field_len, consumed)) = group_fields
+                .then(|| Self::measure_field_group(children.as_slice()))
                 .flatten()
             {
+                let field_nodes = children.by_ref().take(consumed);
                 if display_offset <= seen {
                     if after.is_empty() {
                         if let Some(ppr) = after_ppr.take() {
@@ -35851,11 +35901,16 @@ impl WordDocument {
                     before.extend(field_nodes);
                 }
                 seen += field_len;
-                index += consumed;
                 continue;
             }
 
-            let child_len = display_len(&child);
+            let child = children.next().expect("a paragraph child remains");
+            if matches!(&child, XmlNode::Element(element) if element.name == "w:pPr") {
+                before.push(child.clone());
+                after_ppr = Some(child);
+                continue;
+            }
+
             if display_offset <= seen {
                 if after.is_empty() {
                     if let Some(ppr) = after_ppr.take() {
@@ -35863,7 +35918,11 @@ impl WordDocument {
                     }
                 }
                 after.push(child);
-            } else if display_offset >= seen + child_len {
+                continue;
+            }
+
+            let child_len = display_len(&child);
+            if display_offset >= seen + child_len {
                 before.push(child);
             } else {
                 let local_offset = display_offset - seen;
@@ -35881,7 +35940,6 @@ impl WordDocument {
                 }
             }
             seen += child_len;
-            index += 1;
         }
 
         if after.is_empty() {
@@ -35935,7 +35993,7 @@ impl WordDocument {
         let mut seen = 0;
         let mut index = 0;
         while index < nodes.len() {
-            if let Some((_, len, consumed)) = Self::take_field_group(&nodes[index..]) {
+            if let Some((len, consumed)) = Self::measure_field_group(&nodes[index..]) {
                 seen += len;
                 index += consumed;
             } else {
@@ -35946,7 +36004,7 @@ impl WordDocument {
         seen
     }
 
-    fn take_field_group(nodes: &[XmlNode]) -> Option<(Vec<XmlNode>, usize, usize)> {
+    fn measure_field_group(nodes: &[XmlNode]) -> Option<(usize, usize)> {
         let XmlNode::Element(first) = nodes.first()? else {
             return None;
         };
@@ -35972,7 +36030,7 @@ impl WordDocument {
                             result_start
                                 .map_or(0, |start| Self::grouped_display_len(&nodes[start..idx]))
                         });
-                    return Some((nodes[..=idx].to_vec(), len, idx + 1));
+                    return Some((len, idx + 1));
                 }
             } else if depth == 1 {
                 if Self::run_has_field_char(element, "separate") {
@@ -36474,7 +36532,32 @@ impl WordDocument {
         let (mut left, mut middle, tail) = match self.paragraph_mut(paragraph_index) {
             Some(paragraph) => {
                 let end = start.saturating_add(length);
-                let tail = split_runs_at_preserving_source(&mut paragraph.runs, end, &zero_width);
+                let tail = split_runs_at_preserving_source_with_binding(
+                    &mut paragraph.runs,
+                    end,
+                    &zero_width,
+                    crate::document::DrawingAtSplit::After,
+                    |inserted, existing| {
+                        // If all of the head was just typed before an authored
+                        // break, the original element still describes the tail.
+                        // Its binding keeps the break in its original container.
+                        if inserted.text.len() == length
+                            && matches!(
+                                existing.text.as_str(),
+                                "\n" | PAGE_BREAK_STR | COLUMN_BREAK_STR
+                            )
+                            && inserted.field.is_none()
+                            && inserted.image.is_none()
+                            && inserted.text_box.is_none()
+                            && inserted.node_id.is_some()
+                            && existing.node_id.is_none()
+                        {
+                            existing.node_id = inserted.node_id.take();
+                            existing.text_node_id = inserted.text_node_id.take();
+                            existing.revision_node_id = inserted.revision_node_id.take();
+                        }
+                    },
+                );
                 // A drawing right before the typed text stays with the text
                 // in front of it: the typed text's run is new, and would
                 // write the drawing again, as a copy only the insertion
@@ -37859,10 +37942,7 @@ impl WordDocument {
         paragraph_id: Option<XmlNodeId>,
     ) -> ZeroWidthRuns {
         let mut zero_width = ZeroWidthRuns::default();
-        let in_instructions = paragraph_id
-            .and_then(|id| raw.element(id))
-            .map(|element| Self::runs_in_field_instructions(&element.children))
-            .unwrap_or_default();
+        let mut in_instructions = None;
         for run in paragraph.runs.iter().filter(|run| run.text.is_empty()) {
             let Some(element) = run.node_id.and_then(|id| raw.element(id)) else {
                 continue;
@@ -37907,8 +37987,15 @@ impl WordDocument {
             // A result nested in a field's instruction (an IF's operand) is
             // text the model does not read either: it is part of the code.
             if !holds_more
-                && in_instructions.contains(&element.id)
                 && Self::run_element_holds_text(element)
+                && in_instructions
+                    .get_or_insert_with(|| {
+                        paragraph_id
+                            .and_then(|id| raw.element(id))
+                            .map(|element| Self::runs_in_field_instructions(&element.children))
+                            .unwrap_or_default()
+                    })
+                    .contains(&element.id)
             {
                 holds_more = true;
                 zero_width.mark_field_code(element.id);
@@ -37978,7 +38065,9 @@ impl WordDocument {
         run.children.iter().any(|child| {
             matches!(child, XmlNode::Element(element)
                 if (element.name == "w:t" || element.name == "w:delText")
-                    && Self::xml_text_len(element) > 0)
+                    && element.children.iter().any(|content| {
+                        matches!(content, XmlNode::Text(text) | XmlNode::CData(text) if !text.is_empty())
+                    }))
         })
     }
 
@@ -38046,8 +38135,7 @@ impl WordDocument {
         )
     }
 
-    /// Bind the note model to its fresh XML before counting editable paragraphs.
-    /// Display equations have `w:p` wrappers but no editable paragraph surface.
+    /// Resolve editable note paragraphs against their fresh part XML.
     fn note_paragraph_element_ids(
         &self,
         kind: NoteKind,
@@ -38055,22 +38143,6 @@ impl WordDocument {
         note_xml: &XmlElement,
         raw: &DocxXmlDocument,
     ) -> Vec<XmlNodeId> {
-        fn collect(blocks: &[BodyElement], ids: &mut Vec<XmlNodeId>) -> Option<()> {
-            for block in blocks {
-                match block {
-                    BodyElement::Paragraph(paragraph) => ids.push(paragraph.node_id?),
-                    BodyElement::Table(table) => {
-                        for row in &table.rows {
-                            for cell in &row.cells {
-                                collect(&cell.blocks, ids)?;
-                            }
-                        }
-                    }
-                    BodyElement::Math(_) => {}
-                }
-            }
-            Some(())
-        }
         let Some(note) = self
             .document
             .as_ref()
@@ -38078,20 +38150,10 @@ impl WordDocument {
         else {
             return Vec::new();
         };
-        let mut blocks = note.body.clone();
-        clear_block_xml_ids(&mut blocks);
-        attach_block_xml_ids(&mut blocks, note_xml, raw);
-        let mut ids = Vec::new();
-        if collect(&blocks, &mut ids).is_none() {
-            return Vec::new();
-        }
-        ids
+        block_paragraph_xml_ids(&note.body, note_xml, raw).unwrap_or_default()
     }
 
-    pub(crate) fn note_paragraph_xml(
-        &self,
-        index: usize,
-    ) -> Option<(String, DocxXmlDocument, XmlNodeId)> {
+    pub(crate) fn note_paragraph_xml(&self, index: usize) -> Option<NoteParagraphXml> {
         let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
             return None;
         };
@@ -38145,6 +38207,16 @@ impl WordDocument {
         index: usize,
         parts: &'a mut NoteParts,
     ) -> Option<(&'a DocxXmlDocument, XmlNodeId)> {
+        self.note_paragraph_xml_mut_in(index, parts)
+            .map(|(raw, id)| (&*raw, id))
+    }
+
+    /// The shared XML of a note paragraph for a pass that edits the notes part.
+    fn note_paragraph_xml_mut_in<'a>(
+        &self,
+        index: usize,
+        parts: &'a mut NoteParts,
+    ) -> Option<(&'a mut DocxXmlDocument, XmlNodeId)> {
         let ParagraphSurface::Note { kind, .. } = self.paragraph_surfaces.get(index)? else {
             return None;
         };
@@ -38154,7 +38226,7 @@ impl WordDocument {
         };
         let (_, raw) = slot
             .get_or_insert_with(|| self.parse_notes_part(*kind))
-            .as_ref()?;
+            .as_mut()?;
         let id = self.note_paragraph_xml_id(index, raw)?;
         Some((raw, id))
     }
@@ -38181,6 +38253,142 @@ impl WordDocument {
         update(&mut raw, id);
         self.upsert_xml_part_content(&part, raw.to_string().map_err(|error| error.to_string())?);
         Ok(())
+    }
+
+    /// Restores the paragraph marks after all run snapshots have been written.
+    /// Consecutive marks in the same notes part can share a write while they
+    /// leave its revision IDs and namespace declarations alone.
+    pub(crate) fn restore_paragraph_marks(
+        &mut self,
+        marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>)>,
+    ) -> crate::commands::CommandResult<()> {
+        self.restore_mark_xml(
+            marks.into_iter().map(|(index, properties)| {
+                (index, properties, RestoredMarkXml::CharacterProperties)
+            }),
+        )
+    }
+
+    /// Restores the captured paragraph properties as well as their model values.
+    pub(crate) fn restore_paragraph_property_snapshots(
+        &mut self,
+        marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>, Option<XmlElement>)>,
+    ) -> crate::commands::CommandResult<()> {
+        self.restore_mark_xml(
+            marks.into_iter().map(|(index, properties, xml)| {
+                (index, properties, RestoredMarkXml::Snapshot(xml))
+            }),
+        )
+    }
+
+    fn restore_mark_xml(
+        &mut self,
+        marks: impl IntoIterator<Item = (usize, Option<ParagraphProperties>, RestoredMarkXml)>,
+    ) -> crate::commands::CommandResult<()> {
+        use crate::commands::paragraph_property_sync::{
+            restore_note_paragraph_properties_in, restore_paragraph_properties_xml,
+            sync_paragraph_mark_properties_in, sync_paragraph_mark_run_properties_xml,
+            try_restore_note_paragraph_properties_in, try_sync_note_paragraph_mark,
+        };
+        use crate::commands::CommandError;
+
+        let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
+            Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
+            _ => None,
+        };
+        let mut marks = marks.into_iter().peekable();
+        let mut pending: Option<(NoteKind, String, DocxXmlDocument)> = None;
+        while let Some((index, properties, mark)) = marks.next() {
+            let kind = note_kind(self, index);
+            if pending
+                .as_ref()
+                .is_some_and(|(pending_kind, _, _)| Some(*pending_kind) != kind)
+            {
+                self.save_restored_note_marks(pending.take());
+            }
+
+            let Some(paragraph) = self.paragraph_mut(index) else {
+                self.save_restored_note_marks(pending);
+                return Err(CommandError::ParagraphUnavailable);
+            };
+            paragraph.properties = properties;
+
+            let continuing = pending.is_some();
+            let source = pending.take().or_else(|| {
+                let kind = kind.filter(|&kind| {
+                    marks
+                        .peek()
+                        .is_some_and(|(next, _, _)| note_kind(self, *next) == Some(kind))
+                })?;
+                let (part, raw) = self.parse_notes_part(kind)?;
+                Some((kind, part, raw))
+            });
+
+            if let Some((kind, part, mut raw)) = source {
+                let id = self.note_paragraph_xml_id(index, &raw);
+                let properties = self
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_run_properties.as_ref());
+                if id.is_some_and(|id| {
+                    (continuing || raw.follows_schema_rules())
+                        && match &mark {
+                            RestoredMarkXml::CharacterProperties => {
+                                try_sync_note_paragraph_mark(&mut raw, id, properties)
+                            }
+                            RestoredMarkXml::Snapshot(snapshot) => {
+                                try_restore_note_paragraph_properties_in(
+                                    &mut raw,
+                                    id,
+                                    snapshot.as_ref(),
+                                )
+                            }
+                        }
+                }) {
+                    pending = Some((kind, part, raw));
+                    continue;
+                }
+                if !continuing {
+                    if let Some(id) = id {
+                        match &mark {
+                            RestoredMarkXml::CharacterProperties => {
+                                sync_paragraph_mark_properties_in(&mut raw, id, properties);
+                            }
+                            RestoredMarkXml::Snapshot(snapshot) => {
+                                restore_note_paragraph_properties_in(
+                                    &mut raw,
+                                    id,
+                                    snapshot.as_ref(),
+                                );
+                            }
+                        }
+                        self.save_restored_note_marks(Some((kind, part, raw)));
+                    }
+                    continue;
+                }
+                // A change outside the batch must see the serialized result
+                // of the earlier marks, including any rebuilt paragraph XML.
+                self.save_restored_note_marks(Some((kind, part, raw)));
+            }
+            match mark {
+                RestoredMarkXml::CharacterProperties => {
+                    sync_paragraph_mark_run_properties_xml(self, index);
+                }
+                RestoredMarkXml::Snapshot(snapshot) => {
+                    restore_paragraph_properties_xml(self, index, snapshot.as_ref());
+                }
+            }
+        }
+        self.save_restored_note_marks(pending);
+        Ok(())
+    }
+
+    fn save_restored_note_marks(&mut self, pending: Option<(NoteKind, String, DocxXmlDocument)>) {
+        if let Some((_, part, raw)) = pending {
+            if let Ok(xml) = raw.to_string() {
+                self.upsert_xml_part_content(&part, xml);
+            }
+        }
     }
 
     /// Keep runs and split field results attached to their original note
@@ -38227,19 +38435,14 @@ impl WordDocument {
         write: bool,
     ) -> Result<(), String> {
         let result = if write {
-            let paragraph = self
-                .paragraph(index)
-                .cloned()
-                .ok_or_else(|| "note paragraph XML is missing".to_string());
-            paragraph.and_then(|paragraph| {
-                self.write_note_paragraph_xml(
-                    &note.part,
-                    &mut note.raw,
-                    note.paragraph,
-                    &paragraph,
-                    DrawingsToUpdate::None,
-                )
-            })
+            self.write_note_paragraph_xml(
+                &note.part,
+                &mut note.raw,
+                note.paragraph,
+                index,
+                DrawingsToUpdate::None,
+                &mut None,
+            )
         } else {
             Ok(())
         };
@@ -38307,11 +38510,13 @@ impl WordDocument {
         paragraph
             .children
             .iter()
-            .filter(|node| {
-                !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
-            })
+            .filter(|node| Self::is_inline_paragraph_child(node))
             .cloned()
             .collect()
+    }
+
+    fn is_inline_paragraph_child(node: &XmlNode) -> bool {
+        !matches!(node, XmlNode::Element(element) if element.name.rsplit(':').next() == Some("pPr"))
     }
 
     /// The inline XML (all but `w:pPr`) of each copy of paragraph `index`,
@@ -39547,11 +39752,20 @@ impl WordDocument {
     }
 
     pub fn paragraph(&self, index: usize) -> Option<&Paragraph> {
-        let surface = self.paragraph_surfaces.get(index)?;
+        Self::paragraph_on_surface(
+            self.document.as_deref()?,
+            self.paragraph_surfaces.get(index)?,
+        )
+    }
+
+    /// Resolves a captured surface against a live model or an undo snapshot.
+    fn paragraph_on_surface<'a>(
+        doc: &'a Document,
+        surface: &ParagraphSurface,
+    ) -> Option<&'a Paragraph> {
         match surface {
             ParagraphSurface::Math { .. } => None,
             ParagraphSurface::Body { path } => {
-                let doc = self.document.as_ref()?;
                 let body = doc.body.as_ref()?;
                 Self::locate_paragraph(&body.elements, path)
             }
@@ -39560,7 +39774,6 @@ impl WordDocument {
                 run_index,
                 block_path,
             } => {
-                let doc = self.document.as_ref()?;
                 let text_box = Self::locate_text_box(doc, host_path, *run_index)?;
                 Self::locate_paragraph(&text_box.blocks, block_path)
             }
@@ -39569,7 +39782,6 @@ impl WordDocument {
                 note_id,
                 path,
             } => {
-                let doc = self.document.as_ref()?;
                 let note = kind.notes(doc).get(note_id)?;
                 Self::locate_paragraph(&note.body, path)
             }
@@ -39577,35 +39789,35 @@ impl WordDocument {
     }
 
     pub fn paragraph_mut(&mut self, index: usize) -> Option<&mut Paragraph> {
-        let surface = self.paragraph_surfaces.get(index)?.clone();
+        let surface = self.paragraph_surfaces.get(index)?;
         match surface {
             ParagraphSurface::Math { .. } => None,
             ParagraphSurface::Body { path } => {
-                let doc = self.document_mut()?;
+                let doc = self.document.as_mut().map(Rc::make_mut)?;
                 let body = doc.body.as_mut()?;
-                Self::locate_paragraph_mut(&mut body.elements, &path)
+                Self::locate_paragraph_mut(&mut body.elements, path)
             }
             ParagraphSurface::TextBox {
                 host_path,
                 run_index,
                 block_path,
             } => {
-                let doc = self.document_mut()?;
-                let text_box = Self::locate_text_box_mut(doc, &host_path, run_index)?;
-                Self::locate_paragraph_mut(&mut text_box.blocks, &block_path)
+                let doc = self.document.as_mut().map(Rc::make_mut)?;
+                let text_box = Self::locate_text_box_mut(doc, host_path, *run_index)?;
+                Self::locate_paragraph_mut(&mut text_box.blocks, block_path)
             }
             ParagraphSurface::Note {
                 kind,
                 note_id,
                 path,
             } => {
-                let doc = self.document_mut()?;
+                let doc = self.document.as_mut().map(Rc::make_mut)?;
                 let notes = match kind {
                     NoteKind::Footnote => &mut doc.footnotes,
                     NoteKind::Endnote => &mut doc.endnotes,
                 };
-                let note = notes.get_mut(&note_id)?;
-                Self::locate_paragraph_mut(&mut note.body, &path)
+                let note = notes.get_mut(note_id)?;
+                Self::locate_paragraph_mut(&mut note.body, path)
             }
         }
     }
@@ -39945,11 +40157,12 @@ impl WordDocument {
     /// Detach the XML content before the join reuses its node IDs. Keeping the
     /// empty paragraph in its original slot lets the next join use the same
     /// indices without shifting the body model, XML paths or paragraph surfaces.
+    /// Returns the detached inline nodes in document order.
     pub(crate) fn defer_body_paragraph_removal(
         &mut self,
         surface: usize,
         deferred: &mut DeferredBodyParagraphRemovals,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<XmlNode>, String> {
         let Some(ParagraphSurface::Body { path }) = self.paragraph_surfaces.get(surface) else {
             return Err("a paragraph to remove has no body surface".into());
         };
@@ -39983,10 +40196,12 @@ impl WordDocument {
             .ok_or("a paragraph to remove has no XML element")?
             .children
             .len();
-        raw.remove_child_nodes(id, &(0..count).collect::<Vec<_>>())
+        let mut inline = raw
+            .remove_child_nodes(id, &(0..count).collect::<Vec<_>>())
             .map_err(|error| error.to_string())?;
         deferred.entries.push((body_index, position));
-        Ok(())
+        inline.retain(Self::is_inline_paragraph_child);
+        Ok(inline)
     }
 
     fn finish_deferred_body_paragraph_removals(
@@ -40761,6 +40976,11 @@ impl WordDocument {
                     Some((idx, ParagraphSurface::Body { path })) => (idx, path),
                     _ => return false,
                 };
+                let mark_copy = if references_before || objects_before != 0 {
+                    None
+                } else {
+                    self.prepare_terminal_paragraph_mark_copy(surface_index, &original_path, offset)
+                };
 
                 // A complex field's code runs are empty in the model; the
                 // split keeps them so the field stays whole on its side.
@@ -40802,21 +41022,29 @@ impl WordDocument {
                     (result.source_node_id, head_runs)
                 };
 
-                let (new_node_id_created, tail_run_copies) =
+                let (new_node_id_created, tail_run_copies, head_xml_unchanged) =
                     match (self.raw_document.as_mut(), source_node_id) {
                         (Some(raw), Some(source_node_id)) => {
-                            match Self::split_paragraph_element(
+                            let copied_mark = mark_copy
+                                .filter(|copy| copy.source == source_node_id)
+                                .and_then(|copy| {
+                                    Self::insert_terminal_paragraph_mark_copy(raw, copy)
+                                });
+                            if let Some(new_id) = copied_mark {
+                                (Some(new_id), SplitTailCopies::default(), true)
+                            } else if let Some((new_id, copies)) = Self::split_paragraph_element(
                                 raw,
                                 source_node_id,
                                 offset,
                                 objects_before,
                                 Some(&head_runs),
                             ) {
-                                Some((new_node_id, copies)) => (Some(new_node_id), copies),
-                                None => (None, SplitTailCopies::default()),
+                                (Some(new_id), copies, false)
+                            } else {
+                                (None, SplitTailCopies::default(), false)
                             }
                         }
-                        _ => (None, SplitTailCopies::default()),
+                        _ => (None, SplitTailCopies::default(), false),
                     };
 
                 if !self.update_paragraph_surfaces_after_body_split(surface_index, &original_path) {
@@ -40839,7 +41067,11 @@ impl WordDocument {
                 // A split moves drawings without changing them: rewriting
                 // them from the model dropped a text box's VML fallback.
                 if let Some(surface_idx) = self.surface_index_for_body(body_index) {
-                    self.sync_paragraph_text_preserving_drawings(surface_idx);
+                    if head_xml_unchanged {
+                        self.mark_paragraph_text_metrics_dirty(surface_idx);
+                    } else {
+                        self.sync_paragraph_text_preserving_drawings(surface_idx);
+                    }
                 }
                 if let Some(surface_idx) = self.surface_index_for_body(body_index + 1) {
                     self.sync_paragraph_text_preserving_drawings(surface_idx);
@@ -41848,6 +42080,197 @@ impl WordDocument {
         ids
     }
 
+    /// An end split leaves a single literal text run in place. Its raw run
+    /// must be complete and bound, and its paragraph mark must have no
+    /// section or revision to remove from the head.
+    fn prepare_terminal_paragraph_mark_copy(
+        &self,
+        surface_index: usize,
+        path: &[PathEntry],
+        offset: usize,
+    ) -> Option<TerminalParagraphMarkCopy> {
+        let [PathEntry::Element(element)] = path else {
+            return None;
+        };
+        let body = self.document.as_ref()?.body.as_ref()?;
+        if element + 1 != body.elements.len()
+            || surface_index + 1 != self.paragraph_count()
+            || self.revision_session().is_some()
+        {
+            return None;
+        }
+        let paragraph = body.elements[*element].as_paragraph()?;
+        if !paragraph.comment_ranges.is_empty()
+            || !paragraph.comment_markers.is_empty()
+            || paragraph
+                .properties
+                .as_ref()
+                .is_some_and(|props| props.section.is_some() || props.has_format_change)
+        {
+            return None;
+        }
+        let source = paragraph.node_id?;
+        let raw = self.raw_document.as_ref()?;
+        let parent = raw.parent_id(source)?;
+        if raw.element(parent)?.name != "w:body" {
+            return None;
+        }
+        let position = raw.path(source)?.as_slice().last().copied()? + 1;
+        let original = raw.element(source)?;
+        if original.name != "w:p" {
+            return None;
+        }
+        let (paragraph_properties, raw_runs) = match original.children.as_slice() {
+            [XmlNode::Element(props), runs @ ..] if props.name == "w:pPr" => {
+                if !Self::only_leaf_properties(
+                    props,
+                    &[
+                        "w:pStyle",
+                        "w:spacing",
+                        "w:ind",
+                        "w:jc",
+                        "w:keepNext",
+                        "w:widowControl",
+                    ],
+                ) {
+                    return None;
+                }
+                (&original.children[..1], runs)
+            }
+            runs => (&original.children[..0], runs),
+        };
+        match (paragraph.runs.as_slice(), raw_runs) {
+            ([], []) if offset == 0 => {}
+            ([run], [XmlNode::Element(raw_run)])
+                if Self::terminal_split_keeps_literal_run(run, offset, raw_run) => {}
+            _ => return None,
+        }
+        Some(TerminalParagraphMarkCopy {
+            source,
+            parent,
+            position,
+            tail: XmlElement {
+                id: original.id,
+                name: original.name.clone(),
+                attributes: original.attributes.clone(),
+                children: paragraph_properties.to_vec(),
+            },
+        })
+    }
+
+    fn only_leaf_properties(properties: &XmlElement, names: &[&str]) -> bool {
+        properties.children.iter().all(|child| {
+            matches!(child, XmlNode::Element(property)
+                if property.children.is_empty() && names.contains(&property.name.as_str()))
+        })
+    }
+
+    fn terminal_split_keeps_literal_run(run: &Run, offset: usize, raw: &XmlElement) -> bool {
+        if offset == 0
+            || offset != run.text.len()
+            || run.node_id != Some(raw.id)
+            || raw.name != "w:r"
+            || run.text_controls.is_some()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+            || run.field.is_some()
+            || run.hyperlink.is_some()
+            || run.revision.is_some()
+            || run.revision_node_id.is_some()
+            || !run.comment_reference_ids.is_empty()
+            || !run.footnote_reference_ids.is_empty()
+            || !run.endnote_reference_ids.is_empty()
+            || run.note_separator.is_some()
+            || run.has_footnote_ref
+            || run.has_endnote_ref
+            || run.text.chars().any(|character| {
+                character.is_control()
+                    || matches!(
+                        character,
+                        '\u{00AD}' | '\u{2011}' | crate::document::COLUMN_BREAK_CHAR
+                    )
+            })
+        {
+            return false;
+        }
+        let (properties, text) = match raw.children.as_slice() {
+            [XmlNode::Element(text)] => (&raw.children[..0], text),
+            [XmlNode::Element(props), XmlNode::Element(text)]
+                if props.name == "w:rPr"
+                    && props.attributes.is_empty()
+                    && !props.children.is_empty() =>
+            {
+                (props.children.as_slice(), text)
+            }
+            _ => return false,
+        };
+        let canonical_space = match text.attributes.as_slice() {
+            [] => !Self::needs_preserve(&run.text),
+            [attribute] if attribute.name == "xml:space" && attribute.value == "preserve" => {
+                Self::needs_preserve(&run.text)
+            }
+            _ => false,
+        };
+        text.name == "w:t"
+            && run.text_node_id == Some(text.id)
+            && canonical_space
+            && matches!(text.children.as_slice(), [XmlNode::Text(value)] if value == &run.text)
+            && Self::terminal_split_run_properties_match(run.properties.as_ref(), properties)
+    }
+
+    fn terminal_split_run_properties_match(
+        properties: Option<&RunProperties>,
+        raw: &[XmlNode],
+    ) -> bool {
+        let mut stated = properties.cloned().unwrap_or_default();
+        stated.keep_only_stated_font_properties();
+        // The writer gets these from the preserved XML children, or leaves
+        // them inherited. Any explicit children still fail `is_empty` below.
+        stated.language = None;
+        stated.east_asia_language = None;
+        stated.authored_east_asia_font_hint = None;
+        stated.authored_east_asia_font_name = None;
+        for child in raw {
+            let XmlNode::Element(property) = child else {
+                return false;
+            };
+            if !property.children.is_empty() {
+                return false;
+            }
+            match (property.name.as_str(), property.attributes.as_slice()) {
+                ("w:b", []) if stated.bold.take() == Some(true) => {}
+                ("w:i", []) if stated.italic.take() == Some(true) => {}
+                ("w:sz", [value]) if value.name == "w:val" => {
+                    let Ok(half_points) = value.value.parse::<u16>() else {
+                        return false;
+                    };
+                    if !matches!(value.value.as_bytes(), [b'1'..=b'9', ..])
+                        || !(1..=WORD_MAX_HALF_POINTS as u16).contains(&half_points)
+                        || stated.font_size.take() != Some(f32::from(half_points) / 2.0)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        stated.change.is_none() && stated.is_empty()
+    }
+
+    fn insert_terminal_paragraph_mark_copy(
+        raw: &mut DocxXmlDocument,
+        copy: TerminalParagraphMarkCopy,
+    ) -> Option<XmlNodeId> {
+        let tail = raw
+            .insert_node(copy.parent, copy.position, XmlNode::Element(copy.tail))
+            .ok()??;
+        if let Some(element) = raw.element_mut(tail) {
+            Self::refresh_paragraph_identity(element);
+        }
+        Some(tail)
+    }
+
     /// Splits the `w:p` at `paragraph_id` at text `offset`: the element keeps
     /// the head and a copy holding the tail goes right after it. Returns the
     /// copy's id and each XML run moved to the tail mapped to its copy.
@@ -42477,6 +42900,295 @@ impl WordDocument {
         paragraph_index: usize,
         restyled_runs: &[XmlNodeId],
     ) {
+        self.sync_paragraph_run_properties_in(
+            paragraph_index,
+            restyled_runs,
+            NoteParagraphSync::default(),
+        );
+    }
+
+    /// Keep one XML tree for adjacent note paragraphs whose formatting
+    /// rebuilds without source IDs, new namespaces, or revision elements.
+    pub(crate) fn sync_batched_run_properties(
+        &mut self,
+        index: usize,
+        next: Option<usize>,
+        restyled: &[XmlNodeId],
+        selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) {
+        self.sync_formatted_runs(
+            index,
+            next,
+            restyled,
+            RunFormattingMark::after_runs(selects_mark),
+            pending,
+            RunFormattingSource::None,
+        );
+    }
+
+    /// The font-size command updates its mark before saving the text runs.
+    pub(crate) fn sync_font_size_runs(
+        &mut self,
+        index: usize,
+        restyled: &[XmlNodeId],
+        selects_note_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) {
+        self.sync_formatted_runs(
+            index,
+            selects_note_mark.then(|| index + 1),
+            restyled,
+            if selects_note_mark {
+                RunFormattingMark::BeforeRuns
+            } else {
+                RunFormattingMark::None
+            },
+            pending,
+            RunFormattingSource::None,
+        );
+    }
+
+    /// Updates the selected runs and captures the mark's source XML for Undo
+    /// while the original paragraph is still available in the same tree.
+    pub(crate) fn sync_font_family_runs(
+        &mut self,
+        index: usize,
+        restyled: &[XmlNodeId],
+        selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) -> Option<XmlElement> {
+        let mut snapshot = None;
+        self.sync_formatted_runs(
+            index,
+            selects_mark.then(|| index + 1),
+            restyled,
+            RunFormattingMark::after_runs(selects_mark),
+            pending,
+            if selects_mark {
+                RunFormattingSource::CaptureMark(&mut snapshot)
+            } else {
+                RunFormattingSource::None
+            },
+        );
+        snapshot
+    }
+
+    fn sync_formatted_runs(
+        &mut self,
+        index: usize,
+        next: Option<usize>,
+        restyled: &[XmlNodeId],
+        mark: RunFormattingMark,
+        pending: &mut Option<NoteRunBatch>,
+        mut formatting_source: RunFormattingSource<'_>,
+    ) {
+        let note_kind = |doc: &Self, index| match doc.paragraph_surfaces.get(index) {
+            Some(ParagraphSurface::Note { kind, .. }) => Some(*kind),
+            _ => None,
+        };
+        let kind = note_kind(self, index);
+        let joins_batch = pending
+            .as_ref()
+            .is_some_and(|batch| Some(batch.kind) == kind);
+        let starts_batch =
+            kind.is_some_and(|kind| next.is_some_and(|next| note_kind(self, next) == Some(kind)));
+        let can_defer = (joins_batch || starts_batch)
+            && restyled.is_empty()
+            && self.paragraph(index).is_some_and(|paragraph| {
+                paragraph.node_id.is_none()
+                    && paragraph.runs.iter().all(Self::can_defer_note_run_write)
+            });
+        if !joins_batch || !can_defer {
+            self.flush_note_run_batch(pending.take());
+        }
+        let continuing = pending.is_some();
+        let batch = pending.take().or_else(|| {
+            let kind = kind.filter(|_| starts_batch && can_defer)?;
+            let part = self.ensure_notes_part(kind).ok()?;
+            #[cfg(test)]
+            NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
+            let raw = DocxXmlDocument::parse(&self.parts.get(&part)?.content).ok()?;
+            Some(NoteRunBatch { kind, part, raw })
+        });
+        let mark_after_runs = mark == RunFormattingMark::AfterRuns;
+        let mark_before_runs = mark == RunFormattingMark::BeforeRuns;
+        let mut sync = NoteParagraphSync {
+            source: None,
+            mark: mark_after_runs.then_some(index),
+        };
+        if let Some(mut batch) = batch {
+            let id = self.note_paragraph_xml_id(index, &batch.raw);
+            let canonical = continuing
+                || (batch
+                    .raw
+                    .root()
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name == "xmlns:w")
+                    && batch.raw.follows_schema_rules());
+            if let Some(id) = id.filter(|&id| {
+                canonical
+                    && batch
+                        .raw
+                        .element(id)
+                        .is_some_and(|paragraph| !paragraph.contains_revision_elements())
+                    && (!mark_before_runs || self.try_sync_note_mark_in(&mut batch.raw, id, index))
+            }) {
+                self.read_run_formatting_source(
+                    index,
+                    Some((&batch.raw, id)),
+                    std::mem::replace(&mut formatting_source, RunFormattingSource::None),
+                );
+                let runs = &self.paragraph(index).unwrap().runs;
+                if Self::rebuild_note_paragraph_children(
+                    &mut batch.raw,
+                    id,
+                    runs,
+                    DrawingsToUpdate::None,
+                )
+                .is_ok()
+                {
+                    let mark_written =
+                        mark_after_runs && self.try_sync_note_mark_in(&mut batch.raw, id, index);
+                    if !mark_written {
+                        batch.raw.rebuild_index_for_subtree(id);
+                    }
+                    if mark_after_runs && !mark_written {
+                        // The normal writer saves these runs first, then
+                        // reopens the part for a mark with special metadata.
+                        self.flush_note_run_batch(Some(batch));
+                        crate::commands::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            self, index,
+                        );
+                    } else {
+                        *pending = Some(batch);
+                    }
+                    return;
+                }
+            }
+
+            if continuing {
+                self.flush_note_run_batch(Some(batch));
+            } else if let Some(id) = id {
+                sync.source = Some((batch.part, batch.raw, id));
+            }
+        }
+        if mark_before_runs {
+            // A mark with source metadata keeps the two normal writes. The
+            // run writer must see the mark after the first serialization.
+            if let Some((part, mut raw, id)) = sync.source.take() {
+                crate::commands::paragraph_property_sync::sync_paragraph_mark_properties_in(
+                    &mut raw,
+                    id,
+                    self.paragraph_mark_run_properties(index),
+                );
+                if let Ok(xml) = raw.to_string() {
+                    self.upsert_xml_part_content(&part, xml);
+                }
+            } else {
+                crate::commands::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                    self, index,
+                );
+            }
+        }
+        let needs_note_source = match &formatting_source {
+            RunFormattingSource::None => false,
+            RunFormattingSource::CharacterStyles(changes) => {
+                !changes.is_empty() && self.styles_part.is_some()
+            }
+            RunFormattingSource::CaptureMark(_) => true,
+        };
+        if sync.source.is_none() && needs_note_source {
+            sync.source = self.note_paragraph_xml(index);
+        }
+        let source = sync.source.as_ref().map(|(_, raw, id)| (raw, *id));
+        self.read_run_formatting_source(index, source, formatting_source);
+        self.sync_paragraph_run_properties_in(index, restyled, sync);
+    }
+
+    fn read_run_formatting_source(
+        &mut self,
+        index: usize,
+        note: Option<(&DocxXmlDocument, XmlNodeId)>,
+        formatting_source: RunFormattingSource<'_>,
+    ) {
+        use crate::commands::paragraph_property_sync::{
+            paragraph_properties_xml_in, snapshot_body_or_text_box_properties,
+        };
+
+        match formatting_source {
+            RunFormattingSource::None => {}
+            RunFormattingSource::CharacterStyles(changes) => {
+                self.restyle_runs_character_style(index, changes, note);
+            }
+            RunFormattingSource::CaptureMark(snapshot) => {
+                *snapshot = if let Some((raw, id)) = note {
+                    paragraph_properties_xml_in(raw, id).cloned()
+                } else if self.is_note_paragraph_surface(index) {
+                    None
+                } else {
+                    snapshot_body_or_text_box_properties(self, index)
+                };
+            }
+        }
+    }
+
+    fn can_defer_note_run_write(run: &Run) -> bool {
+        run.node_id.is_none()
+            && run.text_node_id.is_none()
+            && run.revision_node_id.is_none()
+            && run.revision.is_none()
+            && run.image.is_none()
+            && run.text_box.is_none()
+            && run.math.is_none()
+            && run.field.is_none()
+            && run.hyperlink.is_none()
+            && run.text_controls.as_ref().is_none_or(|controls| {
+                controls.symbols.is_empty() && controls.source_alternate.is_none()
+            })
+            && run.properties.as_ref().is_none_or(|properties| {
+                properties.change.is_none()
+                    && properties.ruby.is_none()
+                    && properties.text_effects.is_none()
+                    && properties
+                        .preserved_rpr
+                        .0
+                        .iter()
+                        .all(Self::can_defer_preserved_note_run_property)
+            })
+    }
+
+    fn can_defer_preserved_note_run_property(node: &XmlNode) -> bool {
+        let XmlNode::Element(element) = node else {
+            return true;
+        };
+        // Authored leaf properties such as w:lang and w:noProof survive a
+        // rebuild using the namespace already declared on the notes root.
+        element.name.starts_with("w:")
+            && element.children.is_empty()
+            && element.attributes.iter().all(|attribute| {
+                attribute.name.starts_with("w:")
+                    || attribute.name.starts_with("xml:")
+                    || !attribute.name.contains(':')
+            })
+            && !element.contains_revision_elements()
+    }
+
+    pub(crate) fn flush_note_run_batch(&mut self, pending: Option<NoteRunBatch>) {
+        if let Some(batch) = pending {
+            if let Ok(xml) = self.serialize_story_part(&batch.raw) {
+                self.upsert_xml_part_content(&batch.part, xml);
+            }
+        }
+    }
+
+    fn sync_paragraph_run_properties_in(
+        &mut self,
+        paragraph_index: usize,
+        restyled_runs: &[XmlNodeId],
+        mut note: NoteParagraphSync,
+    ) {
         // TC fields have no inline model run. Formatting splits text runs but
         // does not move text, so retain their source offsets and neighboring
         // range markers across the sync.
@@ -42505,9 +43217,9 @@ impl WordDocument {
                     }
                 }
                 // A text box paragraph is written to the DrawingML box and its
-                // VML fallback, and a note's part is reparsed on every sync, so
-                // a run id does not address every element to reset. Rebuild
-                // those runs from the model as a split fragment instead.
+                // VML fallback, and a note's live run ids may be unbound or
+                // belong to a previous parse. Rebuild those runs from the
+                // model as split fragments.
                 _ => {
                     if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
                         for run in &mut paragraph.runs {
@@ -42521,7 +43233,7 @@ impl WordDocument {
                 }
             }
         }
-        self.sync_paragraph_text_with_options(paragraph_index, DrawingsToUpdate::None);
+        self.sync_paragraph_text_in(paragraph_index, DrawingsToUpdate::None, &mut note);
         if !tc_fields.is_empty() {
             if let Some(paragraph_id) = tc_paragraph_id {
                 if let Some(raw) = self.raw_document.as_mut() {
@@ -42531,6 +43243,11 @@ impl WordDocument {
                     raw.rebuild_index_for_subtree(paragraph_id);
                 }
             }
+        }
+        if let Some(index) = note.mark {
+            crate::commands::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                self, index,
+            );
         }
     }
 
@@ -42839,23 +43556,29 @@ impl WordDocument {
         restored
     }
 
-    /// The XML element of each run of `paragraph` (paragraph `index`), and,
-    /// for a note's paragraph, the note part that holds them: the body's XML
-    /// does not. Looked up there, a property a footnote's run declares read
-    /// as its old style's, and a style set on the note took the run's italic.
-    fn run_xml_ids(
+    /// The source XML of a note paragraph and its run IDs in that part.
+    /// Other paragraphs already carry their body bindings.
+    fn note_run_xml_ids(
         &self,
         index: usize,
         paragraph: &Paragraph,
-    ) -> (Option<DocxXmlDocument>, Vec<Option<XmlNodeId>>) {
-        match self.note_paragraph_xml(index) {
-            Some((_, raw, id)) => {
-                let bound = formatting_revisions::bind_note_paragraph(paragraph, &raw, id);
-                let ids = bound.runs.iter().map(|run| run.node_id).collect();
-                (Some(raw), ids)
-            }
-            None => (None, paragraph.runs.iter().map(|run| run.node_id).collect()),
-        }
+    ) -> Option<(NoteParagraphXml, Vec<Option<XmlNodeId>>)> {
+        let source = self.note_paragraph_xml(index)?;
+        let (_, raw, id) = &source;
+        let ids = Self::bind_note_run_xml_ids(paragraph, raw, *id);
+        Some((source, ids))
+    }
+
+    fn bind_note_run_xml_ids(
+        paragraph: &Paragraph,
+        raw: &DocxXmlDocument,
+        id: XmlNodeId,
+    ) -> Vec<Option<XmlNodeId>> {
+        formatting_revisions::bind_note_paragraph(paragraph, raw, id)
+            .runs
+            .iter()
+            .map(|run| run.node_id)
+            .collect()
     }
 
     /// Gives the runs at `runs` of `paragraph_index`, which were styled by
@@ -42875,37 +43598,62 @@ impl WordDocument {
         runs: std::ops::Range<usize>,
         previous_style: Option<&str>,
     ) {
+        self.restyle_runs(paragraph_index, runs, previous_style, false);
+    }
+
+    pub(crate) fn restyle_joined_runs_from(
+        &mut self,
+        paragraph_index: usize,
+        runs: std::ops::Range<usize>,
+        previous_style: Option<&str>,
+    ) {
+        self.restyle_runs(paragraph_index, runs, previous_style, true);
+    }
+
+    fn restyle_runs(
+        &mut self,
+        paragraph_index: usize,
+        runs: std::ops::Range<usize>,
+        previous_style: Option<&str>,
+        joined: bool,
+    ) {
+        let (Some(styles), Some(paragraph)) =
+            (self.styles_part.as_ref(), self.paragraph(paragraph_index))
+        else {
+            return;
+        };
+        let style = crate::commands::delete_text::style_of(paragraph);
+        let default_style = styles.default_paragraph_style_id();
+        if style.or(default_style) == previous_style.or(default_style) {
+            return;
+        }
+        let paragraph_id = paragraph.node_id;
+        if joined {
+            // Joined runs moved in the XML tree. Refresh only when their
+            // direct properties will be read for a different style.
+            if let (Some(raw), Some(id)) = (self.raw_document.as_mut(), paragraph_id) {
+                raw.rebuild_index_for_subtree(id);
+            }
+        }
         // A run's fonts hold the theme's font names, resolved at load; the
         // styles name the theme's fonts by key. Compared unresolved, a run's
         // fonts never matched the old style's, so a heading turned body text
         // kept the heading's fonts on screen only.
         let theme = self.loaded_theme_part();
-        let Some(styles) = self.styles_part.as_ref() else {
+        let (Some(styles), Some(paragraph)) =
+            (self.styles_part.as_ref(), self.paragraph(paragraph_index))
+        else {
             return;
         };
-        let Some(paragraph) = self.paragraph(paragraph_index) else {
-            return;
-        };
-        let style = paragraph
-            .properties
+        let style = crate::commands::delete_text::style_of(paragraph);
+        let note = self.note_run_xml_ids(paragraph_index, paragraph);
+        let raw = note
             .as_ref()
-            .and_then(|props| props.style.as_deref());
-        let default_style = styles.default_paragraph_style_id();
-        if style.or(default_style) == previous_style.or(default_style) {
-            return;
-        }
-        let (note_raw, run_ids) = self.run_xml_ids(paragraph_index, paragraph);
-        let raw = note_raw.as_ref().or(self.raw_document.as_ref());
-        let mut restyled = Vec::new();
-        for (index, run) in paragraph.runs.iter().enumerate() {
-            if !runs.contains(&index) {
-                continue;
-            }
-            let Some(props) = run.properties.as_ref() else {
-                continue;
-            };
+            .map(|((_, raw, _), _)| raw)
+            .or(self.raw_document.as_ref());
+        let resolve_inherited = |character_style: Option<Rc<str>>| {
             let character = RunProperties {
-                style: props.style.clone(),
+                style: character_style,
                 ..Default::default()
             };
             let mut old = styles
@@ -42918,10 +43666,40 @@ impl WordDocument {
                 Self::apply_theme_fonts_to_run_props(&mut old, theme);
                 Self::apply_theme_fonts_to_run_props(&mut new, theme);
             }
-            let declared = declared_property_tags(raw, run_ids[index], "w:r", "w:rPr");
+            (old, new)
+        };
+        // Paragraph styles and the theme are fixed for this edit. Bound the
+        // scratch space for paragraphs with a different style on every run.
+        const MAX_CACHED_CHARACTER_STYLES: usize = 8;
+        let mut inherited = HashMap::new();
+        let mut restyled = Vec::new();
+        for (index, run) in paragraph
+            .runs
+            .iter()
+            .enumerate()
+            .take(runs.end)
+            .skip(runs.start)
+        {
+            let Some(props) = run.properties.as_ref() else {
+                continue;
+            };
+            let key = props.style.as_deref();
+            let uncached;
+            let (old, new) = if inherited.len() < MAX_CACHED_CHARACTER_STYLES {
+                inherited
+                    .entry(key)
+                    .or_insert_with(|| resolve_inherited(props.style.clone()))
+            } else if let Some(cached) = inherited.get(&key) {
+                cached
+            } else {
+                uncached = resolve_inherited(props.style.clone());
+                &uncached
+            };
+            let id = note.as_ref().map_or(run.node_id, |(_, ids)| ids[index]);
+            let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
-            rebase_run_style_properties(&mut props, &old, &new, |tag| declared.contains(&tag));
-            release_inherited_fonts(&mut props, |tag| declared.contains(&tag));
+            rebase_run_style_properties(&mut props, old, new, declared);
+            release_inherited_fonts(&mut props, declared);
             restyled.push((index, props));
         }
         let restyled_any = !restyled.is_empty();
@@ -42946,27 +43724,44 @@ impl WordDocument {
     /// a change of paragraph style. Without it a run taken out of a 9pt
     /// character style kept 9pt on screen and showed its paragraph's size
     /// once reopened.
-    pub(crate) fn restyle_runs_character_style(
+    fn restyle_runs_character_style(
         &mut self,
         paragraph_index: usize,
-        changes: &[(usize, Option<Rc<str>>)],
+        changes: &[CharacterStyleChange],
+        note: Option<(&DocxXmlDocument, XmlNodeId)>,
     ) {
         if changes.is_empty() {
             return;
         }
         let theme = self.loaded_theme_part();
-        let Some(styles) = self.styles_part.as_ref() else {
-            return;
-        };
-        let Some(paragraph) = self.paragraph(paragraph_index) else {
+        let (Some(styles), Some(paragraph)) =
+            (self.styles_part.as_ref(), self.paragraph(paragraph_index))
+        else {
             return;
         };
         let paragraph_style = paragraph
             .properties
             .as_ref()
             .and_then(|props| props.style.as_deref());
-        let (note_raw, run_ids) = self.run_xml_ids(paragraph_index, paragraph);
-        let raw = note_raw.as_ref().or(self.raw_document.as_ref());
+        let ids = note.map(|(raw, id)| Self::bind_note_run_xml_ids(paragraph, raw, id));
+        let raw = note.map(|(raw, _)| raw).or(self.raw_document.as_ref());
+        let resolve_inherited = |style| {
+            let character = RunProperties {
+                style,
+                ..Default::default()
+            };
+            let mut inherited = styles
+                .resolve_effective_run_properties(paragraph_style, Some(&character))
+                .unwrap_or_default();
+            if let Some(theme) = theme.as_ref() {
+                Self::apply_theme_fonts_to_run_props(&mut inherited, theme);
+            }
+            inherited
+        };
+        // Inheritance is shared by runs with the same old and new styles.
+        // Direct XML still has to be read for each run.
+        let cache_limit = if changes.len() > 1 { 8 } else { 0 };
+        let mut inherited = HashMap::new();
         let mut restyled = Vec::new();
         for (index, previous) in changes {
             let Some(run) = paragraph.runs.get(*index) else {
@@ -42975,30 +43770,27 @@ impl WordDocument {
             let Some(props) = run.properties.as_ref() else {
                 continue;
             };
-            let character = |style: Option<Rc<str>>| RunProperties {
-                style,
-                ..Default::default()
+            let key = (previous.as_deref(), props.style.as_deref());
+            let resolve_pair = || {
+                (
+                    resolve_inherited(previous.clone()),
+                    resolve_inherited(props.style.clone()),
+                )
             };
-            let mut old = styles
-                .resolve_effective_run_properties(
-                    paragraph_style,
-                    Some(&character(previous.clone())),
-                )
-                .unwrap_or_default();
-            let mut new = styles
-                .resolve_effective_run_properties(
-                    paragraph_style,
-                    Some(&character(props.style.clone())),
-                )
-                .unwrap_or_default();
-            if let Some(theme) = theme.as_ref() {
-                Self::apply_theme_fonts_to_run_props(&mut old, theme);
-                Self::apply_theme_fonts_to_run_props(&mut new, theme);
-            }
-            let declared = declared_property_tags(raw, run_ids[*index], "w:r", "w:rPr");
+            let uncached;
+            let (old, new) = if inherited.len() < cache_limit {
+                inherited.entry(key).or_insert_with(resolve_pair)
+            } else if let Some(cached) = inherited.get(&key) {
+                cached
+            } else {
+                uncached = resolve_pair();
+                &uncached
+            };
+            let id = ids.as_ref().map_or(run.node_id, |ids| ids[*index]);
+            let declared = &declared_run_properties(raw, id);
             let mut props = props.clone();
-            rebase_run_style_properties(&mut props, &old, &new, |tag| declared.contains(&tag));
-            release_inherited_fonts(&mut props, |tag| declared.contains(&tag));
+            rebase_run_style_properties(&mut props, old, new, declared);
+            release_inherited_fonts(&mut props, declared);
             restyled.push((*index, props));
         }
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
@@ -43010,6 +43802,26 @@ impl WordDocument {
         if let Some(theme) = theme.as_ref() {
             self.apply_theme_fonts_at(paragraph_index, theme);
         }
+    }
+
+    /// Resolves the new style and writes the runs. The notes part that
+    /// supplied their direct properties is still current during this edit.
+    pub(crate) fn sync_character_style_runs(
+        &mut self,
+        paragraph_index: usize,
+        changes: &[CharacterStyleChange],
+        restyled_runs: &[XmlNodeId],
+        selects_mark: bool,
+        pending: &mut Option<NoteRunBatch>,
+    ) {
+        self.sync_formatted_runs(
+            paragraph_index,
+            selects_mark.then(|| paragraph_index + 1),
+            restyled_runs,
+            RunFormattingMark::after_runs(selects_mark),
+            pending,
+            RunFormattingSource::CharacterStyles(changes),
+        );
     }
 
     /// Reads `styles.xml` again after an edit added to it, resolving theme
@@ -43287,10 +44099,19 @@ impl WordDocument {
         paragraph_index: usize,
         drawings: DrawingsToUpdate,
     ) {
+        self.sync_paragraph_text_in(paragraph_index, drawings, &mut NoteParagraphSync::default());
+    }
+
+    fn sync_paragraph_text_in(
+        &mut self,
+        paragraph_index: usize,
+        drawings: DrawingsToUpdate,
+        note: &mut NoteParagraphSync,
+    ) {
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
             crate::commands::text_edit::normalize_ruby_bases(&mut paragraph.runs);
         }
-        self.sync_paragraph_xml(paragraph_index, drawings);
+        self.sync_paragraph_xml(paragraph_index, drawings, note);
         // After the XML sync: it prunes emptied runs, which moves run indices
         // too.
         self.repoint_hosted_text_box_surfaces(paragraph_index);
@@ -43433,7 +44254,12 @@ impl WordDocument {
         }
     }
 
-    fn sync_paragraph_xml(&mut self, paragraph_index: usize, drawings: DrawingsToUpdate) {
+    fn sync_paragraph_xml(
+        &mut self,
+        paragraph_index: usize,
+        drawings: DrawingsToUpdate,
+        note: &mut NoteParagraphSync,
+    ) {
         if self.paragraph(paragraph_index).is_some_and(|paragraph| {
             paragraph
                 .runs
@@ -43573,31 +44399,8 @@ impl WordDocument {
                     Self::refresh_text_box_text(text_box);
                 }
             }
-            ParagraphSurface::Note {
-                kind,
-                note_id,
-                path,
-            } => {
-                let paragraph = match self.paragraph(paragraph_index) {
-                    Some(paragraph) => paragraph.clone(),
-                    None => return,
-                };
-                let paragraph_ordinal = match self
-                    .document
-                    .as_ref()
-                    .and_then(|doc| kind.notes(doc).get(&note_id))
-                    .and_then(|note| Self::paragraph_ordinal_for_path(&note.body, &path))
-                {
-                    Some(value) => value,
-                    None => return,
-                };
-                let _ = self.sync_note_paragraph_xml(
-                    kind,
-                    &note_id,
-                    paragraph_ordinal,
-                    &paragraph,
-                    drawings,
-                );
+            ParagraphSurface::Note { kind, .. } => {
+                let _ = self.sync_note_paragraph_xml(paragraph_index, kind, drawings, note);
             }
         }
 
@@ -43761,57 +44564,30 @@ impl WordDocument {
 
     fn sync_note_paragraph_xml(
         &mut self,
+        index: usize,
         kind: NoteKind,
-        note_id: &str,
-        paragraph_ordinal: usize,
-        paragraph: &Paragraph,
         drawings: DrawingsToUpdate,
+        note: &mut NoteParagraphSync,
     ) -> Result<(), String> {
         let part_path = self.ensure_notes_part(kind)?;
-        let existing = self
-            .read_xml_part_content(&part_path)
-            .ok_or_else(|| format!("missing {part_path}"))?;
-        let mut notes_doc = DocxXmlDocument::parse(&existing).map_err(|err| err.to_string())?;
-        let note_element_id = notes_doc
-            .root()
-            .children
-            .iter()
-            .find_map(|child| match child {
-                XmlNode::Element(element)
-                    if element.name == kind.note_tag()
-                        && element
-                            .attributes
-                            .iter()
-                            .any(|attr| attr.name == "w:id" && attr.value == note_id) =>
-                {
-                    Some(element.id)
-                }
-                _ => None,
-            })
-            .ok_or_else(|| format!("{} {note_id} was not found", kind.story()))?;
-
-        let mut paragraph_ids = Vec::new();
-        if let Some(note_element) = notes_doc.element(note_element_id) {
-            paragraph_ids =
-                self.note_paragraph_element_ids(kind, note_id, note_element, &notes_doc);
-        }
-        let paragraph_id = paragraph_ids
-            .get(paragraph_ordinal)
-            .copied()
-            .ok_or_else(|| {
-                format!(
-                    "{} paragraph {paragraph_ordinal} is out of range",
-                    kind.story()
-                )
-            })?;
-
-        self.write_note_paragraph_xml(
-            &part_path,
-            &mut notes_doc,
-            paragraph_id,
-            paragraph,
-            drawings,
-        )
+        let (mut raw, id) = match note.source.take().filter(|(part, _, _)| part == &part_path) {
+            Some((_, raw, id)) => (raw, id),
+            None => {
+                let existing = self
+                    .parts
+                    .get(&part_path)
+                    .ok_or_else(|| format!("missing {part_path}"))?;
+                #[cfg(test)]
+                NOTE_PART_PARSES.with(|parses| parses.set(parses.get() + 1));
+                let raw =
+                    DocxXmlDocument::parse(&existing.content).map_err(|err| err.to_string())?;
+                let id = self
+                    .note_paragraph_xml_id(index, &raw)
+                    .ok_or_else(|| "note paragraph XML is missing".to_string())?;
+                (raw, id)
+            }
+        };
+        self.write_note_paragraph_xml(&part_path, &mut raw, id, index, drawings, &mut note.mark)
     }
 
     fn write_note_paragraph_xml(
@@ -43819,37 +44595,123 @@ impl WordDocument {
         part_path: &str,
         notes_doc: &mut DocxXmlDocument,
         paragraph_id: XmlNodeId,
-        paragraph: &Paragraph,
+        index: usize,
+        drawings: DrawingsToUpdate,
+        mark: &mut Option<usize>,
+    ) -> Result<(), String> {
+        let runs = &self
+            .paragraph(index)
+            .ok_or("note paragraph is missing")?
+            .runs;
+        Self::rebuild_note_paragraph_children(notes_doc, paragraph_id, runs, drawings)?;
+        let mark_written =
+            mark.is_some_and(|index| self.try_sync_note_mark_in(notes_doc, paragraph_id, index));
+        // The caller discards this tree after serialization, which walks
+        // the nodes directly and needs no index for the new run bindings.
+        let serialized = self.serialize_story_part(notes_doc)?;
+        self.upsert_xml_part_content(part_path, serialized);
+        if mark_written {
+            *mark = None;
+        }
+        Ok(())
+    }
+
+    fn try_sync_note_mark_in(
+        &self,
+        raw: &mut DocxXmlDocument,
+        paragraph: XmlNodeId,
+        index: usize,
+    ) -> bool {
+        crate::commands::paragraph_property_sync::try_sync_note_paragraph_mark(
+            raw,
+            paragraph,
+            self.paragraph_mark_run_properties(index),
+        )
+    }
+
+    fn paragraph_mark_run_properties(&self, index: usize) -> Option<&RunProperties> {
+        self.paragraph(index)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|properties| properties.mark_run_properties.as_ref())
+    }
+
+    fn rebuild_note_paragraph_children(
+        notes_doc: &mut DocxXmlDocument,
+        paragraph_id: XmlNodeId,
+        runs: &[Run],
         drawings: DrawingsToUpdate,
     ) -> Result<(), String> {
-        let old_children = {
-            let paragraph_element = notes_doc
-                .element_mut(paragraph_id)
-                .ok_or_else(|| "failed to locate note paragraph".to_string())?;
-            std::mem::take(&mut paragraph_element.children)
-        };
-        let mut runs = paragraph.runs.clone();
-        let mut new_children =
-            Self::build_paragraph_children_in(notes_doc, old_children, &mut runs, drawings, &[]);
+        let paragraph = notes_doc
+            .element_mut(paragraph_id)
+            .ok_or_else(|| "failed to locate note paragraph".to_string())?;
+        let old_children = std::mem::take(&mut paragraph.children);
+        let new_children =
+            Self::build_note_paragraph_children(notes_doc, old_children, runs, drawings);
+        if let Some(paragraph) = notes_doc.element_mut(paragraph_id) {
+            paragraph.children = new_children;
+        }
+        Ok(())
+    }
+
+    fn build_note_paragraph_children(
+        doc: &mut DocxXmlDocument,
+        mut old_children: Vec<XmlNode>,
+        runs: &[Run],
+        drawings: DrawingsToUpdate,
+    ) -> Vec<XmlNode> {
+        let properties_count = usize::from(matches!(
+            old_children.first(),
+            Some(XmlNode::Element(element))
+                if element.name == "w:pPr" && !Self::element_contains_any_run(element)
+        ));
+        // Plain note runs have no local bindings to retain. With only direct
+        // text runs in the source, the general writer emits these same runs
+        // and drops the old ones. Build them from borrowed model runs.
+        if runs.iter().any(|run| !run.text.is_empty())
+            && runs.iter().all(Self::can_defer_note_run_write)
+            && old_children[properties_count..]
+                .iter()
+                .all(Self::is_plain_note_run_element)
+        {
+            old_children.truncate(properties_count);
+            old_children.reserve(runs.len());
+            old_children.extend(runs.iter().filter_map(|run| {
+                let (element, _) = Self::create_run_element(doc, run)?;
+                Some(XmlNode::Element(element))
+            }));
+            return old_children;
+        }
+
+        // A note part's node IDs are local to this parse. The general writer
+        // attaches them to a temporary model while it matches source nodes.
+        let mut runs = runs.to_vec();
+        let mut children =
+            Self::build_paragraph_children_in(doc, old_children, &mut runs, drawings, &[]);
         // The generic writer prunes contentless runs. An empty text run in
-        // a styled note still carries the paragraph's inherited font metrics;
-        // retain it so saving/reopening agrees with the in-memory paragraph.
+        // a styled note still carries the paragraph's inherited font metrics.
         if runs.iter().all(|run| run.text.is_empty())
             && runs
                 .iter()
                 .any(|run| run.node_id.is_none() && run.field.is_none() && run.math.is_none())
         {
-            let (text, _) = Self::create_text_element(notes_doc, "", "w:t");
-            let run = notes_doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
-            new_children.push(XmlNode::Element(run));
+            let (text, _) = Self::create_text_element(doc, "", "w:t");
+            let run = doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
+            children.push(XmlNode::Element(run));
         }
-        if let Some(paragraph_element) = notes_doc.element_mut(paragraph_id) {
-            paragraph_element.children = new_children;
-        }
-        notes_doc.rebuild_index_for_subtree(paragraph_id);
-        let serialized = self.serialize_story_part(notes_doc)?;
-        self.upsert_xml_part_content(part_path, serialized);
-        Ok(())
+        children
+    }
+
+    fn is_plain_note_run_element(node: &XmlNode) -> bool {
+        let XmlNode::Element(run) = node else {
+            return false;
+        };
+        run.name == "w:r"
+            && run.children.iter().all(|child| {
+                matches!(child, XmlNode::Element(element) if matches!(
+                    element.name.as_str(),
+                    "w:rPr" | "w:t" | "w:tab" | "w:br" | "w:cr" | "w:footnoteRef" | "w:endnoteRef"
+                ))
+            })
     }
 
     /// A story part other than the main document (a note or header/footer
@@ -43943,12 +44805,11 @@ impl WordDocument {
             && run.image.is_none()
             && run.text_box.is_none()
             && run.math.is_none();
-        let old_children = std::mem::take(&mut run_element.children);
-        let has_text_box_drawing = old_children.iter().any(|child| {
+        let has_text_box_drawing = run_element.children.iter().any(|child| {
             matches!(child, XmlNode::Element(element)
                 if element.name == "w:drawing" || element.name == "mc:AlternateContent")
         });
-        for child in old_children {
+        for child in run_element.children.drain(..) {
             let is_drawing = matches!(&child, XmlNode::Element(element)
                 if matches!(element.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"));
             let preserved_before = preserved_inline_children.len();
@@ -44330,7 +45191,7 @@ impl WordDocument {
         }
         if places_drawings {
             // The text builder places the children in order, each at its
-            // offset (`build_run_text_nodes`).
+            // offset (`append_run_text_nodes`).
             preserved_inline_children.sort_by_key(|child| child.offset);
         }
         if !has_serialized_text {
@@ -44362,21 +45223,19 @@ impl WordDocument {
             return Some((run_element, None));
         }
 
-        let (text_nodes, text_id) = Self::build_run_text_nodes(
+        if let Some(rpr) = run_properties_element {
+            run_element.children.push(XmlNode::Element(rpr));
+        }
+        run_element.children.extend(reference_nodes);
+        let text_id = Self::append_run_text_nodes(
             doc,
             run,
             Some(break_templates.as_slice()),
             Some(page_break_templates.as_slice()),
             Some(tab_templates.as_slice()),
             preserved_inline_children,
+            &mut run_element.children,
         );
-        let mut rebuilt_children = Vec::new();
-        if let Some(rpr) = run_properties_element {
-            rebuilt_children.push(XmlNode::Element(rpr));
-        }
-        rebuilt_children.extend(reference_nodes);
-        rebuilt_children.extend(text_nodes);
-        run_element.children = rebuilt_children;
         Some((run_element, text_id))
     }
 
@@ -44458,8 +45317,6 @@ impl WordDocument {
         doc: &mut DocxXmlDocument,
         run: &Run,
     ) -> Option<(XmlElement, Option<XmlNodeId>)> {
-        let (text_nodes, text_id) =
-            Self::build_run_text_nodes(doc, run, None, None, None, Vec::new());
         let mut children = Vec::new();
 
         if let Some(rpr) = Self::sync_run_properties_node(doc, run, None) {
@@ -44478,15 +45335,16 @@ impl WordDocument {
             )));
         }
 
-        if !text_nodes.is_empty() {
-            children.extend(text_nodes);
-        }
+        let text_id =
+            Self::append_run_text_nodes(doc, run, None, None, None, Vec::new(), &mut children);
 
         if children.is_empty() && run.field.is_none() {
             return None;
         }
 
-        let run_element = doc.create_element("w:r", Vec::new(), children);
+        // All children were built in this document, including the text node
+        // whose ID the model keeps for later edits.
+        let run_element = doc.create_element_preserving_child_ids("w:r", Vec::new(), children);
         Some((run_element, text_id))
     }
 
@@ -44526,7 +45384,11 @@ impl WordDocument {
                 return None;
             }
             let (text, text_id) = Self::create_text_element(doc, "", "w:t");
-            let element = doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text)]);
+            let element = doc.create_element_preserving_child_ids(
+                "w:r",
+                Vec::new(),
+                vec![XmlNode::Element(text)],
+            );
             Some((element, Some(text_id)))
         })
     }
@@ -46862,7 +47724,8 @@ impl WordDocument {
         tag_name: &str,
         value: i32,
     ) {
-        let value_str = value.to_string();
+        use std::fmt::Write as _;
+
         for child in element.children.iter_mut() {
             if let XmlNode::Element(child_element) = child {
                 if child_element.name == tag_name {
@@ -46871,11 +47734,13 @@ impl WordDocument {
                         .iter_mut()
                         .find(|attr| attr.name == "w:val")
                     {
-                        attr.value = value_str.clone();
+                        attr.value.clear();
+                        write!(&mut attr.value, "{value}")
+                            .expect("writing to a String cannot fail");
                     } else {
                         child_element.attributes.push(XmlAttribute {
                             name: "w:val".to_string(),
-                            value: value_str.clone(),
+                            value: value.to_string(),
                         });
                     }
                     return;
@@ -46887,7 +47752,7 @@ impl WordDocument {
             tag_name,
             vec![XmlAttribute {
                 name: "w:val".to_string(),
-                value: value_str,
+                value: value.to_string(),
             }],
             Vec::new(),
         );
@@ -47194,17 +48059,17 @@ impl WordDocument {
         doc.create_element("w:noBreakHyphen", Vec::new(), Vec::new())
     }
 
-    /// Converts run text into a sequence of `<w:t>` and `<w:br>` nodes,
-    /// returning the generated children and the identifier of the first text
-    /// node, when present.
-    fn build_run_text_nodes(
+    /// Appends the run's text and inline elements to its children, returning
+    /// the identifier of the first text node, when present.
+    fn append_run_text_nodes(
         doc: &mut DocxXmlDocument,
         run: &Run,
         break_templates: Option<&[BreakTemplate]>,
         page_break_templates: Option<&[XmlElement]>,
         tab_templates: Option<&[TabTemplate]>,
         preserved_inline_children: Vec<PreservedRunChild>,
-    ) -> (Vec<XmlNode>, Option<XmlNodeId>) {
+        nodes: &mut Vec<XmlNode>,
+    ) -> Option<XmlNodeId> {
         let text = if run.text.is_empty() {
             run.field
                 .as_ref()
@@ -47214,7 +48079,7 @@ impl WordDocument {
             run.text.as_str()
         };
         if text.is_empty() {
-            return (Vec::new(), None);
+            return None;
         }
 
         let tag_name = match run.revision.as_ref().map(|mark| mark.kind.clone()) {
@@ -47239,10 +48104,13 @@ impl WordDocument {
             })
         {
             let (element, id) = Self::create_text_element(doc, text, tag_name);
-            return (vec![XmlNode::Element(element)], Some(id));
+            if nodes.capacity() == 0 {
+                nodes.reserve_exact(1);
+            }
+            nodes.push(XmlNode::Element(element));
+            return Some(id);
         }
 
-        let mut nodes = Vec::new();
         let mut first_text_id = None;
 
         let mut buffer = String::new();
@@ -47299,7 +48167,7 @@ impl WordDocument {
         for (byte_offset, ch) in text.char_indices() {
             let consumed_by_preserved = push_preserved_at_offset(
                 doc,
-                &mut nodes,
+                nodes,
                 &mut buffer,
                 &mut first_text_id,
                 logical_offset,
@@ -47313,7 +48181,7 @@ impl WordDocument {
             if let Some(symbol) =
                 symbol.filter(|symbol| symbol.offset == byte_offset && symbol.character == ch)
             {
-                push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                 let attributes = symbol
                     .attributes
                     .iter()
@@ -47332,7 +48200,7 @@ impl WordDocument {
             }
             match ch {
                 '\n' => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     let template = break_templates
                         .and_then(|templates| templates.get(break_index).cloned())
                         .unwrap_or(BreakTemplate::SoftBreak(None));
@@ -47346,7 +48214,7 @@ impl WordDocument {
                     logical_offset += 1;
                 }
                 '\t' => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     let element = match tab_templates.and_then(|templates| templates.get(tab_index))
                     {
                         Some(TabTemplate::Positional(element)) => element.clone(),
@@ -47357,7 +48225,7 @@ impl WordDocument {
                     logical_offset += 1;
                 }
                 PAGE_BREAK_CHAR | crate::document::COLUMN_BREAK_CHAR => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     let element = page_break_templates
                         .and_then(|templates| templates.get(page_break_index))
                         .cloned()
@@ -47373,12 +48241,12 @@ impl WordDocument {
                     logical_offset += 1;
                 }
                 '\u{00AD}' if !run.is_literal_soft_hyphen(byte_offset) => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     nodes.push(XmlNode::Element(Self::create_soft_hyphen_element(doc)));
                     logical_offset += 1;
                 }
                 '\u{2011}' => {
-                    push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+                    push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     nodes.push(XmlNode::Element(Self::create_no_break_hyphen_element(doc)));
                     logical_offset += 1;
                 }
@@ -47390,17 +48258,17 @@ impl WordDocument {
         }
         push_preserved_at_offset(
             doc,
-            &mut nodes,
+            nodes,
             &mut buffer,
             &mut first_text_id,
             logical_offset,
             None,
         );
 
-        push_text_node(doc, &mut nodes, &mut buffer, &mut first_text_id);
+        push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
         nodes.extend(preserved.map(|child| child.node));
 
-        (nodes, first_text_id)
+        first_text_id
     }
 
     /// `w:rPr` child tags that [`Self::sync_run_properties_node`] writes from the
@@ -47922,11 +48790,50 @@ impl WordDocument {
     /// paragraph began (see [`Self::fields_open_before`]).
     fn build_paragraph_children_in(
         doc: &mut DocxXmlDocument,
-        old_children: Vec<XmlNode>,
+        mut old_children: Vec<XmlNode>,
         runs: &mut [Run],
         drawings: DrawingsToUpdate,
         open_at_start: &[String],
     ) -> Vec<XmlNode> {
+        if let [run] = &mut *runs {
+            if !run.text.is_empty()
+                && run.revision.is_none()
+                && run.field.is_none()
+                && run.hyperlink.is_none()
+                && run.image.is_none()
+                && run.text_box.is_none()
+                && run.math.is_none()
+            {
+                let source = match old_children.as_slice() {
+                    [XmlNode::Element(element)] => Some(element),
+                    [XmlNode::Element(properties), XmlNode::Element(element)]
+                        if properties.name == "w:pPr"
+                            && !Self::element_contains_any_run(properties) =>
+                    {
+                        Some(element)
+                    }
+                    _ => None,
+                };
+                if source.is_some_and(|element| {
+                    element.name == "w:r"
+                        && run.node_id == Some(element.id)
+                        && !is_ruby_run(element)
+                }) {
+                    let Some(XmlNode::Element(element)) = old_children.pop() else {
+                        unreachable!("matched source run");
+                    };
+                    let (element, text_id) =
+                        Self::update_run_element(doc, element, run, drawings.preserve(0), false)
+                            .expect("a run with nonempty text has serialized content");
+                    run.node_id = Some(element.id);
+                    run.text_node_id = text_id;
+                    run.revision_node_id = None;
+                    old_children.push(XmlNode::Element(element));
+                    return old_children;
+                }
+            }
+        }
+
         use std::collections::VecDeque;
 
         // A deletion can leave only a note reference and an empty text run.
@@ -48253,10 +49160,16 @@ impl WordDocument {
                         }
                         XmlNode::Element(element)
                             if Self::element_contains_any_run(element)
-                                && !Self::holds_only_zero_width_fields(element)
+                                && !Self::holds_only_empty_result_fields(element)
                                 && !Self::element_contains_any_remaining_run(
                                     element, runs, run_index,
-                                ) => {}
+                                ) =>
+                        {
+                            // Its runs are gone; a TC entry in it stays.
+                            if let Some(left) = Self::empty_result_fields_left(element) {
+                                new_children.push(XmlNode::Element(left));
+                            }
+                        }
                         _ => new_children.push(node),
                     }
                 }
@@ -48408,27 +49321,17 @@ impl WordDocument {
                                         runs[run_index].node_id = None;
                                         continue;
                                     }
-                                    // The empty result run of a result-less
-                                    // simple field (a TC or XE entry saved as
-                                    // `<w:r><w:t/></w:r>`), here or in a link
-                                    // or content control, has nothing to
-                                    // write, so it stays as written, out of
-                                    // any revision decided since. Rebuilt, it
-                                    // lost its `w:t`; not written, the walk
-                                    // ended with nothing updated and dropped
-                                    // the container with the instruction.
-                                    if Self::keep_empty_field_result_run(
-                                        doc,
-                                        &mut container,
-                                        &runs[run_index],
-                                        runs,
-                                    ) {
-                                        previous_run_id = Some(run_id);
-                                        updated += 1;
-                                        run_index += 1;
-                                        continue;
-                                    }
-                                    let Some((updated_container, updated_run_id, text_id)) =
+                                    // An empty run written as no more than
+                                    // `<w:r><w:t/></w:r>` (a TC entry's
+                                    // result, or a run beside it in a link).
+                                    // Rebuilt, it lost its `w:t`; with no
+                                    // formatting to write it is not rebuilt
+                                    // at all, and ending the walk there
+                                    // dropped the container with every run
+                                    // and field after it.
+                                    let empty_result =
+                                        Self::contentless_run(&container, &runs[run_index]);
+                                    let Some((mut updated_container, updated_run_id, text_id)) =
                                         Self::update_run_in_container(
                                             doc,
                                             container.clone(),
@@ -48438,13 +49341,48 @@ impl WordDocument {
                                             in_field_instruction(&runs[run_index]),
                                         )
                                     else {
+                                        // Nothing to write: it stays as
+                                        // written, out of any revision
+                                        // decided since.
+                                        if empty_result.is_some() {
+                                            Self::keep_contentless_run(
+                                                doc,
+                                                &mut container,
+                                                &runs[run_index],
+                                                runs,
+                                            );
+                                            previous_run_id = Some(
+                                                Self::zero_width_field_around(&container, run_id)
+                                                    .unwrap_or(run_id),
+                                            );
+                                            updated += 1;
+                                            run_index += 1;
+                                            continue;
+                                        }
                                         break;
                                     };
+                                    if empty_result == Some(true) {
+                                        Self::restore_empty_text(
+                                            doc,
+                                            &mut updated_container,
+                                            updated_run_id,
+                                            &runs[run_index],
+                                        );
+                                    }
                                     container = updated_container;
                                     runs[run_index].node_id = Some(updated_run_id);
                                     runs[run_index].text_node_id = text_id;
                                     runs[run_index].revision_node_id = insertion;
-                                    previous_run_id = Some(updated_run_id);
+                                    // What comes next goes after a result-less
+                                    // field the run is in, not into its result.
+                                    previous_run_id = Some(match empty_result {
+                                        Some(_) => Self::zero_width_field_around(
+                                            &container,
+                                            updated_run_id,
+                                        )
+                                        .unwrap_or(updated_run_id),
+                                        None => updated_run_id,
+                                    });
                                     updated += 1;
                                     run_index += 1;
                                     continue;
@@ -49011,7 +49949,13 @@ impl WordDocument {
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
-                            && !Self::holds_only_zero_width_fields(element) => {}
+                            && !Self::holds_only_empty_result_fields(element) =>
+                    {
+                        // Its runs are gone; a TC entry in it stays.
+                        if let Some(left) = Self::empty_result_fields_left(element) {
+                            new_children.push(XmlNode::Element(left));
+                        }
+                    }
                     XmlNode::Element(element) if Self::is_modeled_equation(doc, element) => {}
                     _ => new_children.push(node),
                 }
@@ -49602,8 +50546,11 @@ impl WordDocument {
                 // `w:fldSimple` wrapper — and the run ids later edits update —
                 // survive export instead of dropping the whole field.
                 let (text_element, text_id) = Self::create_text_element(doc, "", "w:t");
-                let run_element =
-                    doc.create_element("w:r", Vec::new(), vec![XmlNode::Element(text_element)]);
+                let run_element = doc.create_element_preserving_child_ids(
+                    "w:r",
+                    Vec::new(),
+                    vec![XmlNode::Element(text_element)],
+                );
                 (run_element, Some(text_id))
             }
         };
@@ -50054,6 +51001,147 @@ impl WordDocument {
         None
     }
 
+    /// Whether `run` is an empty run (no text, picture or text box) in
+    /// `container` whose element holds nothing but its properties and an
+    /// empty `w:t`; if so, whether it holds that `w:t`.
+    fn contentless_run(container: &XmlElement, run: &Run) -> Option<bool> {
+        let run_id = run.node_id?;
+        if !run.text.is_empty()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+        {
+            return None;
+        }
+        let element = Self::find_run_element(container, run_id)?;
+        Self::is_contentless_run_element(element).then(|| {
+            element.children.iter().any(|child| {
+                matches!(child, XmlNode::Element(part) if matches!(part.name.as_str(), "w:t" | "w:delText"))
+            })
+        })
+    }
+
+    /// Whether the `w:r` `element` holds only its properties and empty
+    /// text: no break, tab, picture or other content.
+    fn is_contentless_run_element(element: &XmlElement) -> bool {
+        element.name == "w:r"
+            && element.children.iter().all(|part| match part {
+                XmlNode::Element(part) => match part.name.as_str() {
+                    "w:rPr" => true,
+                    "w:t" | "w:delText" => Self::xml_text_len(part) == 0,
+                    _ => false,
+                },
+                _ => true,
+            })
+    }
+
+    /// The id of the result-less `w:fldSimple` inside `container` (not
+    /// `container` itself) that holds the run `run_id`.
+    fn zero_width_field_around(container: &XmlElement, run_id: XmlNodeId) -> Option<XmlNodeId> {
+        container.children.iter().find_map(|child| match child {
+            XmlNode::Element(child)
+                if child.name != "w:r" && Self::element_contains_run_id(child, run_id) =>
+            {
+                if Self::is_zero_width_field_container(child) {
+                    Some(child.id)
+                } else {
+                    Self::zero_width_field_around(child, run_id)
+                }
+            }
+            _ => None,
+        })
+    }
+
+    fn find_run_element(element: &XmlElement, run_id: XmlNodeId) -> Option<&XmlElement> {
+        element.children.iter().find_map(|child| match child {
+            XmlNode::Element(child) if child.id == run_id => Some(child),
+            XmlNode::Element(child) => Self::find_run_element(child, run_id),
+            _ => None,
+        })
+    }
+
+    fn find_run_element_mut(
+        element: &mut XmlElement,
+        run_id: XmlNodeId,
+    ) -> Option<&mut XmlElement> {
+        element.children.iter_mut().find_map(|child| match child {
+            XmlNode::Element(child) if child.id == run_id || child.name != "w:r" => {
+                if child.id == run_id {
+                    Some(child)
+                } else {
+                    Self::find_run_element_mut(child, run_id)
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// Gives the rebuilt empty result run `run_id` back the empty `w:t` (or
+    /// `w:delText`, deleted) its source had: rebuilt from the model, an
+    /// empty run has none.
+    fn restore_empty_text(
+        doc: &mut DocxXmlDocument,
+        container: &mut XmlElement,
+        run_id: XmlNodeId,
+        run: &Run,
+    ) {
+        let Some(element) = Self::find_run_element_mut(container, run_id) else {
+            return;
+        };
+        let has_text = element.children.iter().any(|child| {
+            matches!(child, XmlNode::Element(part) if matches!(part.name.as_str(), "w:t" | "w:delText"))
+        });
+        if !has_text {
+            let name = if run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+                "w:delText"
+            } else {
+                "w:t"
+            };
+            element.children.push(XmlNode::Element(doc.create_element(
+                name,
+                Vec::new(),
+                Vec::new(),
+            )));
+        }
+    }
+
+    /// Keeps the contentless run `run` in `container` as written
+    /// ([`Self::contentless_run`]), out of any revision wrapper on its way
+    /// that its mark no longer calls for. Out of a rejected deletion, its
+    /// empty `w:delText` is live text.
+    fn keep_contentless_run(
+        doc: &mut DocxXmlDocument,
+        container: &mut XmlElement,
+        run: &Run,
+        runs: &[Run],
+    ) {
+        let Some(run_id) = run.node_id else {
+            return;
+        };
+        Self::lift_run_out_of_decided_revision(doc, container, run, runs);
+        for child in &mut container.children {
+            let XmlNode::Element(child) = child else {
+                continue;
+            };
+            if child.id == run_id {
+                if !run.revision.as_ref().is_some_and(RevisionMark::is_deletion) {
+                    for part in &mut child.children {
+                        if let XmlNode::Element(part) = part {
+                            if part.name == "w:delText" {
+                                part.name = "w:t".to_string();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if Self::element_contains_run_id(child, run_id) {
+                Self::keep_contentless_run(doc, child, run, runs);
+                return;
+            }
+        }
+    }
+
     /// Takes `run` out of a revision wrapper among `container`'s children
     /// that its mark no longer calls for, as a rejected deletion or an
     /// accepted insertion leaves it (a run a wrapper holds alone too). A
@@ -50066,57 +51154,6 @@ impl WordDocument {
     /// of it what is after ([`Self::split_around_run`]), so no neighbour
     /// leaves its own revision with the run. Pieces of the same revision
     /// that end up side by side are one element again.
-    /// Whether `run`, an empty run, is the result of a result-less
-    /// `w:fldSimple` in `container` (or `container` itself), which keeps it
-    /// as written. The run leaves any revision wrapper there that its mark
-    /// no longer calls for.
-    fn keep_empty_field_result_run(
-        doc: &mut DocxXmlDocument,
-        container: &mut XmlElement,
-        run: &Run,
-        runs: &[Run],
-    ) -> bool {
-        let Some(run_id) = run.node_id else {
-            return false;
-        };
-        if !run.text.is_empty() || !Self::element_contains_run_id(container, run_id) {
-            return false;
-        }
-        if Self::is_zero_width_field_container(container) {
-            Self::lift_run_out_of_decided_revision(doc, container, run, runs);
-            // Out of a rejected deletion, its empty `w:delText` is live text.
-            let deleted = run.revision.as_ref().is_some_and(RevisionMark::is_deletion);
-            fn undelete(element: &mut XmlElement, run_id: XmlNodeId) {
-                for child in &mut element.children {
-                    let XmlNode::Element(child) = child else {
-                        continue;
-                    };
-                    if child.id == run_id {
-                        for part in &mut child.children {
-                            if let XmlNode::Element(part) = part {
-                                if part.name == "w:delText" {
-                                    part.name = "w:t".to_string();
-                                }
-                            }
-                        }
-                    } else {
-                        undelete(child, run_id);
-                    }
-                }
-            }
-            if !deleted {
-                undelete(container, run_id);
-            }
-            return true;
-        }
-        container.children.iter_mut().any(|child| match child {
-            XmlNode::Element(element) if element.name != "w:r" => {
-                Self::keep_empty_field_result_run(doc, element, run, runs)
-            }
-            _ => false,
-        })
-    }
-
     fn lift_run_out_of_decided_revision(
         doc: &mut DocxXmlDocument,
         container: &mut XmlElement,
@@ -50419,6 +51456,12 @@ impl WordDocument {
             if element.name == "w:r" {
                 return element.children.is_empty()
                     || runs.iter().any(|run| run.node_id == Some(element.id));
+            }
+            // An empty saved result may have no run in the model. The
+            // original field is still present even if we updated another run
+            // in its container.
+            if Self::has_empty_saved_field_result(element) {
+                return true;
             }
             if element.name == "mc:AlternateContent" {
                 Self::remove_deleted_runs_in_container(element, runs, run_alternates);
@@ -50768,21 +51811,86 @@ impl WordDocument {
     }
 
     /// Whether `element` is a result-less `w:fldSimple`, or a container
-    /// with no text that holds one (a link or content control around a TC
-    /// entry). The runs in it may have no model run, but it is kept: it
-    /// holds a field instruction and no text to duplicate.
-    fn holds_only_zero_width_fields(element: &XmlElement) -> bool {
-        fn holds_field(element: &XmlElement) -> bool {
-            WordDocument::is_zero_width_field_container(element)
-                || element.children.iter().any(|child| {
-                    matches!(child, XmlNode::Element(child)
-                        if child.name != "w:r" && holds_field(child))
-                })
+    /// that holds one and no run with content (a link or content control
+    /// around a TC entry). The runs in it may have no model run, but it is
+    /// kept: it holds a field instruction and nothing to duplicate.
+    fn holds_only_empty_result_fields(element: &XmlElement) -> bool {
+        /// Whether every run in `element` is empty or in a result-less
+        /// field, and one such field is there.
+        fn only_fields(element: &XmlElement, found: &mut bool) -> bool {
+            element.children.iter().all(|child| match child {
+                XmlNode::Element(child) if WordDocument::has_empty_saved_field_result(child) => {
+                    *found = true;
+                    true
+                }
+                XmlNode::Element(run) if run.name == "w:r" => {
+                    WordDocument::is_contentless_run_element(run)
+                }
+                XmlNode::Element(child) if WordDocument::element_contains_any_run(child) => {
+                    only_fields(child, found)
+                }
+                _ => true,
+            })
         }
-        Self::is_zero_width_field_container(element)
-            || (element.name != "w:r"
-                && Self::display_len_for_element(element) == 0
-                && holds_field(element))
+        if Self::has_empty_saved_field_result(element) {
+            return true;
+        }
+        let mut found = false;
+        element.name != "w:r" && only_fields(element, &mut found) && found
+    }
+
+    /// A copy of `element` with only its result-less simple fields (and
+    /// markers) left: the runs around them, and containers left with none,
+    /// go. `None` when it holds no such field. A link or content control
+    /// whose text is gone keeps a TC entry in it this way.
+    fn empty_result_fields_left(element: &XmlElement) -> Option<XmlElement> {
+        if Self::has_empty_saved_field_result(element) {
+            return Some(element.clone());
+        }
+        let mut found = false;
+        let children = element
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                XmlNode::Element(child) if child.name == "w:r" => None,
+                XmlNode::Element(child) if Self::element_contains_any_run(child) => {
+                    let left = Self::empty_result_fields_left(child)?;
+                    found = true;
+                    Some(XmlNode::Element(left))
+                }
+                other => Some(other.clone()),
+            })
+            .collect();
+        found.then(|| XmlElement {
+            id: element.id,
+            name: element.name.clone(),
+            attributes: element.attributes.clone(),
+            children,
+        })
+    }
+
+    /// Whether the saved field result is empty. An inline object or break
+    /// takes no text offset but is content that a decided deletion can remove.
+    fn has_empty_saved_field_result(element: &XmlElement) -> bool {
+        fn only_empty_results(element: &XmlElement) -> bool {
+            element.children.iter().all(|child| match child {
+                XmlNode::Element(child) => match child.name.as_str() {
+                    "w:r" => WordDocument::is_contentless_run_element(child),
+                    "w:fldData" | "w:bookmarkStart" | "w:bookmarkEnd" | "w:proofErr"
+                    | "w:sdtPr" | "w:customXmlPr" => true,
+                    name if is_transparent_run_container(name)
+                        || matches!(name, "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo") =>
+                    {
+                        only_empty_results(child)
+                    }
+                    _ => false,
+                },
+                XmlNode::Text(text) | XmlNode::CData(text) => text.trim().is_empty(),
+                XmlNode::Comment(_) => true,
+            })
+        }
+
+        element.name == "w:fldSimple" && only_empty_results(element)
     }
 
     fn is_zero_width_field_container(element: &XmlElement) -> bool {
@@ -52507,6 +53615,57 @@ fn marker_between_paragraphs(run: usize, offset: usize) -> bool {
 pub(crate) struct NoteParts {
     footnotes: Option<Option<(String, DocxXmlDocument)>>,
     endnotes: Option<Option<(String, DocxXmlDocument)>>,
+}
+
+/// Run index and its previous character style.
+pub(crate) type CharacterStyleChange = (usize, Option<Rc<str>>);
+
+/// The XML to restore alongside a paragraph's model properties.
+enum RestoredMarkXml {
+    CharacterProperties,
+    Snapshot(Option<XmlElement>),
+}
+
+/// The selected paragraph mark's source write relative to the text runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunFormattingMark {
+    None,
+    BeforeRuns,
+    AfterRuns,
+}
+
+impl RunFormattingMark {
+    fn after_runs(selected: bool) -> Self {
+        if selected {
+            Self::AfterRuns
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Additional source information read before replacing the runs.
+enum RunFormattingSource<'a> {
+    None,
+    CharacterStyles(&'a [CharacterStyleChange]),
+    CaptureMark(&'a mut Option<XmlElement>),
+}
+
+/// A notes part with adjacent character-formatting writes pending.
+pub(crate) struct NoteRunBatch {
+    kind: NoteKind,
+    part: String,
+    raw: DocxXmlDocument,
+}
+
+/// The notes part path, its parsed XML, and the paragraph's part-local ID.
+type NoteParagraphXml = (String, DocxXmlDocument, XmlNodeId);
+
+#[derive(Default)]
+struct NoteParagraphSync {
+    source: Option<NoteParagraphXml>,
+    /// The surface whose mark still needs to be written.
+    mark: Option<usize>,
 }
 
 /// One note paragraph and its part-local XML, held until the edit is saved.
@@ -69028,11 +70187,11 @@ mod tests {
         ] {
             let raw = DocxXmlDocument::parse(&format!("<w:p>{xml}</w:p>")).unwrap();
             let children = &raw.root().children;
-            let (_, len, consumed) = WordDocument::take_field_group(children).unwrap();
+            let (len, consumed) = WordDocument::measure_field_group(children).unwrap();
             assert_eq!(len, expected);
             assert_eq!(consumed, children.len());
             assert_eq!(WordDocument::grouped_display_len(children), expected);
-            assert!(WordDocument::take_field_group(&children[..children.len() - 1]).is_none());
+            assert!(WordDocument::measure_field_group(&children[..children.len() - 1]).is_none());
             for offset in [0, expected] {
                 let (before, after) = WordDocument::split_paragraph_children_at_display_offset(
                     children.clone(),
@@ -69052,9 +70211,8 @@ mod tests {
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> DATE </w:instrText></w:r>{inner}<w:r><w:instrText> \@ yyyy </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>2030</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
         );
         let raw = DocxXmlDocument::parse(&format!("<w:p>{field}</w:p>")).unwrap();
-        let (group, len, consumed) = WordDocument::take_field_group(&raw.root().children).unwrap();
+        let (len, consumed) = WordDocument::measure_field_group(&raw.root().children).unwrap();
         assert_eq!(consumed, raw.root().children.len());
-        assert_eq!(group.len(), raw.root().children.len());
         assert_eq!(len, 4);
         for role in [HeaderFooterRole::Header, HeaderFooterRole::Footer] {
             for variant in [
@@ -73788,6 +74946,48 @@ mod tests {
     }
 
     #[test]
+    fn new_run_text_bindings_point_to_the_written_nodes() {
+        let data = std::fs::read(fixture_path("hello.docx")).unwrap();
+        let mut formatted = blank_run("first\tsecond");
+        formatted.properties = Some(RunProperties {
+            bold: Some(true),
+            ..RunProperties::default()
+        });
+        let mut footnote = blank_run("");
+        footnote.footnote_reference_ids.push("1".to_string());
+        let mut field = blank_run("");
+        field.field = Some(RunField {
+            kind: RunFieldKind::PageNumber,
+            cached_text: None,
+            source_field_id: None,
+            resolved_value: None,
+            word_mac_body_result: None,
+        });
+
+        for (case, runs, expected_text) in [
+            ("formatted text with a tab", vec![formatted], "first"),
+            ("empty run beside a note", vec![blank_run(""), footnote], ""),
+            ("empty field result", vec![field], ""),
+        ] {
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            doc.paragraph_mut(0).unwrap().runs = runs;
+            doc.sync_paragraph_text(0);
+
+            let run = &doc.paragraph(0).unwrap().runs[0];
+            let raw = doc.raw_document.as_ref().unwrap();
+            let element = raw.element(run.node_id.unwrap()).unwrap();
+            let text = content_controls::child(Some(element), "w:t").unwrap();
+            assert_eq!(run.text_node_id, Some(text.id), "{case}");
+            assert!(
+                matches!(raw.element(text.id).unwrap().children.as_slice(),
+                    [XmlNode::Text(value)] if value == expected_text),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn plain_run_text_nodes_keep_unicode_whitespace_and_revision_tags() {
         for (text, preserve) in [
             ("", false),
@@ -73821,13 +75021,15 @@ mod tests {
                             insertion: None,
                         });
                     }
-                    let (nodes, first_id) = WordDocument::build_run_text_nodes(
+                    let mut nodes = Vec::new();
+                    let first_id = WordDocument::append_run_text_nodes(
                         &mut raw,
                         &run,
                         None,
                         None,
                         None,
                         Vec::new(),
+                        &mut nodes,
                     );
                     if text.is_empty() {
                         assert!(nodes.is_empty());

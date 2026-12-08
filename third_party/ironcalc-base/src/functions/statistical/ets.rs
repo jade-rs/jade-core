@@ -15,16 +15,35 @@
 //! neighbours or taken as zero, a constant step required (whole months for
 //! monthly dates), and seasonality detected unless given.
 
-use crate::formatter::dates::from_excel_date;
-use chrono::Datelike;
+use crate::formatter::dates::{convert_to_serial_number, from_excel_date};
+use chrono::{Datelike, Months};
 
 /// Why a series cannot be smoothed, as the error the functions return.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EtsError {
     /// `#N/A`: the values and the timeline differ in size.
     Size,
+    /// `#DIV/0!`: fewer than two usable observations.
+    InsufficientObservations,
     /// `#NUM!`: no constant step, too few points, or an argument out of range.
     Number,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Datum {
+    Number(f64),
+    NonNumeric,
+    Empty,
+}
+
+impl Datum {
+    fn number(self, count_nonempty: bool) -> Option<f64> {
+        match self {
+            Self::Number(value) => Some(value),
+            Self::NonNumeric if count_nonempty => Some(1.0),
+            Self::Empty | Self::NonNumeric => None,
+        }
+    }
 }
 
 /// How points that share a date are combined.
@@ -41,7 +60,10 @@ pub(crate) enum Aggregation {
 
 impl Aggregation {
     pub(crate) fn from_code(code: f64) -> Option<Aggregation> {
-        Some(match code.trunc() as i64 {
+        if code.fract() != 0.0 {
+            return None;
+        }
+        Some(match code as i64 {
             1 => Aggregation::Average,
             2 => Aggregation::Count,
             3 => Aggregation::CountA,
@@ -53,15 +75,9 @@ impl Aggregation {
         })
     }
 
-    fn apply(self, values: &mut [f64]) -> Option<f64> {
-        if values.is_empty() {
-            return match self {
-                Aggregation::Count | Aggregation::CountA => Some(0.0),
-                _ => None,
-            };
-        }
+    fn apply(self, values: &mut [f64]) -> f64 {
         let n = values.len() as f64;
-        Some(match self {
+        match self {
             Aggregation::Average => values.iter().sum::<f64>() / n,
             Aggregation::Count | Aggregation::CountA => n,
             Aggregation::Max => values.iter().cloned().fold(f64::MIN, f64::max),
@@ -76,8 +92,15 @@ impl Aggregation {
                     values[middle]
                 }
             }
-        })
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonthAnchor {
+    CalendarDay(u32),
+    LastObservationDay(u32),
+    ShiftedMonthly { last_day: u32 },
 }
 
 /// How positions on the regular series map back to the timeline.
@@ -88,8 +111,10 @@ enum Steps {
     /// Dates a whole number of months apart, on the same day of the month.
     Months {
         start_month: i64,
-        start_day: u32,
+        anchor: MonthAnchor,
         months: i64,
+        dense_monthly: bool,
+        calendar_confidence_window: bool,
     },
 }
 
@@ -98,6 +123,7 @@ enum Steps {
 pub(crate) struct Series {
     pub(crate) values: Vec<f64>,
     steps: Steps,
+    end: f64,
     /// The step size FORECAST.ETS.STAT reports.
     pub(crate) step_size: f64,
 }
@@ -129,6 +155,55 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+fn preceding_months_length(serial: f64, months: u32) -> Option<f64> {
+    let current = from_excel_date(serial as i64).ok()?.with_day(1)?;
+    let previous = current.checked_sub_months(Months::new(months))?;
+    Some(f64::from(
+        convert_to_serial_number(current) - convert_to_serial_number(previous),
+    ))
+}
+
+fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
+    let Some(anchor) = months.iter().map(|(_, day, _)| *day).max() else {
+        return false;
+    };
+    matches!(anchor, 29 | 30)
+        && months.iter().any(|(_, day, _)| *day < anchor)
+        && months
+            .iter()
+            .all(|(_, day, last)| *day == anchor.min(*last))
+        && months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
+}
+
+fn has_one_shifted_observation(months: &[(i64, u32, u32)]) -> bool {
+    months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
+        && (1..=31).any(|anchor| {
+            let mut offsets = months
+                .iter()
+                .map(|(_, day, last)| day.abs_diff(anchor.min(*last)))
+                .filter(|offset| *offset != 0);
+            offsets.next() == Some(1) && offsets.next().is_none()
+        })
+}
+
+fn is_aligned_monthly(months: &[(i64, u32, u32)]) -> bool {
+    months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
+        && (months.iter().all(|(_, day, _)| *day == months[0].1)
+            || months.iter().all(|(_, day, last)| day == last))
+}
+
+fn even_position(date: f64, start: f64, step: f64) -> f64 {
+    let position = (date - start) / step;
+    let nearest = position.round();
+    // Excel uses a relative window on either side of each whole step.
+    let offset = date - (start + nearest * step);
+    if offset.abs() < step * 0.001 {
+        nearest
+    } else {
+        position
+    }
+}
+
 fn gcd(a: i64, b: i64) -> i64 {
     if b == 0 {
         a.abs()
@@ -140,31 +215,37 @@ fn gcd(a: i64, b: i64) -> i64 {
 impl Series {
     /// Sorts, aggregates and completes `values` along `timeline`.
     pub(crate) fn new(
-        values: &[Option<f64>],
-        timeline: &[Option<f64>],
+        values: &[Datum],
+        timeline: &[Datum],
         complete: bool,
         aggregation: Aggregation,
     ) -> Result<Series, EtsError> {
         if values.len() != timeline.len() {
             return Err(EtsError::Size);
         }
-        let mut points: Vec<(f64, Option<f64>)> = timeline
+        let mut points: Vec<(f64, f64)> = timeline
             .iter()
             .zip(values)
-            .filter_map(|(time, value)| time.map(|time| (time, *value)))
+            .filter_map(|(&time, &value)| {
+                Some((
+                    time.number(false)?,
+                    value.number(aggregation == Aggregation::CountA)?,
+                ))
+            })
             .collect();
+        if points.len() < 2 {
+            return Err(EtsError::InsufficientObservations);
+        }
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         // One value per date.
         let mut dates: Vec<f64> = Vec::new();
-        let mut aggregated: Vec<Option<f64>> = Vec::new();
+        let mut aggregated: Vec<f64> = Vec::new();
         let mut index = 0;
         while index < points.len() {
             let date = points[index].0;
             let mut group = Vec::new();
             while index < points.len() && points[index].0 == date {
-                if let Some(value) = points[index].1 {
-                    group.push(value);
-                }
+                group.push(points[index].1);
                 index += 1;
             }
             dates.push(date);
@@ -173,13 +254,26 @@ impl Series {
         if dates.len() < 2 {
             return Err(EtsError::Number);
         }
-        let differences: Vec<f64> = dates.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let end = dates[dates.len() - 1];
+        let mut differences: Vec<f64> = dates.windows(2).map(|pair| pair[1] - pair[0]).collect();
         let step = differences.iter().cloned().fold(f64::MAX, f64::min);
         let even = differences.iter().all(|difference| {
             let ratio = difference / step;
             (ratio - ratio.round()).abs() <= 1e-9 * ratio.max(1.0)
         });
-        let (positions, steps, step_size) = if even {
+        // Uninterrupted schedules can use the 29th or 30th even when February
+        // has fewer days. The 30th on either side of leap February can look even.
+        let may_be_dense_monthly =
+            dates.len() >= 3 && step >= 28.0 && differences.iter().all(|gap| *gap <= 31.0);
+        let months: Option<Vec<_>> = if !even || may_be_dense_monthly {
+            dates.iter().copied().map(month_of).collect()
+        } else {
+            None
+        };
+        let clamped = may_be_dense_monthly && months.as_deref().is_some_and(is_clamped_monthly);
+        // Three consecutive monthly observations can all be 31 days apart.
+        let aligned_31 = even && step == 31.0 && months.as_deref().is_some_and(is_aligned_monthly);
+        let (positions, steps, step_size) = if even && !clamped && !aligned_31 {
             let positions: Vec<usize> = dates
                 .iter()
                 .map(|date| ((date - dates[0]) / step).round() as usize)
@@ -193,14 +287,13 @@ impl Series {
                 step,
             )
         } else {
-            let months: Vec<(i64, u32, u32)> = dates
-                .iter()
-                .map(|date| month_of(*date))
-                .collect::<Option<_>>()
-                .ok_or(EtsError::Number)?;
+            let months = months.ok_or(EtsError::Number)?;
             let day = months[0].1;
             let month_ends = months.iter().all(|(_, day, last)| day == last);
-            if !month_ends && months.iter().any(|(_, other, _)| *other != day) {
+            let ordinary =
+                clamped || month_ends || months.iter().all(|(_, other, _)| *other == day);
+            let shifted = !ordinary && may_be_dense_monthly && has_one_shifted_observation(&months);
+            if !ordinary && !shifted {
                 return Err(EtsError::Number);
             }
             let start_month = months[0].0;
@@ -215,19 +308,66 @@ impl Series {
                 .iter()
                 .map(|(month, _, _)| ((month - start_month) / every) as usize)
                 .collect();
-            // Excel reports the longest step in days.
-            let step_size = dates
+            let length = positions[positions.len() - 1] + 1;
+            let missing = length - positions.len();
+            let one_step_intervals = positions
                 .windows(2)
-                .zip(positions.windows(2))
-                .map(|(pair, at)| (pair[1] - pair[0]) / (at[1] - at[0]) as f64)
-                .fold(0.0, f64::max)
-                .round();
+                .filter(|pair| pair[1] - pair[0] == 1)
+                .count();
+            if one_step_intervals * 2 == positions.len() - 1 {
+                return Err(EtsError::Number);
+            }
+            let one_step_majority = one_step_intervals > (positions.len() - 1) / 2;
+            // A majority of one-step intervals establishes the calendar cadence.
+            if one_step_majority && missing > length * 3 / 10 {
+                return Err(EtsError::Number);
+            }
+            let calendar_confidence_window =
+                every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
+            let dense_monthly = every == 1 && missing == 0;
+            let step_size = if dense_monthly {
+                // Excel reports the most common day interval, using the shorter one on ties.
+                differences.sort_unstable_by(f64::total_cmp);
+                differences
+                    .chunk_by(|first, second| first == second)
+                    .max_by(|first, second| {
+                        first
+                            .len()
+                            .cmp(&second.len())
+                            .then_with(|| second[0].total_cmp(&first[0]))
+                    })
+                    .map_or(step, |intervals| intervals[0])
+            } else if one_step_majority
+                && missing > 0
+                && (every > 1 || (30.0..=31.0).contains(&step))
+            {
+                // With a clear calendar cadence, Excel reports the shortest observed gap
+                // for gapped multi-month schedules and for 30–31-day monthly intervals.
+                step
+            } else {
+                dates
+                    .windows(2)
+                    .zip(positions.windows(2))
+                    .map(|(pair, at)| (pair[1] - pair[0]) / (at[1] - at[0]) as f64)
+                    .fold(0.0, f64::max)
+                    .round()
+            };
             (
                 positions,
                 Steps::Months {
                     start_month,
-                    start_day: if month_ends { 31 } else { day },
+                    anchor: if shifted {
+                        MonthAnchor::ShiftedMonthly {
+                            last_day: months[months.len() - 1].1,
+                        }
+                    } else if clamped || aligned_31 {
+                        MonthAnchor::LastObservationDay(months[months.len() - 1].1)
+                    } else {
+                        MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
+                    },
                     months: every,
+                    dense_monthly,
+                    calendar_confidence_window,
                 },
                 step_size,
             )
@@ -236,13 +376,22 @@ impl Series {
         if length > 1_000_000 {
             return Err(EtsError::Number);
         }
+        if matches!(steps, Steps::Even { .. }) {
+            let one_step_intervals = positions
+                .windows(2)
+                .filter(|pair| pair[1] - pair[0] == 1)
+                .count();
+            let intervals = positions.len() - 1;
+            if one_step_intervals * 2 == intervals
+                || (one_step_intervals > intervals / 2
+                    && length - positions.len() > length * 3 / 10)
+            {
+                return Err(EtsError::Number);
+            }
+        }
         let mut regular: Vec<Option<f64>> = vec![None; length];
         for (position, value) in positions.iter().zip(aggregated) {
-            regular[*position] = value;
-        }
-        let known = regular.iter().filter(|value| value.is_some()).count();
-        if known < 2 {
-            return Err(EtsError::Number);
+            regular[*position] = Some(value);
         }
         let mut filled = Vec::with_capacity(length);
         for position in 0..length {
@@ -270,6 +419,7 @@ impl Series {
         Ok(Series {
             values: filled,
             steps,
+            end,
             step_size,
         })
     }
@@ -277,18 +427,100 @@ impl Series {
     /// Where `date` falls on the series, in steps from its first point.
     pub(crate) fn position(&self, date: f64) -> Option<f64> {
         match &self.steps {
-            Steps::Even { start, step } => Some((date - start) / step),
+            Steps::Even { start, step } => Some(even_position(date, *start, *step)),
             Steps::Months {
                 start_month,
-                start_day,
+                anchor,
                 months,
+                dense_monthly,
+                ..
             } => {
+                // A shifted schedule regularized to a 28-day step uses the same
+                // fixed-width target placement as a uniform numeric timeline.
+                if matches!(anchor, MonthAnchor::ShiftedMonthly { .. }) && self.step_size == 28.0 {
+                    let start = self.end - (self.values.len() - 1) as f64 * self.step_size;
+                    return Some(even_position(date, start, self.step_size));
+                }
+                let anchor = if *dense_monthly && date > self.end {
+                    // Dense series with a reported 28-day step extrapolate using that
+                    // fixed width. The others project the last observed day forward.
+                    if self.step_size == 28.0 {
+                        return Some(
+                            (self.values.len() - 1) as f64 + (date - self.end) / self.step_size,
+                        );
+                    }
+                    MonthAnchor::LastObservationDay(month_of(self.end)?.1)
+                } else {
+                    *anchor
+                };
                 let whole = date.floor();
                 let (month, day, last) = month_of(whole)?;
-                let anchor = (*start_day).min(last) as f64;
-                let offset = (day as f64 + (date - whole) - anchor) / last as f64;
+                let day = day as f64 + (date - whole);
+                let offset = match anchor {
+                    MonthAnchor::CalendarDay(anchor) => {
+                        (day - anchor.min(last) as f64) / last as f64
+                    }
+                    MonthAnchor::LastObservationDay(anchor)
+                    | MonthAnchor::ShiftedMonthly { last_day: anchor } => {
+                        // Excel projects from the last observation's day. A
+                        // nominal anchor such as February 30 can fall in March.
+                        let delta = day - anchor as f64;
+                        if delta >= 0.0 {
+                            delta / last as f64
+                        } else {
+                            let preceding = preceding_months_length(whole, 1)?;
+                            if delta >= -preceding {
+                                delta / preceding
+                            } else {
+                                let before = preceding_months_length(whole, 2)? - preceding;
+                                -1.0 + (delta + preceding) / before
+                            }
+                        }
+                    }
+                };
                 Some(((month - start_month) as f64 + offset) / *months as f64)
             }
+        }
+    }
+
+    pub(crate) fn accepts_target_position(&self, position: f64) -> bool {
+        position.is_finite()
+            && (position >= 0.0
+                || (position > -1.0
+                    && matches!(
+                        self.steps,
+                        Steps::Even { .. }
+                            | Steps::Months {
+                                anchor: MonthAnchor::LastObservationDay(_)
+                                    | MonthAnchor::ShiftedMonthly { .. },
+                                ..
+                            }
+                    )))
+    }
+
+    pub(crate) fn accepts_confidence_target(&self, date: f64) -> bool {
+        let fixed_step = match self.steps {
+            Steps::Even { step, .. } => Some(step),
+            Steps::Months {
+                anchor: MonthAnchor::ShiftedMonthly { .. },
+                ..
+            } if self.step_size == 28.0 => Some(self.step_size),
+            _ => None,
+        };
+        if let Some(step) = fixed_step {
+            // Excel measures both endpoint tolerances in units of the series step.
+            let from_previous = (date - (self.end - step)) / step;
+            let from_end = (date - self.end) / step;
+            return from_previous > 0.001 && from_end.abs() > 0.001;
+        }
+        match self.steps {
+            Steps::Months {
+                months,
+                calendar_confidence_window: true,
+                ..
+            } => preceding_months_length(self.end, months as u32)
+                .is_some_and(|days| date > self.end - days && date != self.end),
+            _ => true,
         }
     }
 }
@@ -393,13 +625,29 @@ struct Start {
     seasonal: Vec<f64>,
 }
 
-fn start(values: &[f64], season: usize) -> Start {
+fn constant_trend(values: &[f64]) -> Option<f64> {
+    let [first, second, ..] = values else {
+        return None;
+    };
+    let trend = second - first;
+    (trend.is_finite() && values.windows(2).all(|pair| pair[1] - pair[0] == trend)).then_some(trend)
+}
+
+fn start(values: &[f64], season: usize, constant_trend: Option<f64>) -> Start {
     let (slope, intercept) = regression(values);
     if season < 2 {
         return Start {
             level: values[0] - slope,
             trend: slope,
             seasonal: Vec::new(),
+        };
+    }
+    if let Some(trend) = constant_trend {
+        // A fixed trend has no seasonal deviations, even with a forced period.
+        return Start {
+            level: values[0] - trend,
+            trend,
+            seasonal: vec![0.0; season],
         };
     }
     let cycles = values.len() / season;
@@ -484,7 +732,22 @@ pub(crate) fn smooth(values: &[f64], season: usize) -> Smoothed {
     } else {
         0
     };
-    let initial = start(values, season);
+    let constant_trend = constant_trend(values);
+    if let (0, Some(trend)) = (season, constant_trend) {
+        // Excel reports its default weights for an exact nonseasonal fit.
+        return Smoothed {
+            alpha: 0.9,
+            beta: LOWEST,
+            gamma: f64::EPSILON,
+            season,
+            level: values[values.len() - 1],
+            trend,
+            seasonal: Vec::new(),
+            fitted: values.to_vec(),
+            values: values.to_vec(),
+        };
+    }
+    let initial = start(values, season, constant_trend);
     let error = |parameters: (f64, f64, f64)| run(values, season, parameters, &initial, None).0;
     // A coarse grid, then halving steps around the best point.
     let grid = [LOWEST, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, HIGHEST];
@@ -561,6 +824,9 @@ impl Smoothed {
     /// forecast within the series, the smoothed forecast past it, linearly
     /// between whole steps.
     pub(crate) fn forecast(&self, position: f64) -> f64 {
+        if position < 0.0 {
+            return self.fitted[0] + position * (self.fitted[1] - self.fitted[0]);
+        }
         let last = (self.values.len() - 1) as f64;
         let at = |whole: f64| {
             if whole <= last {
@@ -646,15 +912,15 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn some(values: &[f64]) -> Vec<Option<f64>> {
-        values.iter().map(|v| Some(*v)).collect()
+    fn numbers(values: &[f64]) -> Vec<Datum> {
+        values.iter().copied().map(Datum::Number).collect()
     }
 
     #[test]
     fn a_gap_is_completed_and_dates_sorted() {
         let series = Series::new(
-            &some(&[3.0, 1.0, 7.0]),
-            &some(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
             true,
             Aggregation::Average,
         )
@@ -663,8 +929,8 @@ mod tests {
         assert_eq!(series.values, vec![1.0, 3.0, 5.0, 7.0]);
         assert_eq!(series.step_size, 2.0);
         let zeros = Series::new(
-            &some(&[3.0, 1.0, 7.0]),
-            &some(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
             false,
             Aggregation::Average,
         )
@@ -674,8 +940,8 @@ mod tests {
 
     #[test]
     fn duplicates_are_aggregated() {
-        let values = some(&[1.0, 3.0, 5.0, 6.0]);
-        let timeline = some(&[1.0, 2.0, 2.0, 3.0]);
+        let values = numbers(&[1.0, 3.0, 5.0, 6.0]);
+        let timeline = numbers(&[1.0, 2.0, 2.0, 3.0]);
         let sum = Series::new(&values, &timeline, true, Aggregation::Sum).unwrap();
         assert_eq!(sum.values, vec![1.0, 8.0, 6.0]);
         let max = Series::new(&values, &timeline, true, Aggregation::Max).unwrap();
@@ -685,15 +951,15 @@ mod tests {
     #[test]
     fn an_uneven_timeline_is_refused() {
         let error = Series::new(
-            &some(&[1.0, 2.0, 3.0]),
-            &some(&[1.0, 2.0, 3.5]),
+            &numbers(&[1.0, 2.0, 3.0]),
+            &numbers(&[1.0, 2.0, 3.5]),
             true,
             Aggregation::Average,
         );
         assert_eq!(error, Err(EtsError::Number));
         let size = Series::new(
-            &some(&[1.0, 2.0]),
-            &some(&[1.0, 2.0, 3.0]),
+            &numbers(&[1.0, 2.0]),
+            &numbers(&[1.0, 2.0, 3.0]),
             true,
             Aggregation::Average,
         );
@@ -703,9 +969,9 @@ mod tests {
     #[test]
     fn monthly_dates_step_by_month() {
         // 1 Jan, 1 Feb, 1 Mar 2024 and (missing April) 1 May.
-        let timeline = some(&[45292.0, 45323.0, 45352.0, 45413.0]);
+        let timeline = numbers(&[45292.0, 45323.0, 45352.0, 45413.0]);
         let series = Series::new(
-            &some(&[10.0, 20.0, 30.0, 50.0]),
+            &numbers(&[10.0, 20.0, 30.0, 50.0]),
             &timeline,
             true,
             Aggregation::Average,
