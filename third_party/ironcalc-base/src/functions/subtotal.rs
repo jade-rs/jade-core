@@ -19,7 +19,7 @@ use crate::{
 /// If you try to hide rows in a table with filtered rows they will behave as if filtered
 /// // Also subtotals ignore subtotals
 ///
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum SubTotalMode {
     Full,
     SkipHidden,
@@ -79,98 +79,95 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn subtotal_scan_arg(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+        mode: SubTotalMode,
+        mut visit: impl FnMut(CalcResult) -> Result<(), CalcResult>,
+    ) -> Result<Option<CalcResult>, CalcResult> {
+        if matches!(
+            arg,
+            Node::FunctionKind {
+                kind: Function::Subtotal,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
+        let areas = match self
+            .evaluate_node_with_reference(arg, cell)
+            .into_reference_areas()
+        {
+            Ok(areas) => areas,
+            Err(value) => return Ok(Some(value)),
+        };
+        for crate::calc_result::Range { left, right } in areas {
+            if left.sheet != right.sheet {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Ranges are in different sheets".into(),
+                ));
+            }
+            for row in left.row..=right.row {
+                let status = self
+                    .cell_hidden_status(left.sheet, row, left.column)
+                    .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?;
+                match (mode == SubTotalMode::SkipHidden, status) {
+                    (_, CellTableStatus::Filtered)
+                    | (true, CellTableStatus::Hidden | CellTableStatus::Unknown) => continue,
+                    (false, CellTableStatus::Unknown) => {
+                        return Err(CalcResult::new_error(
+                            Error::ERROR,
+                            cell,
+                            "Saved filter range is unavailable".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                for column in left.column..=right.column {
+                    if !self.cell_is_aggregate(left.sheet, row, column) {
+                        visit(self.evaluate_cell(CellReferenceIndex {
+                            sheet: left.sheet,
+                            row,
+                            column,
+                        }))?;
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn subtotal_get_values(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
         mode: SubTotalMode,
     ) -> Result<Vec<f64>, CalcResult> {
-        let mut result: Vec<f64> = Vec::new();
+        let mut result = Vec::new();
         for arg in args {
-            match arg {
-                Node::FunctionKind {
-                    kind: Function::Subtotal,
-                    args: _,
-                } => {
-                    // skip
+            let scalar = self.subtotal_scan_arg(arg, cell, mode, |value| {
+                match value {
+                    CalcResult::Number(number) => result.push(number),
+                    error @ CalcResult::Error { .. } => return Err(error),
+                    _ => {}
                 }
-                _ => {
-                    match self.evaluate_node_with_reference(arg, cell) {
-                        CalcResult::String(_) | CalcResult::Boolean(_) => {
-                            // Skip
-                        }
-                        CalcResult::Number(f) => result.push(f),
-                        error @ CalcResult::Error { .. } => {
-                            return Err(error);
-                        }
-                        CalcResult::Range { left, right } => {
-                            if left.sheet != right.sheet {
-                                return Err(CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Ranges are in different sheets".to_string(),
-                                ));
-                            }
-                            // We are not expecting subtotal to have open ranges
-                            let row1 = left.row;
-                            let row2 = right.row;
-                            let column1 = left.column;
-                            let column2 = right.column;
-
-                            for row in row1..=row2 {
-                                let cell_status = self
-                                    .cell_hidden_status(left.sheet, row, column1)
-                                    .map_err(|message| {
-                                        CalcResult::new_error(Error::ERROR, cell, message)
-                                    })?;
-                                if cell_status == CellTableStatus::Unknown {
-                                    if mode == SubTotalMode::SkipHidden {
-                                        continue;
-                                    }
-                                    return Err(CalcResult::new_error(
-                                        Error::ERROR,
-                                        cell,
-                                        "Saved filter range is unavailable".into(),
-                                    ));
-                                }
-                                if cell_status == CellTableStatus::Filtered {
-                                    continue;
-                                }
-                                if mode == SubTotalMode::SkipHidden
-                                    && cell_status == CellTableStatus::Hidden
-                                {
-                                    continue;
-                                }
-                                for column in column1..=column2 {
-                                    if self.cell_is_aggregate(left.sheet, row, column) {
-                                        continue;
-                                    }
-                                    match self.evaluate_cell(CellReferenceIndex {
-                                        sheet: left.sheet,
-                                        row,
-                                        column,
-                                    }) {
-                                        CalcResult::Number(value) => {
-                                            result.push(value);
-                                        }
-                                        error @ CalcResult::Error { .. } => return Err(error),
-                                        _ => {
-                                            // We ignore booleans and strings
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        CalcResult::EmptyCell | CalcResult::EmptyArg => result.push(0.0),
-                        CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                            return Err(CalcResult::Error {
-                                error: Error::NIMPL,
-                                origin: cell,
-                                message: "Arrays not supported yet".to_string(),
-                            })
-                        }
-                    }
+                Ok(())
+            })?;
+            match scalar {
+                Some(CalcResult::Number(number)) => result.push(number),
+                Some(CalcResult::EmptyCell | CalcResult::EmptyArg) => result.push(0.0),
+                Some(error @ CalcResult::Error { .. }) => return Err(error),
+                Some(CalcResult::Array(_) | CalcResult::Lambda(_)) => {
+                    return Err(CalcResult::new_error(
+                        Error::NIMPL,
+                        cell,
+                        "Arrays not supported yet".into(),
+                    ));
                 }
+                _ => {}
             }
         }
         Ok(result)
@@ -347,94 +344,33 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         mode: SubTotalMode,
     ) -> CalcResult {
-        let mut counta = 0;
+        let mut count = 0;
         for arg in args {
-            match arg {
-                Node::FunctionKind {
-                    kind: Function::Subtotal,
-                    args: _,
-                } => {
-                    // skip
+            let scalar = self.subtotal_scan_arg(arg, cell, mode, |value| {
+                if !matches!(value, CalcResult::EmptyCell | CalcResult::EmptyArg) {
+                    count += 1;
                 }
-                _ => {
-                    match self.evaluate_node_with_reference(arg, cell) {
-                        CalcResult::EmptyCell | CalcResult::EmptyArg => {
-                            // skip
-                        }
-                        CalcResult::Range { left, right } => {
-                            if left.sheet != right.sheet {
-                                return CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Ranges are in different sheets".to_string(),
-                                );
-                            }
-                            // We are not expecting subtotal to have open ranges
-                            let row1 = left.row;
-                            let row2 = right.row;
-                            let column1 = left.column;
-                            let column2 = right.column;
-
-                            for row in row1..=row2 {
-                                let cell_status = match self
-                                    .cell_hidden_status(left.sheet, row, column1)
-                                {
-                                    Ok(s) => s,
-                                    Err(message) => {
-                                        return CalcResult::new_error(Error::ERROR, cell, message);
-                                    }
-                                };
-                                if cell_status == CellTableStatus::Unknown {
-                                    if mode == SubTotalMode::SkipHidden {
-                                        continue;
-                                    }
-                                    return CalcResult::new_error(
-                                        Error::ERROR,
-                                        cell,
-                                        "Saved filter range is unavailable".into(),
-                                    );
-                                }
-                                if cell_status == CellTableStatus::Filtered {
-                                    continue;
-                                }
-                                if mode == SubTotalMode::SkipHidden
-                                    && cell_status == CellTableStatus::Hidden
-                                {
-                                    continue;
-                                }
-                                for column in column1..=column2 {
-                                    if self.cell_is_aggregate(left.sheet, row, column) {
-                                        continue;
-                                    }
-                                    match self.evaluate_cell(CellReferenceIndex {
-                                        sheet: left.sheet,
-                                        row,
-                                        column,
-                                    }) {
-                                        CalcResult::EmptyCell | CalcResult::EmptyArg => {
-                                            // skip
-                                        }
-                                        _ => counta += 1,
-                                    }
-                                }
-                            }
-                        }
-                        CalcResult::String(_)
-                        | CalcResult::Number(_)
-                        | CalcResult::Boolean(_)
-                        | CalcResult::Error { .. } => counta += 1,
-                        CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                            return CalcResult::Error {
-                                error: Error::NIMPL,
-                                origin: cell,
-                                message: "Arrays not supported yet".to_string(),
-                            }
-                        }
-                    }
+                Ok(())
+            });
+            match scalar {
+                Ok(Some(
+                    CalcResult::String(_)
+                    | CalcResult::Number(_)
+                    | CalcResult::Boolean(_)
+                    | CalcResult::Error { .. },
+                )) => count += 1,
+                Ok(Some(CalcResult::Array(_) | CalcResult::Lambda(_))) => {
+                    return CalcResult::new_error(
+                        Error::NIMPL,
+                        cell,
+                        "Arrays not supported yet".into(),
+                    );
                 }
+                Err(error) => return error,
+                _ => {}
             }
         }
-        CalcResult::Number(counta as f64)
+        CalcResult::Number(count as f64)
     }
 
     fn subtotal_count(
@@ -445,77 +381,16 @@ impl<'a> Model<'a> {
     ) -> CalcResult {
         let mut count = 0;
         for arg in args {
-            match arg {
-                Node::FunctionKind {
-                    kind: Function::Subtotal,
-                    args: _,
-                } => {
-                    // skip
+            let scalar = self.subtotal_scan_arg(arg, cell, mode, |value| {
+                if matches!(value, CalcResult::Number(_)) {
+                    count += 1;
                 }
-                _ => {
-                    match self.evaluate_node_with_reference(arg, cell) {
-                        CalcResult::Range { left, right } => {
-                            if left.sheet != right.sheet {
-                                return CalcResult::new_error(
-                                    Error::VALUE,
-                                    cell,
-                                    "Ranges are in different sheets".to_string(),
-                                );
-                            }
-                            // We are not expecting subtotal to have open ranges
-                            let row1 = left.row;
-                            let row2 = right.row;
-                            let column1 = left.column;
-                            let column2 = right.column;
-
-                            for row in row1..=row2 {
-                                let cell_status = match self
-                                    .cell_hidden_status(left.sheet, row, column1)
-                                {
-                                    Ok(s) => s,
-                                    Err(message) => {
-                                        return CalcResult::new_error(Error::ERROR, cell, message);
-                                    }
-                                };
-                                if cell_status == CellTableStatus::Unknown {
-                                    if mode == SubTotalMode::SkipHidden {
-                                        continue;
-                                    }
-                                    return CalcResult::new_error(
-                                        Error::ERROR,
-                                        cell,
-                                        "Saved filter range is unavailable".into(),
-                                    );
-                                }
-                                if cell_status == CellTableStatus::Filtered {
-                                    continue;
-                                }
-                                if mode == SubTotalMode::SkipHidden
-                                    && cell_status == CellTableStatus::Hidden
-                                {
-                                    continue;
-                                }
-                                for column in column1..=column2 {
-                                    if self.cell_is_aggregate(left.sheet, row, column) {
-                                        continue;
-                                    }
-                                    if let CalcResult::Number(_) =
-                                        self.evaluate_cell(CellReferenceIndex {
-                                            sheet: left.sheet,
-                                            row,
-                                            column,
-                                        })
-                                    {
-                                        count += 1;
-                                    }
-                                }
-                            }
-                        }
-                        // This hasn't been tested
-                        CalcResult::Number(_) => count += 1,
-                        _ => {}
-                    }
-                }
+                Ok(())
+            });
+            match scalar {
+                Ok(Some(CalcResult::Number(_))) => count += 1,
+                Err(error) => return error,
+                _ => {}
             }
         }
         CalcResult::Number(count as f64)

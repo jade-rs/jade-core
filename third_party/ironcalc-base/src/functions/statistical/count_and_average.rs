@@ -31,7 +31,28 @@ impl<'a> Model<'a> {
         F: FnMut(f64),
     {
         for arg in args {
-            match self.evaluate_node_with_reference(arg, cell) {
+            let value = match self
+                .evaluate_node_with_reference(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    self.visit_reference_values(areas, cell, |value| {
+                        match value {
+                            CalcResult::Number(value) => f(value),
+                            CalcResult::Boolean(value) if coerce_referenced_text_and_booleans => {
+                                f(f64::from(value));
+                            }
+                            CalcResult::String(_) if coerce_referenced_text_and_booleans => f(0.0),
+                            error @ CalcResult::Error { .. } => return Err(error),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                Err(value) => value,
+            };
+            match value {
                 value @ (CalcResult::Number(_)
                 | CalcResult::Boolean(_)
                 | CalcResult::String(_)
@@ -59,64 +80,6 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        ));
-                    }
-
-                    let (mut last_row, mut last_column) = (right.row, right.column);
-                    let whole_columns = left.row == 1 && right.row == LAST_ROW;
-                    let whole_rows = left.column == 1 && right.column == LAST_COLUMN;
-                    if whole_columns || whole_rows {
-                        let dimension = self
-                            .workbook
-                            .worksheet(left.sheet)
-                            .map_err(|_| {
-                                CalcResult::new_error(Error::REF, cell, "Invalid sheet".into())
-                            })?
-                            .dimension();
-                        if whole_columns {
-                            last_row = dimension.max_row;
-                        }
-                        if whole_rows {
-                            last_column = dimension.max_column;
-                        }
-                    }
-                    for row in left.row..=last_row {
-                        for column in left.column..=last_column {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    f(value);
-                                }
-                                CalcResult::Boolean(value)
-                                    if coerce_referenced_text_and_booleans =>
-                                {
-                                    f(f64::from(value));
-                                }
-                                CalcResult::String(_) if coerce_referenced_text_and_booleans => {
-                                    f(0.0);
-                                }
-                                error @ CalcResult::Error { .. } => return Err(error),
-                                CalcResult::Range { .. } => {
-                                    return Err(CalcResult::new_error(
-                                        Error::ERROR,
-                                        cell,
-                                        "Unexpected Range".to_string(),
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
                 error @ CalcResult::Error { .. } => return Err(error),
                 // Everything else is ignored
                 _ => {}
@@ -136,7 +99,26 @@ impl<'a> Model<'a> {
         F: FnMut(f64),
     {
         for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
+            let value = match self
+                .evaluate_node_in_context(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    self.visit_reference_values(areas, cell, |value| {
+                        match value {
+                            CalcResult::Number(value) => f(value),
+                            CalcResult::Boolean(value) => f(f64::from(value)),
+                            CalcResult::String(_) => f(0.0),
+                            error @ CalcResult::Error { .. } => return Err(error),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                Err(value) => value,
+            };
+            match value {
                 CalcResult::Number(value) => {
                     f(value);
                 }
@@ -175,44 +157,6 @@ impl<'a> Model<'a> {
                                     });
                                 }
                                 ArrayNode::Empty => {}
-                            }
-                        }
-                    }
-                }
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        ));
-                    }
-
-                    for row in left.row..=right.row {
-                        for column in left.column..=right.column {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    f(value);
-                                }
-                                CalcResult::Boolean(b) => {
-                                    f(if b { 1.0 } else { 0.0 });
-                                }
-                                CalcResult::String(_) => {
-                                    f(0.0);
-                                }
-                                error @ CalcResult::Error { .. } => return Err(error),
-                                CalcResult::Range { .. } => {
-                                    return Err(CalcResult::new_error(
-                                        Error::ERROR,
-                                        cell,
-                                        "Unexpected Range".to_string(),
-                                    ));
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -256,52 +200,36 @@ impl<'a> Model<'a> {
         let mut count = 0.0;
         let mut sum = 0.0;
         for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::String(_) => count += 1.0,
-                                CalcResult::Number(value) => {
-                                    count += 1.0;
-                                    sum += value;
-                                }
-                                CalcResult::Boolean(b) => {
-                                    if b {
-                                        sum += 1.0;
-                                    }
-                                    count += 1.0;
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                CalcResult::Range { .. } => {
-                                    return CalcResult::new_error(
-                                        Error::ERROR,
-                                        cell,
-                                        "Unexpected Range".to_string(),
-                                    );
-                                }
-                                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                                CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                                    return CalcResult::Error {
-                                        error: Error::NIMPL,
-                                        origin: cell,
-                                        message: "Arrays not supported yet".to_string(),
-                                    }
-                                }
+            let value = match self
+                .evaluate_node_in_context(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
+                        match value {
+                            CalcResult::String(_) => count += 1.0,
+                            CalcResult::Number(value) => {
+                                count += 1.0;
+                                sum += value;
                             }
+                            CalcResult::Boolean(value) => {
+                                count += 1.0;
+                                sum += f64::from(value);
+                            }
+                            error @ CalcResult::Error { .. } => return Err(error),
+                            _ => {}
                         }
+                        Ok(())
+                    }) {
+                        return error;
                     }
+                    continue;
+                }
+                Err(value) => value,
+            };
+            match value {
+                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
+                    unreachable!("references were scanned above")
                 }
                 CalcResult::Number(value) => {
                     count += 1.0;
@@ -355,7 +283,24 @@ impl<'a> Model<'a> {
         }
         let mut result = 0.0;
         for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
+            let value = match self
+                .evaluate_node_in_context(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
+                        if matches!(value, CalcResult::Number(_)) {
+                            result += 1.0;
+                        }
+                        Ok(())
+                    }) {
+                        return error;
+                    }
+                    continue;
+                }
+                Err(value) => value,
+            };
+            match value {
                 CalcResult::Number(_) => {
                     result += 1.0;
                 }
@@ -366,26 +311,6 @@ impl<'a> Model<'a> {
                     if !matches!(arg, Node::ReferenceKind { .. }) && s.parse::<f64>().is_ok() =>
                 {
                     result += 1.0;
-                }
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            if let CalcResult::Number(_) = self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                result += 1.0;
-                            }
-                        }
-                    }
                 }
                 // In an array only numbers count, as in a range.
                 CalcResult::Array(array) => {
@@ -411,31 +336,25 @@ impl<'a> Model<'a> {
         }
         let mut result = 0.0;
         for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                                _ => {
-                                    result += 1.0;
-                                }
-                            }
+            let value = match self
+                .evaluate_node_in_context(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
+                        if !matches!(value, CalcResult::EmptyCell | CalcResult::EmptyArg) {
+                            result += 1.0;
                         }
+                        Ok(())
+                    }) {
+                        return error;
                     }
+                    continue;
                 }
+                Err(value) => value,
+            };
+            match value {
+                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
                 CalcResult::Array(a) => {
                     for row in a {
                         for node in row {
@@ -461,6 +380,9 @@ impl<'a> Model<'a> {
         let mut result = 0.0;
         for arg in args {
             match self.evaluate_node_in_context(arg, cell) {
+                CalcResult::ReferenceUnion(_) => {
+                    return CalcResult::reference_union_value_error(cell)
+                }
                 CalcResult::EmptyCell | CalcResult::EmptyArg => result += 1.0,
                 CalcResult::String(s) if s.is_empty() => result += 1.0,
                 CalcResult::Range { left, right } => {

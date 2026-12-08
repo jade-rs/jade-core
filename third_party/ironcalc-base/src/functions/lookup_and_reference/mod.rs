@@ -283,8 +283,7 @@ impl<'a> Model<'a> {
 
     // INDEX(array, row_num, [column_num])
     // INDEX(range, row_num, [column_num], [area_num])
-    // At the moment IronCalc does not support references with multiple areas,
-    // so area_num = 1 (or missing).
+
     pub(crate) fn fn_index(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.index(args, cell, false)
     }
@@ -298,9 +297,7 @@ impl<'a> Model<'a> {
         if !(2..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        // area_num (4th argument). We only support references with a single area,
-        // so anything other than 1 is out of range.
-        if args.len() == 4 {
+        let area_num = if args.len() == 4 {
             let area_num = match self.get_number(&args[3], cell) {
                 Ok(f) => f.floor() as i64,
                 Err(s) => return s,
@@ -312,14 +309,10 @@ impl<'a> Model<'a> {
                     message: "Argument must be >= 1".to_string(),
                 };
             }
-            if area_num != 1 {
-                return CalcResult::Error {
-                    error: Error::REF,
-                    origin: cell,
-                    message: "Area out of range".to_string(),
-                };
-            }
-        }
+            area_num as usize
+        } else {
+            1
+        };
         // A missing or empty argument evaluates to 0, which means "the whole
         // row/column". A negative index is an error.
         let row_num = match self.get_number(&args[1], cell) {
@@ -352,7 +345,18 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        let source = self.evaluate_node_with_reference(&args[0], cell);
+        let source = match self.evaluate_node_with_reference(&args[0], cell) {
+            CalcResult::ReferenceUnion(areas) => match areas.get(area_num - 1) {
+                Some(area) => CalcResult::Range {
+                    left: area.left,
+                    right: area.right,
+                },
+                None => return CalcResult::new_error(Error::REF, cell, "Area out of range".into()),
+            },
+            error @ CalcResult::Error { .. } => return error,
+            source if area_num == 1 => source,
+            _ => return CalcResult::new_error(Error::REF, cell, "Area out of range".into()),
+        };
         match source {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;

@@ -174,6 +174,7 @@ impl<'a> Model<'a> {
             CalcResult::String(s) => Ok(vec![vec![ArrayNode::String(s)]]),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![vec![ArrayNode::Number(0.0)]]),
             err @ CalcResult::Error { .. } => Err(err),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Lambda(_) => Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,

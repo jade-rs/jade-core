@@ -183,6 +183,7 @@ pub enum Node {
         row2: i32,
         column2: i32,
     },
+    ReferenceUnion(Vec<Node>),
     OpRangeKind {
         left: Box<Node>,
         right: Box<Node>,
@@ -740,6 +741,20 @@ impl<'a> Parser<'a> {
                 let mut t = self.parse_expr();
                 if let Node::ParseErrorKind { .. } = t {
                     return t;
+                }
+
+                let separator = self.get_argument_separator_token();
+                if self.lexer.peek_token() == separator {
+                    let mut areas = vec![t];
+                    while self.lexer.peek_token() == separator {
+                        self.lexer.advance_token();
+                        let area = self.parse_expr();
+                        if let Node::ParseErrorKind { .. } = area {
+                            return area;
+                        }
+                        areas.push(area);
+                    }
+                    t = Node::ReferenceUnion(areas);
                 }
 
                 if let Err(err) = self.lexer.expect(TokenType::RightParenthesis) {

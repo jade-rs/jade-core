@@ -57,9 +57,9 @@ fn contains_nested_aggregate(node: &Node) -> bool {
             kind: Function::Subtotal | Function::Aggregate,
             ..
         } => true,
-        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
-            args.iter().any(contains_nested_aggregate)
-        }
+        Node::ReferenceUnion(args)
+        | Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. } => args.iter().any(contains_nested_aggregate),
         Node::LambdaCallKind { lambda, args } => {
             contains_nested_aggregate(lambda) || args.iter().any(contains_nested_aggregate)
         }
@@ -130,36 +130,45 @@ impl<'a> Model<'a> {
     ) -> Result<Gathered, CalcResult> {
         let mut gathered = Gathered::default();
         for arg in args {
-            match self.evaluate_node_with_reference(arg, cell) {
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        ));
-                    }
-                    for row in left.row..=right.row {
-                        if skip.hidden
-                            && self.is_row_hidden(left.sheet, row).map_err(|message| {
-                                CalcResult::new_error(Error::ERROR, cell, message)
-                            })?
-                        {
-                            continue;
+            let value = match self
+                .evaluate_node_with_reference(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    for crate::calc_result::Range { left, right } in areas {
+                        if left.sheet != right.sheet {
+                            return Err(CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Ranges are in different sheets".to_string(),
+                            ));
                         }
-                        for column in left.column..=right.column {
-                            if skip.nested && self.cell_is_aggregate(left.sheet, row, column) {
+                        for row in left.row..=right.row {
+                            if skip.hidden
+                                && self.is_row_hidden(left.sheet, row).map_err(|message| {
+                                    CalcResult::new_error(Error::ERROR, cell, message)
+                                })?
+                            {
                                 continue;
                             }
-                            let value = self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            });
-                            Self::aggregate_take(value, function, skip, &mut gathered)?;
+                            for column in left.column..=right.column {
+                                if skip.nested && self.cell_is_aggregate(left.sheet, row, column) {
+                                    continue;
+                                }
+                                let value = self.evaluate_cell(CellReferenceIndex {
+                                    sheet: left.sheet,
+                                    row,
+                                    column,
+                                });
+                                Self::aggregate_take(value, function, skip, &mut gathered)?;
+                            }
                         }
                     }
+                    continue;
                 }
+                Err(value) => value,
+            };
+            match value {
                 error @ CalcResult::Error { .. } if function <= 13 => return Err(error),
                 _ if function <= 13 => {
                     return Err(CalcResult::new_error(

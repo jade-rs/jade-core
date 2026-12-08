@@ -5,6 +5,51 @@ use jade_xlsx_reader::ArrayFormulaKind;
 const RELATIVE_NUMBER_TOLERANCE: f64 = 2e-14;
 
 #[test]
+fn windows_excel_reference_union_aggregation() {
+    compare_reference_union_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-aggregation.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_union_index() {
+    compare_reference_union_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-index.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_union_errors() {
+    compare_reference_union_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_union_scalars() {
+    compare_reference_union_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-scalars.xlsx"
+    ));
+}
+
+fn compare_reference_union_formulas(bytes: &[u8]) {
+    compare_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
+    let rows = workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = (2..=rows)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let summary = workbook
+        .recalculate()
+        .expect("recalculate imported Excel unions");
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    compare_exported_formula_results(&workbook, &expected, 'B', RELATIVE_NUMBER_TOLERANCE, |_| {
+        0.0
+    });
+}
+
+#[test]
 fn rounding_arguments_match_windows_excel() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-rounding-formulas.xlsx"

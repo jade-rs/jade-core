@@ -545,10 +545,9 @@ impl<'a> Model<'a> {
                     _ => self.evaluate_node_in_context(node, cell),
                 }
             }
-            Node::ImplicitIntersection {
-                automatic: _,
-                child,
-            } => self.evaluate_intersection(child, cell),
+            Node::ImplicitIntersection { automatic, child } => {
+                self.evaluate_intersection(child, cell, *automatic)
+            }
             Node::FunctionKind {
                 kind: crate::functions::Function::If,
                 args,
@@ -568,6 +567,77 @@ impl<'a> Model<'a> {
             } => self.xlookup(args, cell, true),
             _ => self.evaluate_node_in_context(node, cell),
         }
+    }
+
+    fn evaluate_reference_union(&mut self, nodes: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        let mut areas = Vec::new();
+        for node in nodes {
+            match self
+                .evaluate_node_with_reference(node, cell)
+                .into_reference_areas()
+            {
+                Ok(references) => areas.extend(references),
+                Err(error @ CalcResult::Error { .. }) => return error,
+                Err(_) => {
+                    return CalcResult::new_error(Error::VALUE, cell, "Expected a reference".into())
+                }
+            }
+        }
+        let sheet = areas[0].left.sheet;
+        if areas
+            .iter()
+            .any(|area| area.left.sheet != sheet || area.right.sheet != sheet)
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "All reference areas must be on the same worksheet".into(),
+            );
+        }
+        CalcResult::ReferenceUnion(areas)
+    }
+
+    pub(crate) fn visit_reference_values(
+        &mut self,
+        areas: impl Iterator<Item = Range>,
+        cell: CellReferenceIndex,
+        mut visit: impl FnMut(CalcResult) -> Result<(), CalcResult>,
+    ) -> Result<(), CalcResult> {
+        for Range { left, right } in areas {
+            if left.sheet != right.sheet {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Ranges are in different sheets".into(),
+                ));
+            }
+            let (mut last_row, mut last_column) = (right.row, right.column);
+            let whole_columns = left.row == 1 && right.row == LAST_ROW;
+            let whole_rows = left.column == 1 && right.column == LAST_COLUMN;
+            if whole_columns || whole_rows {
+                let dimension = self
+                    .workbook
+                    .worksheet(left.sheet)
+                    .map_err(|_| CalcResult::new_error(Error::REF, cell, "Invalid sheet".into()))?
+                    .dimension();
+                if whole_columns {
+                    last_row = dimension.max_row;
+                }
+                if whole_rows {
+                    last_column = dimension.max_column;
+                }
+            }
+            for row in left.row..=last_row {
+                for column in left.column..=last_column {
+                    visit(self.evaluate_cell(CellReferenceIndex {
+                        sheet: left.sheet,
+                        row,
+                        column,
+                    }))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn get_range(&mut self, left: &Node, right: &Node, cell: CellReferenceIndex) -> CalcResult {
@@ -835,6 +905,7 @@ impl<'a> Model<'a> {
             WrongReferenceKind { .. } => {
                 CalcResult::new_error(Error::REF, cell, "Wrong reference".to_string())
             }
+            ReferenceUnion(areas) => self.evaluate_reference_union(areas, cell),
             OpRangeKind { left, right } => self.get_range(left, right, cell),
             WrongRangeKind { .. } => {
                 CalcResult::new_error(Error::REF, cell, "Wrong range".to_string())
@@ -1118,10 +1189,9 @@ impl<'a> Model<'a> {
                     format!("Error with Spill Range Operator in cell {cell:?}"),
                 ),
             },
-            ImplicitIntersection {
-                automatic: _,
-                child,
-            } => self.evaluate_intersection(child, cell),
+            ImplicitIntersection { automatic, child } => {
+                self.evaluate_intersection(child, cell, *automatic)
+            }
             LambdaDefKind { parameters, body } => {
                 let id = self.get_next_lambda_id();
                 self.lambdas.insert(id, (parameters.clone(), *body.clone()));
@@ -1136,7 +1206,12 @@ impl<'a> Model<'a> {
 
     // Implicit intersection returns one value, including when its operand
     // is a reference. Arrays use their top-left element.
-    fn evaluate_intersection(&mut self, child: &Node, cell: CellReferenceIndex) -> CalcResult {
+    fn evaluate_intersection(
+        &mut self,
+        child: &Node,
+        cell: CellReferenceIndex,
+        automatic: bool,
+    ) -> CalcResult {
         match self.evaluate_node_with_reference(child, cell) {
             CalcResult::Range { left, right } => {
                 match implicit_intersection(&cell, &Range { left, right }) {
@@ -1148,6 +1223,10 @@ impl<'a> Model<'a> {
                     ),
                 }
             }
+            // Legacy functions receive multi-area references without projecting
+            // them onto a single cell. An explicit @ still requires one value.
+            union @ CalcResult::ReferenceUnion(_) if automatic => union,
+            CalcResult::ReferenceUnion(_) => CalcResult::reference_union_value_error(cell),
             CalcResult::Array(values) => match values.first().and_then(|r| r.first()) {
                 Some(ArrayNode::Number(n)) => CalcResult::Number(*n),
                 Some(ArrayNode::String(s)) => CalcResult::String(s.clone()),
@@ -1503,7 +1582,7 @@ impl<'a> Model<'a> {
                     m: message.to_string(),
                 }
             }
-            CalcResult::Range { .. } => {
+            CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
                 // This should never happen
                 debug_assert!(false, "Unexpected range result in non-array formula");
                 return Err("Cannot set a range as cell value".to_string());
@@ -1750,7 +1829,10 @@ impl<'a> Model<'a> {
                     CalcResult::String(s) => ArrayNode::String(s),
                     CalcResult::Error { error, .. } => ArrayNode::Error(error),
                     CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Empty,
-                    CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                    CalcResult::Range { .. }
+                    | CalcResult::ReferenceUnion(_)
+                    | CalcResult::Array(_)
+                    | CalcResult::Lambda(_) => {
                         // This should never happen, but we need to handle it anyway
                         debug_assert!(false, "Unexpected array result in non-array formula");
                         ArrayNode::Error(Error::NIMPL)
@@ -1953,6 +2035,8 @@ impl<'a> Model<'a> {
                             CalcResult::Array(array)
                         }
                     }
+                } else if matches!(result, CalcResult::ReferenceUnion(_)) {
+                    CalcResult::reference_union_value_error(cell_reference)
                 } else if matches!(result, CalcResult::Lambda(_)) {
                     CalcResult::new_error(
                         Error::CALC,
