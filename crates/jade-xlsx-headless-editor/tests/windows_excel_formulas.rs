@@ -4456,6 +4456,20 @@ fn windows_excel_days360_formatted_arguments_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_weekday_midnight_rounding_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weekday-midnight-rounding-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weekday_midnight_rounding_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weekday-midnight-rounding-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

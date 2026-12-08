@@ -88,10 +88,8 @@ pub(super) fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
     Some((date.year(), date.month(), date.day()))
 }
 
-// Converts a raw numeric argument to a date serial (date part) for DAYS360,
-// rounding the time-of-day to the nearest second before discarding it. Excel
-// rolls e.g. 46000.999999 up to 46001 when extracting the date part.
-fn days360_serial(raw: f64) -> i64 {
+// DAYS360 and WEEKDAY round the time to the nearest second before taking the date.
+fn rounded_calendar_serial(raw: f64) -> i64 {
     ((raw * SECONDS_PER_DAY_F64).round() / SECONDS_PER_DAY_F64).floor() as i64
 }
 
@@ -1863,7 +1861,7 @@ impl<'a> Model<'a> {
         }
         self.map_scalar_arguments(args, cell, |model, values| {
             let start_serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
-                Ok(c) if c.is_finite() => days360_serial(c),
+                Ok(c) if c.is_finite() => rounded_calendar_serial(c),
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1874,7 +1872,7 @@ impl<'a> Model<'a> {
                 Err(s) => return s,
             };
             let end_serial = match model.cast_to_formatted_argument_number(&values[1], cell) {
-                Ok(c) if c.is_finite() => days360_serial(c),
+                Ok(c) if c.is_finite() => rounded_calendar_serial(c),
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1924,7 +1922,9 @@ impl<'a> Model<'a> {
         }
         self.map_scalar_arguments(args, cell, |model, values| {
             let serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
-                Ok(number) if number.is_finite() => number.floor() as i64,
+                Ok(number) if number.is_finite() && number >= 0.0 => {
+                    rounded_calendar_serial(number)
+                }
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
