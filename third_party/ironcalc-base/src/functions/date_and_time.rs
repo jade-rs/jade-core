@@ -7,6 +7,7 @@ use chrono::Months;
 use chrono::NaiveDateTime;
 use chrono::NaiveTime;
 use chrono::Timelike;
+use std::borrow::Cow;
 
 const SECONDS_PER_DAY: i32 = 86_400;
 const SECONDS_PER_DAY_F64: f64 = SECONDS_PER_DAY as f64;
@@ -863,6 +864,31 @@ pub(crate) fn parse_datevalue_text(
     }
 }
 
+fn compact_numeric_date(text: &str) -> Cow<'_, str> {
+    let mut normalized = String::new();
+    let mut start = 0;
+    for (at, separator) in text.match_indices(['/', '-']) {
+        let left = &text[start..at];
+        let right = &text[at + separator.len()..];
+        let trimmed_left = left.trim_end_matches(' ');
+        let trimmed_right = right.trim_start_matches(' ');
+        if (trimmed_left.len() < left.len() || trimmed_right.len() < right.len())
+            && trimmed_left.ends_with(|character: char| character.is_ascii_digit())
+            && trimmed_right.starts_with(|character: char| character.is_ascii_digit())
+        {
+            normalized.push_str(trimmed_left);
+            normalized.push_str(separator);
+            start = text.len() - trimmed_right.len();
+        }
+    }
+    if start == 0 {
+        Cow::Borrowed(text)
+    } else {
+        normalized.push_str(&text[start..]);
+        Cow::Owned(normalized)
+    }
+}
+
 fn parse_holiday_date_text(text: &str, locale: &crate::locale::Locale) -> Option<f64> {
     let words: Vec<_> = text.split_whitespace().collect();
     let (date, clock) = match words.as_slice() {
@@ -998,6 +1024,8 @@ impl<'a> Model<'a> {
             return None;
         }
 
+        let date = compact_numeric_date(date);
+        let date = date.as_ref();
         let japanese = date.contains('年') && date.contains('月');
         let normalized = if japanese {
             if clock.is_some() {
@@ -1165,6 +1193,19 @@ impl<'a> Model<'a> {
                 self.locale.dates.date_formats.short.starts_with('d'),
             )
         })
+    }
+
+    pub(super) fn partial_numeric_date_number(&self, text: &str, day_first: bool) -> Option<f64> {
+        let (date, clock) = split_worksheet_date_clock(text)
+            .map_or((text, ""), |(date, _)| (date, &text[date.len()..]));
+        let date = compact_numeric_date(date);
+        let (first, month) = date.split_once(['/', '-'])?;
+        if ![first, month].into_iter().all(|part| {
+            (1..=2).contains(&part.len()) && part.bytes().all(|digit| digit.is_ascii_digit())
+        }) {
+            return None;
+        }
+        self.partial_day_or_year_number(first.parse().ok()?, month.parse().ok()?, clock, day_first)
     }
 
     pub(crate) fn partial_day_or_year_number(
@@ -1844,9 +1885,15 @@ impl<'a> Model<'a> {
             Some((date, clock)) => (date, parse_timevalue_clock(clock)?.floor() as i32),
             None => (text, 0),
         };
-        self.datevalue_calendar_serial(date)
+        let date = compact_numeric_date(date);
+        self.datevalue_calendar_serial(&date)
             .or_else(|| {
-                parse_holiday_without_year(date, self.locale, &self.tz).map(|serial| serial as i32)
+                parse_holiday_without_year(&date, self.locale, &self.tz).map(|serial| serial as i32)
+            })
+            .or_else(|| {
+                let day_first = self.locale.dates.date_formats.short.starts_with('d');
+                self.partial_numeric_date_number(&date, day_first)
+                    .map(|serial| serial as i32)
             })?
             .checked_add(extra_days)
     }
