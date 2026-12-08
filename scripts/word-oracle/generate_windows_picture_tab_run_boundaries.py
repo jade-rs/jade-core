@@ -31,7 +31,7 @@ def generate(output, kind, mode):
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
-    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break', 'move-from-break')
+    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break', 'move-from-break', 'move-to-break')
     if wraps_break and not before_break:
         raise ValueError(f'{kind} does not have an explicit break')
     properties = {
@@ -87,8 +87,9 @@ def generate(output, kind, mode):
                     if mode == 'orig-del-break':
                         tail = tail.replace('<w:t>', '<w:delText>').replace('</w:t>', '</w:delText>')
                     after = left + opening + tail + closing
-                    if mode == 'move-from-break':
-                        after = tracked_move(tail, 'To') + left + tracked_move(tail, 'From')
+                    if mode in ('move-from-break', 'move-to-break'):
+                        earlier, later = ('To', 'From') if mode == 'move-from-break' else ('From', 'To')
+                        after = tracked_move(tail, earlier) + left + tracked_move(tail, later)
                     if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
                     data = (leading + after + remaining).encode()
@@ -98,7 +99,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
