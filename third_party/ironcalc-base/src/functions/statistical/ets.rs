@@ -15,8 +15,8 @@
 //! neighbours or taken as zero, a constant step required (whole months for
 //! monthly dates), and seasonality detected unless given.
 
-use crate::formatter::dates::from_excel_date;
-use chrono::Datelike;
+use crate::formatter::dates::{convert_to_serial_number, from_excel_date};
+use chrono::{Datelike, Months};
 
 /// Why a series cannot be smoothed, as the error the functions return.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl Aggregation {
 #[derive(Debug, Clone, PartialEq)]
 enum Steps {
     /// A constant step in the timeline's own units from `start`.
-    Even { start: f64, end: f64, step: f64 },
+    Even { start: f64, step: f64 },
     /// Dates a whole number of months apart, on the same day of the month.
     Months {
         start_month: i64,
@@ -101,6 +101,7 @@ enum Steps {
 pub(crate) struct Series {
     pub(crate) values: Vec<f64>,
     steps: Steps,
+    end: f64,
     /// The step size FORECAST.ETS.STAT reports.
     pub(crate) step_size: f64,
 }
@@ -130,6 +131,14 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         (Some(first), Some(next)) => (next - first).num_days() as u32,
         _ => 30,
     }
+}
+
+fn preceding_month_length(serial: f64) -> Option<f64> {
+    let current = from_excel_date(serial as i64).ok()?.with_day(1)?;
+    let previous = current.checked_sub_months(Months::new(1))?;
+    Some(f64::from(
+        convert_to_serial_number(current) - convert_to_serial_number(previous),
+    ))
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -176,6 +185,7 @@ impl Series {
         if dates.len() < 2 {
             return Err(EtsError::Number);
         }
+        let end = dates[dates.len() - 1];
         let differences: Vec<f64> = dates.windows(2).map(|pair| pair[1] - pair[0]).collect();
         let step = differences.iter().cloned().fold(f64::MAX, f64::min);
         let even = differences.iter().all(|difference| {
@@ -191,7 +201,6 @@ impl Series {
                 positions,
                 Steps::Even {
                     start: dates[0],
-                    end: dates[dates.len() - 1],
                     step,
                 },
                 step,
@@ -274,6 +283,7 @@ impl Series {
         Ok(Series {
             values: filled,
             steps,
+            end,
             step_size,
         })
     }
@@ -281,7 +291,7 @@ impl Series {
     /// Where `date` falls on the series, in steps from its first point.
     pub(crate) fn position(&self, date: f64) -> Option<f64> {
         match &self.steps {
-            Steps::Even { start, step, .. } => Some((date - start) / step),
+            Steps::Even { start, step } => Some((date - start) / step),
             Steps::Months {
                 start_month,
                 start_day,
@@ -297,13 +307,17 @@ impl Series {
     }
 
     pub(crate) fn accepts_confidence_target(&self, date: f64) -> bool {
-        let Steps::Even { end, step, .. } = self.steps else {
-            return true;
-        };
-        // Excel measures both endpoint tolerances in units of the series step.
-        let from_previous = (date - (end - step)) / step;
-        let from_end = (date - end) / step;
-        from_previous > 0.001 && from_end.abs() > 0.001
+        match self.steps {
+            Steps::Even { step, .. } => {
+                // Excel measures both endpoint tolerances in units of the series step.
+                let from_previous = (date - (self.end - step)) / step;
+                let from_end = (date - self.end) / step;
+                from_previous > 0.001 && from_end.abs() > 0.001
+            }
+            Steps::Months { months: 1, .. } => preceding_month_length(self.end)
+                .is_some_and(|days| date > self.end - days && date != self.end),
+            Steps::Months { .. } => true,
+        }
     }
 }
 

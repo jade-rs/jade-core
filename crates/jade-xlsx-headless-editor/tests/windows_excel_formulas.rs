@@ -4313,6 +4313,13 @@ fn windows_excel_numberstring_large_magnitudes() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_ets_monthly_confidence_window() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-monthly-confidence-window.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
