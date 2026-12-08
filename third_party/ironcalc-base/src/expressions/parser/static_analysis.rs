@@ -144,6 +144,7 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Mod
                     | Function::Month
                     | Function::Not
+                    | Function::Numbervalue
                     | Function::Odd
                     | Function::Power
                     | Function::Proper
