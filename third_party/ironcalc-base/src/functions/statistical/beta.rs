@@ -191,6 +191,27 @@ fn skew_beta_quantile(probability: f64, a: f64, b: f64) -> Option<f64> {
     }
 }
 
+fn beta_small_shape_quantile(small: f64, large: f64, negative_log_survival: f64) -> f64 {
+    let lower_limit = 0.5 / large;
+    let probability = -(-negative_log_survival).exp_m1();
+    if probability <= beta_tail(small, large, lower_limit) {
+        return invert_beta_tail(probability, lower_limit, |x| beta_tail(small, large, x));
+    }
+
+    // A small integral shape gives a short survival sum. Invert its logarithm
+    // to avoid cancellation from nearby log-gamma values.
+    let upper_limit = (negative_log_survival + 64.0) / large;
+    invert_beta_tail(negative_log_survival, upper_limit, |x| {
+        let linear = large * x;
+        let rest = if small == 3.0 {
+            0.5 * linear * (linear + x) + linear
+        } else {
+            linear
+        };
+        -large * (-x).ln_1p() - rest.ln_1p()
+    })
+}
+
 fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
     let a = distribution.shape_a();
     let b = distribution.shape_b();
@@ -227,6 +248,10 @@ fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
     }
     if let Some(x) = skew_beta_quantile(1.0 - probability, b, a) {
         return 1.0 - x;
+    }
+
+    if matches!(b, 2.0 | 3.0) && a >= 1024.0 {
+        return 1.0 - beta_small_shape_quantile(b, a, -probability.ln());
     }
 
     // Keep the search in the stable beta-tail series for small quantiles.
