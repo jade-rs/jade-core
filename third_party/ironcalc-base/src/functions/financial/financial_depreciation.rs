@@ -26,6 +26,21 @@ struct AmorArguments {
 // See https://github.com/fsprojects/ExcelFinancialFunctions
 // ---------------------------------------------------------------------------
 
+fn vdb_annual_depreciation(
+    book_value: f64,
+    remaining: f64,
+    life: f64,
+    rate: f64,
+    straight_line: bool,
+) -> f64 {
+    let declining = book_value * rate;
+    let linear = remaining / life;
+    if straight_line && linear > declining {
+        linear
+    } else {
+        declining.min(remaining)
+    }
+}
 fn vdb_schedule(
     cost: f64,
     salvage: f64,
@@ -43,13 +58,8 @@ fn vdb_schedule(
             break;
         }
 
-        let declining = book_value * rate;
-        let linear = remaining / (life - start);
-        let depreciation = if straight_line && linear > declining {
-            linear
-        } else {
-            declining.min(remaining)
-        };
+        let depreciation =
+            vdb_annual_depreciation(book_value, remaining, life - start, rate, straight_line);
         if depreciation == 0.0 {
             break;
         }
@@ -69,9 +79,11 @@ fn vdb_depr_between(
     factor: f64,
     straight_line: bool,
 ) -> f64 {
-    if cost < salvage {
-        return if straight_line {
-            (cost - salvage) * (end_period.min(1.0) - start_period.min(1.0))
+    let remaining = cost - salvage;
+    if remaining < 0.0 {
+        // A window starting in the first period can carry at most one correction.
+        return if straight_line && start_period < 1.0 {
+            remaining * (end_period - start_period).min(1.0)
         } else {
             0.0
         };
@@ -88,8 +100,8 @@ fn vdb_depr_between(
     // This can change the book value and remaining life at the straight-line switch.
     let whole_periods = start_period.floor();
     let fraction = start_period - whole_periods;
-    let initial_rate = (cost * rate).max((cost - salvage) / life);
-    let initial_depreciation = (initial_rate * fraction).min(cost - salvage);
+    let initial_rate = vdb_annual_depreciation(cost, remaining, life, rate, true);
+    let initial_depreciation = (initial_rate * fraction).min(remaining);
     let (book_at_start, _) = vdb_schedule(
         cost - initial_depreciation,
         salvage,
