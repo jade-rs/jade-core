@@ -31,6 +31,7 @@ pub(crate) enum StringOrArray {
 #[derive(Clone, Copy)]
 enum BroadcastReferences {
     Arrays,
+    NumericArrays,
     ScalarSingletons,
     SingleCellOnly,
 }
@@ -129,7 +130,10 @@ impl<'a> Model<'a> {
     ) -> Result<CalcResult, CalcResult> {
         match self.evaluate_node_in_context(node, cell) {
             CalcResult::Range { left, right }
-                if !matches!(references, BroadcastReferences::Arrays) && left == right =>
+                if matches!(
+                    references,
+                    BroadcastReferences::ScalarSingletons | BroadcastReferences::SingleCellOnly
+                ) && left == right =>
             {
                 Ok(self.evaluate_cell(left))
             }
@@ -141,6 +145,18 @@ impl<'a> Model<'a> {
                     cell,
                     "Expected a single-cell reference".into(),
                 ))
+            }
+            CalcResult::Range { left, right }
+                if matches!(references, BroadcastReferences::NumericArrays) =>
+            {
+                if left.sheet != right.sheet {
+                    return Err(CalcResult::new_error(
+                        Error::ERROR,
+                        cell,
+                        "3D ranges are not allowed".into(),
+                    ));
+                }
+                Ok(CalcResult::Array(self.evaluate_range(left, right)))
             }
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
@@ -169,9 +185,19 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_values_with_references(node, cell, BroadcastReferences::Arrays, map)
+    }
+
+    fn map_scalar_values_with_references(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        references: BroadcastReferences,
         mut map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
     ) -> CalcResult {
-        let array = match self.evaluate_broadcast_operand(node, cell, BroadcastReferences::Arrays) {
+        let array = match self.evaluate_broadcast_operand(node, cell, references) {
             Ok(CalcResult::Array(array)) => array,
             Ok(value) => return map(self, value),
             Err(error) => return error,
@@ -453,23 +479,28 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         op: impl Fn(f64) -> Result<f64, Error>,
     ) -> CalcResult {
-        self.map_scalar_values(node, cell, |model, value| {
-            if matches!(value, CalcResult::Lambda(_)) {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "LAMBDA cannot be used as a number".to_string(),
-                );
-            }
-            let number = match model.cast_to_number_with_finite_text(value, cell) {
-                Ok(number) => number,
-                Err(error) => return error,
-            };
-            match op(number) {
-                Ok(number) => CalcResult::Number(number),
-                Err(error) => CalcResult::new_error(error, cell, String::new()),
-            }
-        })
+        self.map_scalar_values_with_references(
+            node,
+            cell,
+            BroadcastReferences::NumericArrays,
+            |model, value| {
+                if matches!(value, CalcResult::Lambda(_)) {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "LAMBDA cannot be used as a number".to_string(),
+                    );
+                }
+                let number = match model.cast_to_number_with_finite_text(value, cell) {
+                    Ok(number) => number,
+                    Err(error) => return error,
+                };
+                match op(number) {
+                    Ok(number) => CalcResult::Number(number),
+                    Err(error) => CalcResult::new_error(error, cell, String::new()),
+                }
+            },
+        )
     }
 
     pub(crate) fn get_number(

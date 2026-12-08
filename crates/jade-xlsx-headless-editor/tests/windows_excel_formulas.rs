@@ -796,6 +796,13 @@ fn windows_excel_formula_query_nested() {
     ));
 }
 
+#[test]
+fn unary_full_columns_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-unary-full-columns-cse.xlsx");
+    compare_in_place_formulas(bytes, 2..=10, 0, 9);
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
