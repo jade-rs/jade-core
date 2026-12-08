@@ -5651,6 +5651,49 @@ fn windows_excel_statistical_selectors_localized_1904() {
 }
 
 #[test]
+fn reauthored_legacy_lookup_selectors_keep_ordinary_formula_context() {
+    use jade_xlsx_reader::CellRef;
+
+    for bytes in [
+        &include_bytes!(
+            "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1900.xlsx"
+        )[..],
+        &include_bytes!(
+            "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1904.xlsx"
+        )[..],
+    ] {
+        let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+        let rows = [224, 225, 228, 229];
+        let edits: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                let formula = workbook
+                    .cell("Cases", &format!("B{row}"))
+                    .unwrap()
+                    .formula
+                    .unwrap();
+                (format!("C{row}"), CellInput::Formula(formula))
+            })
+            .collect();
+        workbook.set_cells("Cases", &edits).unwrap();
+        let saved = workbook.export_bytes().unwrap();
+        let reopened = HeadlessWorkbook::open(&saved).unwrap();
+        for row in rows {
+            let address = format!("C{row}");
+            assert_eq!(reopened.cell("Cases", &address).unwrap().display, "#REF!");
+            let anchor = CellRef::parse(&address).unwrap();
+            assert!(
+                reopened.workbook().sheets[0]
+                    .array_formulas
+                    .iter()
+                    .all(|array| array.anchor != anchor),
+                "{address} must retain the ordinary lookup context when Excel recalculates"
+            );
+        }
+    }
+}
+
+#[test]
 fn windows_excel_legacy_lookup_selector_origins_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1900.xlsx"
