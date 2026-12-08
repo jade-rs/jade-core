@@ -6,33 +6,33 @@ const RELATIVE_NUMBER_TOLERANCE: f64 = 2e-14;
 
 #[test]
 fn windows_excel_reference_union_aggregation() {
-    compare_reference_union_formulas(include_bytes!(
+    compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-reference-union-aggregation.xlsx"
     ));
 }
 
 #[test]
 fn windows_excel_reference_union_index() {
-    compare_reference_union_formulas(include_bytes!(
+    compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-reference-union-index.xlsx"
     ));
 }
 
 #[test]
 fn windows_excel_reference_union_errors() {
-    compare_reference_union_formulas(include_bytes!(
+    compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-reference-union-errors.xlsx"
     ));
 }
 
 #[test]
 fn windows_excel_reference_union_scalars() {
-    compare_reference_union_formulas(include_bytes!(
+    compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-reference-union-scalars.xlsx"
     ));
 }
 
-fn compare_reference_union_formulas(bytes: &[u8]) {
+fn compare_imported_and_reauthored_formulas(bytes: &[u8]) {
     compare_formulas(bytes);
 
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
@@ -42,7 +42,7 @@ fn compare_reference_union_formulas(bytes: &[u8]) {
         .collect();
     let summary = workbook
         .recalculate()
-        .expect("recalculate imported Excel unions");
+        .expect("recalculate imported Excel formulas");
     assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
     compare_exported_formula_results(&workbook, &expected, 'B', RELATIVE_NUMBER_TOLERANCE, |_| {
         0.0
@@ -860,6 +860,13 @@ fn windows_excel_index_reference() {
 fn windows_excel_index_reference_controls() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-index-reference-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_choose_grid() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-choose-grid.xlsx"
     ));
 }
 

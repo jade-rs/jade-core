@@ -1,9 +1,8 @@
-use crate::calc_result::Range;
+use crate::arithmetic::bcast_idx;
 use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
-use crate::implicit_intersection::implicit_intersection;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
     utils::ParsedReference,
@@ -86,6 +85,22 @@ impl LookupTable {
                 array_node_to_calc_result(&array[row as usize][column as usize], cell)
             }
             LookupTable::Scalar(value) => value.clone(),
+        }
+    }
+
+    fn get_broadcast(
+        &self,
+        model: &mut Model,
+        row: usize,
+        column: usize,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        match (
+            bcast_idx(self.rows() as usize, row),
+            bcast_idx(self.columns() as usize, column),
+        ) {
+            (Some(row), Some(column)) => self.get(model, row as i32, column as i32, cell),
+            _ => CalcResult::new_error(Error::NA, cell, "Outside array bounds".into()),
         }
     }
 
@@ -704,9 +719,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        // The index argument may be a single number or an array/range. In the array
-        // case we broadcast: each index element selects the matching value argument,
-        // collapsed to a single scalar (the result has the shape of the index array).
+        // A scalar selects the whole value or reference without evaluating the other choices.
         match self.get_number_or_array(&args[0], cell) {
             Ok(NumberOrArray::Number(index_num)) => {
                 let index_num = index_num as usize;
@@ -716,59 +729,63 @@ impl<'a> Model<'a> {
                 self.evaluate_node_with_reference(&args[index_num], cell)
             }
             Ok(NumberOrArray::Array(index_array)) => {
-                let result = index_array
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|node| self.choose_element(args, node, cell))
-                            .collect()
-                    })
-                    .collect();
-                CalcResult::Array(result)
+                self.choose_array(index_array, &args[1..], cell)
             }
             Err(calc_err) => calc_err,
         }
     }
 
-    /// Selects the CHOOSE value argument for a single index element and collapses
-    /// it to one array cell. A chosen range is reduced by implicit intersection.
-    fn choose_element(
+    fn choose_array(
         &mut self,
-        args: &[Node],
-        index_node: &ArrayNode,
+        index_array: Vec<Vec<ArrayNode>>,
+        choices: &[Node],
         cell: CellReferenceIndex,
-    ) -> ArrayNode {
-        let index_num = match index_node {
-            ArrayNode::Number(n) => *n,
-            ArrayNode::Boolean(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            ArrayNode::Empty => 0.0,
-            ArrayNode::String(s) => match self.cast_number(s) {
-                Some(f) => f,
-                None => return ArrayNode::Error(Error::VALUE),
-            },
-            ArrayNode::Error(e) => return ArrayNode::Error(e.clone()),
-        } as usize;
-
-        if index_num < 1 || index_num > (args.len() - 1) {
-            return ArrayNode::Error(Error::VALUE);
+    ) -> CalcResult {
+        let indices = LookupTable::Array(index_array);
+        let choices: Vec<_> = choices
+            .iter()
+            .map(
+                |choice| match self.evaluate_node_with_reference(choice, cell) {
+                    CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                        LookupTable::Range { left, right }
+                    }
+                    CalcResult::Array(array) => LookupTable::Array(array),
+                    value => LookupTable::Scalar(value),
+                },
+            )
+            .collect();
+        // All choices contribute to the shape, even when no index selects one.
+        let (rows, columns) = std::iter::once(&indices)
+            .chain(&choices)
+            .fold((1, 1), |(rows, columns), table| {
+                (rows.max(table.rows()), columns.max(table.columns()))
+            });
+        let (rows, columns) = (rows as usize, columns as usize);
+        if let Some((error, message)) = super::check_array_size(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
         }
 
-        let value = match self.evaluate_node_with_reference(&args[index_num], cell) {
-            CalcResult::Range { left, right } => {
-                match implicit_intersection(&cell, &Range { left, right }) {
-                    Some(reference) => self.evaluate_cell(reference),
-                    None => CalcResult::new_error(Error::VALUE, cell, "Invalid range".to_string()),
-                }
+        let mut output = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut elements = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let index = indices.get_broadcast(self, row, column, cell);
+                let result = match self.cast_to_number(index, cell) {
+                    Ok(index) => match (index as usize).checked_sub(1).and_then(|i| choices.get(i))
+                    {
+                        Some(choice) => choice.get_broadcast(self, row, column, cell),
+                        None => CalcResult::new_error(Error::VALUE, cell, "Invalid index".into()),
+                    },
+                    Err(error) => error,
+                };
+                elements.push(match result {
+                    CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Number(0.0),
+                    value => calc_result_to_array_node(value),
+                });
             }
-            other => other,
-        };
-        calc_result_to_array_node(value)
+            output.push(elements);
+        }
+        CalcResult::Array(output)
     }
 
     // COLUMNS(range)
