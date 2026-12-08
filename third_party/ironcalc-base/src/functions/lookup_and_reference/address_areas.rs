@@ -129,7 +129,7 @@ impl<'a> Model<'a> {
                 return Ok(number);
             }
         }
-        self.cast_to_number(value, cell)
+        self.cast_to_number_with_finite_text(value, cell)
     }
 
     /// `=ADDRESS(row_num, col_num, [abs_num], [a1], [sheet_text])`
