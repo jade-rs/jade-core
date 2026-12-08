@@ -402,6 +402,11 @@ pub trait CanvasRenderHost {
         false
     }
 
+    /// Sets rejected-band repaint mode and returns its previous value.
+    fn set_band_retry_painting(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
     /// Records that the given 0-based page was (re)painted in the current render
     /// pass, so its backing now holds valid pixels. Paired with the backing being
     /// invalidated on shrink/inflate. Default no-op.

@@ -66,6 +66,8 @@ pub struct SkiaRenderHost {
     /// layout may enter and clear its next page before stopping there.
     page_pixels_valid: Vec<bool>,
     raster_band: Option<RasterBandCapture>,
+    #[cfg(target_os = "windows")]
+    band_retry_painting: bool,
     /// Index into `pages` that `painter()` currently hands out.
     current_page: Cell<usize>,
     /// How many pages the last render produced. Surfaces past that are a pool
@@ -220,6 +222,8 @@ impl SkiaRenderHost {
             page_sizes: vec![(page_width, page_height)],
             page_pixels_valid: vec![false],
             raster_band: None,
+            #[cfg(target_os = "windows")]
+            band_retry_painting: false,
             current_page: Cell::new(0),
             rendered_pages: Rc::new(Cell::new(1)),
             pass_covers_whole_document: Rc::new(Cell::new(true)),
@@ -296,6 +300,8 @@ impl SkiaRenderHost {
             page_sizes: vec![(width, height)],
             page_pixels_valid: vec![false],
             raster_band: None,
+            #[cfg(target_os = "windows")]
+            band_retry_painting: false,
             current_page: Cell::new(0),
             rendered_pages: Rc::new(Cell::new(1)),
             pass_covers_whole_document: Rc::new(Cell::new(true)),
@@ -531,7 +537,10 @@ impl CanvasRenderHost for SkiaRenderHost {
         // same pixels; the index is what makes it the *current* page.
         let pages = self.pages.borrow();
         let index = self.current_page.get().min(pages.len().saturating_sub(1));
-        pages[index].clone()
+        let painter = pages[index].clone();
+        #[cfg(target_os = "windows")]
+        let painter = painter.with_positioned_glyph_batch(self.band_retry_painting);
+        painter
     }
 
     // ---- measurement -------------------------------------------------------
@@ -546,6 +555,11 @@ impl CanvasRenderHost for SkiaRenderHost {
 
     fn requires_full_page_repaint_without_band(&self) -> bool {
         true
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_band_retry_painting(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.band_retry_painting, enabled && !self.recording)
     }
 
     fn page_has_rendered_pixels(&self, page_index: usize) -> bool {
