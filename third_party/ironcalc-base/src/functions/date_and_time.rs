@@ -635,12 +635,12 @@ fn parse_timevalue_clock(text: &str) -> Option<f64> {
         }
         hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
     } else if (hours >= 24.0 && (minutes >= 60.0 || seconds >= 60.0))
-        || (elapsed_minutes && minutes >= 60.0 && seconds >= 60.0)
+        || (minutes >= 60.0 && seconds >= 60.0)
     {
         return None;
     }
     let seconds = hours * 3600.0 + minutes * 60.0 + seconds;
-    Some(((seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64)).fract())
+    Some((seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64))
 }
 
 fn parse_day_simple(day_str: &str) -> Result<u32, String> {
@@ -1666,6 +1666,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
             let time = parse_timevalue_clock(&text)
+                .map(f64::fract)
                 .or_else(|| parse_time_datetime(text.trim()))
                 .or_else(|| {
                     localized_date_time_clock(&text, model.locale).and_then(parse_time_string)
@@ -1687,6 +1688,40 @@ impl<'a> Model<'a> {
         })
     }
 
+    fn datevalue_serial(&self, text: &str) -> Option<i32> {
+        let text = super::japanese::to_halfwidth(text);
+        let text = text.trim();
+        let clock_head = text
+            .split_once(':')
+            .map(|(head, _)| head)
+            .or_else(|| split_clock_meridiem(text).map(|(clock, _)| clock));
+        let (date, extra_days) = match clock_head.and_then(|head| head.trim_end().rfind(' ')) {
+            Some(boundary) => {
+                let (date, clock) = text.split_at(boundary);
+                (
+                    date.trim_end(),
+                    parse_timevalue_clock(clock)?.floor() as i32,
+                )
+            }
+            None => (text, 0),
+        };
+        let serial = parse_datevalue_text(date, self.locale).ok().or_else(|| {
+            let year_and_month = date.split_once(['/', '-']).is_some_and(|(year, month)| {
+                year.len() == 4
+                    && year.bytes().all(|byte| byte.is_ascii_digit())
+                    && (1..=2).contains(&month.len())
+                    && month.bytes().all(|byte| byte.is_ascii_digit())
+            });
+            if year_and_month || (date.contains('年') && date.ends_with(['月', '日'])) {
+                self.conversion_temporal_number(date)
+                    .map(|serial| serial as i32)
+            } else {
+                None
+            }
+        })?;
+        serial.checked_add(extra_days)
+    }
+
     pub(crate) fn fn_datevalue(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
@@ -1696,9 +1731,9 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            match parse_datevalue_text(&text, model.locale) {
-                Ok(n) => CalcResult::Number(n as f64),
-                Err(_) => CalcResult::Error {
+            match model.datevalue_serial(&text) {
+                Some(serial) => CalcResult::Number(f64::from(serial)),
+                None => CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
                     message: "Invalid date".to_string(),
