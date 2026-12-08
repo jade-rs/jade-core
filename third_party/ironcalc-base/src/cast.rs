@@ -678,6 +678,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    pub(crate) fn get_localized_argument_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_localized_argument_number(&value, cell)
+    }
+
     pub(crate) fn get_formatted_argument_number(
         &mut self,
         node: &Node,
