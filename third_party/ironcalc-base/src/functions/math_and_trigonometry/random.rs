@@ -24,27 +24,47 @@ impl<'a> Model<'a> {
         CalcResult::Number(random())
     }
 
-    // TODO: Add tests for RANDBETWEEN
     pub(crate) fn fn_randbetween(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let x = match self.get_number(&args[0], cell) {
-            Ok(f) => f.floor(),
-            Err(s) => return s,
+        let bound = |model: &mut Self, node: &Node| {
+            let value = model.evaluate_node_in_context(node, cell);
+            if matches!(value, CalcResult::Boolean(_)) {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a numeric bound".to_string(),
+                ));
+            }
+            model.cast_to_formatted_argument_number(&value, cell)
         };
-        let y = match self.get_number(&args[1], cell) {
-            Ok(f) => f.ceil() + 1.0,
-            Err(s) => return s,
+        let bottom = match bound(self, &args[0]) {
+            Ok(value) => value,
+            Err(error) => return error,
         };
-        if x > y {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: format!("{x}>{y}"),
-            };
+        let top = match bound(self, &args[1]) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        if !bottom.is_finite() || !top.is_finite() || bottom > top {
+            return CalcResult::new_error(Error::NUM, cell, "Invalid bounds".to_string());
         }
-        CalcResult::Number((x + random() * (y - x)).floor())
+
+        let first = bottom.ceil();
+        let last = top.floor().max(first);
+        if first == last {
+            return CalcResult::Number(first);
+        }
+        let fraction = random();
+        let width = last - first + 1.0;
+        let sample = if width.is_finite() {
+            first + fraction * width
+        } else {
+            // Opposite-sign endpoints can be finite even when their span overflows.
+            first * (1.0 - fraction) + last * fraction
+        };
+        CalcResult::Number(sample.floor().clamp(first, last))
     }
 
     /// `=RANDARRAY([rows], [cols], [min], [max], [whole_number])`
