@@ -2358,10 +2358,10 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        let calculate = |model: &mut Self, values: &[CalcResult], origins: &[bool]| {
             let calendar_offset =
                 i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
-            let date = |model: &mut Self, value: &CalcResult| match value {
+            let date = |model: &mut Self, index: usize| match &values[index] {
                 CalcResult::EmptyArg => Err(CalcResult::new_error(
                     Error::NA,
                     cell,
@@ -2372,31 +2372,35 @@ impl<'a> Model<'a> {
                     cell,
                     "Expected numeric date".into(),
                 )),
-                value => model.cast_date_serial(value.clone(), cell).map(|serial| {
-                    // Excel validates a text value before applying the 1904 offset.
-                    if matches!(value, CalcResult::String(_)) {
-                        serial - calendar_offset
-                    } else {
-                        serial
-                    }
-                }),
+                value => model
+                    .cast_date_difference_serial(value.clone(), false, cell)
+                    .map(|serial| {
+                        // Excel validates a text value before applying the 1904 offset.
+                        if !origins[index] && matches!(value, CalcResult::String(_)) {
+                            serial - calendar_offset
+                        } else {
+                            serial
+                        }
+                    }),
             };
-            let serial_a = match date(model, &values[0]) {
+            let serial_a = match date(model, 0) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
-            let serial_b = match date(model, &values[1]) {
+            let serial_b = match date(model, 1) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
             let invalid_basis = || CalcResult::new_error(Error::NUM, cell, "Invalid basis".into());
             let basis = match values.get(2) {
                 None => 0,
-                Some(value) => match model.cast_to_number_no_bools(value.clone(), cell) {
-                    Ok(number) if (0.0..5.0).contains(&number) => number as i32,
-                    Ok(_) => return invalid_basis(),
-                    Err(error) => return error,
-                },
+                Some(value) => {
+                    match model.cast_to_formatted_argument_number_no_bools(value, cell) {
+                        Ok(number) if (0.0..5.0).contains(&number) => number as i32,
+                        Ok(_) => return invalid_basis(),
+                        Err(error) => return error,
+                    }
+                }
             };
 
             let (start, end) = (serial_a.min(serial_b), serial_a.max(serial_b));
@@ -2462,7 +2466,8 @@ impl<'a> Model<'a> {
                 _ => return invalid_basis(),
             };
             CalcResult::Number(fraction)
-        })
+        };
+        self.map_scalar_arguments_with_reference_origins(args, cell, args.len(), calculate)
     }
 }
 
