@@ -5300,6 +5300,20 @@ fn windows_excel_accrint_1904_calendar_floor() {
     ));
 }
 
+#[test]
+fn windows_excel_radix_localized_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-localized-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_localized_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-localized-operands-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
