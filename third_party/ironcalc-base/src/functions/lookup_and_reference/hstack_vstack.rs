@@ -9,6 +9,22 @@ use crate::{
 };
 
 impl<'a> Model<'a> {
+    fn stack_array(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<Vec<ArrayNode>>, CalcResult> {
+        match self.evaluate_node_in_context(arg, cell) {
+            CalcResult::EmptyArg => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Missing stack argument".into(),
+            )),
+            CalcResult::EmptyCell => Ok(vec![vec![ArrayNode::Empty]]),
+            value => self.array_from_result(value, cell),
+        }
+    }
+
     // ── HSTACK ────────────────────────────────────────────────────────────────
 
     /// `=HSTACK(array1, [array2], ...)`
@@ -23,7 +39,7 @@ impl<'a> Model<'a> {
 
         let mut arrays: Vec<Vec<Vec<ArrayNode>>> = Vec::with_capacity(args.len());
         for arg in args {
-            match self.eval_to_array(arg, cell) {
+            match self.stack_array(arg, cell) {
                 Ok(a) => arrays.push(a),
                 Err(e) => return e,
             }
@@ -66,7 +82,7 @@ impl<'a> Model<'a> {
 
         let mut arrays: Vec<Vec<Vec<ArrayNode>>> = Vec::with_capacity(args.len());
         for arg in args {
-            match self.eval_to_array(arg, cell) {
+            match self.stack_array(arg, cell) {
                 Ok(a) => arrays.push(a),
                 Err(e) => return e,
             }

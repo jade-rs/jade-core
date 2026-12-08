@@ -28,6 +28,10 @@ use rustc_hash::FxHashMap;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod vertical;
+
+use vertical::{VerticalSectionFlow, VerticalTableFlow, VerticalTableHeader};
+
 const DEFAULT_PAGE_WIDTH_PT: f32 = 595.0;
 const DEFAULT_PAGE_HEIGHT_PT: f32 = 842.0;
 const DEFAULT_MARGIN_PT: f32 = 72.0;
@@ -95,6 +99,18 @@ pub struct DocumentLineLayout {
     lines: Vec<LineInfo>,
     page_width: f64,
     page_height: f64,
+    vertical_tables: Vec<VerticalTableFragment>,
+}
+
+/// A contiguous group of top-level table rows in one vertical section band.
+#[derive(Clone, Debug)]
+pub struct VerticalTableFragment {
+    pub body_index: usize,
+    pub page: usize,
+    pub x: f64,
+    pub y: f64,
+    pub column_widths: Vec<f64>,
+    pub row_heights: Vec<f64>,
 }
 
 impl DocumentLineLayout {
@@ -120,6 +136,10 @@ impl DocumentLineLayout {
 
     pub fn page_height(&self) -> f64 {
         self.page_height
+    }
+
+    pub fn vertical_tables(&self) -> &[VerticalTableFragment] {
+        &self.vertical_tables
     }
 }
 
@@ -177,6 +197,7 @@ struct SectionLayoutGeometry {
     content_bottom_y: f64,
     section_content_height_pt: f32,
     column_layout: TextColumnLayout,
+    vertical_bands: Option<TextColumnLayout>,
     text_direction: Option<TextDirection>,
 }
 
@@ -270,13 +291,12 @@ impl SectionLayoutGeometry {
         let content_bottom_y =
             (page_height - points_to_px(margin_bottom_pt)).max(content_top_y + 1.0);
         let columns = section
-            .and_then(|properties| properties.columns.as_ref())
-            .or_else(|| {
-                document
-                    .default_section
-                    .as_ref()
-                    .and_then(|properties| properties.columns.as_ref())
-            });
+            .or(document.default_section.as_ref())
+            .and_then(|properties| properties.columns.as_ref());
+        let text_direction = section
+            .or(document.default_section.as_ref())
+            .and_then(|properties| properties.text_direction)
+            .map(word_section_text_direction);
 
         Self {
             page_width,
@@ -294,15 +314,12 @@ impl SectionLayoutGeometry {
                     .or(document.default_section.as_ref())
                     .is_some_and(|props| props.bidi),
             ),
-            text_direction: section
-                .and_then(|properties| properties.text_direction)
-                .or_else(|| {
-                    document
-                        .default_section
-                        .as_ref()
-                        .and_then(|properties| properties.text_direction)
-                })
-                .map(word_section_text_direction),
+            vertical_bands: text_direction
+                .filter(|direction| direction_requires_vertical_stack(*direction))
+                .map(|_| {
+                    TextColumnLayout::from_section(columns, content_top_y, content_bottom_y, false)
+                }),
+            text_direction,
         }
     }
 
@@ -313,6 +330,13 @@ impl SectionLayoutGeometry {
             && (self.content_right_x - other.content_right_x).abs() < EPS
             && (self.content_top_y - other.content_top_y).abs() < EPS
             && (self.content_bottom_y - other.content_bottom_y).abs() < EPS
+    }
+
+    fn flow_column_count(&self) -> usize {
+        self.vertical_bands
+            .as_ref()
+            .unwrap_or(&self.column_layout)
+            .len()
     }
 }
 
@@ -1968,14 +1992,17 @@ fn layout_table_lines<C: LineWrapContext>(
     current_y: &mut f64,
     current_page_0: &mut usize,
     bounds: &TableLayoutBounds,
+    mut vertical_flow: Option<&mut VerticalTableFlow<'_>>,
 ) -> Result<(), C::Error> {
     if table.rows.is_empty() {
         return Ok(());
     }
 
     let available_width = (bounds.content_right_x - bounds.content_left_x).max(1.0);
-    let table_left = bounds.content_left_x + table_margin_left_px(table, available_width);
+    let default_table_left = bounds.content_left_x + table_margin_left_px(table, available_width);
     let column_widths = table_column_widths_px(table, available_width);
+    let opening_right = vertical_flow.as_ref().and_then(|flow| flow.opening_right);
+    let table_width = opening_right.map_or(0.0, |_| column_widths.iter().sum::<f64>());
 
     let table_row_breaks = !bounds.nested
         && !table
@@ -2009,38 +2036,62 @@ fn layout_table_lines<C: LineWrapContext>(
         && starts_inside_page(*current_page_0, *current_y)
         && row_page_break_before(header_row_count)
     {
-        *current_page_0 += 1;
-        *current_y = bounds.content_top_y;
+        if let Some(flow) = vertical_flow.as_mut() {
+            flow.advance_page(current_page_0, current_y, bounds.content_top_y);
+        } else {
+            *current_page_0 += 1;
+            *current_y = bounds.content_top_y;
+        }
     }
+    let in_vertical_section = vertical_flow.is_some();
     let mut header_height = 0.0;
+    let mut vertical_header: Option<VerticalTableHeader> = None;
     for (row_index, row) in table.rows.iter().enumerate() {
         let row_height = row
             .height
             .map(points_to_px)
             .unwrap_or_else(|| points_to_px(12.0) * 1.2 + points_to_px(8.0));
+        let mut vertical_break = false;
         if row_page_break_before(row_index) && starts_inside_page(*current_page_0, *current_y) {
-            *current_page_0 += 1;
-            *current_y = bounds.content_top_y;
-            if row_index >= header_row_count
-                && header_height + row_height <= bounds.content_bottom_y - bounds.content_top_y
-            {
-                *current_y += header_height;
+            if let Some(flow) = vertical_flow.as_mut() {
+                flow.advance_page(current_page_0, current_y, bounds.content_top_y);
+                vertical_break = true;
+            } else {
+                *current_page_0 += 1;
+                *current_y = bounds.content_top_y;
+                if row_index >= header_row_count
+                    && header_height + row_height <= bounds.content_bottom_y - bounds.content_top_y
+                {
+                    *current_y += header_height;
+                }
             }
         }
-        if row_index < header_row_count {
-            header_height += row_height;
+        if !in_vertical_section {
+            let mut table_column = 0usize;
+            ensure_vertical_space_in_columns(
+                current_y,
+                current_page_0,
+                &mut table_column,
+                1,
+                row_height,
+                bounds.content_top_y,
+                bounds.content_bottom_y,
+            );
         }
-        let mut table_column = 0usize;
-        ensure_vertical_space_in_columns(
-            current_y,
-            current_page_0,
-            &mut table_column,
-            1,
-            row_height,
-            bounds.content_top_y,
-            bounds.content_bottom_y,
-        );
+        let table_left_at = |page| {
+            opening_right.map_or(default_table_left, |right| {
+                let right = if page == opening_page {
+                    right
+                } else {
+                    bounds.content_right_x
+                };
+                right - table_width
+            })
+        };
         let row_top = *current_y;
+        let table_left = table_left_at(*current_page_0);
+        let row_start = lines.len();
+        let mut row_content_height = 0.0_f64;
         let mut grid_col = row.grid_before.unwrap_or(0) as usize;
         let mut cell_left = table_left + column_widths.iter().take(grid_col).copied().sum::<f64>();
 
@@ -2061,6 +2112,7 @@ fn layout_table_lines<C: LineWrapContext>(
                 |margins| margins.top,
                 DEFAULT_TABLE_CELL_VERTICAL_PADDING_PT,
             );
+            let mut cell_y = row_top + padding_top;
             let cell_content_left = cell_left + padding_left;
             let cell_content_right =
                 (cell_left + cell_width - padding_right).max(cell_content_left + 1.0);
@@ -2080,8 +2132,22 @@ fn layout_table_lines<C: LineWrapContext>(
                             true,
                         )?
                         else {
+                            if in_vertical_section {
+                                let empty = build_empty_paragraph_input(
+                                    layout_context,
+                                    paragraph,
+                                    bounds.section_content_height_pt,
+                                )?;
+                                cell_y += empty.spacing_before_px
+                                    + empty.line_height_px
+                                    + empty.spacing_after_px;
+                            }
                             continue;
                         };
+                        if in_vertical_section {
+                            cell_y += input.spacing_before_px;
+                        }
+                        let paragraph_top = cell_y;
                         if let Some(text_direction) = cell.text_direction.filter(|direction| {
                             table_direction_emits_vertical_oracle_lines(*direction)
                         }) {
@@ -2120,21 +2186,37 @@ fn layout_table_lines<C: LineWrapContext>(
                                 };
                                 let column_x = base_x + effective_column as f64 * column_width;
                                 let column = &vertical_layout.lines[range.clone()];
-                                let column_height = column
-                                    .iter()
-                                    .map(|line| {
-                                        line.clusters
-                                            .iter()
-                                            .map(|cluster| {
-                                                ((cluster.width * 2.0) - 0.5)
-                                                    .max(cluster.width)
-                                                    .max(1.0)
-                                            })
-                                            .fold(0.0_f64, f64::max)
-                                            .max(1.0)
-                                    })
-                                    .sum::<f64>();
-                                for (line_index, line) in column.iter().enumerate() {
+                                let bottom_up = matches!(
+                                    text_direction,
+                                    TextDirection::BtLr | TextDirection::BtLrV
+                                );
+                                let column_height = if bottom_up {
+                                    column
+                                        .iter()
+                                        .map(|line| {
+                                            let width = line
+                                                .clusters
+                                                .iter()
+                                                .map(|cluster| cluster.width)
+                                                .fold(0.0_f64, f64::max);
+                                            ((width * 2.0) - 0.5).max(width).max(1.0)
+                                        })
+                                        .sum::<f64>()
+                                } else {
+                                    0.0
+                                };
+                                let mut consumed = 0.0;
+                                for line in column {
+                                    let line_width = line
+                                        .clusters
+                                        .iter()
+                                        .map(|cluster| cluster.width)
+                                        .fold(0.0_f64, f64::max);
+                                    let vertical_advance =
+                                        ((line_width * 2.0) - 0.5).max(line_width).max(1.0);
+                                    let consumed_before = consumed;
+                                    // Unpainted lines still contribute to later offsets.
+                                    consumed += vertical_advance;
                                     let line_text = line
                                         .segments
                                         .iter()
@@ -2157,30 +2239,10 @@ fn layout_table_lines<C: LineWrapContext>(
                                         .map(|segment| segment.end)
                                         .or_else(|| line.break_range.map(|(_, end)| end))
                                         .unwrap_or(line_start);
-                                    let line_width = line
-                                        .clusters
-                                        .iter()
-                                        .map(|cluster| cluster.width)
-                                        .fold(0.0_f64, f64::max);
-                                    let vertical_advance =
-                                        ((line_width * 2.0) - 0.5).max(line_width).max(1.0);
-                                    let consumed_before = column
-                                        .iter()
-                                        .take(line_index)
-                                        .map(|prior| {
-                                            let prior_width = prior
-                                                .clusters
-                                                .iter()
-                                                .map(|cluster| cluster.width)
-                                                .fold(0.0_f64, f64::max);
-                                            ((prior_width * 2.0) - 0.5).max(prior_width).max(1.0)
-                                        })
-                                        .sum::<f64>();
-                                    let y = match text_direction {
-                                        TextDirection::BtLr | TextDirection::BtLrV => {
-                                            row_top + padding_top + column_height - consumed_before
-                                        }
-                                        _ => row_top + padding_top + consumed_before,
+                                    let y = if bottom_up {
+                                        paragraph_top + column_height - consumed_before
+                                    } else {
+                                        paragraph_top + consumed_before
                                     };
                                     lines.push(LineInfo {
                                         index: lines.len(),
@@ -2204,6 +2266,9 @@ fn layout_table_lines<C: LineWrapContext>(
                                     visible_line_index_in_paragraph += 1;
                                 }
                             }
+                            if in_vertical_section {
+                                cell_y += vertical_layout.column_height + input.spacing_after_px;
+                            }
                             continue;
                         }
                         let wrapped = wrap_text_into_lines(
@@ -2216,7 +2281,7 @@ fn layout_table_lines<C: LineWrapContext>(
                             input.column_right_edge,
                         )?;
                         let mut visible_line_index_in_paragraph = 0usize;
-                        for line in &wrapped {
+                        for (line_index, line) in wrapped.iter().enumerate() {
                             let mut line_text = line
                                 .segments
                                 .iter()
@@ -2245,9 +2310,13 @@ fn layout_table_lines<C: LineWrapContext>(
                                 .unwrap_or(line_start);
                             let line_x =
                                 word_oracle_line_start_x(&input, visible_line_index_in_paragraph);
-                            let line_y = row_top
-                                + padding_top
-                                + visible_line_index_in_paragraph as f64 * input.line_height_px;
+                            let line_y = paragraph_top
+                                + if in_vertical_section {
+                                    line_index
+                                } else {
+                                    visible_line_index_in_paragraph
+                                } as f64
+                                    * input.line_height_px;
                             lines.push(LineInfo {
                                 index: lines.len(),
                                 paragraph_index,
@@ -2271,9 +2340,13 @@ fn layout_table_lines<C: LineWrapContext>(
                             });
                             visible_line_index_in_paragraph += 1;
                         }
+                        if in_vertical_section {
+                            cell_y += wrapped.len().max(1) as f64 * input.line_height_px
+                                + input.spacing_after_px;
+                        }
                     }
                     BodyElement::Table(nested) => {
-                        let mut nested_y = row_top + padding_top;
+                        let mut nested_y = cell_y;
                         layout_table_lines(
                             layout_context,
                             nested,
@@ -2285,19 +2358,105 @@ fn layout_table_lines<C: LineWrapContext>(
                                 content_left_x: cell_content_left,
                                 content_right_x: cell_content_right,
                                 content_top_y: bounds.content_top_y,
-                                content_bottom_y: bounds.content_bottom_y,
+                                content_bottom_y: if in_vertical_section {
+                                    f64::INFINITY
+                                } else {
+                                    bounds.content_bottom_y
+                                },
                                 section_content_height_pt: bounds.section_content_height_pt,
                                 opening_column: 0,
                                 nested: true,
                             },
+                            None,
                         )?;
+                        if in_vertical_section {
+                            cell_y = nested_y;
+                        }
                     }
                     _ => {}
                 }
             }
 
+            if in_vertical_section {
+                let padding_bottom = table_cell_padding_px(
+                    cell,
+                    table,
+                    |margins| margins.bottom,
+                    DEFAULT_TABLE_CELL_VERTICAL_PADDING_PT,
+                );
+                row_content_height = row_content_height.max(cell_y + padding_bottom - row_top);
+            }
             grid_col += span;
             cell_left += cell_width;
+        }
+
+        let row_height = if let Some(flow) = vertical_flow.as_mut() {
+            let height =
+                if row.height_rule == Some(jade_docx_reader::document::TableRowHeightRule::Exact) {
+                    row_height
+                } else {
+                    row.height
+                        .map_or(0.0, points_to_px)
+                        .max(row_content_height)
+                        .max(1.0)
+                };
+            // An inline horizontal table can cross a vertical text band's end.
+            // Its rows and repeated headers follow the physical page margins.
+            if *current_y > bounds.content_top_y + EPS
+                && *current_y + height > bounds.content_bottom_y + EPS
+            {
+                flow.advance_page(current_page_0, current_y, bounds.content_top_y);
+                vertical_break = true;
+            }
+            let page = *current_page_0 + 1;
+            let x = table_left_at(*current_page_0);
+            let mut placed_row_start = row_start;
+            if vertical_break {
+                if let Some(header) = vertical_header.as_ref().filter(|header| {
+                    row_index >= header_row_count
+                        && header.heights.len() == header_row_count
+                        && header_height + height
+                            <= bounds.content_bottom_y - bounds.content_top_y + EPS
+                }) {
+                    let row_lines = lines.split_off(row_start);
+                    flow.repeat_header(header, lines, page, x, current_y, &column_widths);
+                    placed_row_start = lines.len();
+                    lines.extend(row_lines);
+                }
+                let shift_x = x - table_left;
+                let shift_y = *current_y - row_top;
+                for (offset, line) in lines[placed_row_start..].iter_mut().enumerate() {
+                    line.index = placed_row_start + offset;
+                    line.page = page;
+                    line.x += shift_x;
+                    line.y += shift_y;
+                    line.baseline += shift_y;
+                }
+            }
+            flow.record_row(page, x, *current_y, &column_widths, height);
+            if row_index < header_row_count {
+                if row_index == 0 {
+                    vertical_header = Some(VerticalTableHeader {
+                        page,
+                        x,
+                        y: *current_y,
+                        lines: placed_row_start..lines.len(),
+                        heights: vec![height],
+                    });
+                } else if let Some(header) = vertical_header
+                    .as_mut()
+                    .filter(|header| header.page == page)
+                {
+                    header.lines.end = lines.len();
+                    header.heights.push(height);
+                }
+            }
+            height
+        } else {
+            row_height
+        };
+        if row_index < header_row_count {
+            header_height += row_height;
         }
 
         // Word COM paragraph ranges expose an extra row/table control paragraph
@@ -2369,6 +2528,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
     // on fixture-specific wrap exceptions.
 
     let mut lines = Vec::new();
+    let mut vertical_tables = Vec::new();
     let mut current_page_0 = 0usize;
     // `w:pgNumType w:start` of a section, the number its first page shows.
     let restart = |properties: Option<&SectionProperties>| {
@@ -2381,6 +2541,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
     // this offset: oddPage/evenPage parity follows displayed numbers.
     let mut page_number_offset = restart(initial_section).map_or(1, |start| start as i64);
     let mut current_column = 0usize;
+    let mut vertical_flow = VerticalSectionFlow::default();
     // See `CanvasRenderer::trailing_spacing_after`: where the previous
     // paragraph's spacing-after ended, and how much it added.
     let mut trailing_spacing_after: Option<(usize, usize, f64, f64)> = None;
@@ -2425,8 +2586,11 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 let transition = match resolve_section_transition(
                     section_type,
                     displayed,
-                    !geometry.same_page_geometry(&target_geometry),
-                    current_column + 1 < geometry.column_layout.len(),
+                    !geometry.same_page_geometry(&target_geometry)
+                        || (geometry.vertical_bands.is_some()
+                            || target_geometry.vertical_bands.is_some())
+                            && geometry.text_direction != target_geometry.text_direction,
+                    current_column + 1 < geometry.flow_column_count(),
                 ) {
                     SectionTransition::NextPage { .. }
                         if matches!(
@@ -2446,17 +2610,27 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 };
                 match transition {
                     SectionTransition::Stay => {
-                        current_column = 0;
+                        current_column = target_geometry
+                            .vertical_bands
+                            .as_ref()
+                            .map_or(0, |bands| current_column.min(bands.len() - 1));
                     }
                     SectionTransition::NextColumn => {
                         current_column = (current_column + 1)
-                            .min(target_geometry.column_layout.len().saturating_sub(1));
-                        current_y = target_geometry.content_top_y;
+                            .min(target_geometry.flow_column_count().saturating_sub(1));
+                        current_y = target_geometry
+                            .vertical_bands
+                            .as_ref()
+                            .map_or(target_geometry.content_top_y, |bands| {
+                                bands.left(current_column)
+                            });
+                        vertical_flow = VerticalSectionFlow::default();
                     }
                     SectionTransition::NextPage { page_advances } => {
                         current_page_0 += page_advances;
                         current_column = 0;
                         current_y = target_geometry.content_top_y;
+                        vertical_flow = VerticalSectionFlow::default();
                         if let Some(start) = target_restart {
                             page_number_offset = start as i64 - current_page_0 as i64;
                         }
@@ -2478,6 +2652,44 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     BodyElement::Table(table) => {
                         previous_element_was_math = false;
                         let page_before_table = current_page_0;
+                        let opening_column = current_column;
+                        let mut vertical_table = geometry.vertical_bands.as_ref().map(|bands| {
+                            let mut right = None;
+                            if geometry.text_direction == Some(TextDirection::TbRl)
+                                && table.table_layout
+                                    == Some(jade_docx_reader::document::TableLayoutMode::Fixed)
+                                && !table.style.contains_key("text-align")
+                                && !table.style.contains_key("table-position")
+                                && !table.bidi_visual
+                            {
+                                let content_width = content_right_x - content_left_x;
+                                let width: f64 =
+                                    table_column_widths_px(table, content_width).iter().sum();
+                                if bands.len() == 1
+                                    && vertical_flow.used_width > EPS
+                                    && width + vertical_flow.used_width > content_width + EPS
+                                {
+                                    vertical_flow.advance_band(
+                                        bands,
+                                        true,
+                                        &mut current_page_0,
+                                        &mut current_column,
+                                        &mut current_y,
+                                    );
+                                }
+                                right = Some(content_right_x - vertical_flow.used_width);
+                            } else {
+                                current_y = current_y.max(vertical_flow.text_bottom);
+                            }
+                            vertical_flow = VerticalSectionFlow::default();
+                            VerticalTableFlow {
+                                band: &mut current_column,
+                                body_index: element_index,
+                                opening_right: right,
+                                fragments: &mut vertical_tables,
+                                fragment_end: 0.0,
+                            }
+                        });
                         layout_table_lines(
                             &layout_context,
                             table,
@@ -2491,11 +2703,13 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                                 content_top_y,
                                 content_bottom_y,
                                 section_content_height_pt,
-                                opening_column: current_column,
+                                opening_column,
                                 nested: false,
                             },
+                            vertical_table.as_mut(),
                         )?;
-                        if current_page_0 != page_before_table
+                        if vertical_table.is_none()
+                            && current_page_0 != page_before_table
                             && crate::line_metrics::word_layout_platform()
                                 == crate::line_metrics::WordLayoutPlatform::Windows
                         {
@@ -2529,6 +2743,56 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
             previous_element_was_math = false;
             let paragraph_index = next_paragraph_index;
             next_paragraph_index += 1;
+            if let Some(bands) = geometry.vertical_bands.as_ref() {
+                if paragraph_page_break_before(paragraph, styles)
+                    && (vertical_flow.used_width > EPS
+                        || current_y > content_top_y + EPS
+                        || current_column > 0)
+                {
+                    vertical_flow.advance_band(
+                        bands,
+                        true,
+                        &mut current_page_0,
+                        &mut current_column,
+                        &mut current_y,
+                    );
+                }
+                let mut input = match build_paragraph_input(
+                    &layout_context,
+                    paragraph_index,
+                    paragraph,
+                    content_left_x,
+                    content_right_x,
+                    section_content_height_pt,
+                    false,
+                )? {
+                    Some(input) => input,
+                    None => build_empty_paragraph_input(
+                        &layout_context,
+                        paragraph,
+                        section_content_height_pt,
+                    )?,
+                };
+                input.paragraph_index = paragraph_index;
+                let section_consumes_final_break = input.text.ends_with(PAGE_BREAK_CHAR)
+                    && windows_section_consumes_final_manual_page_break(
+                        document,
+                        element_index,
+                        active_section_index,
+                    );
+                deferred_section_page_break |= section_consumes_final_break;
+                vertical_flow.paragraph(
+                    context,
+                    &input,
+                    &geometry,
+                    &mut lines,
+                    &mut current_page_0,
+                    &mut current_column,
+                    &mut current_y,
+                    section_consumes_final_break,
+                )?;
+                continue;
+            }
             let section_start = element_index
                 == document
                     .sections
@@ -2703,102 +2967,6 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 content_top_y,
                 content_bottom_y,
             );
-
-            if let Some(text_direction) = geometry
-                .text_direction
-                .filter(|direction| direction_requires_vertical_stack(*direction))
-            {
-                let vertical_layout = layout_text_vertically(
-                    context,
-                    &input.text,
-                    &input.run_styles,
-                    direction_prefers_horizontal_latin(text_direction),
-                    0,
-                    Some((content_bottom_y - current_y).max(0.0)),
-                    input.line_height_px,
-                )?;
-                let line_x = column_layout.left(current_column)
-                    + (input.base_x - content_left_x)
-                    + input.paragraph_style.line_indent(0)
-                    + word_oracle_line_x_offset(&input, 0);
-                let mut visible_line_index_in_paragraph = 0usize;
-                for line in &vertical_layout.lines {
-                    let text: String = line
-                        .segments
-                        .iter()
-                        .map(|segment| segment.text.as_str())
-                        .collect();
-                    let line_text = text.trim_end().to_string();
-                    let line_start = line
-                        .segments
-                        .first()
-                        .map(|segment| segment.start)
-                        .or_else(|| line.break_range.map(|(start, _)| start))
-                        .unwrap_or_default();
-                    let line_end = line
-                        .segments
-                        .last()
-                        .map(|segment| segment.end)
-                        .or_else(|| line.break_range.map(|(_, end)| end))
-                        .unwrap_or(line_start);
-                    let vertical_advance = line
-                        .clusters
-                        .iter()
-                        .map(|cluster| cluster.width)
-                        .fold(0.0_f64, f64::max)
-                        .max(1.0);
-                    ensure_vertical_space_in_columns(
-                        &mut current_y,
-                        &mut current_page_0,
-                        &mut current_column,
-                        column_layout.len(),
-                        vertical_advance,
-                        content_top_y,
-                        content_bottom_y,
-                    );
-                    if should_emit_word_oracle_line(&line_text) {
-                        // Section-level `w:textDirection` stacks one visual
-                        // glyph per Word TRACE line. COM reports a fixed x and
-                        // advances y by the glyph cell rather than by the
-                        // paragraph's horizontal line box.
-                        lines.push(LineInfo {
-                            index: lines.len(),
-                            paragraph_index,
-                            line_index_in_paragraph: visible_line_index_in_paragraph,
-                            page: current_page_0 + 1,
-                            text: line_text,
-                            start: line_start,
-                            end: line_end,
-                            x: line_x,
-                            y: current_y,
-                            baseline: current_y
-                                + wrapped_line_baseline_offset(line, vertical_advance),
-                            width: 0.0,
-                            height: vertical_advance,
-                            spans: text_spans_for_wrapped_line(line),
-                            hyperlinks: hyperlink_spans_for_wrapped_line(line),
-                        });
-                        visible_line_index_in_paragraph += 1;
-                        current_y += vertical_advance;
-                    }
-                }
-                advance_vertical_in_columns(
-                    &mut current_y,
-                    &mut current_page_0,
-                    &mut current_column,
-                    column_layout.len(),
-                    input.spacing_after_px,
-                    content_top_y,
-                    content_bottom_y,
-                );
-                trailing_spacing_after = Some((
-                    current_page_0,
-                    current_column,
-                    current_y,
-                    input.spacing_after_px,
-                ));
-                continue;
-            }
 
             input.paragraph_style.set_leading_page_breaks(&input.text);
             let windows_manual_page_break = input.paragraph_style.word_platform
@@ -3374,6 +3542,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
         lines,
         page_width,
         page_height,
+        vertical_tables,
     })
 }
 
@@ -5810,6 +5979,44 @@ mod tests {
     }
 
     #[test]
+    fn omitted_section_direction_is_horizontal_before_final_vertical_section() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>AB</w:t></w:r></w:p>
+                <w:p><w:r><w:t>天地</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let lines: Vec<_> = layout
+            .get_lines()
+            .map(|line| (line.page, line.text.as_str()))
+            .collect();
+        assert_eq!(lines, [(1, "AB"), (2, "天"), (2, "地")]);
+    }
+
+    #[test]
+    fn omitted_section_columns_do_not_take_columns_from_the_final_section() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Final</w:t></w:r></w:p>
+                <w:sectPr><w:cols w:num="2"/></w:sectPr>
+            </w:body></w:document>"#;
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(xml)
+            .unwrap();
+        let first =
+            SectionLayoutGeometry::resolve(&document, document.sections[0].properties.as_ref(), 1);
+        let final_section =
+            SectionLayoutGeometry::resolve(&document, document.default_section.as_ref(), 2);
+        assert_eq!(first.column_layout.len(), 1);
+        assert_eq!(final_section.column_layout.len(), 2);
+    }
+
+    #[test]
     fn section_vertical_text_direction_emits_one_oracle_line_per_grapheme() {
         let context = FixedWidthContext::new(10.0);
         let document = synthetic_vertical_section_document();
@@ -5828,6 +6035,129 @@ mod tests {
         assert_eq!(lines[2].x, lines[0].x);
         assert!(lines[1].y > lines[0].y);
         assert!(lines[2].y > lines[1].y);
+    }
+
+    #[test]
+    fn vertical_body_wraps_right_to_left_then_advances_the_page() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:r><w:t>ABCDEFGHIJKLMNOPQRSTUVWX</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Y</w:t><w:br w:type="page"/><w:t>Z</w:t></w:r></w:p>
+                <w:sectPr>
+                    <w:pgSz w:w="1600" w:h="1200"/>
+                    <w:pgMar w:top="200" w:bottom="200" w:left="200" w:right="200"/>
+                    <w:textDirection w:val="tbRl"/>
+                </w:sectPr>
+            </w:body>
+        </w:document>"#;
+        let document = DocumentParser::new().parse_document_xml(xml).unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let lines: Vec<_> = layout.get_lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>(),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        );
+        assert_eq!(lines[0].page, lines[5].page);
+        assert!(lines[5].x < lines[0].x && (lines[5].y - lines[0].y).abs() < EPS);
+        assert!(lines[0].x > points_to_px(40.0));
+        assert!(lines[24].page > 1);
+        assert_eq!(lines[25].page, lines[24].page + 1);
+        assert!((lines[25].x - lines[0].x).abs() < EPS && (lines[25].y - lines[0].y).abs() < EPS);
+    }
+
+    #[test]
+    fn vertical_section_column_break_stays_on_the_page_in_the_lower_band() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:r><w:t>A</w:t><w:br w:type="column"/><w:t>B</w:t></w:r></w:p>
+                <w:p><w:r><w:t>C</w:t></w:r></w:p>
+                <w:sectPr>
+                    <w:pgSz w:w="4000" w:h="4000"/>
+                    <w:pgMar w:top="200" w:bottom="200" w:left="200" w:right="200"/>
+                    <w:cols w:num="2" w:space="200"/>
+                    <w:textDirection w:val="tbRl"/>
+                </w:sectPr>
+            </w:body>
+        </w:document>"#;
+        let document = DocumentParser::new().parse_document_xml(xml).unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let lines: Vec<_> = layout.get_lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>(),
+            "ABC"
+        );
+        assert!(lines.iter().all(|line| line.page == 1));
+        assert!((lines[0].x - lines[1].x).abs() < EPS);
+        assert!(lines[1].y > lines[0].y + points_to_px(80.0));
+        assert!((lines[1].y - lines[2].y).abs() < EPS && lines[2].x < lines[1].x);
+    }
+
+    #[test]
+    fn vertical_section_table_measures_rows_without_breaking_at_a_band_boundary() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:tbl>
+                    <w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr>
+                    <w:tblGrid><w:gridCol w:w="2200"/></w:tblGrid>
+                    <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:tc></w:tr>
+                    <w:tr><w:tc><w:p><w:r><w:t>A</w:t><w:br/><w:t>A</w:t><w:br/><w:t>A</w:t><w:br/><w:t>A</w:t><w:br/><w:t>A</w:t></w:r></w:p></w:tc></w:tr>
+                    <w:tr><w:tc><w:p><w:r><w:t>B</w:t><w:br/><w:t>B</w:t><w:br/><w:t>B</w:t><w:br/><w:t>B</w:t><w:br/><w:t>B</w:t></w:r></w:p></w:tc></w:tr>
+                </w:tbl>
+                <w:sectPr>
+                    <w:pgSz w:w="4800" w:h="4000"/>
+                    <w:pgMar w:top="200" w:bottom="200" w:left="200" w:right="200"/>
+                    <w:cols w:num="2" w:space="200"/>
+                    <w:textDirection w:val="tbRl"/>
+                </w:sectPr>
+            </w:body>
+        </w:document>"#;
+        let document = DocumentParser::new().parse_document_xml(xml).unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let fragments = layout.vertical_tables();
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].page, 1);
+        assert_eq!(fragments[0].row_heights.len(), 3);
+        assert!(fragments[0].row_heights[1] > fragments[0].row_heights[0] * 4.0);
+        assert!(
+            fragments[0].y + fragments[0].row_heights.iter().sum::<f64>() > points_to_px(105.0)
+        );
+        assert_eq!(
+            layout
+                .get_lines()
+                .filter(|line| line.text == "Header")
+                .count(),
+            1
+        );
+
+        // A shorter sheet still repeats the heading on the next physical page.
+        let shorter = xml.replace("w:h=\"4000\"", "w:h=\"2800\"");
+        let document = DocumentParser::new().parse_document_xml(&shorter).unwrap();
+        let layout = layout_document_lines(&document, &FixedWidthContext::new(10.0)).unwrap();
+        let fragments = layout.vertical_tables();
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].page, 1);
+        assert_eq!(fragments[1].page, 2);
+        assert!((fragments[0].x - fragments[1].x).abs() < EPS);
+        assert!((fragments[1].y - fragments[0].y).abs() < EPS);
+        assert_eq!(fragments[0].row_heights, fragments[1].row_heights);
+        assert!(fragments[0].row_heights[1] > fragments[0].row_heights[0] * 4.0);
+        let headings: Vec<_> = layout
+            .get_lines()
+            .filter(|line| line.text == "Header")
+            .collect();
+        assert_eq!(headings.len(), 2);
+        assert_eq!(headings[0].paragraph_index, headings[1].paragraph_index);
+        assert!((headings[1].y - headings[0].y - (fragments[1].y - fragments[0].y)).abs() < EPS);
+        assert!(layout
+            .get_lines()
+            .enumerate()
+            .all(|(index, line)| line.index == index));
     }
 
     #[test]

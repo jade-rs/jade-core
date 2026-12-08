@@ -8,6 +8,7 @@
 use quick_xml::escape::unescape;
 use quick_xml::events::{attributes::Attribute, BytesDecl, Event};
 use quick_xml::Reader;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Cursor;
@@ -16,12 +17,14 @@ thread_local! {
     static FULL_INDEX_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub use alternate::{paragraph_run_alternates, selected_run_alternate};
 pub use mapping::{
     attach_block_xml_ids, attach_document_xml_ids, attach_paragraph_xml_ids, attach_table_xml_ids,
-    attach_text_box_xml_ids, clear_block_xml_ids, is_ruby_run, is_transparent_run_container,
-    normalized_legacy_horizontal_merge_cell, DocxMappingError,
+    attach_text_box_xml_ids, block_paragraph_xml_ids, clear_block_xml_ids, is_ruby_run,
+    is_transparent_run_container, normalized_legacy_horizontal_merge_cell, DocxMappingError,
 };
 
+pub(crate) mod alternate;
 mod mapping;
 mod schema;
 
@@ -36,6 +39,17 @@ mod schema;
 struct IndexEntry {
     parent: Option<XmlNodeId>,
     position: usize,
+}
+
+impl IndexEntry {
+    const VACANT: Self = Self {
+        parent: None,
+        position: usize::MAX,
+    };
+
+    fn is_present(&self) -> bool {
+        self.position != Self::VACANT.position
+    }
 }
 
 /// Node ids are sequential integers; SipHash's flooding resistance buys
@@ -63,7 +77,73 @@ impl Hasher for NodeIdHasher {
     }
 }
 
-type NodeIndex = HashMap<XmlNodeId, IndexEntry, BuildHasherDefault<NodeIdHasher>>;
+/// Parsing assigns contiguous IDs, so its parent links fit in an array. Keep
+/// that range fixed after parsing: a long editing session can hand out many
+/// IDs without increasing the number of elements in the document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NodeIndex {
+    parsed: Vec<IndexEntry>,
+    parsed_count: usize,
+    added: HashMap<XmlNodeId, IndexEntry, BuildHasherDefault<NodeIdHasher>>,
+}
+
+impl NodeIndex {
+    fn push_parsed(&mut self, id: XmlNodeId, entry: IndexEntry) {
+        let position = id.raw() as usize;
+        debug_assert!(self.parsed.len() <= position);
+        if self.parsed.len() < position {
+            self.parsed.resize(position, IndexEntry::VACANT);
+        }
+        self.parsed.push(entry);
+        self.parsed_count += 1;
+    }
+
+    fn get(&self, id: &XmlNodeId) -> Option<&IndexEntry> {
+        match self.parsed.get(id.raw() as usize) {
+            Some(entry) => entry.is_present().then_some(entry),
+            None => self.added.get(id),
+        }
+    }
+
+    fn get_mut(&mut self, id: &XmlNodeId) -> Option<&mut IndexEntry> {
+        match self.parsed.get_mut(id.raw() as usize) {
+            Some(entry) => entry.is_present().then_some(entry),
+            None => self.added.get_mut(id),
+        }
+    }
+
+    fn contains_key(&self, id: &XmlNodeId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn insert(&mut self, id: XmlNodeId, entry: IndexEntry) {
+        if let Some(previous) = self.parsed.get_mut(id.raw() as usize) {
+            self.parsed_count += usize::from(!previous.is_present());
+            *previous = entry;
+        } else {
+            self.added.insert(id, entry);
+        }
+    }
+
+    fn remove(&mut self, id: &XmlNodeId) {
+        if let Some(entry) = self.parsed.get_mut(id.raw() as usize) {
+            self.parsed_count -= usize::from(entry.is_present());
+            *entry = IndexEntry::VACANT;
+        } else {
+            self.added.remove(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.parsed.fill(IndexEntry::VACANT);
+        self.parsed_count = 0;
+        self.added.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.parsed_count + self.added.len()
+    }
+}
 
 /// How one edit changed the tree, recorded so the edit can be undone with
 /// [`DocxXmlDocument::roll_back`].
@@ -349,9 +429,88 @@ impl DocxXmlDocument {
     /// While an edit journal is recording, the element's current contents
     /// are kept first so the edit can be rolled back.
     pub fn element_mut(&mut self, id: XmlNodeId) -> Option<&mut XmlElement> {
-        let path = self.path(id)?;
-        self.record_modification(id, path.as_slice());
-        Self::element_by_path_mut(&mut self.root, path.as_slice())
+        let mut positions = [0; 8];
+        let path = self.validated_path_with_scratch(id, &mut positions)?;
+        self.record_modification(id, path.as_ref());
+        Self::element_by_path_mut(&mut self.root, path.as_ref())
+    }
+
+    /// Edits existing subtrees in the supplied order and updates each index
+    /// before the next edit. The callback must keep the edited root's id.
+    /// Missing roots are skipped. A later edit can see children restored by
+    /// an earlier edit in the batch.
+    pub fn edit_subtrees<T>(
+        &mut self,
+        edits: Vec<(XmlNodeId, T)>,
+        mut edit: impl FnMut(&mut XmlElement, T),
+    ) {
+        // Formatting sync may replace many of the saved run IDs. After the
+        // first lookup miss, check which remaining roots are absent in one
+        // walk. Always consult the index first: a preceding edit can have
+        // put a formerly absent element back and indexed it.
+        let mut absent = None;
+        let mut edits = edits.into_iter();
+        while let Some((id, change)) = edits.next() {
+            let path = self.validated_indexed_path(id).or_else(|| {
+                if absent.is_none() && edits.len() >= 8 {
+                    let mut pending: HashSet<_, BuildHasherDefault<NodeIdHasher>> =
+                        edits.as_slice().iter().map(|(id, _)| *id).collect();
+                    pending.insert(id);
+                    Self::retain_absent_ids(&self.root, &mut pending);
+                    absent = Some(pending);
+                }
+                if absent.as_ref().is_some_and(|absent| absent.contains(&id)) {
+                    return None;
+                }
+                let mut path = Vec::new();
+                if !Self::find_path(&self.root, id, &mut path) {
+                    return None;
+                }
+                // Re-index this route as well as the edited descendants, so
+                // restored children can be found even under a moved parent.
+                self.index_elements_at_path(&path);
+                Some(XmlNodePath::from(path))
+            });
+            let Some(path) = path else { continue };
+            self.record_modification(id, path.as_slice());
+            if let Some(element) = Self::element_by_path_mut(&mut self.root, path.as_slice()) {
+                edit(element, change);
+                debug_assert_eq!(element.id, id);
+            }
+            self.rebuild_index_at_path(path.as_slice());
+        }
+    }
+
+    fn retain_absent_ids(
+        element: &XmlElement,
+        pending: &mut HashSet<XmlNodeId, BuildHasherDefault<NodeIdHasher>>,
+    ) {
+        pending.remove(&element.id);
+        for child in &element.children {
+            if pending.is_empty() {
+                break;
+            }
+            if let XmlNode::Element(child) = child {
+                Self::retain_absent_ids(child, pending);
+            }
+        }
+    }
+
+    fn index_elements_at_path(&mut self, path: &[usize]) {
+        let mut parent = &self.root;
+        for &position in path {
+            let XmlNode::Element(child) = &parent.children[position] else {
+                unreachable!("an element path contains only element positions");
+            };
+            self.index.insert(
+                child.id,
+                IndexEntry {
+                    parent: Some(parent.id),
+                    position,
+                },
+            );
+            parent = child;
+        }
     }
 
     /// Starts recording how the tree changes, replacing any journal already
@@ -464,15 +623,34 @@ impl DocxXmlDocument {
     /// through [`Self::element_mut`] without re-indexing — the element is
     /// searched for instead, so a lookup never returns another element.
     pub fn path(&self, id: XmlNodeId) -> Option<XmlNodePath> {
-        if let Some(path) = self.indexed_path(id) {
-            if Self::element_by_path(&self.root, path.as_slice())
+        if let Some(path) = self.validated_indexed_path(id) {
+            return Some(path);
+        }
+        let mut path = Vec::new();
+        Self::find_path(&self.root, id, &mut path).then(|| XmlNodePath::from(path))
+    }
+
+    fn validated_indexed_path(&self, id: XmlNodeId) -> Option<XmlNodePath> {
+        self.indexed_path(id).filter(|path| {
+            Self::element_by_path(&self.root, path.as_slice())
+                .is_some_and(|element| element.id == id)
+        })
+    }
+
+    fn validated_path_with_scratch<'a>(
+        &self,
+        id: XmlNodeId,
+        positions: &'a mut [usize; 8],
+    ) -> Option<Cow<'a, [usize]>> {
+        if let Some(path) = self.indexed_path_with_scratch(id, positions) {
+            if Self::element_by_path(&self.root, path.as_ref())
                 .is_some_and(|element| element.id == id)
             {
                 return Some(path);
             }
         }
         let mut path = Vec::new();
-        Self::find_path(&self.root, id, &mut path).then(|| XmlNodePath::from(path))
+        Self::find_path(&self.root, id, &mut path).then(|| Cow::Owned(path))
     }
 
     /// 親要素の ID を返す。ルートの場合は `None`。
@@ -503,30 +681,40 @@ impl DocxXmlDocument {
             .flatten()
     }
 
-    /// Borrow a short indexed path without allocating. Longer paths keep the
-    /// collected positions and continue with the owned-path implementation.
     fn with_indexed_path<T>(
         &self,
         id: XmlNodeId,
         lookup: impl FnOnce(&[usize]) -> Option<T>,
     ) -> Option<T> {
         let mut positions = [0; 8];
+        let path = self.indexed_path_with_scratch(id, &mut positions)?;
+        lookup(path.as_ref())
+    }
+
+    /// Borrow a short indexed path without allocating. Longer paths keep the
+    /// collected positions and continue with the owned-path implementation.
+    #[inline]
+    fn indexed_path_with_scratch<'a>(
+        &self,
+        id: XmlNodeId,
+        positions: &'a mut [usize; 8],
+    ) -> Option<Cow<'a, [usize]>> {
         let mut start = positions.len();
         let mut current = id;
         loop {
             let entry = self.index.get(&current)?;
             let Some(parent) = entry.parent else {
                 return if current == self.root.id {
-                    lookup(&positions[start..])
+                    Some(Cow::Borrowed(&positions[start..]))
                 } else {
                     None
                 };
             };
             if start == 0 {
                 let mut overflow = Vec::with_capacity(positions.len() * 2);
-                overflow.extend(positions.into_iter().rev());
+                overflow.extend(positions.iter().rev().copied());
                 let path = self.indexed_path_from(overflow, current)?;
-                return lookup(path.as_slice());
+                return Some(Cow::Owned(path.into()));
             }
             start -= 1;
             positions[start] = entry.position;
@@ -929,22 +1117,58 @@ impl DocxXmlDocument {
     /// 段落内のテキスト編集など、子要素のみが変更された場合に使用する。
     /// 全ツリー走査（`rebuild_index`）に比べて大幅に高速。
     pub fn rebuild_index_for_subtree(&mut self, element_id: XmlNodeId) {
-        let Some(element_path) = self.path(element_id) else {
+        let mut positions = [0; 8];
+        let Some(element_path) = self.validated_path_with_scratch(element_id, &mut positions)
+        else {
             return;
         };
-        // `next_id` already covers every unchanged subtree. Only the subtree
-        // being rebuilt can contain caller-supplied IDs that it has not seen,
-        // so avoid walking the entire document on every local edit.
+        self.rebuild_index_at_path(element_path.as_ref());
+    }
+
+    fn rebuild_index_at_path(&mut self, path: &[usize]) {
+        let Some(element) = Self::element_by_path_mut(&mut self.root, path) else {
+            return;
+        };
+        let mut maximum = element.id.raw();
+        if Self::index_existing_descendants(element, &mut self.index, &mut maximum) {
+            self.next_id = self.next_id.max(maximum.saturating_add(1));
+            return;
+        }
+        // Placeholders must be assigned above every explicit ID in the subtree.
         let mut next_id = self.next_id;
-        if let Some(max_id) = Self::element_by_path(&self.root, element_path.as_slice())
-            .and_then(XmlElement::max_node_id)
-        {
+        if let Some(max_id) = element.max_node_id() {
             next_id = next_id.max(max_id.raw().saturating_add(1));
         }
-        if let Some(element) = Self::element_by_path_mut(&mut self.root, element_path.as_slice()) {
-            Self::assign_and_index_descendants(element, &mut self.index, &mut next_id);
-        }
+        Self::assign_and_index_descendants(element, &mut self.index, &mut next_id);
         self.next_id = next_id;
+    }
+
+    fn index_existing_descendants(
+        element: &XmlElement,
+        index: &mut NodeIndex,
+        maximum: &mut u32,
+    ) -> bool {
+        for (position, child) in element.children.iter().enumerate() {
+            let XmlNode::Element(child) = child else {
+                continue;
+            };
+            let id = child.id.raw();
+            if id == 0 {
+                return false;
+            }
+            *maximum = (*maximum).max(id);
+            index.insert(
+                child.id,
+                IndexEntry {
+                    parent: Some(element.id),
+                    position,
+                },
+            );
+            if !Self::index_existing_descendants(child, index, maximum) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Assign placeholder ids in preorder and record each child's final id
@@ -1172,7 +1396,7 @@ impl DocxXmlTreeBuilder {
                 let mut element = XmlElement::from_bytes_start(e)?;
                 element.id = self.allocate_id();
                 let entry = self.next_child_entry()?;
-                self.index.insert(element.id, entry);
+                self.index.push_parsed(element.id, entry);
                 self.stack.push(element);
             }
             Event::Empty(e) => {
@@ -1182,7 +1406,7 @@ impl DocxXmlTreeBuilder {
                     self.self_closing_elements.insert(element.id);
                 }
                 let entry = self.next_child_entry()?;
-                self.index.insert(element.id, entry);
+                self.index.push_parsed(element.id, entry);
                 self.attach_child(XmlNode::Element(element))?;
             }
             Event::End(_) => {
@@ -1440,6 +1664,21 @@ pub struct XmlElement {
 }
 
 impl XmlElement {
+    /// Whether writing this subtree can participate in revision ID allocation.
+    pub fn contains_revision_elements(&self) -> bool {
+        schema::is_revision_element(&self.name)
+            || self.children.iter().any(|child| match child {
+                XmlNode::Element(element) => element.contains_revision_elements(),
+                _ => false,
+            })
+    }
+
+    /// Whether the serializer writes this element's immediate children in
+    /// their current order. Descendants and write-time metadata are separate.
+    pub fn children_follow_schema_order(&self, parent: Option<&str>) -> bool {
+        schema::schema_order(self, parent).is_none()
+    }
+
     fn from_bytes_start(e: &quick_xml::events::BytesStart<'_>) -> Result<Self, DocxXmlError> {
         let name = String::from_utf8(e.name().as_ref().to_vec())
             .map_err(|err| DocxXmlError::Malformed(err.to_string()))?;
@@ -1515,8 +1754,8 @@ impl XmlElement {
         let order = schema::schema_order(self, parent);
         let children = order
             .iter()
-            .flatten()
-            .map(|&index| &self.children[index])
+            .flat_map(schema::SchemaOrder::iter)
+            .map(|index| &self.children[index])
             .chain(
                 order
                     .is_none()
@@ -2696,6 +2935,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn subtree_batch_skips_missing_ids_and_finds_a_restored_child_under_a_moved_parent() {
+        let mut document = DocxXmlDocument::parse(
+            "<root><left><destination/></left><right><restored/></right></root>",
+        )
+        .unwrap();
+        let XmlNode::Element(left) = &document.root.children[0] else {
+            panic!("expected left parent");
+        };
+        let XmlNode::Element(destination) = &left.children[0] else {
+            panic!("expected destination");
+        };
+        let destination_id = destination.id;
+        let body_before = document.to_string().unwrap();
+        let XmlNode::Element(right) = &mut document.root.children[1] else {
+            panic!("expected right parent");
+        };
+        let moved_child = right.children.pop().unwrap();
+        let XmlNode::Element(restored) = &moved_child else {
+            panic!("expected child");
+        };
+        let restored_id = restored.id;
+        document.root.children.swap(0, 1);
+        let before_edit = document.to_string().unwrap();
+        assert_ne!(before_edit, body_before);
+
+        let missing = XmlNodeId::new(u32::MAX);
+        let mut edits = vec![(missing, ""), (restored_id, ""), (destination_id, "attach")];
+        edits.extend(std::iter::repeat_n((missing, ""), 8));
+        edits.push((restored_id, "updated"));
+        edits.push((restored_id, " again"));
+        let mut child = Some(moved_child);
+        document.begin_edit_journal();
+        document.edit_subtrees(edits, |element, text| match text {
+            "attach" => element.children.push(child.take().unwrap()),
+            "" => panic!("a missing element was edited"),
+            _ => element.children.push(XmlNode::Text(text.to_owned())),
+        });
+        assert_eq!(document.parent_id(restored_id), Some(destination_id));
+        assert!(document.to_string().unwrap().contains("updated again"));
+        let journal = document.finish_edit_journal().unwrap();
+        document.roll_back(journal).unwrap();
+        assert_eq!(document.to_string().unwrap(), before_edit);
+    }
+
+    #[test]
     fn lookups_preserve_deep_paths_and_stale_index_fallbacks() {
         fn check(
             document: &DocxXmlDocument,
@@ -2780,8 +3064,8 @@ pub(crate) mod tests {
         let XmlNode::Element(second_run) = &second.children[0] else {
             panic!("run");
         };
-        let run_entry = document.index[&second_run.id];
-        let paragraph_entry = document.index[&second.id];
+        let run_entry = *document.index.get(&second_run.id).unwrap();
+        let paragraph_entry = *document.index.get(&second.id).unwrap();
 
         let paragraph = document.create_element("w:p", Vec::new(), Vec::new());
         document
@@ -2790,11 +3074,56 @@ pub(crate) mod tests {
 
         // Only the moved sibling is renumbered; its subtree keeps its entries,
         // which is what keeps an insert proportional to the sibling count.
-        assert_eq!(document.index[&second_run.id], run_entry);
+        assert_eq!(document.index.get(&second_run.id), Some(&run_entry));
         assert_eq!(
-            document.index[&second.id].position,
+            document.index.get(&second.id).unwrap().position,
             paragraph_entry.position + 1
         );
+        assert_index_matches_tree(&document);
+    }
+
+    #[test]
+    fn sparse_edit_ids_leave_the_parsed_index_range_fixed() {
+        let xml = r#"<w:document xmlns:w="w"><w:body><w:p/></w:body></w:document>"#;
+        let mut document = DocxXmlDocument::parse(xml).unwrap();
+        let body = body_id(&document);
+        let [XmlNode::Element(parsed)] = document.element(body).unwrap().children.as_slice() else {
+            panic!("expected one paragraph");
+        };
+        let parsed_id = parsed.id;
+        let parsed_len = document.index.parsed.len();
+        assert!(document.index.added.is_empty());
+
+        // Simulate a document that has handed out IDs over many edits.
+        document.next_id = 1_000_000_000;
+        let inserted = document.create_element("w:p", Vec::new(), Vec::new());
+        let sparse_id = inserted.id;
+        document
+            .insert_node_preserving_ids(body, 1, XmlNode::Element(inserted))
+            .unwrap();
+        let following = document.create_element("w:p", Vec::new(), Vec::new());
+        let following_id = following.id;
+        assert_eq!(following_id.raw(), sparse_id.raw() + 1);
+        document
+            .insert_node_preserving_ids(body, 2, XmlNode::Element(following))
+            .unwrap();
+        assert_eq!(document.index.parsed.len(), parsed_len);
+        assert_eq!(document.index.added.len(), 2);
+        assert_index_matches_tree(&document);
+
+        let parsed_path = document.path(parsed_id).unwrap();
+        let removed = document.remove_node(&parsed_path).unwrap();
+        assert!(document.element(parsed_id).is_none());
+        document
+            .insert_node_preserving_ids(body, 1, removed)
+            .unwrap();
+        document.rebuild_index();
+
+        assert_eq!(document.index.parsed.len(), parsed_len);
+        assert_eq!(document.index.added.len(), 2);
+        assert_eq!(document.parent_id(parsed_id), Some(body));
+        assert_eq!(document.parent_id(sparse_id), Some(body));
+        assert_eq!(document.parent_id(following_id), Some(body));
         assert_index_matches_tree(&document);
     }
 

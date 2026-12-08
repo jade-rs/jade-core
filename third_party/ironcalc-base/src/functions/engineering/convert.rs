@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
+    functions::japanese::{era_text_serial, to_halfwidth},
     model::Model,
 };
 
+#[derive(PartialEq)]
 enum Temperature {
     Kelvin,
     Celsius,
@@ -14,17 +16,20 @@ enum Temperature {
     Fahrenheit,
 }
 
-// To Kelvin
-// T_K = T_C + 273.15
-// T_K = 5/9 * T_rank
-// T_K = (T_R-273.15)*4/5
-// T_K = 5/9 ( T_F + 459.67)
 fn convert_temperature(
     value: f64,
     from_temperature: Temperature,
     to_temperature: Temperature,
 ) -> f64 {
-    let from_t_kelvin = match from_temperature {
+    // Work from the Celsius zero point to avoid cancellation near freezing.
+    let celsius = || match from_temperature {
+        Temperature::Kelvin => value - 273.15,
+        Temperature::Celsius => value,
+        Temperature::Rankine => (value - 491.67) * (5.0 / 9.0),
+        Temperature::Reaumur => value * 1.25,
+        Temperature::Fahrenheit => (value - 32.0) * (5.0 / 9.0),
+    };
+    let kelvin = || match from_temperature {
         Temperature::Kelvin => value,
         Temperature::Celsius => value + 273.15,
         Temperature::Rankine => 5.0 * value / 9.0,
@@ -33,11 +38,11 @@ fn convert_temperature(
     };
 
     match to_temperature {
-        Temperature::Kelvin => from_t_kelvin,
-        Temperature::Celsius => from_t_kelvin - 273.15,
-        Temperature::Rankine => 9.0 * from_t_kelvin / 5.0,
-        Temperature::Reaumur => 4.0 * (from_t_kelvin - 273.15) / 5.0,
-        Temperature::Fahrenheit => 9.0 * from_t_kelvin / 5.0 - 459.67,
+        Temperature::Kelvin => kelvin(),
+        Temperature::Celsius => celsius(),
+        Temperature::Rankine => 9.0 * kelvin() / 5.0,
+        Temperature::Reaumur => celsius() * 0.8,
+        Temperature::Fahrenheit => 9.0 * kelvin() / 5.0 - 459.67,
     }
 }
 
@@ -69,8 +74,6 @@ impl<'a> Model<'a> {
             ("a", 1E-18),
             ("z", 1E-21),
             ("y", 1E-24),
-            ("Yi", 2.0_f64.powf(80.0)),
-            ("Ei", 2.0_f64.powf(70.0)),
             ("Yi", 2.0_f64.powf(80.0)),
             ("Zi", 2.0_f64.powf(70.0)),
             ("Ei", 2.0_f64.powf(60.0)),
@@ -286,9 +289,16 @@ impl<'a> Model<'a> {
             "Pa", "p", "atm", "at", "mmHg", "g", "u", "m", "ang", "ly", "parsec", "pc", "ang2",
             "ang^2", "ar", "m2", "m^2", "N", "dyn", "dy", "pond", "J", "e", "c", "cal", "eV", "ev",
             "Wh", "wh", "W", "w", "T", "ga", "uk_pt", "l", "L", "lt", "ang3", "ang^3", "m3", "m^3",
-            "bit", "byte", "m/h", "m/hr", "m/s", "m/sec", "mph", "K", "kel",
+            "bit", "byte", "m/h", "m/hr", "m/s", "m/sec", "mph", "K", "kel", "sec", "s",
         ];
         let volumes = ["ang3", "ang^3", "m3", "m^3"];
+        let allows_prefix = |kind, name, symbol: &str| {
+            if symbol.ends_with('i') {
+                kind == "information"
+            } else {
+                mks.contains(&name)
+            }
+        };
 
         // We need all_units to make sure tha pc is interpreted as parsec and not pico centimeters
         // We could have this list hard coded, of course.
@@ -299,10 +309,22 @@ impl<'a> Model<'a> {
             }
         }
 
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let number = match &values[0] {
+                CalcResult::String(text) => {
+                    let text = to_halfwidth(text);
+                    model
+                        .text_position_number(&text)
+                        .or_else(|| era_text_serial(&text, model.locale))
+                        .ok_or_else(|| {
+                            CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+                        })
+                }
+                value => model.cast_to_formatted_argument_number_no_bools(value, cell),
+            };
+            let value = match number {
+                Ok(value) => value,
+                Err(error) => return error,
             };
             let from_unit = match model.cast_to_string(values[1].clone(), cell) {
                 Ok(s) => s,
@@ -330,7 +352,8 @@ impl<'a> Model<'a> {
                             from_unit_prefix = 1.0 * unit_value;
                             from_unit_name = unit_name;
                         } else if let Some(modifier) = prefix.get(pk) {
-                            if mks.contains(&unit_name) && !all_units.contains(&from_unit.as_str())
+                            if allows_prefix(name, unit_name, pk)
+                                && !all_units.contains(&from_unit.as_str())
                             {
                                 // We make sure:
                                 // 1. It is a unit that admits a modifier (like metres or grams)
@@ -356,7 +379,9 @@ impl<'a> Model<'a> {
                             to_unit_prefix = 1.0 * unit_value;
                             to_unit_name = unit_name;
                         } else if let Some(modifier) = prefix.get(pk) {
-                            if mks.contains(&unit_name) && !all_units.contains(&to_unit.as_str()) {
+                            if allows_prefix(name, unit_name, pk)
+                                && !all_units.contains(&to_unit.as_str())
+                            {
                                 let scale = if name == "area" && unit_name != "ar" {
                                     *modifier * modifier
                                 } else if name == "volume" && volumes.contains(&unit_name) {
@@ -418,12 +443,17 @@ impl<'a> Model<'a> {
                         );
                     }
                 };
-                let t =
-                    convert_temperature(value * from_unit_prefix, from_temperature, to_temperature)
-                        / to_unit_prefix;
-                return CalcResult::Number(t);
+                if from_temperature != to_temperature {
+                    let t = convert_temperature(
+                        value * from_unit_prefix,
+                        from_temperature,
+                        to_temperature,
+                    ) / to_unit_prefix;
+                    return CalcResult::from_number(t, cell);
+                }
             }
-            CalcResult::Number(value * from_unit_prefix / to_unit_prefix)
+            // Apply the ratio directly so a finite result can survive large scale factors.
+            CalcResult::from_number(value * (from_unit_prefix / to_unit_prefix), cell)
         })
     }
 }

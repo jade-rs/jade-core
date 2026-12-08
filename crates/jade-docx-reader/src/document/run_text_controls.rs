@@ -1,4 +1,5 @@
 use super::Run;
+use crate::docx_xml::XmlNodeId;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -26,6 +27,9 @@ pub struct RunTextControls {
     /// Authored `w:sym` glyphs, ordered by their byte offsets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<RunSymbol>,
+    /// Source branch for a fragment that no longer owns the original run ID.
+    #[serde(skip)]
+    pub source_alternate: Option<XmlNodeId>,
 }
 
 /// A glyph whose Word symbol font and code are part of the source markup.
@@ -79,10 +83,28 @@ impl RunTextControls {
             && self.object_offsets.is_empty()
             && !self.trailing_floating_drawing
             && self.symbols.is_empty()
+            && self.source_alternate.is_none()
     }
 }
 
 impl Run {
+    pub fn source_alternate(&self) -> Option<XmlNodeId> {
+        self.text_controls.as_ref()?.source_alternate
+    }
+
+    pub fn set_source_alternate(&mut self, branch: Option<XmlNodeId>) {
+        if let Some(branch) = branch {
+            self.text_controls
+                .get_or_insert_with(Default::default)
+                .source_alternate = Some(branch);
+        } else if let Some(controls) = self.text_controls.as_mut() {
+            controls.source_alternate = None;
+            if controls.is_empty() {
+                self.text_controls = None;
+            }
+        }
+    }
+
     pub fn keeps_trailing_floating_drawing(&self) -> bool {
         self.text.is_empty()
             && self
@@ -327,6 +349,7 @@ impl Run {
                 object_offsets,
                 trailing_floating_drawing: controls.trailing_floating_drawing,
                 symbols,
+                source_alternate: controls.source_alternate,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -379,11 +402,10 @@ impl Run {
 
     /// Copy a text slice, rebasing its source controls. Callers retain or clear
     /// XML node identities according to whether the source node also moves.
+    /// The work to copy text stays proportional to the size of the slice.
     pub fn with_text_range(&self, range: Range<usize>) -> Self {
         let text = self.text[range.clone()].to_string();
-        let mut run = self.clone();
-        run.text = text;
-        run.text_controls = self.text_controls.as_ref().and_then(|controls| {
+        let text_controls = self.text_controls.as_ref().and_then(|controls| {
             let controls = RunTextControls {
                 literal_soft_hyphens: controls
                     .literal_soft_hyphens
@@ -426,15 +448,35 @@ impl Run {
                         ..symbol.clone()
                     })
                     .collect(),
+                source_alternate: controls.source_alternate,
             };
             (!controls.is_empty()).then(|| Box::new(controls))
         });
         // A slice without a drawing's place does not hold the drawings.
-        if !self.object_offsets().is_empty() && run.object_offsets().is_empty() {
-            run.image = None;
-            run.text_box = None;
+        let keeps_drawings = self.object_offsets().is_empty()
+            || text_controls
+                .as_ref()
+                .is_some_and(|controls| !controls.object_offsets.is_empty());
+        Self {
+            text,
+            text_controls,
+            properties: self.properties.clone(),
+            image: self.image.as_ref().filter(|_| keeps_drawings).cloned(),
+            text_box: self.text_box.as_ref().filter(|_| keeps_drawings).cloned(),
+            math: self.math.clone(),
+            field: self.field.clone(),
+            hyperlink: self.hyperlink.clone(),
+            node_id: self.node_id,
+            text_node_id: self.text_node_id,
+            revision_node_id: self.revision_node_id,
+            comment_reference_ids: self.comment_reference_ids.clone(),
+            footnote_reference_ids: self.footnote_reference_ids.clone(),
+            endnote_reference_ids: self.endnote_reference_ids.clone(),
+            note_separator: self.note_separator,
+            has_footnote_ref: self.has_footnote_ref,
+            has_endnote_ref: self.has_endnote_ref,
+            revision: self.revision.clone(),
         }
-        run
     }
 }
 

@@ -1,12 +1,14 @@
 use crate::document::*;
+use crate::docx_xml::alternate::{choice_is_supported, supported_namespace};
 use crate::docx_xml::{DocxXmlDocument, DocxXmlError, DocxXmlTreeBuilder, XmlNodeId};
 use quick_xml::escape::unescape;
 use quick_xml::events::{
     attributes::{AttrError, Attribute, Attributes},
     BytesStart, BytesText, Event,
 };
-use quick_xml::Reader;
+use quick_xml::name::{QName, ResolveResult};
 use quick_xml::Writer;
+use quick_xml::{NsReader, Reader};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -159,6 +161,10 @@ use table::ContainerContext;
 pub trait XmlEventSource {
     fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>>;
 
+    fn supports_choice(&mut self, _element: &BytesStart<'_>) -> bool {
+        false
+    }
+
     /// Reads an event, borrowing retained input when the source supports it.
     ///
     /// The default uses [`Self::read_event_into`], so buffer-backed sources
@@ -177,26 +183,62 @@ impl<R: BufRead> XmlEventSource for Reader<R> {
     }
 }
 
-struct SliceXmlReader<'a>(Reader<&'a [u8]>);
+struct SliceXmlReader<'a> {
+    xml: &'a str,
+    reader: Reader<&'a [u8]>,
+    // Open this cursor only when parsing a paragraph-level Choice. A drawing
+    // preview never needs a second namespace pass. Multiple choices in the
+    // same part advance this cursor in input order.
+    namespace_reader: Option<NsReader<&'a [u8]>>,
+}
 
 impl<'a> SliceXmlReader<'a> {
     fn new(xml: &'a str) -> Self {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
-        Self(reader)
+        Self {
+            xml,
+            reader,
+            namespace_reader: None,
+        }
     }
 }
 
 impl XmlEventSource for SliceXmlReader<'_> {
     fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
-        self.0.read_event_into(buf)
+        self.reader.read_event_into(buf)
     }
 
     fn next_event<'b>(&mut self, _buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>>
     where
         Self: 'b,
     {
-        self.0.read_event()
+        self.reader.read_event()
+    }
+
+    fn supports_choice(&mut self, element: &BytesStart<'_>) -> bool {
+        let Some(requires) = element.try_get_attribute("Requires").ok().flatten() else {
+            return false;
+        };
+        let Ok(requires) = requires.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+            return false;
+        };
+        let position = self.reader.buffer_position();
+        let reader = self
+            .namespace_reader
+            .get_or_insert_with(|| NsReader::from_str(self.xml));
+        while reader.buffer_position() < position {
+            if matches!(reader.read_event(), Ok(Event::Eof) | Err(_)) {
+                return false;
+            }
+        }
+        choice_is_supported(&requires, |prefix| {
+            let probe = format!("{prefix}:choice");
+            matches!(
+                reader.resolver().resolve_element(QName(probe.as_bytes())).0,
+                ResolveResult::Bound(uri) if supported_namespace(uri.as_ref())
+            )
+        })
     }
 }
 
@@ -214,6 +256,10 @@ fn record_element(elements_seen: &Cell<usize>, event: &Event<'_>) {
 }
 
 impl XmlEventSource for ElementIdReader<'_> {
+    fn supports_choice(&mut self, element: &BytesStart<'_>) -> bool {
+        self.reader.supports_choice(element)
+    }
+
     fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
         let event = self.reader.read_event_into(buf)?;
         record_element(self.elements_seen, &event);
@@ -268,7 +314,7 @@ impl<'a> RawTreeTeeReader<'a> {
         }
         match self.builder {
             Some(builder) => builder.finish().map(|mut document| {
-                document.set_source_len(self.reader.0.buffer_position() as usize);
+                document.set_source_len(self.reader.reader.buffer_position() as usize);
                 document
             }),
             None => Err(DocxXmlError::Malformed(
@@ -288,6 +334,10 @@ impl<'a> RawTreeTeeReader<'a> {
 }
 
 impl XmlEventSource for RawTreeTeeReader<'_> {
+    fn supports_choice(&mut self, element: &BytesStart<'_>) -> bool {
+        self.reader.supports_choice(element)
+    }
+
     fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
         let event = self.reader.read_event_into(buf)?;
         self.observe_event(&event);
@@ -363,7 +413,24 @@ impl DocumentParser {
     ) -> Result<Document, Box<dyn std::error::Error>> {
         let xml_content = crate::word_namespaces::normalize(xml_content)?;
         let xml_content = crate::field_runs::normalize(&xml_content)?;
-        let mut reader = SliceXmlReader::new(&xml_content);
+        self.parse_normalized_semantic_document(&xml_content, identify_simple_numbered_refs)
+    }
+
+    /// Parses the initial render model from XML already processed by
+    /// [`crate::word_namespaces::normalize`] and [`crate::field_runs::normalize`].
+    pub fn parse_normalized_document_xml_for_initial_render(
+        &self,
+        xml_content: &str,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        self.parse_normalized_semantic_document(xml_content, true)
+    }
+
+    fn parse_normalized_semantic_document(
+        &self,
+        xml_content: &str,
+        identify_simple_numbered_refs: bool,
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        let mut reader = SliceXmlReader::new(xml_content);
         if !identify_simple_numbered_refs || !xml_content.contains("w:fldSimple") {
             return self.parse_document_events(&mut reader, None);
         }
@@ -403,7 +470,17 @@ impl DocumentParser {
             }
         }
         let xml_content = crate::field_runs::normalize(&normalized)?;
-        let mut reader = RawTreeTeeReader::new(&xml_content);
+        self.parse_normalized_document_xml_with_raw_tree(&xml_content)
+    }
+
+    /// Builds the render model and the raw tree from the same XML stream,
+    /// already processed by [`crate::word_namespaces::normalize`] and
+    /// [`crate::field_runs::normalize`].
+    pub fn parse_normalized_document_xml_with_raw_tree(
+        &self,
+        xml_content: &str,
+    ) -> Result<(Document, Result<DocxXmlDocument, DocxXmlError>), Box<dyn std::error::Error>> {
+        let mut reader = RawTreeTeeReader::new(xml_content);
         let document = self.parse_document_events(&mut reader, None)?;
         Ok((document, reader.finish()))
     }
@@ -436,6 +513,9 @@ impl DocumentParser {
         // already gave one. A fallback object is that object again and takes
         // no place of its own among the run's text.
         let mut alternate_content_offsets: Vec<usize> = Vec::new();
+        // Paragraph alternatives select one branch by Requires. Run-level
+        // drawing alternatives still supply both the object and its preview.
+        let mut paragraph_choices: Vec<Option<bool>> = Vec::new();
         let mut fallback_repeats_choice: Vec<bool> = Vec::new();
         let mut current_run_has_floating_object = false;
         let mut current_run_text_box: Option<RunTextBox> = None;
@@ -1973,8 +2053,25 @@ impl DocumentParser {
                         }
                         b"mc:AlternateContent" => {
                             alternate_content_offsets.push(current_run_object_offsets.len());
+                            paragraph_choices.push(
+                                (current_paragraph.is_some() && current_run.is_none())
+                                    .then_some(false),
+                            );
+                        }
+                        b"mc:Choice" => {
+                            if let Some(Some(selected)) = paragraph_choices.last_mut() {
+                                if *selected || !reader.supports_choice(e) {
+                                    Self::consume_element(reader, b"mc:Choice")?;
+                                } else {
+                                    *selected = true;
+                                }
+                            }
                         }
                         b"mc:Fallback" => {
+                            if paragraph_choices.last() == Some(&Some(true)) {
+                                Self::consume_element(reader, b"mc:Fallback")?;
+                                continue;
+                            }
                             fallback_repeats_choice.push(
                                 alternate_content_offsets.last().is_some_and(|&before| {
                                     current_run_object_offsets.len() > before
@@ -2164,6 +2261,11 @@ impl DocumentParser {
                     }
                 }
                 Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                    b"mc:Choice" => {
+                        if let Some(Some(selected)) = paragraph_choices.last_mut() {
+                            *selected |= reader.supports_choice(e);
+                        }
+                    }
                     // A tracked change on the paragraph mark (`w:pPr/w:rPr/w:del`).
                     b"w:ins" | b"w:del" | b"w:moveFrom" | b"w:moveTo" => {
                         if parsing_paragraph_run_props {
@@ -3756,6 +3858,7 @@ impl DocumentParser {
                     b"w:background" => in_page_background = false,
                     b"mc:AlternateContent" => {
                         alternate_content_offsets.pop();
+                        paragraph_choices.pop();
                     }
                     b"mc:Fallback" => {
                         fallback_repeats_choice.pop();
@@ -5073,7 +5176,7 @@ impl DocumentParser {
         section_ranges
     }
 
-    fn split_run_by_soft_breaks(run: Run) -> Vec<Run> {
+    fn split_run_by_soft_breaks(mut run: Run) -> Vec<Run> {
         if !run.text.contains('\n') {
             return vec![run];
         }
@@ -5083,38 +5186,33 @@ impl DocumentParser {
         }
 
         let mut segments = Vec::new();
-        let mut template = run.clone();
-        template.node_id = None;
-        template.text_node_id = None;
+        run.node_id = None;
+        run.text_node_id = None;
 
         let mut start = 0;
         for (offset, ch) in run.text.char_indices() {
             if ch == '\n' {
                 if start < offset {
-                    segments.push(template.with_text_range(start..offset));
+                    segments.push(run.with_text_range(start..offset));
                 }
                 let end = offset + ch.len_utf8();
-                segments.push(template.with_text_range(offset..end));
+                segments.push(run.with_text_range(offset..end));
                 start = end;
             }
         }
 
         if start < run.text.len() {
-            segments.push(template.with_text_range(start..run.text.len()));
+            segments.push(run.with_text_range(start..run.text.len()));
         }
 
-        if segments.is_empty() {
-            vec![run]
-        } else {
-            for segment in segments.iter_mut().skip(1) {
-                segment.comment_reference_ids.clear();
-                segment.footnote_reference_ids.clear();
-                segment.endnote_reference_ids.clear();
-                segment.has_footnote_ref = false;
-                segment.has_endnote_ref = false;
-            }
-            segments
+        for segment in segments.iter_mut().skip(1) {
+            segment.comment_reference_ids.clear();
+            segment.footnote_reference_ids.clear();
+            segment.endnote_reference_ids.clear();
+            segment.has_footnote_ref = false;
+            segment.has_endnote_ref = false;
         }
+        segments
     }
 
     fn parse_hyperlink_attributes(attrs: Attributes<'_>) -> RunHyperlink {
@@ -12246,8 +12344,8 @@ mod tests {
                 .read_event_into(&mut reference_buf)
                 .map_err(|err| err.to_string());
             assert_eq!(actual, expected, "{xml:?}");
-            assert_eq!(source.0.buffer_position(), reference.buffer_position());
-            assert_eq!(source.0.error_position(), reference.error_position());
+            assert_eq!(source.reader.buffer_position(), reference.buffer_position());
+            assert_eq!(source.reader.error_position(), reference.error_position());
             if matches!(actual, Err(_) | Ok(Event::Eof)) {
                 break;
             }

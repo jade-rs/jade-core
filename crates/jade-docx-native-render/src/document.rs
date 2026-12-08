@@ -5,7 +5,7 @@
 //! an edit cheap. That sequence is not obvious and is easy to get wrong in ways
 //! that still produce a picture, so it lives here rather than in each caller.
 
-use crate::{FontEnvironment, LoadedFont, SkiaRenderHost};
+use crate::{FontEnvironment, LoadedFont, RasterBuffer, RasterUpdate, SkiaRenderHost};
 use futures::executor::block_on;
 pub use jade_docx_editor::canvas_renderer::CaretAffinity;
 use jade_docx_editor::canvas_renderer::{
@@ -3325,6 +3325,18 @@ impl NativeDocument {
             .read_bgra_premultiplied()
     }
 
+    /// Refresh a retained complete BGRA page and report which rows were copied.
+    pub fn refresh_page_pixels(
+        &self,
+        page_index: usize,
+        buffer: &mut RasterBuffer,
+    ) -> Option<RasterUpdate> {
+        self.pages
+            .borrow()
+            .get(page_index)?
+            .refresh_bgra_premultiplied(buffer)
+    }
+
     pub fn insert_text(
         &mut self,
         paragraph: usize,
@@ -3826,6 +3838,9 @@ impl NativeDocument {
         let old_height = local_text_edit
             .then(|| self.renderer.cached_paragraph_height(paragraph))
             .flatten();
+        let old_group_page = local_text_edit
+            .then(|| self.renderer.cached_layout_group_start_page(paragraph))
+            .flatten();
         let extent_before = self.paragraph_extent(paragraph);
         let text_edit_cache = local_text_edit.then(|| {
             self.renderer
@@ -3957,8 +3972,35 @@ impl NativeDocument {
         // first lines of the next page; drawn, they would leave that page
         // cleared but for them. It is not drawn, and keeps what it showed.
         if bounded {
+            // Let the renderer seek past the already painted prefix on a local
+            // body edit. Keep the preceding page in the window for a paragraph
+            // that moves back across a page boundary when it shrinks.
+            let first = if local_text_edit
+                && single_paragraph_edit
+                && self.word_document.is_body_paragraph_surface(paragraph)
+                && before.is_none_or(|selection| {
+                    selection.is_collapsed() && selection.anchor.paragraph == paragraph
+                })
+                && !self.renderer.needs_full_repaint()
+                && !self.renderer.any_section_valign_enabled()
+                && !self.renderer.paragraph_text_shows_elsewhere(paragraph)
+            {
+                let group = old_group_page.map_or(1, |page| page.saturating_sub(1).max(1));
+                if group > 1 {
+                    self.renderer
+                        .dirty_regions()
+                        .iter()
+                        .map(|region| region.page.saturating_add(1))
+                        .fold(group, usize::min)
+                } else {
+                    group
+                }
+            } else {
+                1
+            };
+            let last = visible_end_page_1idx.max(1);
             self.renderer
-                .set_visible_page_range(Some(1..=visible_end_page_1idx.max(1)));
+                .set_visible_page_range(Some(first.min(last)..=last));
         }
         // The other parts go with the body. Passing `None` for them renders a
         // document with no headers, no footers and no list numbering, which

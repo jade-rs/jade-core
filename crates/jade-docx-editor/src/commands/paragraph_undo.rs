@@ -12,7 +12,7 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::{CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, Run};
 use crate::docx_xml::{XmlElement, XmlNode};
-use crate::word_document::PackageStateSnapshot;
+use crate::word_document::{PackageStateSnapshot, WordDocument};
 
 /// What an in-place edit of a run of paragraphs can change.
 #[derive(Debug)]
@@ -102,11 +102,15 @@ impl ParagraphRangeUndo {
         })
     }
 
-    fn restore_model(self, ctx: &mut CommandContext<'_>, allow_local_restore: bool) {
-        let keep_surfaces = allow_local_restore
-            && self.package.is_none()
+    pub(crate) fn restores_body_paragraph_in_place(&self, document: &WordDocument) -> bool {
+        self.package.is_none()
             && matches!(self.paragraphs.as_slice(), [Some(paragraph)]
-                if ctx.document.can_restore_body_paragraph_in_place(self.start, paragraph));
+                if document.can_restore_body_paragraph_in_place(self.start, paragraph))
+    }
+
+    fn restore_model(self, ctx: &mut CommandContext<'_>, allow_local_restore: bool) {
+        let keep_surfaces =
+            allow_local_restore && self.restores_body_paragraph_in_place(ctx.document);
         for (offset, paragraph) in self.paragraphs.into_iter().enumerate() {
             let Some(paragraph) = paragraph else {
                 continue;
@@ -148,7 +152,7 @@ pub(super) fn needs_full_run_xml(run: &Run, source: &XmlElement) -> bool {
         })
 }
 
-pub(super) fn has_ordered_run_controls(ctx: &CommandContext<'_>, index: usize) -> bool {
+pub(super) fn needs_inline_xml_undo(ctx: &CommandContext<'_>, index: usize) -> bool {
     let Some(raw) = ctx
         .document
         .raw_document
@@ -157,13 +161,38 @@ pub(super) fn has_ordered_run_controls(ctx: &CommandContext<'_>, index: usize) -
     else {
         return false;
     };
-    ctx.document.paragraph(index).is_some_and(|paragraph| {
-        paragraph.runs.iter().any(|run| {
-            !run.object_offsets().is_empty()
+    let Some(paragraph) = ctx.document.paragraph(index) else {
+        return false;
+    };
+    paragraph.runs.iter().any(|run| {
+        run.source_alternate().is_some()
+            || (!run.object_offsets().is_empty()
                 && run
                     .node_id
                     .and_then(|id| raw.element(id))
-                    .is_some_and(|source| needs_full_run_xml(run, source))
-        })
-    })
+                    .is_some_and(|source| needs_full_run_xml(run, source)))
+    }) || paragraph
+        .node_id
+        .and_then(|id| raw.element(id))
+        .is_some_and(|source| source.children.iter().any(has_inline_container))
+}
+
+/// A link or content control can lose its last bound run during an edit.
+/// Recreating that run from the model cannot reconnect it to its source.
+fn has_inline_container(node: &XmlNode) -> bool {
+    let XmlNode::Element(element) = node else {
+        return false;
+    };
+    match element.name.as_str() {
+        "w:hyperlink" | "w:sdt" | "w:smartTag" | "w:customXml" => true,
+        "w:ins"
+        | "w:del"
+        | "w:moveFrom"
+        | "w:moveTo"
+        | "w:fldSimple"
+        | "mc:AlternateContent"
+        | "mc:Choice"
+        | "mc:Fallback" => element.children.iter().any(has_inline_container),
+        _ => false,
+    }
 }

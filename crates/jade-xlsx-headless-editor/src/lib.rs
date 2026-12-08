@@ -2520,10 +2520,16 @@ impl HeadlessWorkbook {
 
         let sheet = &self.workbook.sheets[index];
         let sheet_name = sheet.name.clone();
-        let values = fill::plan_fill(sheet, &self.workbook.styles, source_range, target_range)
-            .into_iter()
-            .map(|write| (format_reference(write.at), write.value, write.style_index))
-            .collect::<Vec<_>>();
+        let values = fill::plan_fill_with_date_system(
+            sheet,
+            &self.workbook.styles,
+            source_range,
+            target_range,
+            self.workbook.date_system,
+        )
+        .into_iter()
+        .map(|write| (format_reference(write.at), write.value, write.style_index))
+        .collect::<Vec<_>>();
         if !values.is_empty() {
             self.set_cells_styled(&sheet_name, &values)?;
         }

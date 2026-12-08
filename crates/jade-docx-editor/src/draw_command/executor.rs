@@ -46,6 +46,7 @@ struct ReplayGlyphBatchStats {
 struct ControlMarkFont {
     source: Rc<str>,
     size_bits: u32,
+    keep_style: bool,
     scaled: Rc<str>,
 }
 
@@ -984,10 +985,29 @@ fn execute_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    let (text, _) = run_text;
     if glyphs.is_empty() {
         return Ok(());
     }
+    if style.effects.is_none() && !style.shadow && !style.emboss && !style.imprint {
+        return paint_text_run_glyphs(context, run_text, x, y, style, fonts, glyphs, font_state);
+    }
+    execute_text_run_with_effects(context, run_text, x, y, style, fonts, glyphs, font_state)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_text_run_with_effects<P: Painter>(
+    context: &P,
+    run_text: (&str, bool),
+    x: f64,
+    y: f64,
+    style: &TextStyle,
+    fonts: &[Rc<str>],
+    glyphs: &[crate::draw_command::GlyphRunStep],
+    font_state: &mut FontStateTracker,
+) -> Result<(), P::Error> {
+    let (text, _) = run_text;
     if let Some(enclosure) = style
         .effects
         .as_ref()
@@ -1578,7 +1598,7 @@ fn paint_text_run_glyphs<P: Painter>(
     // visible paragraph expansion/contraction when cache-replayed commands are
     // drawn at positions computed from individual glyph measurements.
     if (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
-        && try_fill_featured_glyph_run(context, text, x, y, fonts, glyphs, font_state)?
+        && try_fill_featured_glyph_run(context, run_text, x, y, fonts, glyphs, font_state)?
     {
         record_replay_batch_run(glyphs.len() as u64);
         return Ok(());
@@ -1630,28 +1650,47 @@ fn draw_text_run_glyphs<P: Painter>(
 #[inline(never)]
 fn try_fill_featured_glyph_run<P: Painter>(
     context: &P,
-    text: &str,
+    run_text: (&str, bool),
     x: f64,
     y: f64,
     fonts: &[Rc<str>],
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<bool, P::Error> {
-    let characters: Vec<PlacedCharacter<'_>> = glyphs
-        .iter()
-        .filter_map(|glyph| {
-            Some(PlacedCharacter {
-                start: glyph.text_start as usize,
-                end: glyph.text_end as usize,
-                font: fonts.get(glyph.font_index as usize)?.as_ref(),
-                x_offset: glyph.x_offset,
-            })
+    const LOCAL_CAPACITY: usize = 32;
+    let characters = glyphs.iter().filter_map(|glyph| {
+        Some(PlacedCharacter {
+            start: glyph.text_start as usize,
+            end: glyph.text_end as usize,
+            font: fonts.get(glyph.font_index as usize)?.as_ref(),
+            x_offset: glyph.x_offset,
         })
-        .collect();
+    });
+    let mut inline;
+    let heap;
+    let characters = if glyphs.len() <= LOCAL_CAPACITY {
+        inline = [const {
+            PlacedCharacter {
+                start: 0,
+                end: 0,
+                font: "",
+                x_offset: 0.0,
+            }
+        }; LOCAL_CAPACITY];
+        let mut count = 0;
+        for (character, slot) in characters.zip(&mut inline) {
+            *slot = character;
+            count += 1;
+        }
+        &inline[..count]
+    } else {
+        heap = characters.collect::<Vec<_>>();
+        heap.as_slice()
+    };
     if characters.is_empty() {
         return Ok(false);
     }
-    try_fill_featured_text(context, text, x, y, &characters, &mut |context, font| {
+    try_fill_featured_text_with_arabic(context, run_text, x, y, characters, &mut |context, font| {
         font_state.set_font_if_changed(context, font);
     })
 }
@@ -1724,7 +1763,26 @@ pub(crate) fn try_fill_featured_text<P: Painter>(
     characters: &[PlacedCharacter<'_>],
     set_font: &mut dyn FnMut(&P, &str),
 ) -> Result<bool, P::Error> {
-    if !text_has_arabic(text)
+    try_fill_featured_text_with_arabic(
+        context,
+        (text, text_has_arabic(text)),
+        x,
+        y,
+        characters,
+        set_font,
+    )
+}
+
+fn try_fill_featured_text_with_arabic<P: Painter>(
+    context: &P,
+    run_text: (&str, bool),
+    x: f64,
+    y: f64,
+    characters: &[PlacedCharacter<'_>],
+    set_font: &mut dyn FnMut(&P, &str),
+) -> Result<bool, P::Error> {
+    let (text, has_arabic) = run_text;
+    if !has_arabic
         && !characters
             .iter()
             .any(|character| jade_painter::font_features::has_features(character.font))
@@ -1749,7 +1807,8 @@ pub(crate) fn try_fill_featured_text<P: Painter>(
                 .is_some_and(|next| next.end == first.start);
         let mut end = index + 1;
         while end < characters.len()
-            && characters[end].font == first.font
+            && (std::ptr::eq(characters[end].font, first.font)
+                || characters[end].font == first.font)
             && is_arabic(&characters[end]) == arabic
             && if rtl {
                 characters[end].end == characters[end - 1].start
@@ -1857,6 +1916,9 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<bool, P::Error> {
+    if glyphs.len() < context.min_glyph_run_batch_len() {
+        return Ok(false);
+    }
     let Some(first_glyph) = glyphs.first() else {
         return Ok(false);
     };
@@ -2574,51 +2636,91 @@ fn execute_control_mark_with_font_state<P: Painter>(
         return Ok(0.0);
     }
 
-    const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
-
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
 
-    let scaled_font_size_pt = (style.font_size_pt as f64 * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
-    let scaled_descriptor =
-        control_mark_font(&style.font_descriptor_latin_ascii, scaled_font_size_pt);
+    // Line-end marks use the same authored font style as the direct painter.
+    let line_end = matches!(symbol, "\u{21B5}" | "\u{2193}" | "\u{21D3}");
+    if line_end {
+        font_state.ensure_text_baseline_alphabetic(context);
+    }
+    let scaled_descriptor = control_mark_descriptor(style, line_end);
     font_state.set_font_if_changed(context, &scaled_descriptor);
 
-    let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
-    let baseline_lift = points_to_px(reduction_points);
-    let text_y = baseline + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
-
-    // Measure first (with caching), then draw
-    let width = font_state.measure_text_cached(context, symbol, &scaled_descriptor)?;
-    context.fill_text(symbol, x, text_y)?;
+    // Line-end commands already have their positions. Their width, when
+    // needed for an empty line, was measured while laying out that line.
+    let width = if line_end {
+        0.0
+    } else {
+        font_state.measure_text_cached(context, symbol, &scaled_descriptor)?
+    };
+    context.fill_text(symbol, x, control_mark_baseline(baseline, style))?;
 
     Ok(width)
 }
 
-fn control_mark_font(source: &Rc<str>, scaled_size: f32) -> Rc<str> {
+const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
+
+pub(crate) fn control_mark_descriptor(style: &TextStyle, keep_style: bool) -> Rc<str> {
+    let size = (f64::from(style.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
+    control_mark_font(&style.font_descriptor_latin_ascii, size, keep_style)
+}
+
+fn control_mark_baseline(baseline: f64, style: &TextStyle) -> f64 {
+    let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
+    baseline + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - points_to_px(reduction_points)
+}
+
+/// Paints a control mark whose advance was already measured to position it.
+pub(crate) fn paint_measured_control_mark<P: Painter>(
+    context: &P,
+    symbol: &str,
+    x: f64,
+    baseline: f64,
+    style: &TextStyle,
+    descriptor: &str,
+) -> Result<(), P::Error> {
+    context.set_fill_style_str(&style.fill_color);
+    context.set_font(descriptor);
+    context.fill_text(symbol, x, control_mark_baseline(baseline, style))
+}
+
+fn control_mark_font(source: &Rc<str>, scaled_size: f32, keep_style: bool) -> Rc<str> {
     // Release the cache borrow before calling any Painter methods, which may
     // themselves replay commands. This cache contains no painter state.
     CONTROL_MARK_FONTS.with_borrow_mut(|cache| {
         let size_bits = scaled_size.to_bits();
         if let Some(entry) = &cache.recent {
-            if entry.size_bits == size_bits && Rc::ptr_eq(&entry.source, source) {
+            if entry.size_bits == size_bits
+                && entry.keep_style == keep_style
+                && Rc::ptr_eq(&entry.source, source)
+            {
                 return Rc::clone(&entry.scaled);
             }
         }
         if let Some(entry) = &cache.previous {
-            if entry.size_bits == size_bits && Rc::ptr_eq(&entry.source, source) {
+            if entry.size_bits == size_bits
+                && entry.keep_style == keep_style
+                && Rc::ptr_eq(&entry.source, source)
+            {
                 let scaled = Rc::clone(&entry.scaled);
                 std::mem::swap(&mut cache.recent, &mut cache.previous);
                 return scaled;
             }
         }
-        let scaled: Rc<str> = Rc::from(format!(
-            "{:0.2}pt {}",
-            scaled_size,
-            extract_font_family(source)
-        ));
+        let prefix = if keep_style {
+            source
+                .split_once("pt ")
+                .and_then(|(before_size, _)| before_size.rfind(' '))
+                .map_or("", |end| &source[..=end])
+        } else {
+            ""
+        };
+        let family = extract_font_family(source);
+        let scaled: Rc<str> = Rc::from(format!("{prefix}{scaled_size:0.2}pt {family}"));
         cache.previous = cache.recent.replace(ControlMarkFont {
             source: Rc::clone(source),
             size_bits,
+            keep_style,
             scaled: Rc::clone(&scaled),
         });
         scaled

@@ -1,148 +1,94 @@
+use std::ops::Range;
+
+use super::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult,
-    expressions::{
-        parser::{ArrayNode, Node},
-        token::Error,
-        types::CellReferenceIndex,
-    },
+    expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     model::Model,
 };
 
 impl<'a> Model<'a> {
-    // ── TAKE ──────────────────────────────────────────────────────────────────
-
-    /// `=TAKE(array, rows, [cols])`
-    ///
-    /// Returns the first (or last, when negative) N rows and/or M columns.
-    ///   * rows > 0 → take from the top;  rows < 0 → take from the bottom
-    ///   * cols > 0 → take from the left; cols < 0 → take from the right
-    ///   * If |rows| or |cols| exceeds the array size, all rows/cols are returned.
     pub(crate) fn fn_take(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() < 2 || args.len() > 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        if data.is_empty() || data[0].is_empty() {
-            return CalcResult::Array(vec![]);
-        }
-
-        let num_rows = data.len();
-        let num_cols = data[0].len();
-
-        let rows_arg = match self.get_number(&args[1], cell) {
-            Ok(n) => n as i64,
-            Err(e) => return e,
-        };
-        if rows_arg == 0 {
-            return CalcResult::new_error(Error::CALC, cell, "rows cannot be 0".to_string());
-        }
-
-        let row_range = if rows_arg > 0 {
-            let take = (rows_arg as usize).min(num_rows);
-            0..take
-        } else {
-            let take = ((-rows_arg) as usize).min(num_rows);
-            (num_rows - take)..num_rows
-        };
-
-        let col_range = if args.len() == 3 {
-            let cols_arg = match self.get_number(&args[2], cell) {
-                Ok(n) => n as i64,
-                Err(e) => return e,
-            };
-            if cols_arg == 0 {
-                return CalcResult::new_error(Error::CALC, cell, "cols cannot be 0".to_string());
-            }
-            if cols_arg > 0 {
-                let take = (cols_arg as usize).min(num_cols);
-                0..take
-            } else {
-                let take = ((-cols_arg) as usize).min(num_cols);
-                (num_cols - take)..num_cols
-            }
-        } else {
-            0..num_cols
-        };
-
-        let result: Vec<Vec<ArrayNode>> = data[row_range]
-            .iter()
-            .map(|row| row[col_range.clone()].to_vec())
-            .collect();
-
-        CalcResult::Array(result)
+        self.slice_array(args, cell, true)
     }
 
-    // ── DROP ──────────────────────────────────────────────────────────────────
-
-    /// `=DROP(array, rows, [cols])`
-    ///
-    /// Returns the array with the first (or last, when negative) N rows and/or M columns removed.
-    ///   * rows > 0 → drop from the top;  rows < 0 → drop from the bottom
-    ///   * cols > 0 → drop from the left; cols < 0 → drop from the right
     pub(crate) fn fn_drop(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() < 2 || args.len() > 3 {
+        self.slice_array(args, cell, false)
+    }
+
+    fn slice_array(&mut self, args: &[Node], cell: CellReferenceIndex, take: bool) -> CalcResult {
+        if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
+        let source = self.evaluate_node_in_context(&args[0], cell);
+        let blank_source = matches!(source, CalcResult::EmptyCell);
+        let data = self.array_from_result(source, cell);
 
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        if data.is_empty() || data[0].is_empty() {
-            return CalcResult::Array(vec![]);
-        }
-
-        let num_rows = data.len();
-        let num_cols = data[0].len();
-
-        let rows_arg = match self.get_number(&args[1], cell) {
-            Ok(n) => n as i64,
-            Err(e) => return e,
-        };
-
-        let row_range = if rows_arg >= 0 {
-            let drop = (rows_arg as usize).min(num_rows);
-            drop..num_rows
-        } else {
-            let drop = ((-rows_arg) as usize).min(num_rows);
-            0..(num_rows - drop)
-        };
-
-        let col_range = if args.len() == 3 {
-            let cols_arg = match self.get_number(&args[2], cell) {
-                Ok(n) => n as i64,
-                Err(e) => return e,
+        // A vector count produces one top-left result per broadcast position.
+        let mut scalar_extent = None;
+        let first = self.map_scalar_arguments(&args[1..], cell, |model, values| {
+            let data = match &data {
+                Ok(data) => data,
+                Err(error) => return error.clone(),
             };
-            if cols_arg >= 0 {
-                let drop = (cols_arg as usize).min(num_cols);
-                drop..num_cols
-            } else {
-                let drop = ((-cols_arg) as usize).min(num_cols);
-                0..(num_cols - drop)
+            let rows = match model.slice_axis(values.first(), data.len(), cell, take) {
+                Ok(rows) => rows,
+                Err(error) => return error,
+            };
+            let columns =
+                match model.slice_axis(values.get(1), data.first().map_or(0, Vec::len), cell, take)
+                {
+                    Ok(columns) => columns,
+                    Err(error) => return error,
+                };
+            if rows.is_empty() || columns.is_empty() {
+                return CalcResult::new_error(Error::CALC, cell, "Slice has no cells".into());
             }
-        } else {
-            0..num_cols
-        };
-
-        if row_range.is_empty() || col_range.is_empty() {
-            return CalcResult::new_error(
-                Error::CALC,
-                cell,
-                "DROP returned empty array".to_string(),
-            );
+            if blank_source {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected a source array".into());
+            }
+            let first = array_node_to_calc_result(&data[rows.start][columns.start], cell);
+            scalar_extent = Some((rows, columns));
+            first
+        });
+        if matches!(first, CalcResult::Array(_)) {
+            return first;
         }
+        let (Ok(data), Some((rows, columns))) = (data, scalar_extent) else {
+            return first;
+        };
+        CalcResult::Array(
+            data[rows]
+                .iter()
+                .map(|row| row[columns.clone()].to_vec())
+                .collect(),
+        )
+    }
 
-        let result: Vec<Vec<ArrayNode>> = data[row_range]
-            .iter()
-            .map(|row| row[col_range.clone()].to_vec())
-            .collect();
-
-        CalcResult::Array(result)
+    fn slice_axis(
+        &mut self,
+        value: Option<&CalcResult>,
+        total: usize,
+        cell: CellReferenceIndex,
+        take: bool,
+    ) -> Result<Range<usize>, CalcResult> {
+        let count = match value {
+            None | Some(CalcResult::EmptyArg) => return Ok(0..total),
+            Some(value) => self.cast_to_number(value.clone(), cell)?,
+        };
+        if !count.is_finite() {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a finite slice count".into(),
+            ));
+        }
+        let amount = count.abs().min(total as f64) as usize;
+        Ok(match (take, count < 0.0) {
+            (true, false) => 0..amount,
+            (true, true) => (total - amount)..total,
+            (false, false) => amount..total,
+            (false, true) => 0..(total - amount),
+        })
     }
 }

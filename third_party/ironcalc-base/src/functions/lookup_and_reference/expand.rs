@@ -1,92 +1,107 @@
+use super::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult,
+    cast::calc_result_to_array_node,
+    constants::LAST_ROW,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
         types::CellReferenceIndex,
     },
+    functions::math_and_trigonometry::array_size::check_array_element_count,
     model::Model,
 };
 
 impl<'a> Model<'a> {
-    // ── EXPAND ────────────────────────────────────────────────────────────────
-
-    /// `=EXPAND(array, rows, [columns], [pad_with])`
-    ///
-    /// Expands or pads an array to the specified dimensions.
-    ///   * rows    – target row count (must be >= current rows)
-    ///   * columns – target column count (must be >= current columns); defaults to current columns
-    ///   * pad_with – value to fill new cells with; defaults to #N/A
+    /// Expands an array to the requested dimensions and pads any added cells.
     pub(crate) fn fn_expand(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() < 2 || args.len() > 4 {
+        if !(2..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
+        let data = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::EmptyCell => Ok(vec![vec![ArrayNode::Empty]]),
+            value => self.array_from_result(value, cell),
         };
-
-        let src_rows = data.len();
-        let src_cols = data.first().map(|r| r.len()).unwrap_or(0);
-
-        let target_rows = match self.get_number(&args[1], cell) {
-            Ok(n) => n as usize,
-            Err(e) => return e,
-        };
-
-        let target_cols = if args.len() >= 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(n) => n as usize,
-                Err(e) => return e,
+        let pad = match args
+            .get(3)
+            .map(|node| self.evaluate_node_in_context(node, cell))
+        {
+            None => Ok(ArrayNode::Error(Error::NA)),
+            Some(CalcResult::Range { left, right }) if left == right => {
+                Ok(calc_result_to_array_node(self.evaluate_cell(left)))
             }
-        } else {
-            src_cols
+            Some(CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_)) => Err(
+                CalcResult::new_error(Error::VALUE, cell, "Expected a scalar pad".into()),
+            ),
+            Some(value) => Ok(calc_result_to_array_node(value)),
         };
 
-        if target_rows < src_rows {
-            return CalcResult::new_error(
+        let mut scalar_dimensions = None;
+        let first =
+            self.map_scalar_arguments(&args[1..args.len().min(3)], cell, |model, values| {
+                let data = match &data {
+                    Ok(data) => data,
+                    Err(error) => return error.clone(),
+                };
+                let rows = match model.expand_dimension(values.first(), data.len(), cell) {
+                    Ok(rows) => rows,
+                    Err(error) => return error,
+                };
+                let source_columns = data.first().map_or(0, Vec::len);
+                let columns = match model.expand_dimension(values.get(1), source_columns, cell) {
+                    Ok(columns) => columns,
+                    Err(error) => return error,
+                };
+                if rows > LAST_ROW as usize || columns > LAST_ROW as usize {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Expanded array is too large".into(),
+                    );
+                }
+                let pad = match &pad {
+                    Ok(pad) => pad,
+                    Err(error) => return error.clone(),
+                };
+                scalar_dimensions = Some((rows, columns));
+                let first = data.first().and_then(|row| row.first()).unwrap_or(pad);
+                array_node_to_calc_result(first, cell)
+            });
+        if matches!(first, CalcResult::Array(_)) {
+            return first;
+        }
+        let (Ok(mut data), Ok(pad), Some((rows, columns))) = (data, pad, scalar_dimensions) else {
+            return first;
+        };
+        if let Some((error, message)) = check_array_element_count(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
+        }
+
+        for row in &mut data {
+            row.resize_with(columns, || pad.clone());
+        }
+        data.resize_with(rows, || vec![pad.clone(); columns]);
+        CalcResult::Array(data)
+    }
+
+    fn expand_dimension(
+        &mut self,
+        value: Option<&CalcResult>,
+        source: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<usize, CalcResult> {
+        let value = match value {
+            None | Some(CalcResult::EmptyArg) => return Ok(source),
+            Some(value) => self.cast_to_number(value.clone(), cell)?.trunc(),
+        };
+        if !(source as f64..=f64::from(i32::MAX)).contains(&value) {
+            return Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
-                "rows must be >= array row count".to_string(),
-            );
+                "Invalid expanded array dimension".into(),
+            ));
         }
-        if target_cols < src_cols {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "columns must be >= array column count".to_string(),
-            );
-        }
-
-        let pad = if args.len() == 4 {
-            let v = self.evaluate_node_in_context(&args[3], cell);
-            match v {
-                CalcResult::Number(n) => ArrayNode::Number(n),
-                CalcResult::Boolean(b) => ArrayNode::Boolean(b),
-                CalcResult::String(s) => ArrayNode::String(s),
-                CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Number(0.0),
-                CalcResult::Error { error, .. } => ArrayNode::Error(error),
-                _ => ArrayNode::Error(Error::VALUE),
-            }
-        } else {
-            ArrayNode::Error(Error::NA)
-        };
-
-        let mut result: Vec<Vec<ArrayNode>> = Vec::with_capacity(target_rows);
-        for r in 0..target_rows {
-            let mut row: Vec<ArrayNode> = Vec::with_capacity(target_cols);
-            for c in 0..target_cols {
-                let val = data
-                    .get(r)
-                    .and_then(|src| src.get(c))
-                    .cloned()
-                    .unwrap_or_else(|| pad.clone());
-                row.push(val);
-            }
-            result.push(row);
-        }
-
-        CalcResult::Array(result)
+        Ok(value as usize)
     }
 }

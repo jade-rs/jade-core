@@ -62,9 +62,10 @@ fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
         CalcResult::String(s) => ArrayNode::String(s),
         CalcResult::Error { error, .. } => ArrayNode::Error(error),
         CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Empty,
-        CalcResult::Lambda(_) | CalcResult::Range { .. } | CalcResult::Array(_) => {
-            ArrayNode::Error(Error::VALUE)
-        }
+        CalcResult::Lambda(_)
+        | CalcResult::Range { .. }
+        | CalcResult::ReferenceUnion(_)
+        | CalcResult::Array(_) => ArrayNode::Error(Error::VALUE),
     }
 }
 
@@ -73,7 +74,7 @@ fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
 fn array_node_to_bool(node: &ArrayNode) -> Result<bool, ArrayNode> {
     match node {
         ArrayNode::Boolean(b) => Ok(*b),
-        ArrayNode::Number(n) => Ok(*n != 0.0),
+        ArrayNode::Number(n) => Ok(!crate::arithmetic::is_zero_for_sign(*n)),
         ArrayNode::String(s) => {
             let lower = s.to_lowercase();
             if lower == "true" {
@@ -109,6 +110,28 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_if(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.evaluate_if(args, cell, false)
+    }
+
+    pub(crate) fn evaluate_if(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
+        // An enclosing array consumer does not lift formula queries in IF's
+        // arguments. A legacy array formula still evaluates them as arrays.
+        self.with_formula_query_array_caller(None, |model| {
+            model.evaluate_if_inner(args, cell, preserve_reference)
+        })
+    }
+
+    fn evaluate_if_inner(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
         if args.len() != 2 && args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -127,12 +150,17 @@ impl<'a> Model<'a> {
                     Ok(b) => b,
                     Err(e) => return e,
                 };
-                return if b {
-                    self.evaluate_node_in_context(&args[1], cell)
+                let branch = if b {
+                    &args[1]
                 } else if has_else {
-                    self.evaluate_node_in_context(&args[2], cell)
+                    &args[2]
                 } else {
-                    CalcResult::Boolean(false)
+                    return CalcResult::Boolean(false);
+                };
+                return if preserve_reference {
+                    self.evaluate_node_with_reference(branch, cell)
+                } else {
+                    self.evaluate_node_in_context(branch, cell)
                 };
             }
         };

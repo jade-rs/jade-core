@@ -13,11 +13,7 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 3];
             for (number, value) in numbers.iter_mut().zip(values) {
-                // Retain STANDARDIZE's existing no-Boolean numeric coercion.
-                if matches!(value, CalcResult::Boolean(_)) {
-                    return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
-                }
-                *number = match model.cast_to_number(value.clone(), cell) {
+                *number = match model.cast_to_number_with_finite_text(value.clone(), cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
@@ -29,6 +25,9 @@ impl<'a> Model<'a> {
                     cell,
                     "Invalid STANDARDIZE parameters".into(),
                 );
+            }
+            if std_dev.is_subnormal() {
+                return CalcResult::new_error(Error::DIV, cell, "Deviation underflows".into());
             }
             let result = (x - mean) / std_dev;
             if result.is_finite() {

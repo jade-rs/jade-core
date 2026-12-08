@@ -37,6 +37,10 @@ pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: u
 /// them are one stretch. Deleted one run at a time, a field with no text
 /// between two runs (PAGE) sat at the edge of each piece and stayed out.
 pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+
     let mut position = 0;
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut joins = false;
@@ -868,6 +872,7 @@ pub fn apply_text_edit(
         }
         if let Some(template) = protected_template.as_ref() {
             let mut inserted = create_run_from_template(Some(template), insert);
+            inserted.set_source_alternate(template.source_alternate());
             inserted.revision = None;
             let mut tail = split_runs_at_preserving_source(runs, start, zero_width);
             // At a paragraph's start, typing goes after the text boxes and
@@ -913,7 +918,9 @@ pub fn apply_text_edit(
             (Some(selected), Some(InsertionPoint::Run { index, .. })) => {
                 ruby_of(selected).is_none()
                     && (selected.properties != runs[index].properties
-                        || selected.hyperlink != runs[index].hyperlink)
+                        || selected.hyperlink != runs[index].hyperlink
+                        || (selected.source_alternate().is_some()
+                            && selected.source_alternate() != runs[index].source_alternate()))
             }
             _ => false,
         };
@@ -927,6 +934,7 @@ pub fn apply_text_edit(
             runs.extend(tail.drain(..leading));
         }
         let mut replacement = create_run_from_template(template.as_ref(), insert);
+        replacement.set_source_alternate(template.as_ref().and_then(Run::source_alternate));
         replacement.revision = None;
         runs.push(replacement);
         runs.extend(tail);
@@ -940,10 +948,9 @@ pub fn apply_text_edit(
         || (start < end && only_zero_width(runs))
     {
         if let Some(template_run) = template.as_ref() {
-            runs.insert(
-                removed_at.min(runs.len()),
-                create_run_from_template(Some(template_run), insert),
-            );
+            let mut replacement = create_run_from_template(Some(template_run), insert);
+            replacement.set_source_alternate(template_run.source_alternate());
+            runs.insert(removed_at.min(runs.len()), replacement);
         } else {
             insert_into_runs(runs, start, insert, None, zero_width);
         }
@@ -1042,13 +1049,13 @@ pub fn rebase_comment_anchors_for_edit(
 /// produced by a cross-paragraph edit.
 pub fn append_rebased_tail_comment_anchors(
     target: &mut Paragraph,
-    tail: &Paragraph,
+    tail: CommentAnchors,
     tail_cut: usize,
     junction: usize,
 ) {
     let map = |position: usize| junction.saturating_add(position.saturating_sub(tail_cut));
 
-    for range in &tail.comment_ranges {
+    for range in tail.ranges {
         if range.end <= tail_cut {
             continue;
         }
@@ -1062,14 +1069,14 @@ pub fn append_rebased_tail_comment_anchors(
             existing.end = existing.end.max(mapped_end);
         } else {
             target.comment_ranges.push(crate::document::CommentRange {
-                id: range.id.clone(),
+                id: range.id,
                 start: mapped_start,
                 end: mapped_end,
             });
         }
     }
 
-    for marker in &tail.comment_markers {
+    for marker in tail.markers {
         if marker.position < tail_cut {
             continue;
         }
@@ -1082,7 +1089,7 @@ pub fn append_rebased_tail_comment_anchors(
             existing.position = existing.position.max(mapped_position);
         } else {
             target.comment_markers.push(crate::document::CommentMarker {
-                id: marker.id.clone(),
+                id: marker.id,
                 position: mapped_position,
             });
         }
@@ -1225,6 +1232,14 @@ impl ZeroWidthRuns {
                     || run.field.is_some()
                     || self.keeps(run)))
     }
+
+    fn follows_text_before_split(&self, run: &Run) -> bool {
+        self.closes_field(run) || self.stays_before_split(run)
+    }
+
+    fn keeps_after_source_split(&self, run: &Run) -> bool {
+        run_carries_content(run) || self.keeps(run) || run.keeps_trailing_floating_drawing()
+    }
 }
 
 /// The inline objects a paragraph split keeps before it: the caret Word
@@ -1360,9 +1375,10 @@ pub(crate) fn split_runs_at_preserving_source_with_binding(
             // field's begin does, except the end of a field whose result ends
             // here: it stays with that result, so that a range ending here (a
             // comment, a link) holds the whole field or none of it.
-            while runs.get(index).is_some_and(|run| {
-                zero_width.closes_field(run) || zero_width.stays_before_split(run)
-            }) {
+            while runs
+                .get(index)
+                .is_some_and(|run| zero_width.follows_text_before_split(run))
+            {
                 index += 1;
             }
             break;
@@ -1395,9 +1411,7 @@ pub(crate) fn split_runs_at_preserving_source_with_binding(
     }
 
     let mut right = runs.split_off(index);
-    let keep = |run: &Run| {
-        run_carries_content(run) || zero_width.keeps(run) || run.keeps_trailing_floating_drawing()
-    };
+    let keep = |run: &Run| zero_width.keeps_after_source_split(run);
     runs.retain(keep);
     right.retain(keep);
     right
@@ -1474,45 +1488,120 @@ pub fn mutate_run_properties(
     }
 
     let mut restyled = Vec::new();
-    let mut selected_bytes = 0usize;
+    let mut selected_bytes = 0;
     for run in &mut middle {
-        // Rendered selections after a note marker collapse onto the following
-        // text's model offset. Leading references belong before that text.
-        if selected_bytes == 0
-            && run.text.is_empty()
-            && (!run.footnote_reference_ids.is_empty() || !run.endnote_reference_ids.is_empty())
-        {
-            continue;
-        }
-        // An inline equation keeps the formatting its OMML gives it: the
-        // equation is saved as that OMML, so formatting set on its run here
-        // showed until the document was saved and was gone once reopened.
-        if run.math.is_some() {
-            continue;
-        }
-        selected_bytes += run.text.len();
-        let before = run.properties.clone().unwrap_or_default();
-        let mut props = before.clone();
-        mutate(&mut props);
-        if props != before {
-            // Text still a tracked insertion is new as it stands: Word
-            // records no formatting change on it.
-            let inserted = run
-                .revision
-                .as_ref()
-                .is_some_and(|mark| !mark.is_deletion());
-            if !inserted {
-                record_format_change(&before, &mut props);
-            }
-            restyled.extend(run.node_id);
-        }
-        run.properties = Some(props);
+        restyled.extend(mutate_selected_run(run, &mut selected_bytes, &mutate));
     }
 
     left.extend(middle);
     left.extend(right);
     *runs = left;
     normalize_break_runs(runs);
+    restyled
+}
+
+/// Mutates the consecutive text spans collected from the original runs. Only
+/// the selection endpoints can split a text run. Internal boundaries still
+/// keep field ends and trailing drawings with the preceding text.
+pub(super) fn mutate_run_property_segments<T: Copy>(
+    runs: &mut Vec<Run>,
+    segments: &[(usize, usize, T)],
+    zero_width: &ZeroWidthRuns,
+    mutate: impl Fn(&mut RunProperties, T),
+) -> Vec<XmlNodeId> {
+    let mut restyled = Vec::new();
+    if segments.len() < 2
+        || !can_mutate_segments(
+            runs,
+            segments[0].0,
+            segments[segments.len() - 1].1,
+            zero_width,
+        )
+    {
+        for &(start, end, value) in segments {
+            restyled.extend(mutate_run_properties(
+                runs,
+                start,
+                end,
+                zero_width,
+                |props| mutate(props, value),
+            ));
+        }
+        return restyled;
+    }
+
+    let right = split_runs_at_preserving_source(runs, segments[segments.len() - 1].1, zero_width);
+    let mut middle = split_runs_at_preserving_source(runs, segments[0].0, zero_width);
+    let mut selected = middle.iter_mut().peekable();
+    for &(_, _, value) in segments {
+        let mut selected_bytes = 0;
+        let apply = |props: &mut RunProperties| mutate(props, value);
+        for run in selected.by_ref() {
+            restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
+            if !run.text.is_empty() {
+                break;
+            }
+        }
+        while let Some(run) = selected.next_if(|run| zero_width.follows_text_before_split(run)) {
+            restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
+        }
+    }
+    debug_assert!(selected.next().is_none());
+    runs.extend(middle);
+    runs.extend(right);
+    restyled
+}
+
+fn can_mutate_segments(runs: &[Run], start: usize, end: usize, zero_width: &ZeroWidthRuns) -> bool {
+    let mut position = 0;
+    runs.iter().all(|run| {
+        let run_start = position;
+        position += run.text.len();
+        // The individual edits can normalize breaks or remove empty runs,
+        // changing what a later segment sees at the same offset.
+        zero_width.keeps_after_source_split(run)
+            && !needs_break_split(run)
+            && [start, end].into_iter().all(|offset| {
+                offset <= run_start
+                    || offset >= position
+                    || (run.text.is_char_boundary(offset - run_start) && !has_break_text(run))
+            })
+    })
+}
+
+fn mutate_selected_run(
+    run: &mut Run,
+    selected_bytes: &mut usize,
+    mutate: impl FnOnce(&mut RunProperties),
+) -> Option<XmlNodeId> {
+    // Leading note references belong before the selected text.
+    if *selected_bytes == 0
+        && run.text.is_empty()
+        && (!run.footnote_reference_ids.is_empty() || !run.endnote_reference_ids.is_empty())
+    {
+        return None;
+    }
+    // Inline equations retain their saved OMML formatting.
+    if run.math.is_some() {
+        return None;
+    }
+    *selected_bytes += run.text.len();
+    let before = run.properties.clone().unwrap_or_default();
+    let mut props = before.clone();
+    mutate(&mut props);
+    let mut restyled = None;
+    if props != before {
+        // Word records no formatting change on text in a tracked insertion.
+        let inserted = run
+            .revision
+            .as_ref()
+            .is_some_and(|mark| !mark.is_deletion());
+        if !inserted {
+            record_format_change(&before, &mut props);
+        }
+        restyled = run.node_id;
+    }
+    run.properties = Some(props);
     restyled
 }
 
@@ -1634,62 +1723,57 @@ pub(crate) fn merge_run_properties(target: &mut RunProperties, source: &RunPrope
     }
 }
 
-fn split_run_into_break_segments(run: Run) -> Vec<Run> {
+fn needs_break_split(run: &Run) -> bool {
     // A source run keeps its raw XML identity, including whether Word encoded
-    // an existing newline as w:cr or w:br. Newly authored runs are split below.
-    if (!run.text.contains('\n')
-        && !run.text.contains(PAGE_BREAK_STR)
-        && !run.text.contains(crate::document::COLUMN_BREAK_CHAR))
-        || run.node_id.is_some()
-        || run.image.is_some()
-        || run.text_box.is_some()
-        || run.math.is_some()
-        || run.field.is_some()
-    {
-        return vec![run];
-    }
+    // an existing newline as w:cr or w:br.
+    run.node_id.is_none()
+        && run.image.is_none()
+        && run.text_box.is_none()
+        && run.math.is_none()
+        && run.field.is_none()
+        && has_break_text(run)
+}
 
-    let mut segments = Vec::new();
-    let mut template = run.clone();
-    template.node_id = None;
-    template.text_node_id = None;
+fn has_break_text(run: &Run) -> bool {
+    run.text.contains('\n')
+        || run.text.contains(PAGE_BREAK_STR)
+        || run.text.contains(crate::document::COLUMN_BREAK_CHAR)
+}
 
+fn append_break_segments(mut run: Run, segments: &mut Vec<Run>) {
+    run.text_node_id = None;
     let mut start = 0;
     for (offset, ch) in run.text.char_indices() {
         if ch == '\n' || ch == PAGE_BREAK_CHAR || ch == crate::document::COLUMN_BREAK_CHAR {
             if start < offset {
-                segments.push(template.with_text_range(start..offset));
+                segments.push(run.with_text_range(start..offset));
             }
             let end = offset + ch.len_utf8();
-            segments.push(template.with_text_range(offset..end));
+            segments.push(run.with_text_range(offset..end));
             start = end;
         }
     }
     if start < run.text.len() {
-        segments.push(template.with_text_range(start..run.text.len()));
-    }
-
-    if segments.is_empty() {
-        vec![run]
-    } else {
-        segments
+        segments.push(run.with_text_range(start..run.text.len()));
     }
 }
 
 /// ランに含まれるソフト改行 (`\n`) や手動改ページ (`PAGE_BREAK_CHAR`) を専用ランへ分割する。
 #[cfg_attr(feature = "otel", tracing::instrument(skip_all))]
 pub fn normalize_break_runs(runs: &mut Vec<Run>) {
-    if runs.iter().all(|run| {
-        !run.text.contains('\n')
-            && !run.text.contains(PAGE_BREAK_STR)
-            && !run.text.contains(crate::document::COLUMN_BREAK_CHAR)
-    }) {
+    let Some(first_split) = runs.iter().position(needs_break_split) else {
         return;
-    }
+    };
 
     let mut normalized = Vec::with_capacity(runs.len());
-    for run in runs.drain(..) {
-        normalized.extend(split_run_into_break_segments(run));
+    let mut source = std::mem::take(runs).into_iter();
+    normalized.extend(source.by_ref().take(first_split));
+    for run in source {
+        if needs_break_split(&run) {
+            append_break_segments(run, &mut normalized);
+        } else {
+            normalized.push(run);
+        }
     }
     *runs = normalized;
 }
@@ -1719,6 +1803,84 @@ mod tests {
             has_footnote_ref: false,
             has_endnote_ref: false,
             revision: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn run_property_segments_match_individual_edits(
+            kinds in proptest::collection::vec(0u8..11, 2..14),
+            offsets in (0usize..36, 0usize..36),
+        ) {
+            let mut zero_width = ZeroWidthRuns::default();
+            let mut runs = vec![text_run("前語")];
+            for (index, kind) in kinds.into_iter().enumerate() {
+                let id = XmlNodeId::new(index as u32 + 1);
+                let mut run = text_run(match kind {
+                    0 | 6..=9 => "",
+                    1 => "字a",
+                    2 | 3 => "x\nz",
+                    4 => "🦀",
+                    _ => "ab",
+                });
+                run.node_id = (kind != 3).then_some(id);
+                run.text_node_id = run.node_id.map(|id| XmlNodeId::new(id.raw() + 32));
+                match kind {
+                    5 => {
+                        run.revision = Some(crate::document::RevisionMark {
+                            kind: RevisionKind::Inserted,
+                            id: Some("42".into()),
+                            author: None,
+                            date: None,
+                            date_utc: None,
+                            insertion: None,
+                        });
+                        run.revision_node_id = Some(XmlNodeId::new(id.raw() + 64));
+                    }
+                    6 => run.footnote_reference_ids.push("1".into()),
+                    7 => zero_width.insert(id, FieldChars { closes: 1, opens: 0 }),
+                    8 => zero_width.insert(id, FieldChars { closes: 0, opens: 1 }),
+                    9 => {
+                        run.text_controls.get_or_insert_with(Default::default)
+                            .trailing_floating_drawing = true;
+                    }
+                    _ => {}
+                }
+                runs.push(run);
+            }
+            runs.push(ruby_run("終点", false));
+            let paragraph_len = runs.iter().map(|run| run.text.len()).sum::<usize>();
+            let start = offsets.0.min(offsets.1).min(paragraph_len);
+            let end = offsets.0.max(offsets.1).min(paragraph_len);
+            let mut position = 0;
+            let mut segments = Vec::new();
+            for run in &runs {
+                let from = position.max(start);
+                position += run.text.len();
+                if from < position.min(end) {
+                    segments.push((from, position.min(end), 12.0 + segments.len() as f32));
+                }
+            }
+            let mut expected = runs.clone();
+            let stamp = FormatRevisionStamp { author: None, date: None, next_id: 100 };
+            let (expected_ids, expected_next) = with_format_revision(Some(stamp.clone()), || {
+                segments.iter().flat_map(|&(start, end, size)| {
+                    mutate_run_properties(&mut expected, start, end, &zero_width, |props| {
+                        props.font_size = Some(size);
+                    })
+                }).collect::<Vec<_>>()
+            });
+            let (actual_ids, actual_next) = with_format_revision(Some(stamp), || {
+                mutate_run_property_segments(&mut runs, &segments, &zero_width, |props, size| {
+                    props.font_size = Some(size);
+                })
+            });
+            prop_assert_eq!(actual_ids, expected_ids);
+            prop_assert_eq!(actual_next, expected_next);
+            // Debug includes the run and revision XML bindings omitted by Serde.
+            prop_assert_eq!(format!("{runs:?}"), format!("{expected:?}"));
         }
     }
 
@@ -1900,6 +2062,20 @@ mod tests {
             ruby_layout(&runs),
             [("Y", Some(false)), ("b", None), ("Z", Some(false))]
         );
+    }
+
+    #[test]
+    fn normalize_break_runs_reuses_the_buffer_for_authored_breaks() {
+        let mut authored_break = text_run("\n");
+        authored_break.node_id = Some(XmlNodeId::new(7));
+        let mut runs = vec![text_run("Before"), authored_break, text_run("After")];
+        let source = runs.as_ptr();
+
+        normalize_break_runs(&mut runs);
+
+        assert_eq!(runs.as_ptr(), source);
+        assert_eq!(runs[1].node_id, Some(XmlNodeId::new(7)));
+        assert_eq!(runs[1].text, "\n");
     }
 
     #[test]

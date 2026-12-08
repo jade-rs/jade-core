@@ -763,6 +763,12 @@ impl CellParagraph {
             .map_or(0, |layout| layout.column_ranges.len())
     }
 
+    /// Source byte offset at the start of a vertical line.
+    pub(super) fn vertical_column_start(&self, index: usize) -> Option<usize> {
+        let range = self.vertical_layout.as_ref()?.column_ranges.get(index)?;
+        self.lines.get(range.start).map(|line| line.start)
+    }
+
     /// How far apart a vertically laid paragraph's columns are: as wide as
     /// its widest character, and never narrower than a line.
     pub(super) fn vertical_column_pitch(&self, line_height: f64) -> f64 {
@@ -779,25 +785,22 @@ impl CellParagraph {
             )
     }
 
-    /// The same paragraph with only `columns` of its vertical columns, for
-    /// the part of it that fits on a page. Line indices are kept, so the
-    /// selection still finds every character where it is drawn.
-    pub(super) fn with_vertical_columns(
-        &self,
+    /// Keep the vertical columns placed in the current band. Keep the line
+    /// indices so selection still finds each character where it is drawn.
+    pub(super) fn select_vertical_columns(
+        &mut self,
         columns: Range<usize>,
         pitch: f64,
         exact_pitch: bool,
-    ) -> Self {
-        let mut part = self.clone();
-        if let Some(layout) = part.vertical_layout.as_mut() {
+    ) {
+        if let Some(layout) = self.vertical_layout.as_mut() {
             let end = columns.end.min(layout.column_ranges.len());
-            let start = columns.start.min(end);
-            layout.column_ranges = layout.column_ranges[start..end].to_vec();
+            layout.column_ranges.truncate(end);
+            layout.column_ranges.drain(..columns.start.min(end));
             layout.section_column_pitch = Some(pitch);
         }
-        part.exact_line_spacing = exact_pitch;
-        part.is_continuation = columns.start > 0;
-        part
+        self.exact_line_spacing = exact_pitch;
+        self.is_continuation = columns.start > 0;
     }
 
     #[cfg(all(debug_assertions, target_arch = "wasm32"))]
@@ -832,6 +835,7 @@ impl CellParagraph {
 struct VerticalTextLayout {
     column_ranges: Vec<Range<usize>>,
     column_widths: Rc<[f64]>,
+    ruby_side_width: f64,
     section_column_pitch: Option<f64>,
     turn_cell_text: bool,
     column_height: f64,
@@ -1675,6 +1679,7 @@ fn vertical_block_placements(
     content_width: f64,
 ) -> Option<Vec<VerticalBlockPlacement>> {
     let direction = direction.filter(|direction| direction_requires_vertical_stack(*direction))?;
+    let flow = direction_column_flow(direction);
     let mut placements = Vec::with_capacity(blocks.len());
     let mut top = 0.0;
     let mut index = 0;
@@ -1689,7 +1694,9 @@ fn vertical_block_placements(
             index += 1;
             continue;
         }
-        let mut cursor = match direction_column_flow(direction) {
+        let first = index;
+        let mut spacing = 0.0;
+        let mut cursor = match flow {
             ColumnFlow::LeftToRight => 0.0,
             ColumnFlow::RightToLeft => content_width,
         };
@@ -1709,24 +1716,58 @@ fn vertical_block_placements(
                 .as_ref()
                 .filter(|l| l.turn_cell_text)
             {
-                layout.column_widths.iter().sum()
+                layout.column_widths.iter().sum::<f64>() + count as f64 * layout.ruby_side_width
             } else {
-                count as f64 * paragraph.max_line_width.max(paragraph.line_height).max(1.0)
+                let ruby_side_width = paragraph
+                    .vertical_layout
+                    .as_ref()
+                    .map_or(0.0, |layout| layout.ruby_side_width);
+                count as f64
+                    * (paragraph.vertical_column_pitch(paragraph.line_height) + ruby_side_width)
             };
-            let left = match direction_column_flow(direction) {
+            // Paragraph spacing follows the column flow, across the cell.
+            let (before, after) = if width > 0.0 {
+                (paragraph.spacing_before, paragraph.spacing_after)
+            } else {
+                (0.0, 0.0)
+            };
+            spacing += before + after;
+            let left = match flow {
                 ColumnFlow::LeftToRight => {
-                    let left = cursor;
-                    cursor += width;
+                    let left = cursor + before;
+                    cursor = left + width + after;
                     left
                 }
                 ColumnFlow::RightToLeft => {
-                    cursor -= width;
-                    cursor
+                    let left = cursor - before - width;
+                    cursor = left - after;
+                    left
                 }
             };
             placements.push(VerticalBlockPlacement { top, left, width });
             height = height.max(block.height);
             index += 1;
+        }
+        let (overflow, toward_start) = match flow {
+            ColumnFlow::LeftToRight => (cursor - content_width, -1.0),
+            ColumnFlow::RightToLeft => (-cursor, 1.0),
+        };
+        if overflow > 0.0 && spacing > 0.0 {
+            // Share the available width across paragraph gaps to keep the measured columns in view.
+            let reduction = overflow.min(spacing) / spacing;
+            let mut preceding_spacing = 0.0;
+            for (placement, block) in placements[first..index]
+                .iter_mut()
+                .zip(&blocks[first..index])
+            {
+                if let CellBlockKind::Paragraph(paragraph) = &block.kind {
+                    if placement.width > 0.0 {
+                        preceding_spacing += paragraph.spacing_before;
+                        placement.left += toward_start * reduction * preceding_spacing;
+                        preceding_spacing += paragraph.spacing_after;
+                    }
+                }
+            }
         }
         top += height;
     }
@@ -1753,7 +1794,39 @@ struct NestedTableLayout {
     line_height: f64,
 }
 
+/// A real table in a drawing's text story, prepared against its content box.
+pub(super) struct TextBoxTablePlan {
+    layout: NestedTableLayout,
+    numbering_after: NumberingCounter,
+}
+
+impl TextBoxTablePlan {
+    pub(super) fn height(&self) -> f64 {
+        self.layout.height
+    }
+}
+
 impl NestedTableLayout {
+    /// Copy table geometry while retaining only the rows on this page.
+    fn fragment(&self, rows: Vec<NestedRowLayout>, margin_top: f64, margin_bottom: f64) -> Self {
+        let height = margin_top + margin_bottom + rows.iter().map(|row| row.height).sum::<f64>();
+        Self {
+            table: self.table.clone(),
+            order: self.order,
+            column_widths: self.column_widths.clone(),
+            resize_geometry: self.resize_geometry.clone(),
+            column_positions: self.column_positions.clone(),
+            rows,
+            width: self.width,
+            windows_preferred_grid: self.windows_preferred_grid,
+            windows_fixed_grid_rounded: self.windows_fixed_grid_rounded,
+            height,
+            margin_top,
+            margin_bottom,
+            line_height: self.line_height,
+        }
+    }
+
     fn uses_windows_inline_placement(&self) -> bool {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
         self.windows_preferred_grid
@@ -2946,6 +3019,141 @@ where
         Ok(())
     }
 
+    pub(super) fn prepare_text_box_table(
+        &mut self,
+        table: &Table,
+        width: f64,
+        numbering_counter: &mut NumberingCounter,
+    ) -> Result<TextBoxTablePlan, JsValue> {
+        use jade_docx_layout::line_metrics::{
+            doc_grid_for_table_cells, doc_grid_line_unit_pitch_pt, word_layout_platform,
+            WordLayoutPlatform,
+        };
+        let grid = doc_grid_for_table_cells(
+            self.current_doc_grid.as_ref(),
+            self.document_adjust_line_height_in_table,
+        );
+        let section_grid = std::mem::replace(&mut self.current_doc_grid, grid.clone());
+        let metrics = self
+            .resolve_empty_paragraph_line_height_points()
+            .and_then(|height| {
+                Ok((
+                    points_to_px(height),
+                    self.collect_table_paragraph_line_heights(table)?,
+                ))
+            });
+        self.current_doc_grid = section_grid;
+        let (line_height, paragraph_line_heights) = metrics?;
+        let section_height =
+            ((self.page_height - self.margin_top - self.margin_bottom) * 0.75) as f32;
+        let options = self.last_options.as_ref();
+        let platform = word_layout_platform();
+        let mut config = LayoutConfig {
+            padding_x: table_default_horizontal_padding_px(table, platform),
+            padding_y: points_to_px(CELL_VERTICAL_PADDING_PT),
+            line_height,
+            paragraph_line_heights,
+            paragraph_east_asian_rules: self.collect_table_paragraph_east_asian_rules(table),
+            available_width: width,
+            render_changes: options.is_some_and(|options| options.render_changes),
+            render_original: options.is_some_and(|options| options.render_original),
+            note_markers: NoteMarkers::default(),
+            paragraph_numbering: FxHashMap::default(),
+            doc_grid: grid,
+            spacing_grid_pitch_pt: doc_grid_line_unit_pitch_pt(
+                self.current_doc_grid.as_ref(),
+                Some(section_height),
+                self.styles_part
+                    .as_ref()
+                    .and_then(|styles| styles.doc_default_font_size())
+                    .unwrap_or(10.5),
+            ),
+            styles_part: self.styles_part.clone(),
+            theme_part: self.theme_part.clone(),
+            document_snap_to_grid_default: self.document_snap_to_grid_default,
+            document_uses_east_asian_layout: self.document_east_asian_rules.use_east_asian_layout,
+            word_modern_border_insets: word_modern_nested_border_frame_enabled(
+                self.document_east_asian_rules.compatibility_mode,
+            ),
+            windows_legacy_spaced_text_margins: false,
+            word_mac_bidi_alignment: platform == WordLayoutPlatform::Mac,
+            html_auto_spacing: self.document_html_auto_spacing,
+            override_table_style_font_size: self.document_override_table_style_font_size,
+            hyphenation: self.document_hyphenation,
+        };
+        if let Some(numbering) = self.last_numbering_part.clone() {
+            self.collect_cell_numbering(table, &numbering, numbering_counter, &mut config)?;
+        }
+        let painter = self.host.painter();
+        let _guard = StateGuard::new(&painter);
+        self.configure_table_context();
+        let mut context = if self.table_autofit_cache_enabled {
+            TableLineWrapContext::with_caches(
+                &painter,
+                Rc::clone(&self.table_text_measure_cache),
+                Rc::clone(&self.table_trailing_overhang_cache),
+            )
+        } else {
+            TableLineWrapContext::new(&painter)
+        };
+        if self.table_autofit_cache_enabled {
+            context.wrap_cache = Some(Rc::clone(&self.paragraph_wrap_cache));
+        }
+        context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
+        context.math = Some(TableMathContext {
+            family: Rc::clone(&self.math_family),
+            settings: self.math_settings,
+            section_content_height_pt: section_height,
+            #[cfg(feature = "opentype-math")]
+            fonts: Rc::clone(&self.math_fonts),
+        });
+        let layout = layout_nested_table(
+            &context,
+            table,
+            width,
+            &config,
+            &|field| self.resolve_run_field(field),
+            None,
+        )?;
+        Ok(TextBoxTablePlan {
+            layout,
+            numbering_after: numbering_counter.clone(),
+        })
+    }
+
+    pub(super) fn paint_text_box_table(
+        &mut self,
+        plan: &mut TextBoxTablePlan,
+        x: f64,
+        y: f64,
+        width: f64,
+        bottom: f64,
+        numbering_counter: &mut NumberingCounter,
+    ) -> Result<f64, JsValue> {
+        let painter = self.host.painter();
+        let _guard = StateGuard::new(&painter);
+        painter.begin_path();
+        painter.rect(x, y, width, (bottom - y).max(0.0));
+        painter.clip();
+        self.begin_structure_table();
+        let numbering = self.last_numbering_part.clone();
+        let result = self.render_nested_table(
+            &mut plan.layout,
+            numbering.as_deref(),
+            numbering_counter,
+            x,
+            y,
+            width,
+            TableProjectionClip {
+                vertical: Some((y, bottom)),
+                right: Some(x + width),
+            },
+        );
+        self.end_structure_table();
+        *numbering_counter = plan.numbering_after.clone();
+        result
+    }
+
     pub(super) fn render_table_with_numbering(
         &mut self,
         table: &Table,
@@ -3082,12 +3290,16 @@ where
         );
         let padding_y = points_to_px(CELL_VERTICAL_PADDING_PT);
         let page_content_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
+        // Word lets horizontal table rows cross the bands of a vertical
+        // section. Only a section with horizontal writing constrains the
+        // table to a column frame.
         let use_column_frame = !self.pageless_mode
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none()
             && !table_floats(table)
-            && self.column_layout.count() > 1;
+            && self.column_layout.count() > 1
+            && !self.column_layout.has_vertical_bands();
         let available_width = if use_column_frame {
             self.current_column_width()
         } else {
@@ -3176,9 +3388,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.style.get("text-align").is_some_and(|alignment| {
                 alignment.eq_ignore_ascii_case("right") || alignment.eq_ignore_ascii_case("end")
             })
@@ -3214,9 +3425,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().any(|row| !table_row_is_hidden(row))
             && table.rows.iter().all(|row| {
                 table_row_is_hidden(row)
@@ -3260,9 +3470,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != self.current_column_width())
+                .widths()
+                .any(|width| width != self.current_column_width())
             && table
                 .rows
                 .iter()
@@ -3298,9 +3507,8 @@ where
             && self.column_layout.start_x(0) < self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().any(|row| !table_row_is_hidden(row))
             && (((preferred_width.is_none() || percentage_width)
                 && uniform_single_column_cell_percentage(table).is_some())
@@ -3346,9 +3554,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.style.get("text-align").is_some_and(|alignment| {
                 alignment.eq_ignore_ascii_case("right") || alignment.eq_ignore_ascii_case("end")
             })
@@ -3416,9 +3623,8 @@ where
             && leading_header_row_count(&table.rows) > 0
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().all(|row| {
                 row.height_rule == Some(TableRowHeightRule::Exact)
                     && row.height.is_some()
@@ -3447,11 +3653,7 @@ where
             || windows_legacy_autofit_column_table)
             && percentage_width
         {
-            self.column_layout
-                .widths
-                .iter()
-                .copied()
-                .fold(available_width, f64::min)
+            self.column_layout.widths().fold(available_width, f64::min)
         } else {
             available_width
         };
@@ -3616,12 +3818,48 @@ where
             .or(rtl_wrapping_widths.as_deref())
             .unwrap_or(&column_widths);
 
+        // Word 16 Mac and Windows keep the authored widths of an overwide
+        // fixed table in tbRl text. The default table edge follows the
+        // right-hand text flow, so the excess extends past the left margin.
+        let fixed_vertical_body_table = body_element_index != usize::MAX
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && matches!(self.current_text_direction, Some(TextDirection::TbRl))
+            && resolve_table_layout_mode(table) == TableLayoutMode::Fixed
+            && table_alignment(table).is_none()
+            && !table.bidi_visual
+            && !table_floats(table);
+        let overwide_vertical_table =
+            fixed_vertical_body_table && table_width > page_content_width + ROW_SPLIT_EPSILON;
+        let vertical_table_needs_fresh_page = fixed_vertical_body_table
+            && !use_column_frame
+            && !self.column_layout.has_vertical_bands()
+            && self.vertical_flow.is_some_and(|(page, edge)| {
+                page == self.current_page_number
+                    && table_width > edge - self.margin_left + ROW_SPLIT_EPSILON
+            });
+        if vertical_table_needs_fresh_page {
+            // In one column, a fixed table must fit to the left of the
+            // preceding vertical text. Otherwise it starts on a fresh page.
+            self.force_page_break()?;
+        }
+        // The opening paragraph determines the horizontal origin for this page.
+        let vertical_opening_flow = self
+            .vertical_flow
+            .filter(|(page, _)| *page == self.current_page_number);
+        let align_vertical_table = overwide_vertical_table
+            || vertical_table_needs_fresh_page
+            || (fixed_vertical_body_table && self.column_layout.has_vertical_bands());
+
         let order_index = self.table_counter;
         self.table_counter += 1;
         let table_index = self.table_layouts.len();
         self.table_layouts.push(TableLayoutInfo {
             index: table_index,
             order: order_index,
+            paint_order: order_index,
             node_id: table.node_id.map(|id| id.raw()),
             column_widths: column_widths.clone(),
             resize_geometry: None,
@@ -3714,6 +3952,14 @@ where
             };
             let x = floating_table_x.map_or_else(
                 || {
+                    if align_vertical_table && jc.is_none() {
+                        let right = vertical_opening_flow
+                            .filter(|(page, _)| *page == renderer.current_page_number)
+                            .map_or(renderer.page_width - renderer.margin_right, |(_, edge)| {
+                                edge
+                            });
+                        return right - frame_width;
+                    }
                     compute_inline_body_table_x_inner(
                         left,
                         alignment_width,
@@ -3763,7 +4009,7 @@ where
         };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
         let at_table_frame_top = |renderer: &Self| {
-            let top = if use_column_frame {
+            let top = if use_column_frame || renderer.current_vertical_band().is_some() {
                 renderer.current_column_top()
             } else {
                 renderer.margin_top
@@ -4178,9 +4424,8 @@ where
             && self.footnote_reserve_px == 0.0
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != self.current_column_width())
+                .widths()
+                .any(|width| width != self.current_column_width())
             && table.rows.iter().zip(&hidden_rows).all(|(row, &hidden)| {
                 hidden
                     || (row.height_rule == Some(TableRowHeightRule::Exact)
@@ -6217,7 +6462,7 @@ where
                                 direction,
                                 align,
                                 placement.map_or(x_start, |p| x_start + p.left),
-                                block_top + paragraph.spacing_before,
+                                block_top,
                                 placement.map_or(cell_width, |p| p.width + 2.0 * pad_left),
                                 pad_left,
                                 line_height,
@@ -6352,6 +6597,7 @@ where
                                             top: line_top,
                                             height: line_height,
                                         },
+                                        false,
                                     );
                                 }
                             }
@@ -6649,6 +6895,7 @@ where
             fallback_layout_holder = Some(VerticalTextLayout {
                 column_ranges: std::iter::once(0..paragraph.lines.len()).collect(),
                 column_widths: Rc::from([]),
+                ruby_side_width: 0.0,
                 section_column_pitch: None,
                 turn_cell_text: false,
                 column_height: paragraph.height.max(line_height),
@@ -6672,7 +6919,7 @@ where
         let column_widths = layout.turn_cell_text.then_some(&layout.column_widths);
         let total_width = column_widths.map_or(column_count as f64 * column_width, |widths| {
             widths.iter().sum()
-        });
+        }) + column_count as f64 * layout.ruby_side_width;
         let content_left = x_start + padding_x;
         let content_right = (x_start + cell_width - padding_x).max(content_left);
         let available_width = (content_right - content_left).max(0.0);
@@ -6742,9 +6989,11 @@ where
             let column_x = base_x
                 + match column_flow {
                     ColumnFlow::LeftToRight => used_width,
-                    ColumnFlow::RightToLeft => total_width - used_width - column_width,
+                    ColumnFlow::RightToLeft => {
+                        total_width - used_width - column_width - layout.ruby_side_width
+                    }
                 };
-            used_width += column_width;
+            used_width += column_width + layout.ruby_side_width;
             if draw_enabled {
                 if let Some(background) = paragraph.background.as_deref() {
                     context.set_fill_style_str(background);
@@ -7117,6 +7366,27 @@ where
                 self.last_line_baseline = line_bottom;
             }
             drop(_turned_column_guard);
+            if draw_enabled && layout.ruby_side_width > 0.0 {
+                let placement = CellLinePlacement {
+                    start_x: column_x + column_width + points_to_px(1.0),
+                    top: block_top,
+                    height: column_height,
+                };
+                let guides = self.draw_vertical_cell_ruby(
+                    paragraph,
+                    column,
+                    vertical_cell_advance,
+                    placement,
+                    default_color,
+                )?;
+                self.capture_cell_ruby_guides(
+                    &guides,
+                    selection_context.map_or(0, |(index, _)| index),
+                    selection_column_start.unwrap_or(0),
+                    placement,
+                    true,
+                );
+            }
             // Selection rectangles are in page coordinates. Paint them after
             // restoring the column transform, reusing the recorded lines.
             if turned_angle.is_some() {
@@ -7132,6 +7402,113 @@ where
         }
 
         Ok(column_height)
+    }
+
+    /// Paint upright ruby beside the base column without adding caret stops.
+    fn draw_vertical_cell_ruby(
+        &self,
+        paragraph: &CellParagraph,
+        column: &[LineLayout],
+        advance: impl Fn(&LineLayout) -> f64,
+        placement: CellLinePlacement,
+        default_color: &str,
+    ) -> Result<Vec<CellRubyGuide>, JsValue> {
+        let Some((first, last)) = column.first().zip(column.last()) else {
+            return Ok(Vec::new());
+        };
+        let painter = self.host.painter();
+        let _guard = StateGuard::new(&painter);
+        let capture = self.auxiliary_story_capture_mode.enabled();
+        let mut guides = Vec::new();
+        let first_run = paragraph
+            .styled_runs
+            .partition_point(|run| run.start < first.start);
+        for (index, run) in paragraph.styled_runs.iter().enumerate().skip(first_run) {
+            if run.start >= last.end {
+                break;
+            }
+            let style = self.resolve_applied_run_style_cached(run.properties.as_ref());
+            let Some(ruby) = style.ruby.as_ref() else {
+                continue;
+            };
+            let base_end = paragraph.styled_runs[index + 1..]
+                .iter()
+                .take_while(|run| {
+                    run.properties
+                        .as_ref()
+                        .and_then(|properties| properties.ruby.as_ref())
+                        .is_some_and(|ruby| ruby.continuation)
+                })
+                .last()
+                .map_or(run.end, |run| run.end);
+            let mut base_start = first.left_inset;
+            let mut base_height = 0.0;
+            for line in column {
+                if line.end <= run.start {
+                    base_start += advance(line);
+                } else if line.start < base_end {
+                    base_height += advance(line);
+                } else {
+                    break;
+                }
+            }
+            let mut glyphs = Vec::new();
+            for guide in &ruby.runs {
+                let mut properties = (*guide.properties).clone();
+                if properties.color.is_none() {
+                    properties.color = Some(default_color.into());
+                }
+                let style = self.apply_run_style(Some(&properties))?;
+                for text in guide.text.graphemes(true) {
+                    let width = self.measure_text_with_spacing(text, &style, None)?;
+                    glyphs.push((text, width, style.clone()));
+                }
+            }
+            let guide_height = glyphs.iter().map(|(_, width, _)| width).sum::<f64>();
+            let slack = base_height - guide_height;
+            let (leading, gap) = jade_docx_layout::ruby::ruby_distribution(
+                ruby.align.as_deref(),
+                glyphs.len(),
+                slack,
+            );
+            let mut y = (base_start + leading + slack.min(0.0) * 0.5)
+                .clamp(0.0, (placement.height - guide_height).max(0.0));
+            let mut captured = Vec::new();
+            painter.set_text_baseline("top");
+            for (text, width, style) in &glyphs {
+                self.activate_applied_run_style(style);
+                let slot = style
+                    .resolved
+                    .font_slot_for_grapheme(text, classify_script(text));
+                let font = style.resolved.descriptor_for_slot(slot);
+                painter.set_font(font);
+                let x = placement.start_x - style.baseline_shift_px;
+                painter
+                    .fill_upright_text(text, x, placement.top + y)
+                    .map_err(PainterError::into_js_value)?;
+                if capture {
+                    let font_px = points_to_px(style.font_size_pt);
+                    let (ascent, _) =
+                        self.font_vertical_metrics_cached(font, font_px * 0.8, font_px * 0.25)?;
+                    captured.push(RubyGuideGlyph {
+                        text: (*text).to_string(),
+                        x,
+                        width: *width,
+                        baseline_shift_px: y + ascent,
+                    });
+                }
+                y += width + gap;
+            }
+            if !captured.is_empty() {
+                guides.push(CellRubyGuide {
+                    baseline: placement.top,
+                    glyphs: captured,
+                });
+            }
+        }
+        self.reset_font_state();
+        self.reset_fill_style_state();
+        Ok(guides)
     }
 
     /// Redraws the table's leading header rows (`w:tblHeader`, ECMA-376 Part 1
@@ -7506,7 +7883,7 @@ where
                         direction,
                         align,
                         placement.map_or(x_start, |p| x_start + p.left),
-                        block_top + paragraph.spacing_before,
+                        block_top,
                         placement.map_or(cell_width, |p| p.width + 2.0 * pad_left),
                         pad_left,
                         line_height,
@@ -7585,6 +7962,7 @@ where
                                     top: line_top,
                                     height: line_height,
                                 },
+                                false,
                             );
                         }
                     }
@@ -8417,6 +8795,7 @@ where
         paragraph_index: usize,
         line_index: usize,
         placement: CellLinePlacement,
+        vertical: bool,
     ) {
         if guides.is_empty() {
             return;
@@ -8438,7 +8817,7 @@ where
             tab_leaders: Rc::from([]),
             tab_stops: Rc::from([]),
             column_index: self.column_index,
-            vertical: false,
+            vertical,
             vertical_reversed: false,
         };
         for guide in guides {
@@ -9345,21 +9724,21 @@ where
         x: f64,
         line_top: f64,
         line_height: f64,
-    ) -> Result<f64, JsValue> {
+    ) -> Result<(), JsValue> {
         let Some(symbol) =
             table_formatting_mark_symbol(self.table_show_formatting_marks.get(), line.break_kind)
         else {
-            return Ok(0.0);
+            return Ok(());
         };
 
-        let style = self.apply_run_style(line.break_properties.as_deref())?;
-        let painter = self.host.painter();
-        let context = &painter;
-        context.save();
-        context.set_text_baseline("alphabetic");
-        let width = self.draw_control_mark(context, symbol, x, line_top + line_height, &style)?;
-        context.restore();
-        Ok(width)
+        let style = self.resolve_applied_run_style_cached(line.break_properties.as_deref());
+        self.draw_control_mark(
+            &self.host.painter(),
+            symbol,
+            x,
+            line_top + line_height,
+            &style,
+        )
     }
 
     fn draw_lr_tbv_line(
@@ -9616,12 +9995,13 @@ where
         let table_index = self
             .table_layouts
             .iter()
-            .position(|info| info.order == order)
+            .position(|info| info.paint_order == order)
             .unwrap_or_else(|| {
                 let index = self.table_layouts.len();
                 self.table_layouts.push(TableLayoutInfo {
                     index,
                     order,
+                    paint_order: order,
                     node_id: layout.table.node_id.map(|id| id.raw()),
                     column_widths: layout.column_widths.clone(),
                     resize_geometry: layout.resize_geometry.clone(),
@@ -16332,43 +16712,83 @@ fn split_nested_table_for_available_height(
     if head_rows.is_empty() || tail_rows.is_empty() || !has_body {
         return None;
     }
-    let mut head = layout.clone();
-    head.rows = head_rows;
-    head.margin_bottom = 0.0;
-    head.height = head.margin_top + head.rows.iter().map(|r| r.height).sum::<f64>();
-    // A vertical merge crossing this boundary needs a blank owner on the
-    // continuation page. Preserve its visual properties without duplicating
-    // the original owner's text or editable paragraph surfaces.
+    // A vertical merge crossing this boundary needs an owner on the
+    // continuation page, including text that falls below the first fragment.
     if let Some(first_tail) = tail_rows.first_mut() {
         for cell in &mut first_tail.cells {
             if cell.skip_render && cell.vertical_merge.as_deref() == Some("continue") {
-                if let Some(owner) = layout
-                    .rows
-                    .iter()
-                    .rev()
-                    .filter(|row| row.source_index < first_tail.source_index)
-                    .filter_map(|row| {
-                        row.cells
-                            .iter()
-                            .find(|candidate| candidate.column_index == cell.column_index)
+                let mut placed_height = 0.0;
+                let owner = head_rows.iter_mut().rev().find_map(|row| {
+                    placed_height += row.height;
+                    if row.source_index >= first_tail.source_index {
+                        return None;
+                    }
+                    row.cells.iter_mut().find(|candidate| {
+                        candidate.column_index == cell.column_index && !candidate.skip_render
                     })
-                    .find(|candidate| !candidate.skip_render)
-                {
-                    let mut continuation = owner.clone();
-                    continuation.blocks.clear();
-                    continuation.logical_paragraph_count = 0;
-                    continuation.hidden_end_marker_paragraph_count = 0;
+                });
+                if let Some(owner) = owner {
+                    let mut continuation = split_nested_exact_merge_owner(
+                        owner,
+                        cell.span,
+                        placed_height,
+                        layout.line_height,
+                        body_page_height,
+                        keep_after_spacing,
+                    )
+                    .unwrap_or_else(|| {
+                        let mut blank = owner.fragment(Vec::new());
+                        blank.height = owner.height;
+                        blank.logical_paragraph_count = 0;
+                        blank.hidden_end_marker_paragraph_count = 0;
+                        blank
+                    });
                     continuation.vertical_merge = Some("restart".to_string());
                     *cell = continuation;
                 }
             }
         }
     }
-    let mut tail = layout.clone();
-    tail.rows = tail_rows;
-    tail.margin_top = 0.0;
-    tail.height = tail.margin_bottom + tail.rows.iter().map(|r| r.height).sum::<f64>();
-    Some((head, tail))
+    Some((
+        layout.fragment(head_rows, layout.margin_top, 0.0),
+        layout.fragment(tail_rows, 0.0, layout.margin_bottom),
+    ))
+}
+
+/// Keep top-aligned horizontal paragraphs in the exact rows where they fit.
+fn split_nested_exact_merge_owner(
+    owner: &mut PreparedCell,
+    span: usize,
+    placed_height: f64,
+    line_height: f64,
+    body_page_height: f64,
+    keep_after_spacing: bool,
+) -> Option<PreparedCell> {
+    if owner.vertical_merge.as_deref() != Some("restart")
+        || owner.span != span
+        || !owner.row_height_is_exact
+        || owner.vertical_align_share != 0.0
+        || !cell_ink_projection_is_horizontal(owner.text_direction)
+        || owner.blocks.iter().any(|block| {
+            !matches!(
+                block.kind,
+                CellBlockKind::Paragraph(_) | CellBlockKind::Spacing
+            )
+        })
+    {
+        return None;
+    }
+    let mut split = split_prepared_row_for_available_height(
+        std::slice::from_ref(owner),
+        placed_height,
+        line_height,
+        body_page_height,
+        false,
+        keep_after_spacing,
+    )?;
+    let continuation = split.tail_cells.pop()?;
+    *owner = split.head_cells.pop()?;
+    Some(continuation)
 }
 
 fn compute_split_cell_height(cell: &PreparedCell, line_height: f64) -> f64 {
@@ -18357,6 +18777,59 @@ fn table_row_slot_scale(
     )
 }
 
+/// Exact-height merges wrap along their combined row height. Leave dynamic
+/// row heights to the normal row sizing path.
+fn exact_vertical_merge_height(
+    table: &Table,
+    row: &TableRow,
+    visible_index: usize,
+    column: usize,
+    span: usize,
+) -> Option<f64> {
+    let exact_height = |row: &TableRow| {
+        row.height
+            .filter(|height| {
+                row.height_rule == Some(TableRowHeightRule::Exact)
+                    && height.is_finite()
+                    && *height >= 0.0
+            })
+            .map(points_to_px)
+    };
+    let mut height = exact_height(row)?;
+    // The style row index omits hidden rows. Find the source row only when
+    // the visible index can no longer address it directly.
+    let index = if table
+        .rows
+        .get(visible_index)
+        .is_some_and(|candidate| std::ptr::eq(candidate, row))
+    {
+        visible_index
+    } else {
+        table
+            .rows
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, row))?
+    };
+    for following in &table.rows[index + 1..] {
+        let mut start = following.grid_before.unwrap_or(0) as usize;
+        let continues = following.cells.iter().any(|cell| {
+            let width = cell.span.unwrap_or(1).max(1) as usize;
+            let matches = start == column
+                && width == span
+                && cell.vertical_merge.as_deref() == Some("continue");
+            start += width;
+            matches
+        });
+        if !continues {
+            break;
+        }
+        if !table_row_is_hidden(following) {
+            height += exact_height(following)?;
+        }
+    }
+    height.is_finite().then_some(height)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_row_cells<P: Painter<Error: PainterError>>(
     wrap_context: &TableLineWrapContext<'_, P>,
@@ -18671,15 +19144,22 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             // wrapping matches the same rectangle that will be painted.
             let available_width =
                 (cell_width - 2.0 * cell_spacing - border_inset - padding.horizontal()).max(1.0);
-            let text_direction_available_height = if cell
+            let vertical_text = cell
                 .text_direction
-                .is_some_and(direction_requires_vertical_stack)
+                .is_some_and(direction_requires_vertical_stack);
+            let cell_height_hint = if vertical_text
+                && cell.vertical_merge.as_deref() == Some("restart")
             {
+                exact_vertical_merge_height(table, row, row_index, start, span).or(row_height_hint)
+            } else {
+                row_height_hint
+            };
+            let text_direction_available_height = if vertical_text {
                 if windows_vertical_cell(cell.text_direction) {
-                    row_height_hint
+                    cell_height_hint
                         .map(|height| (height - 2.0 * cell_spacing - padding.vertical()).max(1.0))
                 } else {
-                    row_height_hint
+                    cell_height_hint
                 }
             } else {
                 content_height_hint
@@ -18766,7 +19246,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 .text_direction
                                 .is_some_and(direction_requires_vertical_stack)
                         {
-                            row_height_hint.map(|height| {
+                            cell_height_hint.map(|height| {
                                 (height - 2.0 * cell_spacing - padding.vertical()).max(1.0)
                             })
                         } else {
@@ -19030,24 +19510,30 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         let horizontal = cell
                             .text_direction
                             .is_none_or(|direction| matches!(direction, TextDirection::LrTbV));
-                        let before = if !horizontal || suppress_before.contains(&block_index) {
-                            0.0
-                        } else {
-                            jade_docx_layout::text_extract::spacing_before_px_on_grid(
-                                paragraph,
-                                line_height_points,
-                                config.spacing_grid_pitch_pt,
-                            )
-                        };
-                        let after = if !horizontal || suppress_after.contains(&block_index) {
-                            0.0
-                        } else {
-                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
-                                paragraph,
-                                line_height_points,
-                                config.spacing_grid_pitch_pt,
-                            )
-                        };
+                        let uses_paragraph_spacing = horizontal
+                            || cell
+                                .text_direction
+                                .is_some_and(direction_requires_vertical_stack);
+                        let before =
+                            if !uses_paragraph_spacing || suppress_before.contains(&block_index) {
+                                0.0
+                            } else {
+                                jade_docx_layout::text_extract::spacing_before_px_on_grid(
+                                    paragraph,
+                                    line_height_points,
+                                    config.spacing_grid_pitch_pt,
+                                )
+                            };
+                        let after =
+                            if !uses_paragraph_spacing || suppress_after.contains(&block_index) {
+                                0.0
+                            } else {
+                                jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                                    paragraph,
+                                    line_height_points,
+                                    config.spacing_grid_pitch_pt,
+                                )
+                            };
                         // Adjacent paragraph margins collapse to their maximum;
                         // the preceding block has already reserved its after space.
                         cell_paragraph.spacing_before = (before - previous_after).max(0.0);
@@ -19087,9 +19573,14 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         } else if windows_vertical_cell(cell.text_direction) {
                             cell_paragraph.height
                         } else {
-                            cell_paragraph.height.max(paragraph_line_height)
-                                + cell_paragraph.spacing_before
-                                + cell_paragraph.spacing_after
+                            let height = cell_paragraph.height.max(paragraph_line_height);
+                            if horizontal {
+                                height
+                                    + cell_paragraph.spacing_before
+                                    + cell_paragraph.spacing_after
+                            } else {
+                                height
+                            }
                         };
                         blocks.push(CellBlock {
                             source_index: 0,
@@ -21400,6 +21891,28 @@ fn layout_paragraph_with_table_context<P: Painter<Error: PainterError>>(
             } else {
                 result.layout.column_height
             };
+            let ruby_side_width = if matches!(dir, TextDirection::TbRl | TextDirection::TbRlV) {
+                styled_runs
+                    .iter()
+                    .filter_map(|run| run.properties.as_ref())
+                    .filter_map(|properties| {
+                        let ruby = properties.ruby.as_ref()?;
+                        (!ruby.continuation).then_some((properties, ruby))
+                    })
+                    .flat_map(|(properties, ruby)| {
+                        jade_docx_layout::ruby::ruby_guide_runs(
+                            Some(properties),
+                            properties.font_size.unwrap_or((line_height * 0.75) as f32),
+                            ruby,
+                        )
+                    })
+                    .filter(|(text, _)| !text.is_empty())
+                    .filter_map(|(_, properties)| properties.font_size)
+                    .map(|size| points_to_px(size + 1.0))
+                    .fold(0.0, f64::max)
+            } else {
+                0.0
+            };
             return Ok(CellParagraph {
                 text: text.to_string(),
                 lines: Rc::new(lines),
@@ -21409,6 +21922,7 @@ fn layout_paragraph_with_table_context<P: Painter<Error: PainterError>>(
                 vertical_layout: Some(Box::new(VerticalTextLayout {
                     column_ranges: result.layout.column_ranges,
                     column_widths: result.layout.column_widths.into(),
+                    ruby_side_width,
                     section_column_pitch: None,
                     turn_cell_text: windows_turn,
                     column_height,
@@ -21587,6 +22101,7 @@ fn layout_vertical_paragraph_on_grid<C: LineWrapContext>(
     let vertical_layout = VerticalTextLayout {
         column_ranges: wrapped.column_ranges,
         column_widths: wrapped.column_widths.into(),
+        ruby_side_width: 0.0,
         section_column_pitch: None,
         turn_cell_text: false,
         column_height: wrapped.column_height,
@@ -27475,6 +27990,92 @@ mod tests {
         assert_eq!(direction_rotation_angle(TextDirection::TbRlV), FRAC_PI_2);
     }
 
+    /// Splitting an exact-height vertical cell across merged rows keeps the
+    /// same line length in both body tables and nested tables.
+    #[test]
+    fn upright_vertical_merge_wraps_at_the_combined_exact_height() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        use jade_painter::recording::Op;
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        let text = "甲乙丙丁戊己";
+        let paragraph =
+            format!(r#"<w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#,);
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for nested in [false, true] {
+                let render = |merged| {
+                    let (height, owner, continuation) = if merged {
+                        (
+                            300,
+                            r#"<w:vMerge w:val="restart"/>"#,
+                            r#"<w:tr><w:trPr><w:trHeight w:val="1140" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"#,
+                        )
+                    } else {
+                        (1440, "", "")
+                    };
+                    let table = format!(
+                        r#"<w:tbl><w:tblPr><w:tblW w:w="1600" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="1600"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="{height}" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/>{owner}<w:textDirection w:val="tbRlV"/></w:tcPr>{paragraph}</w:tc></w:tr>{continuation}</w:tbl>"#,
+                    );
+                    let body = if nested {
+                        format!(
+                            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2300"/></w:tblGrid><w:tr><w:tc>{table}<w:p/></w:tc></w:tr></w:tbl>"#,
+                        )
+                    } else {
+                        table
+                    };
+                    let doc = cell_anchor_body_document(&body, 10000);
+                    let painter = RecordingPainter::with_width_per_char(10.0);
+                    let mut renderer = CanvasRenderer::with_host(
+                        Box::new(super::super::recording_host::RecordingHost {
+                            painter: painter.clone(),
+                        }),
+                        false,
+                    )
+                    .unwrap();
+                    renderer.render(&doc, &crate::Options::default()).unwrap();
+                    painter
+                        .ops()
+                        .into_iter()
+                        .filter_map(|op| match op {
+                            Op::FillText(glyph, x, y)
+                                if !glyph.is_empty() && text.contains(&glyph) =>
+                            {
+                                Some((glyph, x, y))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let control = render(false);
+                assert_eq!(control.len(), text.chars().count());
+                assert!(control.iter().all(|(_, x, _)| *x == control[0].1));
+                let merged = render(true);
+                assert_eq!(
+                    merged.len(),
+                    control.len(),
+                    "{platform:?}, nested: {nested}"
+                );
+                for ((text, x, y), (expected, expected_x, expected_y)) in
+                    merged.iter().zip(&control)
+                {
+                    assert_eq!(text, expected);
+                    assert!(
+                        (x - expected_x).abs() < 1e-6 && (y - expected_y).abs() < 1e-6,
+                        "{platform:?}, nested: {nested}, glyph: {text}, ({x}, {y}) versus ({expected_x}, {expected_y})"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn turned_cell_runs_consume_shared_horizontal_advances() {
         use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
@@ -27670,6 +28271,8 @@ mod tests {
                         &[],
                     )
                     .unwrap();
+                    paragraph.spacing_before = if index == 0 { 4.0 } else { 7.0 };
+                    paragraph.spacing_after = if index == 0 { 10.0 } else { 0.0 };
                     paragraph.background =
                         Some(if index == 0 { "#000080" } else { "#FFFF00" }.into());
                     CellBlock {
@@ -27680,6 +28283,33 @@ mod tests {
                     }
                 })
                 .collect();
+            let placements =
+                vertical_block_placements(&cell.blocks, Some(direction), 300.0).unwrap();
+            let (start, between) = match direction_column_flow(direction) {
+                ColumnFlow::LeftToRight => (
+                    placements[0].left,
+                    placements[1].left - placements[0].left - placements[0].width,
+                ),
+                ColumnFlow::RightToLeft => (
+                    300.0 - placements[0].left - placements[0].width,
+                    placements[0].left - placements[1].left - placements[1].width,
+                ),
+            };
+            assert!((start - 4.0).abs() < 1e-9, "{direction:?}: {placements:?}");
+            assert!(
+                (between - 17.0).abs() < 1e-9,
+                "{direction:?}: {placements:?}"
+            );
+            let narrow_width = placements[0].width + placements[1].width + 12.0;
+            let narrow =
+                vertical_block_placements(&cell.blocks, Some(direction), narrow_width).unwrap();
+            for placement in &narrow {
+                assert!(placement.left >= -1e-9, "{direction:?}: {narrow:?}");
+                assert!(
+                    placement.left + placement.width <= narrow_width + 1e-9,
+                    "{direction:?}: {narrow:?}"
+                );
+            }
             let height = cell.blocks[0].height.max(cell.blocks[1].height);
             assert_eq!(cell_content_height(&cell.blocks, Some(direction)), height);
             assert_eq!(compute_split_cell_height(&cell, 24.0), height + 8.0);
@@ -34041,6 +34671,53 @@ mod tests {
         }
         assert_eq!(indices, (30..40).collect::<Vec<_>>());
         assert!(third.rows[1].cells[0].skip_render);
+    }
+
+    #[test]
+    fn nested_exact_rows_carry_merged_cell_text_across_the_page_boundary() {
+        let mut nested = make_empty_nested_table_layout();
+        let mut owner = make_prepared_cell(0, 1, Some("restart"), false);
+        owner.padding.top = 0.0;
+        owner.padding.bottom = 0.0;
+        owner.border_top = CellBorderSpec::hidden();
+        owner.border_bottom = CellBorderSpec::hidden();
+        owner.height = 32.0;
+        owner.row_height_is_exact = true;
+        owner.blocks = (0..4).map(|_| make_cell_block(8.0)).collect();
+        owner.logical_paragraph_count = 4;
+        let mut continuation = make_prepared_cell(0, 1, Some("continue"), true);
+        continuation.row_height_is_exact = true;
+        for (source_index, cells) in [vec![owner], vec![continuation]].into_iter().enumerate() {
+            nested.rows.push(NestedRowLayout {
+                source_index,
+                height: 16.0,
+                cells,
+                hidden: false,
+            });
+        }
+        nested.table.rows = vec![
+            TableRow {
+                height: Some(16.0),
+                height_rule: Some(TableRowHeightRule::Exact),
+                ..TableRow::default()
+            };
+            2
+        ];
+        nested.height = 32.0;
+        assign_row_paragraph_indices(&mut nested.rows[0].cells, 20, &HashMap::new());
+
+        let (head, tail) = split_nested_table_for_available_height(&nested, 24.0, 100.0, false)
+            .expect("two exact rows fit on separate pages");
+        assert_eq!(head.rows[0].height, 16.0);
+        assert_eq!(tail.rows[0].height, 16.0);
+        assert_eq!(
+            collect_cell_paragraph_indices(&head.rows[0].cells[0]),
+            [20, 21]
+        );
+        assert_eq!(
+            collect_cell_paragraph_indices(&tail.rows[0].cells[0]),
+            [22, 23]
+        );
     }
 
     #[test]

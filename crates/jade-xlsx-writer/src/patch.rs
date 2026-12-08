@@ -830,7 +830,10 @@ fn cell_xml(
             let (kind, value) = match cached {
                 CellValue::Empty => ("", String::new()),
                 CellValue::Number(value) => ("", format!("<{prefix}v>{}</{prefix}v>", number_text(*value))),
-                CellValue::Text(value) => (" t=\"str\"", format!("<{prefix}v>{}</{prefix}v>", escape(&jade_xlsx_reader::xstring::encode_xstring(value)))),
+                CellValue::Text(value) => {
+                    let space = if preserve_text_space(value) { " xml:space=\"preserve\"" } else { "" };
+                    (" t=\"str\"", format!("<{prefix}v{space}>{}</{prefix}v>", escape(&jade_xlsx_reader::xstring::encode_xstring(value))))
+                }
                 CellValue::Bool(value) => (" t=\"b\"", format!("<{prefix}v>{}</{prefix}v>", u8::from(*value))),
                 CellValue::Error(value) => (" t=\"e\"", format!("<{prefix}v>{}</{prefix}v>", escape(value))),
             };
@@ -864,13 +867,18 @@ pub(crate) fn number_text(value: f64) -> String {
     if value == value.trunc() && value.abs() < 1e15 {
         return format!("{}", value as i64);
     }
-    let mut text = format!("{value}");
-    if text.contains('e') || text.contains('E') {
-        text = format!("{value:.10}");
-        let trimmed = text.trim_end_matches('0').trim_end_matches('.');
-        return trimmed.to_string();
+    let text = value.to_string();
+    // Windows Excel rejects the sheet if a numeric value has 255 or more
+    // characters. Scientific notation retains the full value in those cases.
+    if text.len() > 254 {
+        return format!("{value:e}");
     }
     text
+}
+
+pub(crate) fn preserve_text_space(text: &str) -> bool {
+    let whitespace = [' ', '\t', '\r', '\n'];
+    text.starts_with(whitespace) || text.ends_with(whitespace)
 }
 
 pub(crate) fn escape(text: &str) -> String {

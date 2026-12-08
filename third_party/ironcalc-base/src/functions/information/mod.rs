@@ -3,8 +3,9 @@ mod isomitted;
 mod cell_info;
 
 use crate::{
-    calc_result::CalcResult,
-    constants::COLUMN_WIDTH_FACTOR,
+    calc_result::{CalcResult, Range},
+    cast::calc_result_to_array_node,
+    constants::{COLUMN_WIDTH_FACTOR, LAST_COLUMN, LAST_ROW},
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -12,9 +13,38 @@ use crate::{
         utils::{number_to_column, quote_name},
     },
     get_all_timezones, host,
-    model::{Model, ParsedDefinedName},
+    model::Model,
     types::HorizontalAlignment,
 };
+
+fn cell_address(
+    reference: CellReferenceIndex,
+    remaining_areas: impl Iterator<Item = Range>,
+) -> Option<String> {
+    let point = |cell: CellReferenceIndex| {
+        let column = number_to_column(cell.column)?;
+        Some(format!("${column}${}", cell.row))
+    };
+    let mut address = point(reference)?;
+    for Range { left, right } in remaining_areas {
+        let area = if left.column == 1 && right.column == LAST_COLUMN {
+            format!("${}:${}", left.row, right.row)
+        } else if left.row == 1 && right.row == LAST_ROW {
+            format!(
+                "${}:${}",
+                number_to_column(left.column)?,
+                number_to_column(right.column)?
+            )
+        } else if left == right {
+            point(left)?
+        } else {
+            format!("{}:{}", point(left)?, point(right)?)
+        };
+        address.push(',');
+        address.push_str(&area);
+    }
+    Some(address)
+}
 
 /// What INFO("system") names the operating system: "mac" and "pcdos" as
 /// Excel does, the system's own name elsewhere.
@@ -45,6 +75,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |_, value| {
+            let value = match value {
+                CalcResult::ReferenceUnion(_) => CalcResult::reference_union_value_error(cell),
+                value => value,
+            };
             CalcResult::Boolean(predicate(&value))
         })
     }
@@ -62,7 +96,9 @@ impl<'a> Model<'a> {
         self.information_predicate(args, cell, |value| matches!(value, CalcResult::Boolean(_)))
     }
     pub(crate) fn fn_isblank(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.information_predicate(args, cell, |value| matches!(value, CalcResult::EmptyCell))
+        self.information_predicate(args, cell, |value| {
+            matches!(value, CalcResult::EmptyCell | CalcResult::EmptyArg)
+        })
     }
     pub(crate) fn fn_iserror(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.information_predicate(args, cell, |value| {
@@ -88,18 +124,38 @@ impl<'a> Model<'a> {
         })
     }
 
-    // Returns true if it is a reference or evaluates to a reference
-    // But DOES NOT evaluate
     pub(crate) fn fn_isref(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
         match &args[0] {
-            Node::ReferenceKind { .. }
-            | Node::RangeKind { .. }
-            | Node::OpRangeKind { .. }
-            | Node::Range3DKind { .. } => CalcResult::Boolean(true),
-            Node::FunctionKind { kind, args: _ } => CalcResult::Boolean(kind.returns_reference()),
+            Node::ReferenceKind { .. } | Node::RangeKind { .. } | Node::OpRangeKind { .. } => {
+                CalcResult::Boolean(true)
+            }
+            Node::Range3DKind {
+                first_sheet,
+                last_sheet,
+                ..
+            } => CalcResult::Boolean(first_sheet == last_sheet),
+            node @ Node::DefinedNameKind(..)
+            | node @ Node::ReferenceUnion(_)
+            | node @ Node::FunctionKind {
+                kind:
+                    crate::functions::Function::Choose
+                    | crate::functions::Function::If
+                    | crate::functions::Function::Index
+                    | crate::functions::Function::Indirect
+                    | crate::functions::Function::Offset
+                    | crate::functions::Function::Xlookup,
+                ..
+            } => {
+                let is_reference = match self.evaluate_node_with_reference(node, cell) {
+                    CalcResult::Range { left, right } => left.sheet == right.sheet,
+                    CalcResult::ReferenceUnion(_) => true,
+                    _ => false,
+                };
+                CalcResult::Boolean(is_reference)
+            }
             _ => CalcResult::Boolean(false),
         }
     }
@@ -125,7 +181,7 @@ impl<'a> Model<'a> {
             if matches!(value, CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
             }
-            let number = match model.cast_to_number(value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.abs().trunc(),
                 Err(error) => return error,
             };
@@ -135,46 +191,77 @@ impl<'a> Model<'a> {
         })
     }
 
-    // ISFORMULA arg needs to be a reference or something that evaluates to a reference
+    pub(crate) fn map_formula_query(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        query: impl Fn(&Self, CellReferenceIndex) -> CalcResult,
+    ) -> CalcResult {
+        let (left, right) = match self.evaluate_node_with_reference(node, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => (left, right),
+            CalcResult::Range { .. } => {
+                return CalcResult::new_error(Error::ERROR, cell, "3D ranges not supported".into())
+            }
+            CalcResult::ReferenceUnion(areas) => (areas[0].left, areas[0].right),
+            error @ CalcResult::Error { .. } => return error,
+            _ => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Argument must be a reference".into(),
+                )
+            }
+        };
+        // Scalar queries use the first cell. Array contexts inspect every cell
+        // in the first area without evaluating the referenced formulas.
+        if self.formula_query_array_caller != Some(cell) && !self.is_legacy_array_formula(cell) {
+            return query(self, left);
+        }
+        let rows = (right.row - left.row + 1) as usize;
+        let columns = (right.column - left.column + 1) as usize;
+        if let Some((error, message)) = super::check_array_size(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
+        }
+        let result = (left.row..=right.row)
+            .map(|row| {
+                (left.column..=right.column)
+                    .map(|column| {
+                        calc_result_to_array_node(query(
+                            self,
+                            CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            },
+                        ))
+                    })
+                    .collect()
+            })
+            .collect();
+        CalcResult::Array(result)
+    }
+
     pub(crate) fn fn_isformula(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        if let CalcResult::Range { left, right } = self.evaluate_node_with_reference(&args[0], cell)
-        {
-            if left.sheet != right.sheet {
-                return CalcResult::Error {
-                    error: Error::ERROR,
-                    origin: cell,
-                    message: "3D ranges not supported".to_string(),
-                };
-            }
-            if left.row != right.row && left.column != right.column {
-                // FIXME: Implicit intersection or dynamic arrays
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "argument must be a reference to a single cell".to_string(),
-                };
-            }
-            let (formula_row, formula_column) =
-                self.formula_information_reference(left.sheet, left.row, left.column);
-            let is_formula =
-                self.source_formulas
-                    .contains_key(&(left.sheet, formula_row, formula_column))
-                    || self
-                        .get_cell_formula(left.sheet, formula_row, formula_column)
+        self.map_formula_query(&args[0], cell, |model, reference| {
+            let (row, column) = model.formula_information_reference(
+                reference.sheet,
+                reference.row,
+                reference.column,
+            );
+            CalcResult::Boolean(
+                model
+                    .source_formulas
+                    .contains_key(&(reference.sheet, row, column))
+                    || model
+                        .get_cell_formula(reference.sheet, row, column)
                         .ok()
                         .flatten()
-                        .is_some();
-            CalcResult::Boolean(is_formula)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Argument must be a reference".to_string(),
-            }
-        }
+                        .is_some(),
+            )
+        })
     }
 
     pub(crate) fn fn_errortype(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -220,11 +307,15 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        match self.evaluate_node_in_context(&args[0], cell) {
+        let value = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        match value {
             CalcResult::String(_) => CalcResult::Number(2.0),
             CalcResult::Number(_) => CalcResult::Number(1.0),
             CalcResult::Boolean(_) => CalcResult::Number(4.0),
-            CalcResult::Error { .. } => CalcResult::Number(16.0),
+            CalcResult::Error { .. } | CalcResult::ReferenceUnion(_) => CalcResult::Number(16.0),
             CalcResult::Range { .. } | CalcResult::Array(_) => CalcResult::Number(64.0),
             CalcResult::EmptyCell => CalcResult::Number(1.0),
             CalcResult::EmptyArg => {
@@ -239,101 +330,33 @@ impl<'a> Model<'a> {
         }
     }
     pub(crate) fn fn_sheet(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if arg_count > 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        if arg_count == 0 {
-            // Sheets are 0-indexed`
-            return CalcResult::Number(cell.sheet as f64 + 1.0);
-        }
-        // The arg could be a defined name or a table
-        // let  = &args[0];
-        match &args[0] {
-            Node::DefinedNameKind((name, scope, _)) => {
-                // Let's see if it is a defined name
-                if let Some(defined_name) = self
-                    .parsed_defined_names
-                    .get(&(*scope, name.to_lowercase()))
-                {
-                    match defined_name {
-                        ParsedDefinedName::CellReference(reference) => {
-                            return CalcResult::Number(reference.sheet as f64 + 1.0)
-                        }
-                        ParsedDefinedName::RangeReference(range) => {
-                            return CalcResult::Number(range.left.sheet as f64 + 1.0)
-                        }
-                        ParsedDefinedName::InvalidDefinedNameFormula
-                        | ParsedDefinedName::FormulaDefinition(..)
-                        | ParsedDefinedName::LambdaDefinition(..) => {
-                            return CalcResult::Error {
-                                error: Error::ERROR,
-                                origin: cell,
-                                message: "Invalid name".to_string(),
-                            };
-                        }
-                    }
-                } else {
-                    // This should never happen
-                    return CalcResult::Error {
-                        error: Error::ERROR,
-                        origin: cell,
-                        message: "Invalid name".to_string(),
-                    };
-                }
-            }
-            Node::TableNameKind(name) => {
-                // Now let's see if it is a table
-                for (table_name, table) in &self.workbook.tables {
-                    if table_name == name {
-                        if let Some(sheet_index) = self.get_sheet_index_by_name(&table.sheet_name) {
-                            return CalcResult::Number(sheet_index as f64 + 1.0);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            Node::NamedVariableKind { name, id: _ } => {
-                return CalcResult::Error {
-                    error: Error::NAME,
-                    origin: cell,
-                    message: format!("Name not found: {name}"),
-                }
-            }
-            arg @ (Node::ReferenceKind { .. }
-            | Node::RangeKind { .. }
-            | Node::Range3DKind { .. }
-            | Node::FunctionKind { .. }) => {
-                // A reference: the sheet it is on. A function giving one
-                // (INDIRECT, OFFSET) counts; one giving a value names a sheet.
-                if let CalcResult::Range { left, .. } = self.evaluate_node_with_reference(arg, cell)
-                {
-                    return CalcResult::Number(left.sheet as f64 + 1.0);
-                }
-                let sheet_name = match self.get_string(arg, cell) {
-                    Ok(s) => s,
-                    Err(e) => return e,
-                };
-                if let Some(sheet_index) = self.get_sheet_index_by_name(&sheet_name) {
-                    return CalcResult::Number(sheet_index as f64 + 1.0);
-                }
-            }
-            arg => {
-                // Now it should be the name of a sheet
-                let sheet_name = match self.get_string(arg, cell) {
-                    Ok(s) => s,
-                    Err(e) => return e,
-                };
-                if let Some(sheet_index) = self.get_sheet_index_by_name(&sheet_name) {
-                    return CalcResult::Number(sheet_index as f64 + 1.0);
-                }
+        let argument = match args {
+            [] => return CalcResult::Number(cell.sheet as f64 + 1.0),
+            [argument] => argument,
+            _ => return CalcResult::new_args_number_error(cell),
+        };
+        if let Node::TableNameKind(name) = argument {
+            let table_sheet = self
+                .workbook
+                .tables
+                .get(name)
+                .and_then(|table| self.get_sheet_index_by_name(&table.sheet_name));
+            if let Some(sheet) = table_sheet {
+                return CalcResult::Number(sheet as f64 + 1.0);
             }
         }
-        CalcResult::Error {
-            error: Error::NA,
-            origin: cell,
-            message: "Invalid name".to_string(),
+        let sheet = match self.evaluate_node_with_reference(argument, cell) {
+            CalcResult::Range { left, .. } => Some(left.sheet),
+            CalcResult::ReferenceUnion(areas) => Some(areas[0].left.sheet),
+            CalcResult::Array(_) => None,
+            value => match self.cast_to_string(value, cell) {
+                Ok(name) => self.get_sheet_index_by_name(&name),
+                Err(error) => return error,
+            },
+        };
+        match sheet {
+            Some(sheet) => CalcResult::Number(sheet as f64 + 1.0),
+            None => CalcResult::new_error(Error::NA, cell, "Invalid sheet name".into()),
         }
     }
 
@@ -342,15 +365,21 @@ impl<'a> Model<'a> {
         if arg_count != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |_, value| match value {
-            CalcResult::Number(_) | CalcResult::Error { .. } => value,
-            CalcResult::Boolean(value) => CalcResult::Number(if value { 1.0 } else { 0.0 }),
-            CalcResult::Lambda(_) => CalcResult::new_error(
-                Error::NIMPL,
-                cell,
-                "Lambda conversion not supported yet".into(),
-            ),
-            _ => CalcResult::Number(0.0),
+        self.map_scalar_values_at_reference_origin(&args[0], cell, |model, value| {
+            let value = match value {
+                CalcResult::ReferenceUnion(areas) => model.evaluate_cell(areas[0].left),
+                value => value,
+            };
+            match value {
+                CalcResult::Number(_) | CalcResult::Error { .. } => value,
+                CalcResult::Boolean(value) => CalcResult::Number(if value { 1.0 } else { 0.0 }),
+                CalcResult::Lambda(_) => CalcResult::new_error(
+                    Error::NIMPL,
+                    cell,
+                    "Lambda conversion not supported yet".into(),
+                ),
+                _ => CalcResult::Number(0.0),
+            }
         })
     }
 
@@ -365,6 +394,12 @@ impl<'a> Model<'a> {
                 CalcResult::Range { left, right } => {
                     CalcResult::Number((right.sheet as f64 - left.sheet as f64).abs() + 1.0)
                 }
+                CalcResult::ReferenceUnion(_) => CalcResult::Number(1.0),
+                CalcResult::Number(_) | CalcResult::Array(_) => CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Argument is not a worksheet reference".into(),
+                ),
                 error @ CalcResult::Error { .. } => error,
                 _ => CalcResult::Error {
                     error: Error::VALUE,
@@ -384,44 +419,37 @@ impl<'a> Model<'a> {
         if arg_count == 0 || arg_count > 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let reference = if arg_count == 2 {
-            match self.evaluate_node_with_reference(&args[1], cell) {
-                CalcResult::Range { left, right: _ } => {
-                    // we just take the left cell of the range
-                    left
-                }
-                _ => {
-                    return CalcResult::Error {
-                        error: Error::VALUE,
-                        origin: cell,
-                        message: "Argument must be a reference".to_string(),
-                    }
-                }
-            }
-        } else {
-            CellReferenceIndex {
-                sheet: cell.sheet,
-                row: cell.row,
-                column: cell.column,
-            }
-        };
         let info_type = match self.get_string(&args[0], cell) {
             Ok(s) => s.to_uppercase(),
             Err(e) => return e,
         };
+        let value = if arg_count == 2 {
+            self.evaluate_node_with_reference(&args[1], cell)
+        } else {
+            CalcResult::Range {
+                left: cell,
+                right: cell,
+            }
+        };
+        let mut areas = match value.into_reference_areas() {
+            Ok(areas) => areas,
+            Err(error @ CalcResult::Error { .. }) => return error,
+            Err(_) => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Argument must be a reference".into(),
+                )
+            }
+        };
+        let Some(reference) = areas.next().map(|area| area.left) else {
+            return CalcResult::new_error(Error::VALUE, cell, "Reference has no areas".into());
+        };
         match info_type.as_str() {
             "ADDRESS" => {
-                let column = match number_to_column(reference.column) {
-                    Some(c) => c,
-                    None => {
-                        return CalcResult::Error {
-                            error: Error::VALUE,
-                            origin: cell,
-                            message: "Invalid column".to_string(),
-                        }
-                    }
+                let Some(address) = cell_address(reference, areas) else {
+                    return CalcResult::new_error(Error::VALUE, cell, "Invalid column".into());
                 };
-                let address = format!("${}${}", column, reference.row);
                 if reference.sheet == cell.sheet {
                     return CalcResult::String(address);
                 }
@@ -557,7 +585,7 @@ impl<'a> Model<'a> {
                     CalcResult::Number(_) => "v",
                     CalcResult::Boolean(_) => "v",
                     CalcResult::Error { .. } => "v",
-                    CalcResult::Range { .. } => "v",
+                    CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => "v",
                     CalcResult::EmptyArg => "v",
                     CalcResult::Array(_) | CalcResult::Lambda(_) => "v",
                 };

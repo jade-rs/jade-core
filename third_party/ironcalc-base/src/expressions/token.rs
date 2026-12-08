@@ -32,6 +32,7 @@ impl fmt::Display for OpCompare {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum OpUnary {
+    Plus,
     Minus,
     Percentage,
 }
@@ -39,6 +40,7 @@ pub enum OpUnary {
 impl fmt::Display for OpUnary {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            OpUnary::Plus => write!(fmt, "+"),
             OpUnary::Minus => write!(fmt, "-"),
             OpUnary::Percentage => write!(fmt, "%"),
         }
@@ -215,6 +217,12 @@ pub enum TableReference {
     RangeReference((String, String)),
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub enum DefinedNameQualifier {
+    Sheet(String),
+    Workbook,
+}
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub enum TokenType {
     Illegal(LexerError),
@@ -254,6 +262,10 @@ pub enum TokenType {
         sheet: Option<String>,
         left: ParsedReference,
         right: ParsedReference,
+    },
+    QualifiedDefinedName {
+        name: String,
+        qualifier: DefinedNameQualifier,
     },
     StructuredReference {
         table_name: String,
