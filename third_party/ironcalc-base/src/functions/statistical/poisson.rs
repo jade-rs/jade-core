@@ -18,12 +18,12 @@ fn poisson_mass(count: u64, distribution: &Poisson) -> f64 {
     (-deviance - correction).exp() / (std::f64::consts::TAU * x).sqrt()
 }
 
-fn poisson_cumulative(count: u64, distribution: &Poisson) -> f64 {
+pub(super) fn poisson_tail(count: u64, distribution: &Poisson) -> Option<(f64, bool)> {
     let mean = distribution.lambda();
     let upper_tail = count as f64 >= mean;
     let mut index = if upper_tail {
         let Some(next) = count.checked_add(1) else {
-            return 1.0;
+            return Some((0.0, true));
         };
         next
     } else {
@@ -31,7 +31,7 @@ fn poisson_cumulative(count: u64, distribution: &Poisson) -> f64 {
     };
     let mut mass = poisson_mass(index, distribution);
     if mass == 0.0 {
-        return distribution.cdf(count);
+        return None;
     }
     let mut total = mass;
     let mut rounding = 0.0;
@@ -46,7 +46,7 @@ fn poisson_cumulative(count: u64, distribution: &Poisson) -> f64 {
         };
         mass *= ratio;
         if mass <= (1.0 - ratio) * total * f64::EPSILON {
-            return if upper_tail { 1.0 - total } else { total };
+            return Some((total, upper_tail));
         }
         if upper_tail {
             let Some(next) = index.checked_add(1) else {
@@ -61,7 +61,15 @@ fn poisson_cumulative(count: u64, distribution: &Poisson) -> f64 {
         rounding = (next - total) - increment;
         total = next;
     }
-    distribution.cdf(count)
+    None
+}
+
+fn poisson_cumulative(count: u64, distribution: &Poisson) -> f64 {
+    match poisson_tail(count, distribution) {
+        Some((tail, true)) => 1.0 - tail,
+        Some((tail, false)) => tail,
+        None => distribution.cdf(count),
+    }
 }
 
 impl<'a> Model<'a> {
