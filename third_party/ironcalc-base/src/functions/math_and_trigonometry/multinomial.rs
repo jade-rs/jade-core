@@ -16,7 +16,10 @@ impl<'a> Model<'a> {
         let mut result = 1.0;
         let mut invalid = false;
         let mut accept = |model: &mut Self, value| {
-            let number = model.cast_to_number_no_bools(value, cell)?;
+            let number = match value {
+                CalcResult::String(_) => model.cast_to_localized_argument_number(&value, cell),
+                value => model.cast_to_number_no_bools(value, cell),
+            }?;
             if !number.is_finite() || number < 0.0 || number.trunc() > f64::from(MAX_TOTAL - total)
             {
                 invalid = true;

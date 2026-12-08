@@ -838,7 +838,7 @@ impl<'a> Model<'a> {
             if double && matches!(value, CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
             }
-            let number = match model.cast_to_formatted_argument_number(&value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -1049,12 +1049,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let n = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let n = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) if repetitions => number.trunc(),
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
-            let k = match model.cast_to_formatted_argument_number(&values[1], cell) {
+            let k = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
