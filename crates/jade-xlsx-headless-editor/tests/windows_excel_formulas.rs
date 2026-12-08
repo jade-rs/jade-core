@@ -3304,6 +3304,20 @@ fn windows_excel_decimal_rounding_underflow_transition_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_target_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-target-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_target_coercion() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-target-coercion.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
