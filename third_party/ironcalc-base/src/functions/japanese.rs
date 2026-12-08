@@ -499,11 +499,11 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
+        let value = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let style = match self.get_number(&args[1], cell) {
+        let style = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(style) => style.trunc(),
             Err(error) => return error,
         };

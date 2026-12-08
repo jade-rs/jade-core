@@ -4271,6 +4271,13 @@ fn windows_excel_forecast_ets_confidence_window() {
     ));
 }
 
+#[test]
+fn windows_excel_numberstring_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numberstring-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
