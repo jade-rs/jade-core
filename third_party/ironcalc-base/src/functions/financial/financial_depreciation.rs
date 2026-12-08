@@ -29,7 +29,7 @@ struct AmorArguments {
 enum VdbMethod {
     DecliningOnly,
     Switchable,
-    StraightLine,
+    StraightLine(f64),
 }
 
 fn vdb_annual_depreciation(
@@ -39,6 +39,9 @@ fn vdb_annual_depreciation(
     rate: f64,
     method: &mut VdbMethod,
 ) -> f64 {
+    if let VdbMethod::StraightLine(annual) = *method {
+        return annual;
+    }
     let declining = book_value * rate.min(1.0);
     let linear = remaining / life;
     // Keep declining balance in a partial final period if the uncapped charge exceeds the balance.
@@ -46,9 +49,7 @@ fn vdb_annual_depreciation(
         && linear > declining
         && (life >= 1.0 || book_value * rate <= remaining)
     {
-        *method = VdbMethod::StraightLine;
-    }
-    if matches!(method, VdbMethod::StraightLine) {
+        *method = VdbMethod::StraightLine(linear);
         linear
     } else {
         declining.min(remaining)
@@ -74,6 +75,10 @@ fn vdb_schedule(
 
         let depreciation =
             vdb_annual_depreciation(book_value, remaining, life - start, rate, method);
+        if matches!(method, VdbMethod::StraightLine(_)) {
+            let amount = depreciation * (period - start);
+            return (book_value - amount, total + amount);
+        }
         if depreciation == 0.0 {
             break;
         }

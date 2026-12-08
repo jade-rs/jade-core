@@ -4038,6 +4038,13 @@ fn windows_excel_vdb_terminal_switch() {
 }
 
 #[test]
+fn windows_excel_vdb_straight_line_span() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-straight-line-span.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_vdb_formatted_arguments() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-vdb-formatted-arguments.xlsx"
