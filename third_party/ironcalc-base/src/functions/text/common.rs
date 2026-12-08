@@ -493,7 +493,7 @@ impl<'a> Model<'a> {
             let number = match value {
                 ArrayNode::Number(number) => *number,
                 ArrayNode::Empty => 0.0,
-                ArrayNode::String(text) => match self.cast_number(text) {
+                ArrayNode::String(text) => match self.text_position_number(text) {
                     Some(number) if number.is_finite() => number,
                     _ => return Ok(ArrayNode::String(text.clone())),
                 },
