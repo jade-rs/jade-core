@@ -1402,7 +1402,8 @@ impl NumberingCounter {
         for ancestor in 0..level {
             let level_override = instance.overrides.get(&ancestor);
             let abstract_level = abstract_levels.iter().find(|level| level.ilvl == ancestor);
-            if level_override.is_none_or(|value| value.level.is_none()) && abstract_level.is_none() {
+            if level_override.is_none_or(|value| value.level.is_none()) && abstract_level.is_none()
+            {
                 continue;
             }
             let index = ancestor as usize;
@@ -1522,9 +1523,8 @@ impl NumberingCounter {
                 for (ancestor, shared) in abstract_levels.iter().enumerate().take(level as usize) {
                     if shared.is_some()
                         && ancestor < concrete.len()
-                        && !instance.is_some_and(|instance| {
-                            instance.has_start_override(ancestor as u32)
-                        })
+                        && !instance
+                            .is_some_and(|instance| instance.has_start_override(ancestor as u32))
                     {
                         concrete[ancestor] = *shared;
                     }
@@ -1541,7 +1541,9 @@ impl NumberingCounter {
         }
         advance(
             self.counters.entry(num_id.to_owned()).or_default(),
-            self.abstract_counters.entry(abstract_num_id.to_owned()).or_default(),
+            self.abstract_counters
+                .entry(abstract_num_id.to_owned())
+                .or_default(),
         )
     }
 

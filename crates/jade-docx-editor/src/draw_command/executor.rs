@@ -1691,16 +1691,9 @@ fn try_fill_featured_glyph_run<P: Painter>(
     if characters.is_empty() {
         return Ok(false);
     }
-    try_fill_featured_text_with_arabic(
-        context,
-        run_text,
-        x,
-        y,
-        characters,
-        &mut |context, font| {
-            font_state.set_font_if_changed(context, font);
-        },
-    )
+    try_fill_featured_text_with_arabic(context, run_text, x, y, characters, &mut |context, font| {
+        font_state.set_font_if_changed(context, font);
+    })
 }
 
 /// One character of a text run as layout placed it: its byte range in the
