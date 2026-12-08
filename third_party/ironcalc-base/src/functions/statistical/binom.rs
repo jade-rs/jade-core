@@ -546,8 +546,8 @@ impl<'a> Model<'a> {
 
         let failures = number_f.trunc();
         if failures == 0.0 {
-            // Both tails at zero failures are exactly the first probability mass.
-            return negative_binomial_probability_result((number_s * probability_s.ln()).exp());
+            // Both modes retain the first probability mass in dependent formulas.
+            return CalcResult::Number((number_s * probability_s.ln()).exp());
         }
         if number_s == 1.0 {
             let log_failure = (-probability_s).ln_1p();

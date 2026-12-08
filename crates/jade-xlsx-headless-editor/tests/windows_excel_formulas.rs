@@ -2451,6 +2451,13 @@ fn windows_excel_negative_binomial_wide_cdf() {
 }
 
 #[test]
+fn windows_excel_negative_binomial_first_mass_dependents() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-first-mass-dependents.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_negative_binomial_first_probability() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-negative-binomial-first-probability.xlsx"
