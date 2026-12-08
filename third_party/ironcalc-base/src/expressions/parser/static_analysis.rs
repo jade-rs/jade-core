@@ -744,15 +744,9 @@ fn args_signature_sumif(arg_count: usize) -> Vec<Signature> {
 }
 
 fn args_signature_hlookup(arg_count: usize) -> Vec<Signature> {
-    if arg_count == 3 {
-        vec![Signature::Vector, Signature::Vector, Signature::Scalar]
-    } else if arg_count == 4 {
-        vec![
-            Signature::Vector,
-            Signature::Vector,
-            Signature::Scalar,
-            Signature::Vector,
-        ]
+    // Preserve the selector reference origin until the lookup scalarizes it.
+    if (3..=4).contains(&arg_count) {
+        vec![Signature::Vector; arg_count]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -1873,7 +1867,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Choosecols => StaticResult::Unknown,
         Function::Chooserows => StaticResult::Unknown,
         Function::Expand => StaticResult::Unknown,
-        Function::Hlookup => not_implemented(args),
+        Function::Hlookup => StaticResult::Scalar,
         Function::Hstack => StaticResult::Unknown,
         Function::Index => static_analysis_index(args),
         Function::Indirect => static_analysis_indirect(args),
@@ -1882,7 +1876,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Offset => static_analysis_offset(args),
         Function::Row => static_analysis_coordinates(args, true),
         Function::Rows => not_implemented(args),
-        Function::Vlookup => not_implemented(args),
+        Function::Vlookup => StaticResult::Scalar,
         Function::Vstack => StaticResult::Unknown,
         Function::Wrapcols => StaticResult::Unknown,
         Function::Wraprows => StaticResult::Unknown,
