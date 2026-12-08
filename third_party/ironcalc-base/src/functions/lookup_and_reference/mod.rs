@@ -365,6 +365,13 @@ impl<'a> Model<'a> {
             model.evaluate_node_with_reference(&args[0], cell)
         });
         match &source {
+            CalcResult::Range { left, right } if left.sheet != right.sheet => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "INDEX does not take a 3-D reference".into(),
+                )
+            }
             CalcResult::Range { .. }
             | CalcResult::ReferenceUnion(_)
             | CalcResult::Array(_)
