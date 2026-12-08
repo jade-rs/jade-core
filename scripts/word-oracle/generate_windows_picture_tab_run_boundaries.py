@@ -19,10 +19,12 @@ def generate(output, kind, mode):
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
-    second = (
-        '<w:r><w:rPr><w:color w:val="146B8C"/></w:rPr><w:t xml:space="preserve">'
-        if mode == 'styled' else blank
-    )
+    properties = {
+        'styled': '<w:rPr><w:color w:val="146B8C"/></w:rPr>',
+        'small': '<w:rPr><w:sz w:val="16"/></w:rPr>',
+        'large': '<w:rPr><w:sz w:val="36"/></w:rPr>',
+    }
+    second = f'<w:r>{properties.get(mode, "")}<w:t xml:space="preserve">'
     output.mkdir(parents=True, exist_ok=True)
     for name, original, suffix in run_boundary_cases(kind, mode):
         with (
@@ -48,7 +50,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
