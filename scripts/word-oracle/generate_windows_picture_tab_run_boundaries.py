@@ -21,7 +21,7 @@ def generate(output, kind, mode):
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
-    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link')
+    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break')
     if wraps_break and not before_break:
         raise ValueError(f'{kind} does not have an explicit break')
     properties = {
@@ -46,6 +46,7 @@ def generate(output, kind, mode):
         'sdt-break': (rich, end_control),
         'link-sdt': (link + rich, end_control + end_link + target),
         'sdt-link': (rich + link, end_link + end_control + target),
+        'ins-break': ('<w:ins w:id="531" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:ins>'),
     }
     opening, closing = wrappers.get(mode, ('', ''))
     output.mkdir(parents=True, exist_ok=True)
@@ -79,7 +80,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
