@@ -4016,6 +4016,13 @@ fn windows_excel_vdb_fractional_salvage_bounds() {
 }
 
 #[test]
+fn windows_excel_vdb_subannual_life() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-subannual-life.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_vdb_formatted_arguments() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-vdb-formatted-arguments.xlsx"
