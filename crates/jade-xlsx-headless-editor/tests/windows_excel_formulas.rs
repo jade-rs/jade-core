@@ -4203,6 +4203,13 @@ fn windows_excel_randbetween_bounds() {
     ));
 }
 
+#[test]
+fn windows_excel_bahttext_full_magnitude() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bahttext-full-magnitude.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
