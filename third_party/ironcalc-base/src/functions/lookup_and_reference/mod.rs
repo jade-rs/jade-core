@@ -3,7 +3,7 @@ use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
-use crate::formatter::format::parse_conversion_number_text;
+use crate::formatter::format::{parse_conversion_number_text, parse_mixed_fraction_text};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
     utils::ParsedReference,
@@ -305,6 +305,20 @@ impl<'a> Model<'a> {
         self.index(args, cell, false)
     }
 
+    fn get_index_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        if let CalcResult::String(text) = &value {
+            if let Some(number) = parse_mixed_fraction_text(text) {
+                return Ok(number);
+            }
+        }
+        self.cast_to_conversion_number(&value, cell)
+    }
+
     pub(crate) fn index(
         &mut self,
         args: &[Node],
@@ -332,13 +346,13 @@ impl<'a> Model<'a> {
             }
         }
 
-        let row_num = match self.get_number(&args[1], cell) {
+        let row_num = match self.get_index_number(&args[1], cell) {
             Ok(number) => number,
             Err(error) => return error,
         };
         let two_arg = args.len() == 2;
         let col_num = if let Some(column) = args.get(2) {
-            match self.get_number(column, cell) {
+            match self.get_index_number(column, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             }
@@ -346,7 +360,7 @@ impl<'a> Model<'a> {
             0.0
         };
         let area_num = if let Some(area) = args.get(3) {
-            match self.get_number(area, cell) {
+            match self.get_index_number(area, cell) {
                 Ok(number) => number.floor() as i64,
                 Err(error) => return error,
             }
