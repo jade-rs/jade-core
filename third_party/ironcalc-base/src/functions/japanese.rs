@@ -20,6 +20,7 @@ use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     model::Model,
+    number_format::format_decimal_abs,
 };
 
 /// Full-width katakana and their half-width spelling (with ﾞ/ﾟ).
@@ -394,17 +395,19 @@ fn datestring(value: f64) -> Option<String> {
 
 /// NUMBERSTRING's three styles: kanji with units (1), the formal numerals
 /// of contracts and receipts (2), and digit by digit (3).
-fn numberstring(value: u64, style: u8) -> String {
+fn numberstring(value: &str, style: u8) -> String {
     const DIGITS: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
     const FORMAL: [&str; 10] = ["〇", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"];
+    let spell_digits = |value: &str, digits: &[&str; 10]| {
+        value
+            .bytes()
+            .map(|digit| digits[(digit - b'0') as usize])
+            .collect::<String>()
+    };
     if style == 3 {
-        return value
-            .to_string()
-            .chars()
-            .map(|d| DIGITS[d.to_digit(10).unwrap_or(0) as usize])
-            .collect();
+        return spell_digits(value, &DIGITS);
     }
-    if value == 0 {
+    if value == "0" {
         return "〇".to_string();
     }
     let (digits, small, large): (&[&str; 10], [&str; 3], [&str; 4]) = if style == 2 {
@@ -414,7 +417,15 @@ fn numberstring(value: u64, style: u8) -> String {
     };
     let mut out = String::new();
     let mut groups = Vec::new();
-    let mut rest = value;
+    let value = if value.len() > 16 {
+        let (trillions, remaining) = value.split_at(value.len() - 12);
+        out.push_str(&spell_digits(trillions, digits));
+        out.push('兆');
+        remaining
+    } else {
+        value
+    };
+    let mut rest: u64 = value.parse().expect("at most sixteen decimal digits");
     while rest > 0 {
         groups.push((rest % 10_000) as usize);
         rest /= 10_000;
@@ -509,10 +520,26 @@ impl<'a> Model<'a> {
             Ok(style) => style.trunc(),
             Err(error) => return error,
         };
-        if !(1.0..=3.0).contains(&style) || !(0.0..1e16).contains(&value) {
+        if !(1.0..=3.0).contains(&style) || !value.is_finite() || value < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "Out of range".to_string());
         }
-        CalcResult::String(numberstring(value.round() as u64, style as u8))
+        let digits = if value < 1e16 {
+            (value.round() as u64).to_string()
+        } else {
+            format_decimal_abs(value, 0)
+        };
+        if digits.len() > 255 {
+            if style == 3.0 {
+                return CalcResult::new_error(Error::VALUE, cell, "Too many digits".to_string());
+            }
+            let scientific = format!("{value:.14E}");
+            let (coefficient, exponent) = scientific
+                .split_once('E')
+                .expect("finite scientific number");
+            let coefficient = coefficient.trim_end_matches('0').trim_end_matches('.');
+            return CalcResult::String(format!("{coefficient}E+{exponent}"));
+        }
+        CalcResult::String(numberstring(&digits, style as u8))
     }
 
     /// LENB: Shift_JIS bytes.
@@ -648,10 +675,10 @@ mod tests {
 
     #[test]
     fn numbers_in_kanji() {
-        assert_eq!(numberstring(123456, 1), "十二万三千四百五十六");
-        assert_eq!(numberstring(123456, 2), "壱拾弐萬参阡四百伍拾六");
-        assert_eq!(numberstring(100_000_000, 1), "一億");
-        assert_eq!(numberstring(1_010, 1), "千十");
-        assert_eq!(numberstring(0, 1), "〇");
+        assert_eq!(numberstring("123456", 1), "十二万三千四百五十六");
+        assert_eq!(numberstring("123456", 2), "壱拾弐萬参阡四百伍拾六");
+        assert_eq!(numberstring("100000000", 1), "一億");
+        assert_eq!(numberstring("1010", 1), "千十");
+        assert_eq!(numberstring("0", 1), "〇");
     }
 }
