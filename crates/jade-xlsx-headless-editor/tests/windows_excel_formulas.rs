@@ -3326,6 +3326,13 @@ fn windows_excel_forecast_target_coercion() {
     ));
 }
 
+#[test]
+fn windows_excel_numeric_arguments_slash_date_fallback() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numeric-arguments-slash-date-fallback.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
