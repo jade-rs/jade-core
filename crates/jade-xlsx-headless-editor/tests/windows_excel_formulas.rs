@@ -2443,6 +2443,47 @@ fn windows_excel_gcd_lcm_exact_threshold() {
     ));
 }
 
+#[test]
+fn windows_excel_if_legacy_array_modes() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-if-legacy-array-modes.xlsx");
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel IF capture");
+    let expected: Vec<_> = (2..=18)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let summary = workbook
+        .recalculate()
+        .expect("recalculate each formula mode");
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    assert_eq!(summary.refreshed + summary.unchanged, expected.len());
+    compare_exported_formula_results(&workbook, &expected, 'B', RELATIVE_NUMBER_TOLERANCE, |_| {
+        0.0
+    });
+
+    let array_formula = &expected[1];
+    workbook
+        .set(
+            "Cases",
+            "C2",
+            CellInput::Formula(array_formula.formula.clone().unwrap()),
+        )
+        .expect("author the array calculation");
+    compare_exported_formula_results(
+        &workbook,
+        std::slice::from_ref(array_formula),
+        'C',
+        RELATIVE_NUMBER_TOLERANCE,
+        |_| 0.0,
+    );
+    let mut reopened = HeadlessWorkbook::open(&workbook.export_bytes().unwrap()).unwrap();
+    reopened
+        .recalculate()
+        .expect("recalculate authored formula from its saved mode");
+    assert_eq!(
+        reopened.cell("Cases", "C2").unwrap().number,
+        array_formula.number
+    );
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
