@@ -96,6 +96,43 @@ fn compute_payment(
     Ok(result)
 }
 
+fn compute_rounded_payment(
+    rate: f64,
+    nper: f64,
+    pv: f64,
+    fv: f64,
+    period_start: bool,
+) -> Result<f64, (Error, String)> {
+    if rate <= 0.0 || nper <= 0.0 || pv != 0.0 {
+        return compute_payment(rate, nper, pv, fv, period_start);
+    }
+
+    let exponent = nper * rate.ln_1p();
+    let denominator = if exponent >= std::f64::consts::LN_2 {
+        // This denominator is in [0.5, 1], where a 64-bit significand
+        // rounds the discount in units of 2^-64 before conversion to f64.
+        const EXTENDED_PRECISION_SCALE: f64 = (1u128 << 64) as f64;
+        let discount = (-exponent).exp();
+        let rounded_discount =
+            (discount * EXTENDED_PRECISION_SCALE).round_ties_even() / EXTENDED_PRECISION_SCALE;
+        1.0 - rounded_discount
+    } else {
+        -(-exponent).exp_m1()
+    };
+    let payment_rate = if period_start {
+        rate / (1.0 + rate)
+    } else {
+        rate
+    };
+    // PMT subtracts the discounted future balance before applying the rate.
+    // IPMT accrues interest from the internal payment calculation.
+    let payment = (fv - fv / denominator) * payment_rate;
+    if !payment.is_finite() {
+        return Err((Error::NUM, "Invalid result".to_string()));
+    }
+    Ok(payment)
+}
+
 fn compute_future_value(
     rate: f64,
     nper: f64,
@@ -225,7 +262,12 @@ fn compute_ppmt(
     if !total_value.is_finite() {
         return Err((Error::NUM, "Invalid result".to_string()));
     }
-    let payment = compute_payment(
+    let payment_fn = if period_start && period == 1.0 {
+        compute_rounded_payment
+    } else {
+        compute_payment
+    };
+    let payment = payment_fn(
         rate,
         period_count,
         present_value,
@@ -597,7 +639,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_loan_arguments(args, cell, true, |[rate, nper, pv, fv, timing]| {
-            compute_payment(rate, nper, pv, fv, timing != 0.0)
+            compute_rounded_payment(rate, nper, pv, fv, timing != 0.0)
                 .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
         })
     }

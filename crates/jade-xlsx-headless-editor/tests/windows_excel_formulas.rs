@@ -5806,6 +5806,20 @@ fn windows_excel_long_period_payment() {
 }
 
 #[test]
+fn windows_excel_zero_present_value_payment_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-zero-present-value-payment-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_zero_present_value_payment_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-zero-present-value-payment-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_tail_distributions_localized_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-tail-distributions-localized-1900.xlsx"
