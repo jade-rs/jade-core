@@ -99,13 +99,19 @@ fn accepts_scalar_argument_without_intersection(
             && matches!(
                 kind,
                 Function::Value
+                    | Function::Char
+                    | Function::Clean
+                    | Function::Exact
                     | Function::Find
                     | Function::Findb
                     | Function::Left
                     | Function::Leftb
+                    | Function::Len
                     | Function::Lenb
+                    | Function::Lower
                     | Function::Mid
                     | Function::Midb
+                    | Function::Proper
                     | Function::Replace
                     | Function::Replaceb
                     | Function::Rept
@@ -114,6 +120,11 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Search
                     | Function::Searchb
                     | Function::Substitute
+                    | Function::Text
+                    | Function::Trim
+                    | Function::Unichar
+                    | Function::Unicode
+                    | Function::Upper
             ))
 }
 

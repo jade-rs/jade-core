@@ -6112,3 +6112,31 @@ fn windows_excel_text_slice_nested_ranges_1904() {
         "../../../public/fixtures/windows-excel-text-slice-nested-ranges-1904.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_text_normalization_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-normalization-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_normalization_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-normalization-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_formatting_codes_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-formatting-codes-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_formatting_codes_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-formatting-codes-nested-ranges-1904.xlsx"
+    ));
+}
