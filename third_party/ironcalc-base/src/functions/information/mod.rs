@@ -451,12 +451,17 @@ impl<'a> Model<'a> {
         if arg_count == 0 || arg_count > 2 {
             return CalcResult::new_args_number_error(cell);
         }
+        let info_type = match self.get_string(&args[0], cell) {
+            Ok(s) => s.to_uppercase(),
+            Err(e) => return e,
+        };
         let reference = if arg_count == 2 {
             match self.evaluate_node_with_reference(&args[1], cell) {
                 CalcResult::Range { left, right: _ } => {
                     // we just take the left cell of the range
                     left
                 }
+                error @ CalcResult::Error { .. } => return error,
                 _ => {
                     return CalcResult::Error {
                         error: Error::VALUE,
@@ -471,10 +476,6 @@ impl<'a> Model<'a> {
                 row: cell.row,
                 column: cell.column,
             }
-        };
-        let info_type = match self.get_string(&args[0], cell) {
-            Ok(s) => s.to_uppercase(),
-            Err(e) => return e,
         };
         match info_type.as_str() {
             "ADDRESS" => {
