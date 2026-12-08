@@ -214,7 +214,7 @@ macro_rules! time_part_fn {
                         return CalcResult::Number(($extract)(seconds) as f64);
                     }
                 }
-                let value = match model.cast_to_number(value, cell) {
+                let value = match model.cast_to_formatted_argument_number(&value, cell) {
                     Ok(value) => value,
                     Err(error) => return error,
                 };
