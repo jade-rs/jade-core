@@ -269,6 +269,9 @@ fn compute_accrint(
     while front > issue {
         let period_end = front;
         front = acc_change_month(front, -num_months, end_month_bond)?;
+        if front.year() < 1900 {
+            return Ok(0.0);
+        }
         let period_start = front;
         if issue <= period_start {
             // Full coupon period inside the accrual span.
