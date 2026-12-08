@@ -1979,11 +1979,11 @@ impl<'a> Model<'a> {
         if par <= 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "par must be > 0".to_string());
         }
-        if issue_serial >= settlement_serial {
+        if issue_serial > settlement_serial {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "issue must be before settlement".to_string(),
+                "issue must not be after settlement".to_string(),
             );
         }
         match self.get_yearfrac(issue_serial, settlement_serial, basis, cell) {
