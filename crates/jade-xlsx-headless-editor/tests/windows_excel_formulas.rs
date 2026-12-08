@@ -41,19 +41,26 @@ fn windows_excel_range_endpoint_errors() {
 
 #[test]
 fn windows_excel_qualified_defined_names() {
-    compare_defined_name_formulas(include_bytes!(
+    compare_formulas_from_saved_and_entered_text(include_bytes!(
         "../../../public/fixtures/windows-excel-qualified-defined-names.xlsx"
     ));
 }
 
 #[test]
 fn windows_excel_backslash_defined_names() {
-    compare_defined_name_formulas(include_bytes!(
+    compare_formulas_from_saved_and_entered_text(include_bytes!(
         "../../../public/fixtures/windows-excel-backslash-defined-names.xlsx"
     ));
 }
 
-fn compare_defined_name_formulas(bytes: &[u8]) {
+#[test]
+fn windows_excel_sheet_reference_case() {
+    compare_formulas_from_saved_and_entered_text(include_bytes!(
+        "../../../public/fixtures/windows-excel-sheet-reference-case.xlsx"
+    ));
+}
+
+fn compare_formulas_from_saved_and_entered_text(bytes: &[u8]) {
     compare_imported_and_reauthored_formulas(bytes);
 
     let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
