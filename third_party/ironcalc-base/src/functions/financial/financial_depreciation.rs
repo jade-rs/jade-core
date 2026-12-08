@@ -116,16 +116,16 @@ pub(super) fn db_depreciation(cost: f64, salvage: f64, life: f64, period: f64, m
     let int_period = period.trunc() as i64;
     let int_life = life.trunc() as i64;
 
-    // First period (also covers a fractional period below 1).
+    // With a life below one period, period 1 is the terminal partial period.
     let mut accumulated = cost * rate * month / 12.0;
-    if int_period <= 1 {
+    if int_period < 1 || (int_period == 1 && int_life > 0) {
         return accumulated;
     }
     // Accumulate the declining balance through the period before the one asked.
     for _ in 2..int_period {
         accumulated += (cost - accumulated) * rate;
     }
-    if int_period == int_life + 1 {
+    if int_period - 1 == int_life {
         (cost - accumulated) * rate * (12.0 - month) / 12.0
     } else {
         (cost - accumulated) * rate
