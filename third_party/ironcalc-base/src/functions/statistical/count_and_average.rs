@@ -723,7 +723,7 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         self.map_scalar_values(&args[1], cell, |model, value| {
-            let rank = match model.cast_to_number(value, cell) {
+            let rank = match model.cast_to_formatted_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };

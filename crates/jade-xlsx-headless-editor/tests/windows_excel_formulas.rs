@@ -4072,6 +4072,13 @@ fn windows_excel_aggregate_subtotal_formatted_operands() {
     ));
 }
 
+#[test]
+fn windows_excel_order_statistics_formatted_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-order-statistics-formatted-operands.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
