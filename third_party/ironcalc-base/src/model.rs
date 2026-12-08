@@ -4791,6 +4791,9 @@ impl Model<'_> {
         match kind {
             // These functions inspect the sheet span without visiting its cells.
             Sheets | Sheet | Isref => return self.evaluate_function(kind, args, cell),
+            Match if matches!(args.get(1), Some(Node::Range3DKind { .. })) => {
+                return self.evaluate_function(kind, args, cell);
+            }
             Sum | Average | Averagea | Count | Counta | Max | MaxA | Min | MinA | Product
             | Stdev | Stdeva | StDevP | StDevPCompat | Stdevpa | StDevS | VarCompat | VarA
             | VarPCompat | VarpA | VarS | VarP => {}
