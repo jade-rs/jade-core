@@ -44,6 +44,26 @@ pub(super) fn student_large_df_density(x: f64, df: f64) -> Option<f64> {
     Some(density * (1.0 + (leading + next / df) / df))
 }
 
+/// Student density near the normal limit, for degrees of freedom at least 10^10.
+fn student_extreme_df_density(x: f64, df: f64) -> f64 {
+    let square = x * x;
+    if !square.is_finite() {
+        return f64::NAN;
+    }
+    // At this scale the density past |x| = 40 is too small to represent.
+    if square >= 1600.0 {
+        return 0.0;
+    }
+
+    // Expand the log-density relative to the normal density through 1/df².
+    // Keeping the correction separate avoids cancellation in the log-gamma
+    // ratio and preserves the contribution of x even at enormous df.
+    let leading = ((square - 2.0) * square - 1.0) / 4.0;
+    let next = square * square * (0.25 - square / 6.0);
+    let normal_density = (-0.5 * square).exp() / std::f64::consts::TAU.sqrt();
+    normal_density * ((leading + next / df) / df).exp()
+}
+
 /// Probability outside [-x, x] for x >= 0.
 fn student_two_tail(x: f64, df: f64) -> f64 {
     if x == 0.0 {
@@ -192,11 +212,11 @@ impl<'a> Model<'a> {
                 "T.DIST density has zero degrees of freedom".into(),
             );
         }
-        if !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
+        if !df.is_finite() || df < 1.0 || (cumulative && df > MAX_T_DEGREES_OF_FREEDOM) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: "deg_freedom must be in [1, 10^10] in T.DIST".to_string(),
+                message: "Invalid degrees of freedom in T.DIST".to_string(),
             };
         }
 
@@ -218,6 +238,8 @@ impl<'a> Model<'a> {
             } else {
                 1.0 - tail
             }
+        } else if df >= MAX_T_DEGREES_OF_FREEDOM {
+            student_extreme_df_density(x, df)
         } else {
             student_large_df_density(x, df).unwrap_or_else(|| dist.pdf(x))
         };
