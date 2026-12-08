@@ -873,19 +873,7 @@ impl<'a> Model<'a> {
                 return Err(Error::NA);
             };
             let text = array_node_to_string(text)?;
-            let times = match times {
-                ArrayNode::Number(n) => *n,
-                ArrayNode::Boolean(b) => {
-                    if *b {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
-                ArrayNode::Empty => 0.0,
-                ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
-                ArrayNode::Error(error) => return Err(error.clone()),
-            };
+            let times = text_num_arg(times, self)?;
             if !times.is_finite() || times < 0.0 {
                 return Err(Error::VALUE);
             }
