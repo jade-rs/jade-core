@@ -1,3 +1,4 @@
+use super::floor_integer_argument;
 use crate::{
     calc_result::CalcResult,
     constants::{LAST_COLUMN, LAST_ROW},
@@ -10,22 +11,6 @@ use crate::{
 };
 
 use crate::expressions::utils::number_to_column;
-
-fn address_integer(number: f64) -> i32 {
-    // Excel rounds up just below an integer, with a narrower interval on the negative side.
-    const POSITIVE_THRESHOLD: f64 = 2049.0 / (1_u64 << 33) as f64;
-    let threshold = if number > 0.0 {
-        POSITIVE_THRESHOLD
-    } else {
-        POSITIVE_THRESHOLD / 2.0
-    };
-    let ceiling = number.ceil();
-    if number >= ceiling - threshold {
-        ceiling as i32
-    } else {
-        number.floor() as i32
-    }
-}
 
 fn address_sheet_prefix(name: &str) -> String {
     let safe_char = |ch: char| {
@@ -154,7 +139,7 @@ impl<'a> Model<'a> {
         let abs_num = match args.get(2) {
             None | Some(Node::EmptyArgKind) => 1,
             Some(arg) => match self.get_address_number(arg, cell) {
-                Ok(n) => address_integer(n),
+                Ok(n) => floor_integer_argument(n) as i32,
                 Err(e) => return e,
             },
         };
@@ -187,8 +172,8 @@ impl<'a> Model<'a> {
             1..=LAST_COLUMN
         };
         let finite_coordinates = row_num.is_finite() && col_num.is_finite();
-        let row_num = address_integer(row_num);
-        let col_num = address_integer(col_num);
+        let row_num = floor_integer_argument(row_num) as i32;
+        let col_num = floor_integer_argument(col_num) as i32;
         if !finite_coordinates
             || !row_range.contains(&row_num)
             || !col_range.contains(&col_num)

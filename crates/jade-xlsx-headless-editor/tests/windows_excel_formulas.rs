@@ -938,6 +938,13 @@ fn windows_excel_index_reference_controls() {
 }
 
 #[test]
+fn windows_excel_index_integer_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-integer-boundaries.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_choose_grid() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-choose-grid.xlsx"
