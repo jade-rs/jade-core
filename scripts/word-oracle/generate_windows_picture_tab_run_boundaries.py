@@ -1,0 +1,46 @@
+"""Generate picture-tab fixtures with paragraph-end blanks in separate runs."""
+
+import argparse
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
+
+from generate_windows_bordered_proportional_picture_cases import FIXTURES, picture_position_tab_ending_variants
+
+
+def run_boundary_cases(kind, mode):
+    for case, _, _, _, suffix, tail in picture_position_tab_ending_variants(kind):
+        name = case[0]
+        if len(suffix) != 2 or tail is not None:
+            raise ValueError(f'{kind} must end in two blanks')
+        yield name.replace(kind, f'{kind}-{mode}'), name, suffix
+
+
+def generate(output, kind, mode):
+    visible = '<w:r><w:t xml:space="preserve"> Closing'
+    blank = '<w:r><w:t xml:space="preserve">'
+    end = '</w:t></w:r>'
+    output.mkdir(parents=True, exist_ok=True)
+    for name, original, suffix in run_boundary_cases(kind, mode):
+        with (
+            ZipFile(FIXTURES / f'{original}.docx') as seed,
+            ZipFile(output / f'{name}.docx', 'w', ZIP_DEFLATED) as document,
+        ):
+            for part in seed.infolist():
+                data = seed.read(part)
+                if part.filename == 'word/document.xml':
+                    xml = data.decode()
+                    before = visible + suffix + end
+                    if xml.count(before) != 1:
+                        raise ValueError(f'{original} does not have the expected Closing run')
+                    after = visible + end + blank + suffix[0] + end + blank + suffix[1] + end
+                    data = xml.replace(before, after).encode()
+                document.writestr(part, data)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('kind')
+    parser.add_argument('mode', choices=('split',))
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    generate(args.output, args.kind, args.mode)
