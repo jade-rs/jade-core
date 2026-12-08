@@ -15,7 +15,7 @@ enum PairedInput {
         columns: u64,
     },
     Array(Vec<ArrayNode>),
-    Scalar(CalcResult),
+    Scalar(f64),
 }
 
 impl PairedInput {
@@ -50,7 +50,7 @@ impl PairedInput {
                     _ => Ok(None),
                 };
             }
-            Self::Scalar(value) => value.clone(),
+            Self::Scalar(value) => return Ok(Some(*value)),
         };
         match value {
             CalcResult::Number(value) => Ok(Some(value)),
@@ -155,7 +155,11 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<PairedInput, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
+        let value = match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        match value {
             CalcResult::Range { left, right } if left.sheet == right.sheet => {
                 Ok(PairedInput::Range {
                     left,
@@ -166,9 +170,7 @@ impl<'a> Model<'a> {
             CalcResult::Array(values) => {
                 Ok(PairedInput::Array(values.into_iter().flatten().collect()))
             }
-            value @ (CalcResult::Number(_) | CalcResult::Boolean(_) | CalcResult::String(_)) => {
-                Ok(PairedInput::Scalar(value))
-            }
+            CalcResult::Number(value) => Ok(PairedInput::Scalar(value)),
             error @ CalcResult::Error { .. } => Err(error),
             _ => Err(CalcResult::new_error(
                 Error::VALUE,
