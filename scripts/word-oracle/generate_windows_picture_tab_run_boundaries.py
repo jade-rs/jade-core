@@ -26,7 +26,7 @@ def tracked_move(content, side):
 
 
 def generate(output, kind, mode):
-    revision_mode = {'view-del': 'orig-del-break'}.get(mode, mode)
+    revision_mode = {'view-del': 'orig-del-break', 'view-move': 'move-to-break'}.get(mode, mode)
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
@@ -106,7 +106,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break', 'view-del'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break', 'view-del', 'view-move'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
