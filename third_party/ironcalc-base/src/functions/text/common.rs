@@ -1093,7 +1093,7 @@ impl<'a> Model<'a> {
         result.finish(cell)
     }
 
-    pub(super) fn text_position_number(&self, text: &str) -> Option<f64> {
+    pub(crate) fn text_position_number(&self, text: &str) -> Option<f64> {
         parse_conversion_number_text(text, self.locale)
             .or_else(|| mixed_position_fraction(text))
             .or_else(|| self.conversion_temporal_number(text))

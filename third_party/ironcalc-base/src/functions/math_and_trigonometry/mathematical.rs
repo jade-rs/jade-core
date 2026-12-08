@@ -464,33 +464,34 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+            let value = match model.cast_to_formatted_argument_number(&values[0], cell) {
+                Ok(number) => number,
+                Err(error) => return error,
             };
-            let divisor = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+            let divisor = match model.cast_to_formatted_argument_number(&values[1], cell) {
+                Ok(number) => number,
+                Err(error) => return error,
             };
-            if divisor == 0.0 {
-                return CalcResult::Error {
-                    error: Error::DIV,
-                    origin: cell,
-                    message: "Divide by 0".to_string(),
-                };
+            if crate::arithmetic::is_zero_for_sign(divisor) {
+                return CalcResult::new_error(Error::DIV, cell, "Divide by zero".into());
             }
             let quotient = value / divisor;
-            // Excel limits the magnitude of the quotient before taking its floor.
             if quotient.abs() >= 1_125_900_000_000.0 {
                 return CalcResult::new_error(Error::NUM, cell, "MOD quotient out of range".into());
             }
-            // Keep the full product precision when it nearly cancels the dividend.
-            let result = (-divisor).mul_add(quotient.floor(), value);
-            if value.is_finite() && divisor.is_finite() && result.is_finite() {
-                CalcResult::Number(result)
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Remainder out of range".into())
+
+            let mut remainder = (-divisor).mul_add(quotient.floor(), value);
+            // A division rounded up to an integer can put the remainder on the wrong side of zero.
+            if remainder != 0.0 && remainder.is_sign_negative() != divisor.is_sign_negative() {
+                remainder += divisor;
             }
+            if remainder == divisor {
+                remainder = 0.0;
+            }
+            if remainder.is_subnormal() {
+                return CalcResult::new_error(Error::NUM, cell, "Remainder out of range".into());
+            }
+            CalcResult::from_number(remainder, cell)
         })
     }
 
@@ -499,39 +500,34 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let number = |model: &mut Self, value: &CalcResult| {
-                if matches!(value, CalcResult::Boolean(_)) {
-                    Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Expecting number".into(),
-                    ))
-                } else {
-                    model.cast_to_number(value.clone(), cell)
-                }
+            let number = |model: &mut Self, value: &CalcResult| match value {
+                CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expecting number".into(),
+                )),
+                CalcResult::EmptyArg => Err(CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Missing operand".into(),
+                )),
+                value => model.cast_to_formatted_argument_number(value, cell),
             };
             let value = match number(model, &values[0]) {
-                Ok(f) => f,
-                Err(s) => return s,
+                Ok(number) => number,
+                Err(error) => return error,
             };
             let divisor = match number(model, &values[1]) {
-                Ok(f) => f,
-                Err(s) => return s,
+                Ok(number) => number,
+                Err(error) => return error,
             };
             if divisor == 0.0 {
-                return CalcResult::Error {
-                    error: Error::DIV,
-                    origin: cell,
-                    message: "Divide by 0".to_string(),
-                };
+                return CalcResult::new_error(Error::DIV, cell, "Divide by zero".into());
             }
-
-            let result = value / divisor;
-            if value.is_finite() && divisor.is_finite() && result.is_finite() {
-                CalcResult::Number(result.trunc())
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Quotient out of range".into())
+            if divisor.is_subnormal() {
+                return CalcResult::new_error(Error::NUM, cell, "Divisor out of range".into());
             }
+            CalcResult::from_number((value / divisor).trunc(), cell)
         })
     }
 
