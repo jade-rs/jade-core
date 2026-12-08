@@ -96,7 +96,9 @@ impl<'a> Model<'a> {
         self.information_predicate(args, cell, |value| matches!(value, CalcResult::Boolean(_)))
     }
     pub(crate) fn fn_isblank(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.information_predicate(args, cell, |value| matches!(value, CalcResult::EmptyCell))
+        self.information_predicate(args, cell, |value| {
+            matches!(value, CalcResult::EmptyCell | CalcResult::EmptyArg)
+        })
     }
     pub(crate) fn fn_iserror(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.information_predicate(args, cell, |value| {
