@@ -191,7 +191,7 @@ impl<'a> Model<'a> {
             let radix = radix as u64;
             // At most 53 binary digits; padding is bounded to 255 characters.
             let mut digits = Vec::with_capacity(53);
-            loop {
+            while number != 0 {
                 let digit = (number % radix) as u8;
                 digits.push(if digit < 10 {
                     b'0' + digit
@@ -199,11 +199,11 @@ impl<'a> Model<'a> {
                     b'A' + digit - 10
                 });
                 number /= radix;
-                if number == 0 {
-                    break;
-                }
             }
-            let min_length = min_length as usize;
+            let min_length = match args.get(2) {
+                None | Some(Node::EmptyArgKind) => 1,
+                Some(_) => min_length as usize,
+            };
             let mut result = String::with_capacity(digits.len().max(min_length));
             for _ in digits.len()..min_length {
                 result.push('0');
