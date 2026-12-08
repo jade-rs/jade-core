@@ -2540,6 +2540,13 @@ fn windows_excel_stat_a_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_avedev_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-avedev-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
