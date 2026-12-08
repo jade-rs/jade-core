@@ -247,7 +247,7 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         match argument {
             None | Some(Node::EmptyArgKind) => Ok(default),
-            Some(node) => self.get_formatted_argument_number(node, cell),
+            Some(node) => self.get_localized_argument_number(node, cell),
         }
     }
 
@@ -258,15 +258,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_formatted_argument_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_formatted_argument_number(&args[1], cell) {
+        let alpha = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_formatted_argument_number(&args[2], cell) {
+        let beta_param = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -385,15 +385,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_formatted_argument_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_formatted_argument_number(&args[1], cell) {
+        let alpha = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_formatted_argument_number(&args[2], cell) {
+        let beta_param = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
