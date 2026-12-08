@@ -1231,15 +1231,20 @@ impl<'a> Model<'a> {
         let refs: Vec<_> = operands.iter().collect();
         broadcast_text(cell, &refs, |i, j| {
             let mut result = String::new();
-            let mut units = 0usize;
+            let mut remaining = 32767;
+            // Read every argument even after the output limit so its errors propagate.
             for operand in &operands {
                 let value = operand.elem(i, j).ok_or(Error::NA)?;
                 let text = array_node_to_string(value)?;
-                units = units.saturating_add(text.encode_utf16().count());
-                if units > 32767 {
-                    return Err(Error::VALUE);
+                let units = text.encode_utf16().take(remaining + 1).count();
+                if units <= remaining {
+                    result.push_str(&text);
+                    remaining -= units;
+                } else {
+                    let prefix: Vec<_> = text.encode_utf16().take(remaining).collect();
+                    result.push_str(&String::from_utf16(&prefix).map_err(|_| Error::VALUE)?);
+                    remaining = 0;
                 }
-                result.push_str(&text);
             }
             Ok(ArrayNode::String(result))
         })
