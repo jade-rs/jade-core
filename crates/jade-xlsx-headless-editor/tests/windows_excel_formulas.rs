@@ -3227,6 +3227,13 @@ fn windows_excel_text_slicing_supplementary_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_legacy_lookup_key_types_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-key-types.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

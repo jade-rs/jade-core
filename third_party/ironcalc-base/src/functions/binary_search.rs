@@ -3,8 +3,6 @@ use std::cmp::Ordering;
 
 use crate::{calc_result::CalcResult, expressions::types::CellReferenceIndex, model::Model};
 
-use super::util::compare_lookup_values;
-
 // NOTE: We don't know how Excel exactly implements binary search internally.
 // This means that if the values on the lookup range are not in order our results and Excel's will differ
 
@@ -175,11 +173,4 @@ impl<'a> Model<'a> {
         }
         result
     }
-}
-
-/// Finds the last value less than or equal to the target in an ascending vector.
-pub(crate) fn binary_search_on_array(target: &CalcResult, array: &[CalcResult]) -> Option<usize> {
-    array
-        .partition_point(|value| compare_lookup_values(value, target) <= 0)
-        .checked_sub(1)
 }
