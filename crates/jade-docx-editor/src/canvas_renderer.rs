@@ -6662,6 +6662,13 @@ struct BandRedrawPlan {
     /// single-spaced line leaves no leading between it and the next line.
     /// Equals `local_bottom` when the clip reaches no following line.
     paint_bottom: f64,
+    last_repainted_paragraph: usize,
+}
+
+impl BandRedrawPlan {
+    fn paint_ends_above(self, y: f64) -> bool {
+        y >= self.local_bottom && y > self.paint_bottom + BAND_PAINT_EPS
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -14170,9 +14177,7 @@ where
                 && !self.band_redraw_in_edited_paragraph
                 && self.current_page_number == plan.page
             {
-                if self.current_y >= plan.local_bottom
-                    && self.current_y > plan.paint_bottom + BAND_PAINT_EPS
-                {
+                if plan.paint_ends_above(self.current_y) {
                     return false;
                 }
                 if self.current_y + BAND_ABOVE_SLACK <= plan.local_top {
@@ -17437,24 +17442,26 @@ where
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
         }
-        let mut paint_bottom = local_bottom;
-        if band_clip_overlaps_neighbor_ink(local_top, local_bottom, dpr, None, next_ink_top) {
-            match self.band_following_repaint_bottom(
-                paragraph_at,
-                is_table_paragraph,
-                edited,
-                &layout,
-                local_bottom,
-                dpr,
-            ) {
-                Some(bottom) => paint_bottom = bottom,
-                None => {
-                    self.band_redraw_fallback_neighbor_ink
-                        .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
-                    return None;
+        let (paint_bottom, last_repainted_paragraph) =
+            if band_clip_overlaps_neighbor_ink(local_top, local_bottom, dpr, None, next_ink_top) {
+                match self.band_following_repaint_end(
+                    paragraph_at,
+                    is_table_paragraph,
+                    edited,
+                    &layout,
+                    local_bottom,
+                    dpr,
+                ) {
+                    Some(end) => end,
+                    None => {
+                        self.band_redraw_fallback_neighbor_ink
+                            .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
+                        return None;
+                    }
                 }
-            }
-        }
+            } else {
+                (local_bottom, edited)
+            };
         // Gate 4b: an object of another paragraph reaching into the band. The
         // band is cleared and only the edited paragraph repainted, so the
         // object would be erased there; and the page's layer order (objects
@@ -17537,6 +17544,7 @@ where
             local_top,
             local_bottom,
             paint_bottom,
+            last_repainted_paragraph,
         })
     }
 
@@ -18101,12 +18109,9 @@ where
             .then_some((top, bottom))
     }
 
-    /// Page-local bottom of the last line after `edited` whose ink the band's
-    /// device-aligned clip reaches, or `None` when such a line cannot be
-    /// repainted under the clip. Band mode culls a line below the band by its
-    /// bottom (`current_y` after the advance), so the returned bottom keeps
-    /// every reached line drawing.
-    fn band_following_repaint_bottom<'a>(
+    /// Returns the paint bottom and last paragraph reached by the clip, or
+    /// `None` if a reached line cannot be repainted under it.
+    fn band_following_repaint_end<'a>(
         &self,
         paragraph_at: impl Fn(usize) -> Option<&'a Paragraph>,
         is_table_paragraph: impl Fn(usize) -> bool,
@@ -18114,8 +18119,9 @@ where
         layout: &ParagraphLayoutResult,
         local_bottom: f64,
         device_pixel_ratio: f64,
-    ) -> Option<f64> {
+    ) -> Option<(f64, usize)> {
         let mut paint_bottom = local_bottom;
+        let mut last_paragraph = edited;
         for index in edited + 1..=edited + BAND_MAX_REPAINTED_NEIGHBORS + 1 {
             // The walk reached every paragraph between the band and this
             // table, so the table may lie within the clip's reach. Its rows
@@ -18130,7 +18136,7 @@ where
                     None,
                     Some(top - BAND_TABLE_EDGE_REACH_PX),
                 );
-                return (!reached).then_some(paint_bottom);
+                return (!reached).then_some((paint_bottom, last_paragraph));
             }
             let paragraph = paragraph_at(index);
             let reached =
@@ -18144,7 +18150,7 @@ where
                     )
                 })?;
             if reached.is_empty() {
-                return Some(paint_bottom);
+                return Some((paint_bottom, last_paragraph));
             }
             if index > edited + BAND_MAX_REPAINTED_NEIGHBORS
                 || !Self::band_neighbor_paints_in_line_pass(paragraph)
@@ -18155,6 +18161,7 @@ where
                 let (_, bottom) = self.band_neighbor_line_bounds(line, layout)?;
                 paint_bottom = paint_bottom.max(bottom);
             }
+            last_paragraph = index;
         }
         None
     }
@@ -20878,6 +20885,22 @@ where
             let mut section_mark_top = None;
             let mut pending_continuous_floats = None;
             self.deferred_section_page_break = false;
+            let mut band_with_retained_tail = self.band_redraw_plan.filter(|_| {
+                // A trailing merge or restore verifies the completed walk.
+                trailing_join_band.is_none()
+                    && preserve_stable_edit_pagination
+                    && authoritative_layout_complete
+                    && sections.len() == 1
+                    && self.column_layout.count() == 1
+                    && !crate::word_document::manuscript::manuscript_is_vertical(
+                        self.current_text_direction,
+                    )
+                    && !self.any_section_valign_enabled()
+                    && !horizontal_float_wrap
+                    && !self.auxiliary_story_capture_mode.enabled()
+                    && !self.structure.borrow().enabled
+                    && self.style_ref_style_ids.borrow().is_empty()
+            });
             'sections: for (index, section) in sections.iter().enumerate().skip(start_section_index)
             {
                 let start = section.start.min(body.elements.len());
@@ -21170,11 +21193,39 @@ where
                         truncated = true;
                         break 'sections;
                     }
-                    // Early exit when fast_replay is activated (no layout shift).
-                    // At this point, fast_replay_from is set and layout_page_limit is also set,
-                    // so the next iteration will hit layout_limit_reached() and exit.
-                    // This additional check ensures we exit immediately after the triggering paragraph.
-                    if self.fast_replay_from.is_some() {
+                    // The completed layout and its registrations already cover the rest
+                    // of the page. Keep the footer's draw cull past the band's paint.
+                    if self.fast_replay_from.is_some()
+                        || band_with_retained_tail
+                            .take_if(|plan| {
+                                self.last_fast_replay_stable
+                                    && self.band_redraw_clip_active
+                                    && !self.band_redraw_escalate
+                                    && self.current_page_number == plan.page
+                                    && self.paragraph_counter > plan.last_repainted_paragraph
+                                    && self.paragraph_join_last.is_none()
+                                    && plan.paint_ends_above(self.current_y)
+                            })
+                            .is_some_and(|_| {
+                                // A positioned frame can paint back into the band.
+                                let next_element = body_element_index + 1;
+                                !body.elements[next_element..end].iter().enumerate().any(
+                                    |(offset, element)| {
+                                        let index = next_element + offset;
+                                        element
+                                            .as_paragraph()
+                                            .and_then(|paragraph| {
+                                                self.body_paragraph_frame(paragraph, index)
+                                            })
+                                            .is_some()
+                                            && options
+                                                .collapsed_blocks()
+                                                .binary_search(&index)
+                                                .is_err()
+                                    },
+                                )
+                            })
+                    {
                         truncated = true;
                         break 'sections;
                     }
@@ -29452,9 +29503,8 @@ where
                         // page kept the pixels of the paragraphs that follow.
                         // A page this pass cleared whole is drawn to its end;
                         // the page cap below still ends the walk there.
-                        // A band can clear neighbouring lines too. Walk the
-                        // rest of the page under its clip before stopping so
-                        // those lines are repainted as promised by the plan.
+                        // A band can clear neighbouring lines too. Keep walking
+                        // under its clip until those lines have been repainted.
                         if self.current_page_cleared_whole || self.band_redraw_plan.is_some() {
                             self.fast_replay_draw_through_page = Some(self.current_page_number);
                         } else {
@@ -57765,6 +57815,7 @@ mod tests {
             local_top: 100.0,
             local_bottom: 140.0,
             paint_bottom: 140.0,
+            last_repainted_paragraph: 0,
         });
         renderer
             .clear_current_page_for_render(1, None)
@@ -57819,6 +57870,7 @@ mod tests {
                 local_top: 100.0,
                 local_bottom: 140.0,
                 paint_bottom: 140.0,
+                last_repainted_paragraph: 0,
             });
             renderer
                 .clear_current_page_for_render(1, None)
@@ -57984,6 +58036,7 @@ mod tests {
             local_top: 571.93,
             local_bottom: 588.81,
             paint_bottom: 588.81,
+            last_repainted_paragraph: 0,
         });
         renderer.band_redraw_escalate = false;
         renderer.current_page_number = 2;
@@ -68999,6 +69052,7 @@ mod tests {
             local_top: 100.0,
             local_bottom: 140.0,
             paint_bottom: 140.0,
+            last_repainted_paragraph: 0,
         });
         let drawn = |renderer: &CanvasRenderer| {
             (1..=3)
