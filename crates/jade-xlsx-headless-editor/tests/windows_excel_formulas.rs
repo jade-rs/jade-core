@@ -996,6 +996,14 @@ fn row_and_column_references_in_cse_match_windows_excel() {
 }
 
 #[test]
+fn rows_and_columns_reference_extents_match_windows_excel() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-rows-columns-reference-extents.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=77, 4, 0);
+}
+
+#[test]
 fn isref_three_dimensional_references_match_windows_excel() {
     let bytes =
         include_bytes!("../../../public/fixtures/windows-excel-isref-three-dimensional.xlsx");

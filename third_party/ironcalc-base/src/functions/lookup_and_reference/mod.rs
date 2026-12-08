@@ -745,33 +745,34 @@ impl<'a> Model<'a> {
     // ROWS(range)
     // Returns the number of rows in range
     pub(crate) fn fn_rows(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        match self.get_reference(&args[0], cell) {
-            Ok(c) => CalcResult::Number((c.right.row - c.left.row + 1) as f64),
-            Err(s) => self.array_extent(&args[0], cell, s, |rows, _| rows),
-        }
+        self.array_extent(args, cell, |rows, _| rows)
     }
 
-    /// ROWS and COLUMNS of something that is not a reference (Jade): an array
-    /// constant or a dynamic array's result has its own shape, and a numeric
-    /// scalar is one row by one column.
     fn array_extent(
         &mut self,
-        node: &Node,
+        args: &[Node],
         cell: CellReferenceIndex,
-        not_a_reference: CalcResult,
         pick: fn(usize, usize) -> usize,
     ) -> CalcResult {
-        match self.evaluate_node_in_context(node, cell) {
+        let [node] = args else {
+            return CalcResult::new_args_number_error(cell);
+        };
+        match self.evaluate_node_with_reference(node, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                let rows = left.row.abs_diff(right.row) as usize + 1;
+                let columns = left.column.abs_diff(right.column) as usize + 1;
+                CalcResult::Number(pick(rows, columns) as f64)
+            }
             CalcResult::Array(rows) => {
                 let columns = rows.first().map_or(0, |row| row.len());
                 CalcResult::Number(pick(rows.len(), columns) as f64)
             }
             CalcResult::Number(_) => CalcResult::Number(1.0),
+            CalcResult::ReferenceUnion(_) => {
+                CalcResult::new_error(Error::REF, cell, "Expected a single reference area".into())
+            }
             error @ CalcResult::Error { .. } => error,
-            _ => not_a_reference,
+            _ => CalcResult::new_error(Error::VALUE, cell, "Expected an array".into()),
         }
     }
 
@@ -862,13 +863,7 @@ impl<'a> Model<'a> {
     // COLUMNS(range)
     // Returns the number of columns in range
     pub(crate) fn fn_columns(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        match self.get_reference(&args[0], cell) {
-            Ok(c) => CalcResult::Number((c.right.column - c.left.column + 1) as f64),
-            Err(s) => self.array_extent(&args[0], cell, s, |_, columns| columns),
-        }
+        self.array_extent(args, cell, |_, columns| columns)
     }
 
     // INDIRECT(ref_text, [a1])
