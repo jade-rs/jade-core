@@ -3396,6 +3396,20 @@ fn windows_excel_text_search_formatted_start() {
     ));
 }
 
+#[test]
+fn windows_excel_product_sumsq_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-product-sumsq-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_product_sumsq_reference_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-product-sumsq-reference-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

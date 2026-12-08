@@ -1,6 +1,7 @@
 use crate::constants::EXCEL_PRECISION;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::count_and_average::StatisticalArgumentMode;
 use crate::functions::util::{excel_sin_cos, EXCEL_TRIG_ANGLE_LIMIT};
 use crate::number_format::{round_decimal, to_excel_precision, DecimalRounding};
 use crate::single_number_fn;
@@ -336,109 +337,32 @@ impl<'a> Model<'a> {
         }
 
         let mut result = 0.0;
-        if let Err(error) = self.for_each_value(args, cell, |value| result += value * value) {
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::SumOfSquares,
+            |value| result += value * value,
+        ) {
             return error;
         }
         CalcResult::from_number(result, cell)
     }
 
-    /// PRODUCT(number1, [number2], ...)
-    ///
-    /// The PRODUCT function multiplies values. You can add individual values, cell references or ranges or a mix of all
-    /// three.
-    ///
-    /// # Details
-    /// Generally each argument is evaluated and the result is converted to a number. However there are some special
-    /// cases:
-    /// - **Args evaluating to CalcResult::Range**: The product of all the numbers in the range is calculated. No
-    ///   conversions are performed, non-numeric values are ignored and errors are propagated.
-    /// - **Node::ReferenceKind args**: Similar to ranges, conversions are not performed on the evaulated value of the
-    ///   referenced cell and errors are propagated.
-    /// - **Args evaluating to CalcResult::Error**: Errors are propagated.
-    ///
-    /// Arrays follow the same non-numeric and error rules as ranges.
     pub(crate) fn fn_product(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-        let mut result = 1.0;
-        let mut seen_value = false;
 
-        for arg in args {
-            // Handle reference special case. Behaviour of a reference is equivalent to a range of one cell.
-            let arg = match arg {
-                Node::ReferenceKind {
-                    column,
-                    absolute_column,
-                    row,
-                    absolute_row,
-                    sheet_index,
-                    sheet_name,
-                } => &Node::RangeKind {
-                    sheet_name: sheet_name.clone(),
-                    sheet_index: *sheet_index,
-                    absolute_row1: *absolute_row,
-                    absolute_column1: *absolute_column,
-                    row1: *row,
-                    column1: *column,
-                    absolute_row2: *absolute_row,
-                    absolute_column2: *absolute_column,
-                    row2: *row,
-                    column2: *column,
-                },
-                _ => arg,
-            };
-            let cell_value = self.evaluate_node_in_context(arg, cell);
-
-            let value = match cell_value.into_reference_areas() {
-                Ok(areas) => {
-                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
-                        match value {
-                            CalcResult::Number(value) => {
-                                seen_value = true;
-                                result *= value;
-                            }
-                            error @ CalcResult::Error { .. } => return Err(error),
-                            _ => {}
-                        }
-                        Ok(())
-                    }) {
-                        return error;
-                    }
-                    continue;
-                }
-                Err(value) => value,
-            };
-            match value {
-                CalcResult::Array(values) => {
-                    for value in values.into_iter().flatten() {
-                        match value {
-                            ArrayNode::Number(number) => {
-                                seen_value = true;
-                                result *= number;
-                            }
-                            ArrayNode::Error(error) => {
-                                return CalcResult::new_error(error, cell, String::new());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                calc_result => {
-                    seen_value = true;
-                    let cast_result = self.cast_to_number(calc_result, cell);
-                    match cast_result {
-                        Ok(f) => result *= f,
-                        Err(s) => return s,
-                    }
-                }
-            };
+        let mut product = None;
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::Product,
+            |value| product = Some(product.unwrap_or(1.0) * value),
+        ) {
+            return error;
         }
-        if !seen_value {
-            return CalcResult::Number(0.0);
-        }
-        CalcResult::from_number(result, cell)
+        CalcResult::from_number(product.unwrap_or(0.0), cell)
     }
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

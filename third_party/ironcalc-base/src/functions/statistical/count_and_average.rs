@@ -7,8 +7,10 @@ use crate::{
 };
 
 #[derive(PartialEq)]
-enum StatisticalArgumentMode {
+pub(in crate::functions) enum StatisticalArgumentMode {
     NumericCollections,
+    Product,
+    SumOfSquares,
     ExtremaA,
     AverageA,
 }
@@ -125,7 +127,7 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn for_each_statistical_argument_value<F>(
+    pub(in crate::functions) fn for_each_statistical_argument_value<F>(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
@@ -135,7 +137,14 @@ impl<'a> Model<'a> {
     where
         F: FnMut(f64),
     {
-        let coerce_reference_values = mode != StatisticalArgumentMode::NumericCollections;
+        let coerce_reference_values = matches!(
+            mode,
+            StatisticalArgumentMode::ExtremaA | StatisticalArgumentMode::AverageA
+        );
+        let formatted_operands = matches!(
+            mode,
+            StatisticalArgumentMode::Product | StatisticalArgumentMode::SumOfSquares
+        );
         let count_array_text = mode == StatisticalArgumentMode::AverageA;
         let mut collection_error = None;
         let mut defer_collection_error = |error| {
@@ -176,10 +185,23 @@ impl<'a> Model<'a> {
                 Err(value) => value,
             };
             match value {
+                CalcResult::EmptyArg if formatted_operands => {}
                 value @ (CalcResult::Number(_)
                 | CalcResult::Boolean(_)
                 | CalcResult::String(_)
-                | CalcResult::EmptyArg) => f(self.cast_to_conversion_number(&value, cell)?),
+                | CalcResult::EmptyArg) => {
+                    let number = if formatted_operands {
+                        self.cast_to_formatted_argument_number(&value, cell)?
+                    } else {
+                        self.cast_to_conversion_number(&value, cell)?
+                    };
+                    f(number);
+                }
+                value @ (CalcResult::EmptyCell | CalcResult::Lambda(_))
+                    if mode == StatisticalArgumentMode::Product =>
+                {
+                    f(self.cast_to_number(value, cell)?);
+                }
                 CalcResult::Array(array) => {
                     for value in array.into_iter().flatten() {
                         match value {
