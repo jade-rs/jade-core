@@ -338,7 +338,7 @@ impl<'a> Model<'a> {
         self.index(args, cell, false)
     }
 
-    fn get_index_number(
+    fn get_reference_position_number(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
@@ -399,13 +399,13 @@ impl<'a> Model<'a> {
             }
         }
 
-        let row_num = match self.get_index_number(&args[1], cell) {
+        let row_num = match self.get_reference_position_number(&args[1], cell) {
             Ok(number) => floor_integer_argument(number),
             Err(error) => return error,
         };
         let two_arg = args.len() == 2;
         let col_num = if let Some(column) = args.get(2) {
-            match self.get_index_number(column, cell) {
+            match self.get_reference_position_number(column, cell) {
                 Ok(number) => floor_integer_argument(number),
                 Err(error) => return error,
             }
@@ -413,7 +413,7 @@ impl<'a> Model<'a> {
             0.0
         };
         let area_num = if let Some(area) = args.get(3) {
-            match self.get_index_number(area, cell) {
+            match self.get_reference_position_number(area, cell) {
                 Ok(number) => floor_integer_argument(number) as i64,
                 Err(error) => return error,
             }
@@ -955,17 +955,17 @@ impl<'a> Model<'a> {
             Ok(c) => c,
             Err(s) => return s,
         };
-        let rows = match self.get_formatted_argument_number(&args[1], cell) {
+        let rows = match self.get_reference_position_number(&args[1], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let columns = match self.get_formatted_argument_number(&args[2], cell) {
+        let columns = match self.get_reference_position_number(&args[2], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
         let mut extent = |index: usize, default: i32| match args.get(index) {
             None | Some(Node::EmptyArgKind) => Ok(f64::from(default)),
-            Some(arg) => self.get_formatted_argument_number(arg, cell),
+            Some(arg) => self.get_reference_position_number(arg, cell),
         };
         let height = match extent(3, reference.right.row - reference.left.row + 1) {
             Ok(value) => value,
