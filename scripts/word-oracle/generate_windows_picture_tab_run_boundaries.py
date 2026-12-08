@@ -26,12 +26,13 @@ def tracked_move(content, side):
 
 
 def generate(output, kind, mode):
+    revision_mode = {'view-del': 'orig-del-break'}.get(mode, mode)
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
-    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break', 'move-from-break', 'move-to-break')
+    wraps_break = revision_mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break', 'move-from-break', 'move-to-break')
     if wraps_break and not before_break:
         raise ValueError(f'{kind} does not have an explicit break')
     properties = {
@@ -39,8 +40,8 @@ def generate(output, kind, mode):
         'small': '<w:rPr><w:sz w:val="16"/></w:rPr>',
         'large': '<w:rPr><w:sz w:val="36"/></w:rPr>',
     }
-    text_tag = "w:delText" if mode in ("del-space", "orig-del-break") else "w:t"
-    second = f'<w:r>{properties.get(mode, "")}<{text_tag} xml:space="preserve">'
+    text_tag = "w:delText" if revision_mode in ("del-space", "orig-del-break") else "w:t"
+    second = f'<w:r>{properties.get(revision_mode, "")}<{text_tag} xml:space="preserve">'
     link = '<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
     target = ('<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
               '<w:bookmarkEnd w:id="419"/>')
@@ -62,7 +63,7 @@ def generate(output, kind, mode):
         'orig-del-break': ('<w:del w:id="534" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:del>'),
         'del-space': ('<w:del w:id="532" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">', '</w:del>'),
     }
-    opening, closing = wrappers.get(mode, ('', ''))
+    opening, closing = wrappers.get(revision_mode, ('', ''))
     output.mkdir(parents=True, exist_ok=True)
     for name, original, suffix in run_boundary_cases(kind, mode):
         with (
@@ -84,22 +85,28 @@ def generate(output, kind, mode):
                         if not run_end or '<w:p' in break_content:
                             raise ValueError(f'{original} does not have a break run')
                         tail += '<w:r>' + delimiter + break_content + run_end
-                    if mode == 'orig-del-break':
+                    if revision_mode == 'orig-del-break':
                         tail = tail.replace('<w:t>', '<w:delText>').replace('</w:t>', '</w:delText>')
                     after = left + opening + tail + closing
-                    if mode in ('move-from-break', 'move-to-break'):
-                        earlier, later = ('To', 'From') if mode == 'move-from-break' else ('From', 'To')
+                    if revision_mode in ('move-from-break', 'move-to-break'):
+                        earlier, later = ('To', 'From') if revision_mode == 'move-from-break' else ('From', 'To')
                         after = tracked_move(tail, earlier) + left + tracked_move(tail, later)
                     if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
                     data = (leading + after + remaining).encode()
+                elif part.filename == 'word/settings.xml' and revision_mode != mode:
+                    anchor = b'<w:defaultTabStop '
+                    if data.count(anchor) != 1 or b'<w:revisionView' in data:
+                        raise ValueError(f'{original} does not have the expected revision settings')
+                    setting = b'<w:revisionView w:markup="true" w:insDel="false"/>'
+                    data = data.replace(anchor, setting + anchor)
                 document.writestr(part, data)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break', 'view-del'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
