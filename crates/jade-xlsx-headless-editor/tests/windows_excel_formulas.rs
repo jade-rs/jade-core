@@ -4051,6 +4051,13 @@ fn windows_excel_student_density_truncated_degrees() {
     ));
 }
 
+#[test]
+fn windows_excel_student_density_large_degrees() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-student-density-large-degrees.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
