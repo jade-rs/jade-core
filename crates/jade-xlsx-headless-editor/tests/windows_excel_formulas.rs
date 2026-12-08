@@ -3493,3 +3493,17 @@ fn windows_excel_r21_month_shift_coercion_1904() {
         "../../../public/fixtures/windows-excel-month-shift-coercion-1904-r21.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_r21_datevalue_calendar_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-calendar-1900-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_datevalue_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-calendar-1904-r21.xlsx"
+    ));
+}
