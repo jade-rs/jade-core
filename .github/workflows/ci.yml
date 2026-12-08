@@ -484,6 +484,7 @@ jobs:
         run: |
           python -m unittest discover -s scripts/word-oracle -p test_windows_picture_tab_selection.py
           python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions only --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
+          python scripts/word-oracle/check_windows_picture_tab_interior_space.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
       - name: Upload failed Word picture-tab regression output
         if: ${{ failure() && steps.windows-picture-tab-regressions.outcome == 'failure' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
