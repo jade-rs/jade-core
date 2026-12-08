@@ -21,6 +21,9 @@ def generate(output, kind, mode):
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
+    wraps_break = mode in ('link-break', 'sdt-break')
+    if wraps_break and not before_break:
+        raise ValueError(f'{kind} does not have an explicit break')
     properties = {
         'styled': '<w:rPr><w:color w:val="146B8C"/></w:rPr>',
         'small': '<w:rPr><w:sz w:val="16"/></w:rPr>',
@@ -42,10 +45,16 @@ def generate(output, kind, mode):
                         raise ValueError(f'{original} does not have the expected Closing run')
                     left = visible + end + blank + suffix[0] + end
                     tail = second + suffix[1] + end
+                    leading, _, remaining = xml.partition(before)
+                    if wraps_break:
+                        break_content, run_end, remaining = remaining.partition('</w:r>')
+                        if not run_end or '<w:p' in break_content:
+                            raise ValueError(f'{original} does not have a break run')
+                        tail += '<w:r>' + delimiter + break_content + run_end
                     if mode == 'bookmark':
                         tail = ('<w:bookmarkStart w:id="412" w:name="TabSuffix"/>'
                                 + tail + '<w:bookmarkEnd w:id="412"/>')
-                    elif mode == 'hyperlink':
+                    elif mode in ('hyperlink', 'link-break'):
                         tail = ('<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
                                 + tail + '</w:hyperlink>'
                                 + '<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
@@ -54,16 +63,16 @@ def generate(output, kind, mode):
                         tail = ('<w:sdt><w:sdtPr><w:id w:val="419"/><w:text/></w:sdtPr><w:sdtContent>'
                                 + tail + '</w:sdtContent></w:sdt>')
                     after = left + tail
-                    if before_break:
+                    if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
-                    data = xml.replace(before, after).encode()
+                    data = (leading + after + remaining).encode()
                 document.writestr(part, data)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
