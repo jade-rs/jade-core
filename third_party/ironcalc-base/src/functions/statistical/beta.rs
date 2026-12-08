@@ -243,7 +243,7 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         match argument {
             None | Some(Node::EmptyArgKind) => Ok(default),
-            Some(node) => self.get_number(node, cell),
+            Some(node) => self.get_formatted_argument_number(node, cell),
         }
     }
 
@@ -254,15 +254,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number(&args[1], cell) {
+        let alpha = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number(&args[2], cell) {
+        let beta_param = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -331,12 +331,19 @@ impl<'a> Model<'a> {
                 "Invalid result for BETA.DIST".to_string(),
             );
         }
-        if x == a || x == b {
+        let width = b - a;
+        if (x == a || x == b) && (cumulative || width.is_finite()) {
             return CalcResult::Number(if cumulative && x == b { 1.0 } else { 0.0 });
+        }
+        if !width.is_finite() {
+            return CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "BETA.DIST interval width exceeds the numeric range".to_string(),
+            );
         }
 
         // Transform to standard Beta(0,1)
-        let width = b - a;
         let t = (x - a) / width;
 
         let dist = match Beta::new(alpha, beta_param) {
@@ -378,11 +385,11 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number(&args[1], cell) {
+        let alpha = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number(&args[2], cell) {
+        let beta_param = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -412,11 +419,12 @@ impl<'a> Model<'a> {
             );
         }
 
-        if b <= a {
+        let width = b - a;
+        if b <= a || !width.is_finite() {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "A must be < B in BETA.INV".to_string(),
+                "BETA.INV requires an increasing finite interval".to_string(),
             );
         }
 
@@ -441,7 +449,7 @@ impl<'a> Model<'a> {
         }
 
         // Map back from [0,1] to [A,B]
-        let x = a + t * (b - a);
+        let x = a + t * width;
         CalcResult::Number(x)
     }
 
