@@ -136,11 +136,7 @@ impl<'a> Model<'a> {
             } else {
                 erf(numbers[0])
             };
-            if result.is_finite() {
-                CalcResult::Number(result)
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Invalid error-function result".into())
-            }
+            CalcResult::from_number(result, cell)
         })
     }
 }
