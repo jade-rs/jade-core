@@ -717,7 +717,7 @@ impl<'a> Model<'a> {
             &args[0],
             cell,
             false,
-            |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+            |model, value, cell| model.cast_to_localized_argument_number(&value, cell),
             |value| {
                 if value <= 0.0 {
                     Err(Error::NUM)
@@ -765,7 +765,7 @@ impl<'a> Model<'a> {
             if matches!(value, CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
             }
-            let number = match model.cast_to_formatted_argument_number(&value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -893,7 +893,7 @@ impl<'a> Model<'a> {
             &args[0],
             cell,
             false,
-            |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+            |model, value, cell| model.cast_to_localized_argument_number(&value, cell),
             |number| {
                 let result = number * factor;
                 if result.is_finite() {
@@ -934,11 +934,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_formatted_argument_number(&values[1], cell) {
+            let y = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
@@ -972,14 +972,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
             let y = if n_args == 1 {
                 10.0
             } else {
-                match model.cast_to_formatted_argument_number(&values[1], cell) {
+                match model.cast_to_localized_argument_number(&values[1], cell) {
                     Ok(f) => f,
                     Err(s) => return s,
                 }
@@ -1019,11 +1019,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_formatted_argument_number(&values[1], cell) {
+            let y = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
