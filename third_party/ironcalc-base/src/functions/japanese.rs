@@ -391,7 +391,7 @@ fn datestring(value: f64) -> Option<String> {
     ))
 }
 
-fn era_text_serial(text: &str, locale: &Locale) -> Option<f64> {
+pub(super) fn era_text_serial(text: &str, locale: &Locale) -> Option<f64> {
     let text = text.trim_matches(' ');
     let named_era = JAPANESE_ERAS
         .iter()

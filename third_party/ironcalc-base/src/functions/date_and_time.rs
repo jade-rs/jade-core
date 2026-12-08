@@ -1104,7 +1104,8 @@ impl<'a> Model<'a> {
             };
             let number = parse_conversion_number_text(text, self.locale)
                 .or_else(|| parse_mixed_fraction_text(text))
-                .or_else(|| self.conversion_temporal_number(text))
+                .or_else(|| self.date_difference_temporal_number(text))
+                .or_else(|| super::japanese::era_text_serial(text, self.locale))
                 .or_else(|| {
                     if text.contains(':') && !text.starts_with(' ') {
                         parse_timevalue_clock(text)
@@ -1120,6 +1121,64 @@ impl<'a> Model<'a> {
             value
         };
         self.cast_date_serial(value, cell)
+    }
+
+    fn date_difference_temporal_number(&self, text: &str) -> Option<f64> {
+        let (date, suffix) = split_worksheet_date_clock(text)
+            .map_or((text, ""), |(date, _)| (date, &text[date.len()..]));
+        let partial = date.split_once(['/', '-']).and_then(|(first, month)| {
+            Some((
+                parse_day_simple(first.trim_end_matches(' ')).ok()?,
+                month.trim_matches(' '),
+            ))
+        });
+        // The ordinary date reader can interpret a signed month as a month name.
+        if partial.is_some_and(|(first, month)| {
+            first >= 13 && month.starts_with('+') && parse_month_simple(month).is_ok()
+        }) {
+            return None;
+        }
+        self.conversion_temporal_number(text).or_else(|| {
+            let (first, month) = partial?;
+            if text.starts_with(' ')
+                || month.len() > 2
+                || !month.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            self.partial_day_or_year_number(
+                first,
+                parse_month_simple(month).ok()?,
+                suffix,
+                self.locale.dates.date_formats.short.starts_with('d'),
+            )
+        })
+    }
+
+    pub(crate) fn partial_day_or_year_number(
+        &self,
+        first: u32,
+        month: u32,
+        clock: &str,
+        day_first: bool,
+    ) -> Option<f64> {
+        if !(1..=12).contains(&month) || !(13..=99).contains(&first) {
+            return None;
+        }
+        if first <= 31 {
+            let (first, second) = if day_first {
+                (first, month)
+            } else {
+                (month, first)
+            };
+            if let Some(serial) =
+                self.conversion_temporal_number(&format!("{first}/{second}{clock}"))
+            {
+                return Some(serial);
+            }
+        }
+        let year = first + if first < 30 { 2000 } else { 1900 };
+        self.conversion_temporal_number(&format!("{year}/{month}/1{clock}"))
     }
 
     // -----------------------------------------------------------------------

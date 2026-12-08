@@ -1182,16 +1182,7 @@ impl<'a> Model<'a> {
                 }
                 let first = first.parse::<u32>().ok()?;
                 let month = second.parse::<u32>().ok()?;
-                if !(1..=12).contains(&month) || first < 13 {
-                    return None;
-                }
-                let reversed_day = (first <= 31)
-                    .then(|| self.conversion_temporal_number(&format!("{month}/{first}{clock}")))
-                    .flatten();
-                reversed_day.or_else(|| {
-                    let year = first + if first < 30 { 2000 } else { 1900 };
-                    self.conversion_temporal_number(&format!("{year}/{month}/1{clock}"))
-                })
+                self.partial_day_or_year_number(first, month, clock, false)
             })
     }
 
