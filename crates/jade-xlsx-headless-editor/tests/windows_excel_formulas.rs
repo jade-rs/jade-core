@@ -3347,6 +3347,13 @@ fn windows_excel_numeric_arguments_slash_date_fallback() {
     ));
 }
 
+#[test]
+fn index_position_text_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-position-text.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
