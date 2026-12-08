@@ -929,6 +929,12 @@ fn windows_excel_offset_fractions() {
 }
 
 #[test]
+fn offset_operand_text_matches_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-offset-operand-text.xlsx");
+    compare_in_place_formulas(bytes, 2..=340, 2, 0);
+}
+
+#[test]
 fn windows_excel_radix_places() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-radix-places.xlsx"
