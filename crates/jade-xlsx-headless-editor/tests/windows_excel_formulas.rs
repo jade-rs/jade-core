@@ -5286,6 +5286,20 @@ fn windows_excel_unary_plus_values_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_accrint_1904_calendar_floor_mixed() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-1904-calendar-floor-mixed.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_1904_calendar_floor() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-1904-calendar-floor.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
