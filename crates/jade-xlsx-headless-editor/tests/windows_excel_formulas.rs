@@ -3080,6 +3080,27 @@ fn windows_excel_devsq_precision_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_statistical_moments_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_overflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-overflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_variance_holdout_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-variance-holdout.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
