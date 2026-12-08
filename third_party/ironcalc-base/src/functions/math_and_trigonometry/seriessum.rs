@@ -41,7 +41,7 @@ impl<'a> Model<'a> {
                 self.array_from_result(data, cell)?
             }
             scalar => vec![vec![ArrayNode::Number(
-                self.cast_to_number_no_bools(scalar, cell)?,
+                self.cast_to_formatted_argument_number_no_bools(&scalar, cell)?,
             )]],
         };
 
@@ -109,7 +109,7 @@ impl<'a> Model<'a> {
             }
             scalar => scalar,
         };
-        self.cast_to_number_no_bools(value, cell)
+        self.cast_to_formatted_argument_number_no_bools(&value, cell)
     }
 
     fn seriessum_single_cell(&mut self, value: CalcResult) -> CalcResult {

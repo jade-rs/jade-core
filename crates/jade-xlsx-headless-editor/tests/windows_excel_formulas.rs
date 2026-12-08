@@ -4428,6 +4428,13 @@ fn windows_excel_forecast_ets_gapped_confidence_window() {
     ));
 }
 
+#[test]
+fn windows_excel_seriessum_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
