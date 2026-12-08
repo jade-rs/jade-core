@@ -1,11 +1,17 @@
 use std::cmp::Ordering;
 
-use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+#[derive(PartialEq)]
+enum StatisticalArgumentMode {
+    NumericCollections,
+    ExtremaA,
+    AverageA,
+}
 
 impl<'a> Model<'a> {
     pub(crate) fn for_each_value<F>(
@@ -89,16 +95,18 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn for_each_value_a<F>(
+    fn for_each_statistical_argument_value<F>(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        count_array_text: bool,
+        mode: StatisticalArgumentMode,
         mut f: F,
     ) -> Result<(), CalcResult>
     where
         F: FnMut(f64),
     {
+        let coerce_reference_values = mode != StatisticalArgumentMode::NumericCollections;
+        let count_array_text = mode == StatisticalArgumentMode::AverageA;
         let mut collection_error = None;
         let mut defer_collection_error = |error| {
             if matches!(
@@ -122,8 +130,10 @@ impl<'a> Model<'a> {
                     if let Err(error) = self.visit_reference_values(areas, cell, |value| {
                         match value {
                             CalcResult::Number(value) => f(value),
-                            CalcResult::Boolean(value) => f(f64::from(value)),
-                            CalcResult::String(_) => f(0.0),
+                            CalcResult::Boolean(value) if coerce_reference_values => {
+                                f(f64::from(value));
+                            }
+                            CalcResult::String(_) if coerce_reference_values => f(0.0),
                             error @ CalcResult::Error { .. } => return Err(error),
                             _ => {}
                         }
@@ -202,10 +212,15 @@ impl<'a> Model<'a> {
         }
         let mut count = 0.0;
         let mut sum = 0.0;
-        if let Err(error) = self.for_each_value_a(args, cell, true, |value| {
-            count += 1.0;
-            sum += value;
-        }) {
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::AverageA,
+            |value| {
+                count += 1.0;
+                sum += value;
+            },
+        ) {
             return error;
         }
         if count == 0.0 {
@@ -351,125 +366,23 @@ impl<'a> Model<'a> {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-
-        let mut values: Vec<f64> = Vec::new();
-        let mut sum = 0.0;
-        let mut count: u64 = 0;
-
-        #[inline]
-        fn accumulate(values: &mut Vec<f64>, sum: &mut f64, count: &mut u64, value: f64) {
-            values.push(value);
-            *sum += value;
-            *count += 1;
+        let mut values = Vec::new();
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::NumericCollections,
+            |value| values.push(value),
+        ) {
+            return error;
+        }
+        if values.is_empty() {
+            return CalcResult::new_error(Error::NUM, cell, "No numeric values for AVEDEV".into());
         }
 
-        for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(value) => {
-                    accumulate(&mut values, &mut sum, &mut count, value);
-                }
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-
-                    let row1 = left.row;
-                    let mut row2 = right.row;
-                    let column1 = left.column;
-                    let mut column2 = right.column;
-
-                    if row1 == 1 && row2 == LAST_ROW {
-                        row2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_row,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    if column1 == 1 && column2 == LAST_COLUMN {
-                        column2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_column,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-
-                    for row in row1..=row2 {
-                        for column in column1..=column2 {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    accumulate(&mut values, &mut sum, &mut count, value);
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // ignore non-numeric
-                                }
-                            }
-                        }
-                    }
-                }
-                CalcResult::Array(array) => {
-                    for row in array {
-                        for value in row {
-                            match value {
-                                ArrayNode::Number(value) => {
-                                    accumulate(&mut values, &mut sum, &mut count, value);
-                                }
-                                ArrayNode::Error(error) => {
-                                    return CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: "Error in array".to_string(),
-                                    }
-                                }
-                                _ => {
-                                    // ignore non-numeric
-                                }
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // ignore non-numeric
-                }
-            }
-        }
-
-        if count == 0 {
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "AVEDEV with no numeric data".to_string(),
-            );
-        }
-
-        let n = count as f64;
-        let mean = sum / n;
-
-        let mut sum_abs_dev = 0.0;
-        for v in &values {
-            sum_abs_dev += (v - mean).abs();
-        }
-
-        CalcResult::Number(sum_abs_dev / n)
+        let count = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / count;
+        let total_deviation = values.iter().map(|value| (value - mean).abs()).sum::<f64>();
+        CalcResult::Number(total_deviation / count)
     }
 
     pub(crate) fn fn_median(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -552,13 +465,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut mina: Option<f64> = None;
-        if let Err(e) = self.for_each_value_a(args, cell, false, |f| {
-            if let Some(m) = mina {
-                mina = Some(m.min(f));
-            } else {
-                mina = Some(f);
-            }
-        }) {
+        if let Err(e) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::ExtremaA,
+            |f| {
+                if let Some(m) = mina {
+                    mina = Some(m.min(f));
+                } else {
+                    mina = Some(f);
+                }
+            },
+        ) {
             return e;
         }
         CalcResult::Number(mina.unwrap_or(0.0))
@@ -569,13 +487,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut maxa: Option<f64> = None;
-        if let Err(e) = self.for_each_value_a(args, cell, false, |f| {
-            if let Some(m) = maxa {
-                maxa = Some(m.max(f));
-            } else {
-                maxa = Some(f);
-            }
-        }) {
+        if let Err(e) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::ExtremaA,
+            |f| {
+                if let Some(m) = maxa {
+                    maxa = Some(m.max(f));
+                } else {
+                    maxa = Some(f);
+                }
+            },
+        ) {
             return e;
         }
         CalcResult::Number(maxa.unwrap_or(0.0))
