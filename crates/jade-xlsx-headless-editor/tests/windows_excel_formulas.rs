@@ -4099,6 +4099,13 @@ fn windows_excel_order_statistics_formatted_operands() {
     ));
 }
 
+#[test]
+fn windows_excel_text_bracketed_currency() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-bracketed-currency.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

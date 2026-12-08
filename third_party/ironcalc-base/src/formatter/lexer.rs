@@ -20,7 +20,7 @@ pub(super) fn split_sections(format: &str) -> Vec<String> {
         }
         match c {
             '\\' | '_' | '*' if !quoted && !bracketed => escaped = true,
-            '"' => quoted = !quoted,
+            '"' if !bracketed => quoted = !quoted,
             '[' if !quoted => bracketed = true,
             ']' if !quoted => bracketed = false,
             ';' if !quoted && !bracketed => {
@@ -38,7 +38,7 @@ pub(super) fn split_sections(format: &str) -> Vec<String> {
 pub enum Token {
     Color(i32),              // [Red] or [Color 23]
     Condition(Compare, f64), // [<=100] (Comparator, number)
-    Currency(char),          // [$€] ($ currency symbol)
+    Currency(String),        // [$€] or [$USD-409]
     Literal(char), // €, $, (, ), /, :, +, -, ^, ', {, }, <, =, !, ~, > and space or escaped \X
     Spacer(char),  // *X
     Ghost(char),   // _X
@@ -81,7 +81,6 @@ pub enum Token {
     Era(u8),             // g R, gg 令, ggg 令和
     EraYear(u8),         // e 6, ee 06
     JapaneseWeekday(u8), // aaa 月, aaaa 月曜日
-    Locale,              // [$-411], a locale tag with no currency symbol
     ILLEGAL,
     EOF,
 }
@@ -273,6 +272,23 @@ impl Lexer {
         None
     }
 
+    fn consume_currency(&mut self) -> Option<String> {
+        let start = self.position;
+        while let Some(c) = self.read_next_char() {
+            if c == ']' {
+                let mut symbol: String = self.chars[start..self.position - 1].iter().collect();
+                if let Some(separator) = symbol.find('-') {
+                    if symbol[separator..].starts_with("--") {
+                        return None;
+                    }
+                    symbol.truncate(separator);
+                }
+                return Some(symbol);
+            }
+        }
+        None
+    }
+
     // Consume elapsed time like [h], [hh], [m], [mm], [s], [ss]
     fn consume_elapsed_time(&mut self) -> Option<Token> {
         // We are called right after '['
@@ -373,7 +389,6 @@ impl Lexer {
                     | Token::Spacer(_)
                     | Token::Color(_)
                     | Token::Condition(_, _)
-                    | Token::Locale
                     | Token::Currency(_)
                     | Token::Percent
             )
@@ -436,40 +451,9 @@ impl Lexer {
                                 Token::ILLEGAL
                             }
                         } else if c == '$' {
-                            // currency: [$<symbol>] or [$<symbol>-<locale>]
-                            // IronCalc ignores the currency/locale modifiers for now
-                            // They are of two types:
-                            //  * BCP-47 locale tag (like [$€-fr-FR])
-                            //  * hex LCID (old format)
-                            //      Like [$$-409] (=1033 for en-US) or
-                            //           [$$-40C] (=1036 for fr-FR)
                             self.read_next_char();
-                            // Jade: a bare locale tag (`[$-411]`, `[$-ja-JP]`)
-                            // names no symbol and changes nothing printed.
-                            if Some('-') == self.peek_char() {
-                                while let Some(c) = self.read_next_char() {
-                                    if c == ']' {
-                                        return Token::Locale;
-                                    }
-                                }
-                                self.set_error("Failed to parse locale");
-                                return Token::ILLEGAL;
-                            }
-                            if let Some(currency) = self.read_next_char() {
-                                // ignore the locale part for now, just check if it ends with ']'
-                                if Some('-') == self.peek_char() {
-                                    self.read_next_char();
-
-                                    while let Some(c) = self.peek_char() {
-                                        if c == ']' {
-                                            break;
-                                        }
-                                        self.read_next_char();
-                                    }
-                                }
-                                if self.read_next_char() == Some(']') {
-                                    return Token::Currency(currency);
-                                }
+                            if let Some(symbol) = self.consume_currency() {
+                                return Token::Currency(symbol);
                             }
                             self.set_error("Failed to parse currency");
                             Token::ILLEGAL
