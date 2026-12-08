@@ -259,7 +259,7 @@ fn text_num_arg(node: &ArrayNode, model: &Model<'_>) -> Result<f64, Error> {
                 0.0
             }
         }
-        ArrayNode::String(text) => model.cast_number(text).ok_or(Error::VALUE)?,
+        ArrayNode::String(text) => model.text_position_number(text).ok_or(Error::VALUE)?,
     };
     if value.is_finite() {
         Ok(value)
@@ -320,16 +320,14 @@ fn mid_element(
         _ => return Err(Error::NA),
     };
     let s = array_node_to_string(text)?;
-    let start = text_num_arg(start, model)?;
-    let length = text_num_arg(length, model)?;
-    if start < 1.0 {
+    let start = text_num_arg(start, model)?.floor();
+    let length = text_num_arg(length, model)?.floor();
+    let largest_index = f64::from(i32::MAX);
+    if !(1.0..=largest_index).contains(&start) || !(0.0..=largest_index).contains(&length) {
         return Err(Error::VALUE);
     }
-    if length < 0.0 {
-        return Err(Error::VALUE);
-    }
-    let offset = start.floor() as usize - 1;
-    let num_chars = length.floor() as usize;
+    let offset = start as usize - 1;
+    let num_chars = length as usize;
     let result = if model.calculation.utf16_text_indices {
         let units: Vec<_> = s.encode_utf16().skip(offset).take(num_chars).collect();
         String::from_utf16_lossy(&units)
