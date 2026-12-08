@@ -21,6 +21,7 @@ use crate::{
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     model::Model,
     number_format::format_decimal_abs,
+    types::Cell,
 };
 
 /// Full-width katakana and their half-width spelling (with ﾞ/ﾟ).
@@ -458,8 +459,8 @@ impl<'a> Model<'a> {
         self.apply_text_unary(args, cell, to_fullwidth)
     }
 
-    /// The furigana of the referenced cells, joined: a cell's saved reading,
-    /// or its text when it has none; numbers and other values give nothing.
+    /// Join the saved readings or literal text of the referenced cells.
+    /// Formula results and other cell types contribute nothing.
     pub(crate) fn fn_phonetic(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
@@ -468,22 +469,19 @@ impl<'a> Model<'a> {
             Ok(range) => range,
             Err(_) => return CalcResult::new_error(Error::NA, cell, "Not a reference".into()),
         };
+        let Some(sheet) = self.workbook.worksheets.get(range.left.sheet as usize) else {
+            return CalcResult::new_error(Error::REF, cell, "Invalid worksheet".into());
+        };
         let mut text = String::new();
         for row in range.left.row..=range.right.row {
             for column in range.left.column..=range.right.column {
+                let Some(Cell::SharedString { si, .. }) = sheet.cell(row, column) else {
+                    continue;
+                };
                 if let Some(reading) = crate::phonetic::reading(range.left.sheet, row, column) {
                     text.push_str(&reading);
-                    continue;
-                }
-                let at = CellReferenceIndex {
-                    sheet: range.left.sheet,
-                    row,
-                    column,
-                };
-                match self.evaluate_cell(at) {
-                    CalcResult::String(value) => text.push_str(&value),
-                    error @ CalcResult::Error { .. } => return error,
-                    _ => {}
+                } else if let Some(value) = self.workbook.shared_strings.get(*si as usize) {
+                    text.push_str(value);
                 }
             }
         }
