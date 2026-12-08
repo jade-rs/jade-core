@@ -4499,6 +4499,20 @@ fn windows_excel_weekday_midnight_rounding_1904() {
 }
 
 #[test]
+fn windows_excel_date_parts_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-parts-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_parts_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-parts-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_weeknum_logical_arguments_1900() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-weeknum-logical-arguments-1900.xlsx"
