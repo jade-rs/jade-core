@@ -3530,6 +3530,13 @@ fn windows_excel_dbcs_search_supplementary_positions() {
     ));
 }
 
+#[test]
+fn windows_excel_rounding_modern_multiple_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-modern-multiple-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
