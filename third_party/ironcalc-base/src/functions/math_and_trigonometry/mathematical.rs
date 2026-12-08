@@ -871,8 +871,37 @@ impl<'a> Model<'a> {
             Ok(f64::signum(f))
         }
     });
-    single_number_fn!(fn_degrees, |f| Ok(flush_trig_underflow(f * (180.0 / PI))));
-    single_number_fn!(fn_radians, |f| Ok(flush_trig_underflow(f * (PI / 180.0))));
+    pub(crate) fn fn_degrees(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.convert_angle_units(args, cell, 180.0 / PI)
+    }
+
+    pub(crate) fn fn_radians(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.convert_angle_units(args, cell, PI / 180.0)
+    }
+
+    fn convert_angle_units(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        factor: f64,
+    ) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.apply_number_unary_with_coercion(
+            &args[0],
+            cell,
+            |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+            |number| {
+                let result = number * factor;
+                if result.is_finite() {
+                    Ok(flush_trig_underflow(result))
+                } else {
+                    Err(Error::NUM)
+                }
+            },
+        )
+    }
     single_number_fn!(fn_odd, |f| {
         let sign = f64::signum(f);
         Ok(sign * (f64::ceil((f64::abs(f) - 1.0) / 2.0) * 2.0 + 1.0))
@@ -903,11 +932,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_number(values[1].clone(), cell) {
+            let y = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
