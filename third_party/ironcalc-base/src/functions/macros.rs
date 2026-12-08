@@ -9,7 +9,7 @@ macro_rules! single_number_fn {
                 &args[0],
                 cell,
                 false,
-                |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+                |model, value, cell| model.cast_to_localized_argument_number(&value, cell),
                 |number| {
                     if !number.is_finite() {
                         return Err(Error::NUM);
