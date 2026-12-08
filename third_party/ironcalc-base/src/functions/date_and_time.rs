@@ -22,7 +22,11 @@ fn date_formula_serial([year, month, day]: [f64; 3]) -> Option<i32> {
         year += 1900;
     }
 
-    let month_index = (i64::from(year) * 12).checked_add((month.floor() as i64).checked_sub(1)?)?;
+    let month = month.floor() as i64;
+    if !(-32767..=32766).contains(&month) {
+        return None;
+    }
+    let month_index = i64::from(year) * 12 + month - 1;
     let month_year = i32::try_from(month_index.div_euclid(12)).ok()?;
     let month_of_year = month_index.rem_euclid(12) as u32 + 1;
     let month_start = date_to_serial_number(1, month_of_year, month_year).ok()?;
@@ -1327,7 +1331,7 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut components = [0.0; 3];
             for (index, value) in values.iter().enumerate() {
-                components[index] = match model.cast_to_number(value.clone(), cell) {
+                components[index] = match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };

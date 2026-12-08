@@ -4610,6 +4610,20 @@ fn windows_excel_time_formatted_components_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_date_formatted_components_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-formatted-components-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_formatted_components_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-formatted-components-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
