@@ -764,7 +764,7 @@ impl<'a> Model<'a> {
             if matches!(value, CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
             }
-            let number = match model.cast_to_number_with_finite_text(value, cell) {
+            let number = match model.cast_to_formatted_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };

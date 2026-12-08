@@ -3871,6 +3871,20 @@ fn windows_excel_statistical_distributions_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_unary_math_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-math-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trigonometry_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trigonometry-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
