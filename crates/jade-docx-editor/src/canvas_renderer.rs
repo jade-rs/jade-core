@@ -5690,6 +5690,7 @@ where
     /// prefix as its first pass. Consumed at entry and revalidated; never freezes
     /// pagination or permits an ordinary full-layout render to skip the prefix.
     band_retry_seek_once: Option<PageStartSeekSnapshot>,
+    band_retry_keep_next_once: Option<(Rc<Document>, keep_next::BandMeasurements)>,
     margin_bottom: f64,
     /// Distance from the top/bottom page edge to the corresponding auxiliary
     /// story. Defaults to Word's 0.5 inch when `w:pgMar` omits the attribute.
@@ -12371,6 +12372,7 @@ where
             prefer_visible_window_seek_once: false,
             prefer_dirty_page_seek_once: false,
             band_retry_seek_once: None,
+            band_retry_keep_next_once: None,
             current_y: margin,
             header_distance: points_to_px(36.0),
             footer_distance: points_to_px(36.0),
@@ -19848,6 +19850,12 @@ where
         let trailing_join_band = self.trailing_join_band_once.take();
         let band_redraw_taken_before = self.band_redraw_taken.get();
         let band_retry_seek = self.band_retry_seek_once.take();
+        let mut band_retry_keep_next = self
+            .band_retry_keep_next_once
+            .take()
+            .filter(|(measured_doc, _)| Rc::ptr_eq(measured_doc, &document_rc))
+            .map(|(_, measurements)| measurements);
+        let mut rejected_band_keep_next = None;
         let render_entry_layout_page_limit = self.layout_page_limit;
         self.render_pass_arena.borrow_mut().reset();
         // A bitmap-only repaint runs with a temporary visible range/layout
@@ -20910,6 +20918,38 @@ where
                     && !self.structure.borrow().enabled
                     && self.style_ref_style_ids.borrow().is_empty()
             });
+            let band_keep_next_flow = cfg!(target_os = "windows")
+                && (self.band_redraw_clip_active || band_retry_keep_next.is_some())
+                && render_entry_layout_page_limit == Some(1)
+                && seek_snapshot.is_none()
+                && self.current_page_number == 1
+                && sections.len() == 1
+                && self.column_layout.count() == 1
+                && !self.pageless_mode
+                && !self.render_skip_draw
+                && !preserve_pixel_pagination
+                && !crate::word_document::manuscript::manuscript_is_vertical(
+                    self.current_text_direction,
+                )
+                && !self.any_section_valign_enabled()
+                && !horizontal_float_wrap
+                && !self.document_has_notes
+                && !self.document_has_comments
+                && !self.auxiliary_story_capture_mode.enabled()
+                && !self.structure.borrow().enabled
+                && self.style_ref_style_ids.borrow().is_empty()
+                && !self.has_any_line_numbering()
+                && !self.word_oracle_active.get();
+            let mut band_keep_next_measurements = (band_keep_next_flow
+                && walks_from_start
+                && self.band_redraw_clip_active
+                && self.edit_render_this_pass
+                && trailing_join_band.is_none()
+                && authoritative_page_count > 1)
+                .then(keep_next::BandMeasurements::default);
+            if !band_keep_next_flow || !force_full_repaint {
+                band_retry_keep_next = None;
+            }
             'sections: for (index, section) in sections.iter().enumerate().skip(start_section_index)
             {
                 let start = section.start.min(body.elements.len());
@@ -21018,22 +21058,58 @@ where
                         if let Some(last) =
                             keep_next::group_end(&body.elements, body_element_index, end)
                         {
+                            let body_top = self.effective_body_top();
                             let at_top = self.current_y
-                                <= self.effective_body_top()
+                                <= body_top
                                     + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
                             // At flow top the shared placement decision is false
                             // for every height. Retain group ownership below,
                             // but avoid measuring a group that cannot advance.
                             if !at_top {
-                                let height = self.measure_keep_next_group(
-                                    &body.elements[body_element_index..=last],
-                                    options,
-                                    numbering_part,
-                                    &numbering_counter,
-                                    &deleted_numbering_offsets,
-                                    body_element_index,
-                                    index,
-                                )?;
+                                let placement = ((band_keep_next_measurements.is_some()
+                                    || band_retry_keep_next.is_some())
+                                    && self.current_page_number == 1
+                                    && self.column_index == 0
+                                    && self.paragraph_join_last.is_none()
+                                    && self.paragraph_join_surfaces.is_empty())
+                                .then(|| {
+                                    self.band_keep_next_placement(
+                                        body_element_index,
+                                        last,
+                                        index,
+                                        body_top,
+                                    )
+                                });
+                                let reused = placement.as_ref().and_then(|placement| {
+                                    band_retry_keep_next.as_mut()?.take_height(
+                                        placement,
+                                        &numbering_counter,
+                                        &deleted_numbering_offsets,
+                                    )
+                                });
+                                let height = if let Some(height) = reused {
+                                    height
+                                } else {
+                                    self.measure_keep_next_group(
+                                        &body.elements[body_element_index..=last],
+                                        options,
+                                        numbering_part,
+                                        &numbering_counter,
+                                        &deleted_numbering_offsets,
+                                        body_element_index,
+                                        index,
+                                    )?
+                                };
+                                if let (Some(measurements), Some(placement)) =
+                                    (&mut band_keep_next_measurements, placement)
+                                {
+                                    measurements.record(
+                                        placement,
+                                        &numbering_counter,
+                                        &deleted_numbering_offsets,
+                                        height,
+                                    );
+                                }
                                 let remaining = self.effective_body_bottom() - self.current_y;
                                 if jade_docx_layout::paragraph_pagination::keep_next_group_needs_advance(
                                     height, remaining, at_top,
@@ -21245,6 +21321,12 @@ where
                                     && paragraph.runs.iter().all(|run| run.field.is_none())
                             })
                         });
+                    if stop_rejected_band {
+                        rejected_band_keep_next = band_keep_next_measurements
+                            .take()
+                            .and_then(|measurements| measurements.for_text_groups(&body.elements))
+                            .map(|measurements| (Rc::clone(&document_rc), measurements));
+                    }
                     if self.layout_limit_reached() || stop_rejected_band {
                         truncated = true;
                         break 'sections;
@@ -21739,8 +21821,10 @@ where
             // entire visible window, including its unchanged paragraph tail.
             self.clear_fast_replay();
             self.layout_page_limit = render_entry_layout_page_limit;
+            self.band_retry_keep_next_once = rejected_band_keep_next;
             let was_painting_band_retry = self.host.set_band_retry_painting(true);
             let result = self.rerender_with_cached_state();
+            self.band_retry_keep_next_once = None;
             self.host.set_band_retry_painting(was_painting_band_retry);
             self.record_escalated_edit_render(edited);
             return result;

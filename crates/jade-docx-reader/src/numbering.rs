@@ -1320,7 +1320,7 @@ fn ensure_run_props(level: &mut NumberingLevel) -> &mut RunProperties {
 /// Keeps track of numbering counters for every numbering instance and level.
 /// The structure mimics Word's behaviour where advancing one level resets the
 /// deeper levels automatically.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumberingCounter {
     counters: HashMap<String, Vec<Option<u32>>>,
     abstract_counters: HashMap<String, Vec<Option<u32>>>,
