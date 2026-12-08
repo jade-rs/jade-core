@@ -2505,6 +2505,20 @@ fn windows_excel_trig_reduction_range() {
     ));
 }
 
+#[test]
+fn windows_excel_hyperbolic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-hyperbolic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_hyperbolic_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-hyperbolic-limits.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

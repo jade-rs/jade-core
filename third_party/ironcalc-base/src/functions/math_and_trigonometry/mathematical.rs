@@ -16,6 +16,14 @@ fn circular_trig(angle: f64, operation: fn((f64, f64)) -> f64) -> Result<f64, Er
     Ok(operation(excel_sin_cos(angle)))
 }
 
+fn hyperbolic_exponential(value: f64, operation: fn(f64) -> f64) -> Result<f64, Error> {
+    // Excel's SINH and COSH stop at the overflow boundary of EXP(abs(value)).
+    if value.abs() > f64::MAX.ln() {
+        return Err(Error::NUM);
+    }
+    Ok(operation(value))
+}
+
 fn round_formula_number(
     value: f64,
     decimals: f64,
@@ -705,8 +713,8 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_sin, |f| circular_trig(f, |(sine, _)| sine));
     single_number_fn!(fn_cos, |f| circular_trig(f, |(_, cosine)| cosine));
     single_number_fn!(fn_tan, |f| circular_trig(f, |(sine, cosine)| sine / cosine));
-    single_number_fn!(fn_sinh, |f| Ok(f64::sinh(f)));
-    single_number_fn!(fn_cosh, |f| Ok(f64::cosh(f)));
+    single_number_fn!(fn_sinh, |f| hyperbolic_exponential(f, f64::sinh));
+    single_number_fn!(fn_cosh, |f| hyperbolic_exponential(f, f64::cosh));
     single_number_fn!(fn_tanh, |f| Ok(f64::tanh(f)));
     single_number_fn!(fn_asin, |f| Ok(f64::asin(f)));
     single_number_fn!(fn_acos, |f| Ok(f64::acos(f)));
