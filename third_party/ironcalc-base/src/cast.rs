@@ -129,7 +129,17 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         references: BroadcastReferences,
     ) -> Result<CalcResult, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.normalize_broadcast_operand(value, cell, references)
+    }
+
+    fn normalize_broadcast_operand(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+        references: BroadcastReferences,
+    ) -> Result<CalcResult, CalcResult> {
+        match value {
             CalcResult::Range { left, right }
                 if matches!(
                     references,
@@ -266,14 +276,32 @@ impl<'a> Model<'a> {
         nodes: &[Node],
         cell: CellReferenceIndex,
         scalar_singleton_references: bool,
-        map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
+        mut map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
     ) -> CalcResult {
         let references = if scalar_singleton_references {
             BroadcastReferences::ScalarSingletons
         } else {
             BroadcastReferences::Arrays
         };
-        self.map_scalar_operands(nodes, cell, references, map)
+        self.map_scalar_operands(nodes, cell, references, 0, |model, values, lifted, _| {
+            map(model, values, lifted)
+        })
+    }
+
+    pub(crate) fn map_scalar_arguments_with_reference_origins(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        tracked_operands: usize,
+        mut map: impl FnMut(&mut Self, &[CalcResult], &[bool]) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_operands(
+            nodes,
+            cell,
+            BroadcastReferences::Arrays,
+            tracked_operands,
+            |model, values, _, origins| map(model, values, origins),
+        )
     }
 
     pub(crate) fn map_scalar_arguments_with_single_cells(
@@ -286,7 +314,8 @@ impl<'a> Model<'a> {
             nodes,
             cell,
             BroadcastReferences::SingleCellOnly,
-            |model, values, _| map(model, values),
+            0,
+            |model, values, _, _| map(model, values),
         )
     }
 
@@ -295,13 +324,22 @@ impl<'a> Model<'a> {
         nodes: &[Node],
         cell: CellReferenceIndex,
         references: BroadcastReferences,
-        mut map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
+        tracked_operands: usize,
+        mut map: impl FnMut(&mut Self, &[CalcResult], bool, &[bool]) -> CalcResult,
     ) -> CalcResult {
         let mut values = Vec::with_capacity(nodes.len());
+        let mut reference_origins = Vec::with_capacity(tracked_operands.min(nodes.len()));
         let (mut rows, mut columns) = (1, 1);
         let mut has_array = false;
         for node in nodes {
-            let value = match self.evaluate_broadcast_operand(node, cell, references) {
+            let operand = if reference_origins.len() < tracked_operands {
+                let (value, is_reference) = self.evaluate_operand_with_reference_origin(node, cell);
+                reference_origins.push(is_reference);
+                self.normalize_broadcast_operand(value, cell, BroadcastReferences::ScalarSingletons)
+            } else {
+                self.evaluate_broadcast_operand(node, cell, references)
+            };
+            let value = match operand {
                 Ok(value) => value,
                 Err(error) => return error,
             };
@@ -322,7 +360,7 @@ impl<'a> Model<'a> {
             values.push(value);
         }
         if !has_array {
-            return map(self, &values, false);
+            return map(self, &values, false, &reference_origins);
         }
         if let Some((error, message)) = crate::functions::check_array_size(rows, columns) {
             return CalcResult::new_error(error, cell, message);
@@ -357,7 +395,12 @@ impl<'a> Model<'a> {
                     };
                     elements.push(value);
                 }
-                output.push(calc_result_to_array_node(map(self, &elements, true)));
+                output.push(calc_result_to_array_node(map(
+                    self,
+                    &elements,
+                    true,
+                    &reference_origins,
+                )));
             }
             result.push(output);
         }

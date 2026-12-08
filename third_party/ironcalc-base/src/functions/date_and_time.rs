@@ -2071,25 +2071,32 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         let operands = &args[..args.len().min(scalar_count)];
-        self.map_scalar_arguments(operands, cell, |model, values| {
-            let start_serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(number) if number.is_finite() => number.floor() as i64,
-                Ok(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-                Err(error) => return error,
-            };
+        let epoch_shift = i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let calculate = |model: &mut Self, values: &[CalcResult], origins: &[bool]| {
+            let start_serial =
+                match model.cast_to_formatted_argument_number_no_bools(&values[0], cell) {
+                    Ok(number) if number.is_finite() => number.floor() as i64,
+                    Ok(_) => {
+                        return CalcResult::new_error(
+                            Error::NUM,
+                            cell,
+                            DATE_OUT_OF_RANGE_MESSAGE.into(),
+                        )
+                    }
+                    Err(error) => return error,
+                };
             if !is_valid_calendar_serial(start_serial) {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             }
+            let start_serial = if !origins[0] && matches!(values[0], CalcResult::String(_)) {
+                start_serial - epoch_shift
+            } else {
+                start_serial
+            };
             if matches!(values[1], CalcResult::EmptyArg) {
                 return CalcResult::new_error(Error::NA, cell, "Missing day offset".into());
             }
-            let days = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+            let days = match model.cast_to_formatted_argument_number_no_bools(&values[1], cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -2111,7 +2118,8 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Invalid weekend mask".into());
             }
             model.workday_result(start_serial, days, &weekend, holidays, cell)
-        })
+        };
+        self.map_scalar_arguments_with_reference_origins(operands, cell, operands.len(), calculate)
     }
 
     fn workday_result(
@@ -2173,7 +2181,11 @@ impl<'a> Model<'a> {
                 low = middle + 1;
             }
         }
-        CalcResult::Number((start + direction * low) as f64)
+        let serial = start + direction * low;
+        if !is_valid_calendar_serial(serial) {
+            return invalid();
+        }
+        CalcResult::Number(serial as f64)
     }
 
     fn get_holiday_set(
