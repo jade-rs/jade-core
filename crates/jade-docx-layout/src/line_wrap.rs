@@ -10265,6 +10265,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         },
                         width: Some(0.0),
                         previous_width: None,
+                        ends_before_ideographic_space: false,
                         ends_at_tab: false,
                         ends_at_picture_break: false,
                         retained_space_before_hard_break: false,
@@ -10757,10 +10758,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 picture_tab_space_advances.clear();
                 picture_tab_end_spaces = None;
                 keep_picture_tab_spaces_on_wrap = retain_picture_spaces_on_wrap;
-                if let Some(prefix) = fitting_prefix
-                    .as_ref()
-                    .filter(|_| complete_picture_field || retain_picture_spaces_on_wrap)
-                {
+                if let Some(prefix) = fitting_prefix.as_ref().filter(|prefix| {
+                    complete_picture_field
+                        || retain_picture_spaces_on_wrap
+                        || (prefix.ends_before_ideographic_space && fitting_width.is_some())
+                }) {
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
                     if complete_picture_field {
@@ -13040,6 +13042,7 @@ struct TabFieldPrefix {
     /// use the ordinary wrapping policy.
     width: Option<f64>,
     previous_width: Option<f64>,
+    ends_before_ideographic_space: bool,
     ends_at_tab: bool,
     ends_at_picture_break: bool,
     retained_space_before_hard_break: bool,
@@ -13549,6 +13552,16 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     flow_break_space = 0.0;
                 }
+                // An interior ideographic blank can end an aligned picture prefix
+                // without contributing to the visible width before the next word.
+                let ideographic_word_boundary = prefix.right_position_tab
+                    && picture_suffix_has_ideographic_space
+                    && !grapheme.chars().all(char::is_whitespace);
+                let prefix_end = if ideographic_word_boundary {
+                    width - picture_suffix_space
+                } else {
+                    width
+                };
                 if flow_break_blank
                     || extends_picture_suffix && grapheme == "\u{202f}"
                     || picture_suffix_has_ideographic_space
@@ -13588,13 +13601,18 @@ fn measure_tab_segment<C: LineWrapContext>(
                 {
                     prefix.width = None;
                 } else if prefix.width.is_some()
-                    && grapheme == " "
-                    && state.prev_grapheme.as_deref() != Some(" ")
-                    && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
+                    && (ideographic_word_boundary
+                        || grapheme == " " && state.prev_grapheme.as_deref() != Some(" "))
+                    && prefix_end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
                 {
                     prefix.previous_width = prefix.width;
-                    prefix.width = Some(width);
-                    prefix.with_space = width + advance + fitted_gap;
+                    prefix.width = Some(prefix_end);
+                    prefix.ends_before_ideographic_space = ideographic_word_boundary;
+                    prefix.with_space = if ideographic_word_boundary {
+                        width
+                    } else {
+                        end
+                    };
                     if width > 0.0 {
                         prefix.continuation = None;
                     }
