@@ -26,11 +26,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let n = match model.cast_to_number(values[0].clone(), cell) {
+            let n = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
-            let k = match model.cast_to_number(values[1].clone(), cell) {
+            let k = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(number) if repetitions => number.trunc(),
                 Ok(number) => number.floor(),
                 Err(error) => return error,

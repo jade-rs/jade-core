@@ -3558,6 +3558,13 @@ fn windows_excel_power_observed_underflow_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_combinatorial_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-combinatorial-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
