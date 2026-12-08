@@ -1923,6 +1923,13 @@ fn windows_excel_address_clock_arguments() {
 }
 
 #[test]
+fn windows_excel_address_integer_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-integer-boundaries.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_db_field_selection() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-db-field-selection.xlsx"
