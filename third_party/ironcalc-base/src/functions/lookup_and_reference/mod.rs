@@ -15,6 +15,7 @@ use super::japanese::to_halfwidth;
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
+mod ascii_word_order;
 mod choosecols_chooserows;
 mod drop_take;
 mod expand;
@@ -196,10 +197,28 @@ fn lookup_approximate_index(target: &CalcResult, keys: &[CalcResult]) -> Option<
             )
         })
         .collect();
+    let ascii_target = match target {
+        CalcResult::String(text)
+            if ascii_word_order::supports(text)
+                && positions.iter().all(|(_, key)| match key {
+                    CalcResult::String(key) => ascii_word_order::supports(key),
+                    _ => false,
+                }) =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    };
     let position = positions
-        .partition_point(|(_, key)| compare_lookup_values(key, target) <= 0)
+        .partition_point(|(_, key)| match (ascii_target, key) {
+            (Some(text), CalcResult::String(key)) => ascii_word_order::compare(key, text).is_le(),
+            _ => compare_lookup_values(key, target) <= 0,
+        })
         .checked_sub(1)
         .map(|position| positions[position].0);
+    if ascii_target.is_some() {
+        return position;
+    }
     let CalcResult::String(text) = target else {
         return position;
     };
