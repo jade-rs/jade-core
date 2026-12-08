@@ -1981,6 +1981,12 @@ fn irr_formatted_guess_matches_windows_excel() {
 }
 
 #[test]
+fn fvschedule_arguments_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-fvschedule-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=158, 16, 0);
+}
+
+#[test]
 fn windows_excel_xirr_nonfinite_text() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-xirr-nonfinite-text.xlsx"
