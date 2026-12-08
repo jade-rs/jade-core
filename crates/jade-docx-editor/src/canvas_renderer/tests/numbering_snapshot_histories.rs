@@ -64,7 +64,7 @@ struct Observation {
 fn observe(part: &NumberingPart) -> Observation {
     let mut float_bits = Vec::new();
     for abstract_num in part.abstract_nums.values() {
-        for level in abstract_num.levels.iter() {
+        for level in &abstract_num.levels {
             if let Some(indent) = &level.indent {
                 float_bits.extend(indent.left.map(f32::to_bits));
                 float_bits.extend(indent.hanging.map(f32::to_bits));
@@ -98,11 +98,9 @@ fn edit(part: &mut NumberingPart, kind: u8, seed: u32, mask: u16) {
                 key,
                 AbstractNum {
                     id: format!("abstract-{seed}"),
-                    levels: Rc::new(
-                        (0..seed % 11)
-                            .map(|n| level(seed.wrapping_add(n), mask.rotate_left(n)))
-                            .collect(),
-                    ),
+                    levels: (0..seed % 11)
+                        .map(|n| level(seed.wrapping_add(n), mask.rotate_left(n)))
+                        .collect(),
                     preset: match seed % 4 {
                         0 => None,
                         1 => Some(MultilevelListPreset::DecimalHierarchy),
@@ -224,6 +222,10 @@ fn numbering_snapshot_refreshes_each_text_field_after_in_place_edits() {
     let mut cached = source.clone();
     let long = "税😀".repeat(256);
     for field in 0..7 {
+        *text_field(
+            &mut source.abstract_nums.get_mut("1").unwrap().levels[0],
+            field,
+        ) = Some(String::with_capacity(4096));
         for value in [
             Some("abc"),
             Some("abc"),
@@ -239,11 +241,12 @@ fn numbering_snapshot_refreshes_each_text_field_after_in_place_edits() {
             Some(""),
             Some("restored"),
         ] {
-            let before_edit = observe(&cached);
-            let text = text_field(source.levels_mut().next().unwrap(), field);
+            let text = text_field(
+                &mut source.abstract_nums.get_mut("1").unwrap().levels[0],
+                field,
+            );
             if let Some(value) = value {
-                let text = text.get_or_insert_with(String::new);
-                text.reserve(value.len().saturating_sub(text.len()));
+                let text = text.get_or_insert_with(|| String::with_capacity(4096));
                 let address = text.as_ptr();
                 text.clear();
                 text.push_str(value);
@@ -251,7 +254,6 @@ fn numbering_snapshot_refreshes_each_text_field_after_in_place_edits() {
             } else {
                 *text = None;
             }
-            assert_eq!(observe(&cached), before_edit);
             let expected = observe(&source);
             super::super::numbering_snapshot::refresh(&mut cached, &source);
             assert_eq!(observe(&cached), expected, "field {field}, value {value:?}");
@@ -289,7 +291,7 @@ fn numbering_snapshot_refresh_preserves_every_level_field_and_float_bits() {
     let mut cached = source.clone();
     for bits in [0, 0x8000_0000, 1, 0x7f80_0000, 0xff80_0000, 0x7fc1_2345] {
         for mask in [u16::MAX, 0, u16::MAX, 1 << 8, 1 << 9, 0] {
-            source.abstract_nums.get_mut("1").unwrap().levels = Rc::new(vec![level(bits, mask)]);
+            source.abstract_nums.get_mut("1").unwrap().levels = vec![level(bits, mask)];
             let expected = observe(&source);
             super::super::numbering_snapshot::refresh(&mut cached, &source);
             assert_eq!(observe(&cached), expected);

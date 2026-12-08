@@ -54,7 +54,7 @@ impl Default for NumberingPart {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AbstractNum {
     pub id: String,
-    pub levels: Rc<Vec<NumberingLevel>>,
+    pub levels: Vec<NumberingLevel>,
     /// The built-in gallery this definition was created from in this session,
     /// so applying the same gallery again continues the same list. Word keeps
     /// no such marker in `numbering.xml`, so a reopened document has none.
@@ -342,7 +342,7 @@ impl NumberingPart {
                 if let Some(id) = attr_value(e, b"w:abstractNumId") {
                     *current_abstract = Some(AbstractNum {
                         id: id.into_owned(),
-                        levels: Rc::new(Vec::new()),
+                        levels: Vec::new(),
                         preset: None,
                     });
                 }
@@ -785,7 +785,7 @@ impl NumberingPart {
                         level.ilvl = index;
                         num.overrides.entry(index).or_default().level = Some(level);
                     } else if let Some(abs) = current_abstract.as_mut() {
-                        Rc::make_mut(&mut abs.levels).push(level);
+                        abs.levels.push(level);
                     }
                 }
             }
@@ -875,7 +875,7 @@ impl NumberingPart {
                 id.clone(),
                 AbstractNum {
                     id: id.clone(),
-                    levels: Rc::new(multilevel_preset_levels(preset)),
+                    levels: multilevel_preset_levels(preset),
                     preset: Some(preset),
                 },
             );
@@ -905,7 +905,7 @@ impl NumberingPart {
             abstract_id.clone(),
             AbstractNum {
                 id: abstract_id.clone(),
-                levels: Rc::new(levels),
+                levels,
                 preset: None,
             },
         );
@@ -944,7 +944,7 @@ impl NumberingPart {
 
         let abstract_num = AbstractNum {
             id: abstract_id.clone(),
-            levels: Rc::new(vec![NumberingLevel {
+            levels: vec![NumberingLevel {
                 ilvl: 0,
                 start: Some(1),
                 restart: None,
@@ -962,7 +962,7 @@ impl NumberingPart {
                 language: None,
                 is_legal: false,
                 picture_bullet: None,
-            }]),
+            }],
             preset: None,
         };
 
@@ -1028,7 +1028,7 @@ impl NumberingPart {
     pub fn levels_mut(&mut self) -> impl Iterator<Item = &mut NumberingLevel> {
         self.abstract_nums
             .values_mut()
-            .flat_map(|definition| Rc::make_mut(&mut definition.levels).iter_mut())
+            .flat_map(|definition| definition.levels.iter_mut())
             .chain(self.numbering_instances.values_mut().flat_map(|instance| {
                 instance
                     .overrides

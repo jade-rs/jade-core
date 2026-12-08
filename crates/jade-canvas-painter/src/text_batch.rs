@@ -328,7 +328,7 @@ function scalarGlyphBatchTransform(ctx, transform, text, positions, y, len) {
 }
 function glyphBatchTransform(ctx, len) {
   if (!textCapture || textVisibilityFilter || len < 2 ||
-      Object.getOwnPropertyDescriptor(ctx, "font") || Object.getOwnPropertyDescriptor(ctx, "globalAlpha") ||
+      !hasNativeGlyphFont(ctx) || Object.getOwnPropertyDescriptor(ctx, "globalAlpha") ||
       ctx.globalAlpha === 0) return;
   // Native text draws and font changes preserve the transform within this batch.
   const native = nativeGlyphMethods.get(ctx.fillText);

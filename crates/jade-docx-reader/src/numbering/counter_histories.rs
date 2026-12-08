@@ -3,7 +3,6 @@ use super::{
     NumberingLevel, NumberingPart,
 };
 use proptest::prelude::*;
-use std::rc::Rc;
 
 const NUMS: [&str; 5] = ["a", "b", "番号🧪", "", "missing"];
 const DEFINITIONS: [&str; 3] = ["shared", "別の定義", ""];
@@ -51,31 +50,29 @@ impl Config {
                 AbstractNum {
                     id: DEFINITIONS[index].to_owned(),
                     preset: None,
-                    levels: Rc::new(
-                        levels
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, level)| {
-                                let level = level.as_ref()?;
-                                Some(NumberingLevel {
-                                    ilvl: index as u32,
-                                    start: level.start,
-                                    restart: level.restart,
-                                    num_fmt: None,
-                                    lvl_text: None,
-                                    lvl_jc: None,
-                                    suffix: None,
-                                    indent: None,
-                                    paragraph_style: None,
-                                    paragraph_props: None,
-                                    run_props: None,
-                                    language: None,
-                                    picture_bullet: None,
-                                    is_legal: false,
-                                })
+                    levels: levels
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, level)| {
+                            let level = level.as_ref()?;
+                            Some(NumberingLevel {
+                                ilvl: index as u32,
+                                start: level.start,
+                                restart: level.restart,
+                                num_fmt: None,
+                                lvl_text: None,
+                                lvl_jc: None,
+                                suffix: None,
+                                indent: None,
+                                paragraph_style: None,
+                                paragraph_props: None,
+                                run_props: None,
+                                language: None,
+                                picture_bullet: None,
+                                is_legal: false,
                             })
-                            .collect(),
-                    ),
+                        })
+                        .collect(),
                 },
             );
         }
