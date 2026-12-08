@@ -3101,6 +3101,13 @@ fn windows_excel_statistical_moments_variance_holdout_matches() {
     ));
 }
 
+#[test]
+fn r20_replace_boundaries_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-replace-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

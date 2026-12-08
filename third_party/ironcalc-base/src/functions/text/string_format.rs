@@ -189,10 +189,10 @@ impl<'a> Model<'a> {
             };
             let start = number(values[1])?.floor();
             let count = number(values[2])?.floor();
-            if !start.is_finite() || !count.is_finite() || start < 1.0 || count < 0.0 {
+            let new = array_node_to_string(values[3])?;
+            if !(1.0..=32767.0).contains(&start) || !(0.0..=32767.0).contains(&count) {
                 return Err(Error::VALUE);
             }
-            let new = array_node_to_string(values[3])?;
             let offset = start as usize - 1;
             let count = count as usize;
             let result = if self.calculation.utf16_text_indices {
