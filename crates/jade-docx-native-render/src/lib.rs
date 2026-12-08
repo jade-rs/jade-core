@@ -37,13 +37,14 @@ pub use document::{
     CaretAffinity, CaretRect, CharacterFormat, FaceSpec, FontFace, NativeDocument, ObjectHit,
     PdfExportOptions, PdfRenderingMode, SearchHit, TableCell,
 };
+pub use jade_skia_painter::{RasterBuffer, RasterUpdate};
 
 use jade_docx_editor::render_host::{ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
 use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOptions};
 use jade_painter::{Painter, TextMetrics};
-use jade_skia_painter::SkiaPainter;
+use jade_skia_painter::{RasterBandCapture, SkiaPainter};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,7 @@ pub struct SkiaRenderHost {
     /// Whether each retained backing contains a complete page paint. A bounded
     /// layout may enter and clear its next page before stopping there.
     page_pixels_valid: Vec<bool>,
+    raster_band: Option<RasterBandCapture>,
     /// Index into `pages` that `painter()` currently hands out.
     current_page: Cell<usize>,
     /// How many pages the last render produced. Surfaces past that are a pool
@@ -217,6 +219,7 @@ impl SkiaRenderHost {
             pages: Rc::new(RefCell::new(vec![first])),
             page_sizes: vec![(page_width, page_height)],
             page_pixels_valid: vec![false],
+            raster_band: None,
             current_page: Cell::new(0),
             rendered_pages: Rc::new(Cell::new(1)),
             pass_covers_whole_document: Rc::new(Cell::new(true)),
@@ -292,6 +295,7 @@ impl SkiaRenderHost {
             pages: Rc::new(RefCell::new(vec![first])),
             page_sizes: vec![(width, height)],
             page_pixels_valid: vec![false],
+            raster_band: None,
             current_page: Cell::new(0),
             rendered_pages: Rc::new(Cell::new(1)),
             pass_covers_whole_document: Rc::new(Cell::new(true)),
@@ -560,6 +564,25 @@ impl CanvasRenderHost for SkiaRenderHost {
     fn forget_page_pixels(&mut self, page_index: usize) {
         if let Some(valid) = self.page_pixels_valid.get_mut(page_index) {
             *valid = false;
+        }
+    }
+
+    fn begin_page_raster_band(&mut self) {
+        self.raster_band = self.painter().capture_raster_band();
+    }
+
+    fn end_page_raster_band(&mut self) {
+        if let Some(band) = &mut self.raster_band {
+            band.end();
+        }
+    }
+
+    fn finish_page_raster_band(&mut self, valid: bool) {
+        let band = self.raster_band.take();
+        if valid && self.render_error.borrow().is_none() {
+            if let Some(band) = band {
+                band.publish();
+            }
         }
     }
 

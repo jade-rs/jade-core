@@ -14735,6 +14735,7 @@ where
                 context.begin_path();
                 context.rect(0.0, clip_top, self.page_width, clip_height);
                 context.clip();
+                self.host.begin_page_raster_band();
                 // Clear the band (respecting the clip) so the edited paragraph's
                 // old pixels are erased before it repaints. Refill the band with
                 // the page background color when present (same policy as a full
@@ -19820,6 +19821,7 @@ where
             self.settle_header_footer_edit();
         }
         if result.is_err() {
+            self.host.finish_page_raster_band(false);
             // The failed pass may have replaced last_options without rebuilding
             // every cached paragraph. Require hash checks on the next render.
             self.last_options = None;
@@ -21626,11 +21628,7 @@ where
         // (only genuinely reflowing edits) and re-uses `rerender_with_cached_state`
         // for a clean full paint; band flags are cleared first to prevent
         // recursion.
-        if self.band_redraw_clip_active {
-            self.host.painter().restore();
-            self.invalidate_context_state_tracking();
-            self.band_redraw_clip_active = false;
-        }
+        self.restore_band_clip_if_active();
         if let (Some(candidate), Some(plan)) = (trailing_join_band.as_ref(), self.band_redraw_plan)
         {
             if self.host.page_count() != authoritative_page_count
@@ -21663,6 +21661,7 @@ where
         self.band_redraw_escalate = false;
         self.band_redraw_edited_paragraph = None;
         if escalate {
+            self.host.finish_page_raster_band(false);
             // Repaint all visible pages (clear + paint), reproducing the flag-OFF
             // result. `force_full_repaint_once` forces the re-render's
             // `render_full_repaint` WITHOUT clearing the dirty-region tracker, so
@@ -21804,6 +21803,8 @@ where
         self.paragraph_break_pending = false;
         self.band_redraw_suppressed_structural = false;
         self.selection.unfreeze();
+        self.host
+            .finish_page_raster_band(completed_band_plan.is_some());
 
         Ok(())
     }
@@ -48364,6 +48365,7 @@ where
     fn restore_band_clip_if_active(&mut self) {
         if self.band_redraw_clip_active {
             self.host.painter().restore();
+            self.host.end_page_raster_band();
             self.invalidate_context_state_tracking();
             self.band_redraw_clip_active = false;
         }

@@ -90,9 +90,10 @@ use skia_safe::{
     path::AddPathMode, surfaces, Canvas, Color, Color4f, Font, FontMgr, Matrix, Paint, Path,
     Picture, PictureRecorder, Point, Rect, Surface,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
-use std::rc::Rc;
+use std::ops::Range;
+use std::rc::{Rc, Weak};
 
 /// Style state that `Canvas2D.save()` preserves but `SkCanvas::save` does not.
 #[derive(Clone)]
@@ -288,9 +289,80 @@ pub struct SkiaPainter {
     shared: Rc<SharedSurface>,
 }
 
+/// A consumer's retained packed, premultiplied BGRA raster.
+#[derive(Default)]
+pub struct RasterBuffer {
+    pixels: Vec<u8>,
+    size: (i32, i32),
+    source: Option<(Weak<SharedSurface>, u32)>,
+}
+
+impl RasterBuffer {
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        self.size
+    }
+}
+
+/// The bytes refreshed in a retained raster buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RasterUpdate {
+    Unchanged,
+    /// A half-open interval of complete device-pixel rows.
+    Rows(Range<usize>),
+    Full,
+}
+
+#[derive(Clone, Copy)]
+struct RasterBand {
+    before: u32,
+    after: u32,
+    top: usize,
+    bottom: usize,
+}
+
+/// Observes a redraw between installing and restoring its outer Skia clip.
+pub struct RasterBandCapture {
+    painter: SkiaPainter,
+    before: u32,
+    top: usize,
+    bottom: usize,
+    save_count: usize,
+    after: Option<u32>,
+}
+
+impl RasterBandCapture {
+    /// Measure after the outer restore so its completed drawing is included.
+    pub fn end(&mut self) {
+        let mut target = self.painter.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return;
+        };
+        if surface.canvas().save_count().checked_add(1) == Some(self.save_count) {
+            self.after = Some(surface.generation_id());
+        }
+    }
+
+    /// Publish only after the renderer has accepted the clipped paint.
+    pub fn publish(self) {
+        if let Some(after) = self.after.filter(|&after| after != self.before) {
+            self.painter.shared.raster_band.set(Some(RasterBand {
+                before: self.before,
+                after,
+                top: self.top,
+                bottom: self.bottom,
+            }));
+        }
+    }
+}
+
 /// The state every clone of a [`SkiaPainter`] shares.
 struct SharedSurface {
     surface: RefCell<PaintSurface>,
+    raster_band: Cell<Option<RasterBand>>,
     style: RefCell<StyleState>,
     stack: RefCell<Vec<StyleState>>,
     path: RefCell<Path>,
@@ -320,6 +392,31 @@ enum PaintSurface {
         raster_scale: Option<f64>,
         pdf_size_points: Option<(f64, f64)>,
     },
+}
+
+fn copy_bgra_rows(
+    surface: &mut Surface,
+    stride: usize,
+    rows: Range<usize>,
+    pixels: &mut [u8],
+) -> bool {
+    let bytes = rows.start * stride..rows.end * stride;
+    let output = &mut pixels[bytes.clone()];
+    if let Some(source) = surface.peek_pixels() {
+        if source.color_type() == skia_safe::ColorType::BGRA8888 && source.row_bytes() == stride {
+            if let Some(input) = source.bytes().and_then(|input| input.get(bytes)) {
+                output.copy_from_slice(input);
+                return true;
+            }
+        }
+    }
+    let info = skia_safe::ImageInfo::new(
+        (surface.width(), rows.len() as i32),
+        skia_safe::ColorType::BGRA8888,
+        skia_safe::AlphaType::Premul,
+        None,
+    );
+    surface.read_pixels(&info, output, stride, (0, rows.start as i32))
 }
 
 /// Copies packed RGBA pixels with their red and blue channels exchanged.
@@ -521,6 +618,7 @@ impl SkiaPainter {
         Self {
             shared: Rc::new(SharedSurface {
                 surface: RefCell::new(surface),
+                raster_band: Cell::new(None),
                 style: RefCell::new(StyleState::default()),
                 stack: RefCell::new(Vec::new()),
                 path: RefCell::new(Path::new()),
@@ -1771,6 +1869,69 @@ impl SkiaPainter {
             PaintSurface::Raster(surface) => Some(surface.generation_id()),
             _ => None,
         }
+    }
+
+    /// Start observing a raster band after its clip has been installed.
+    pub fn capture_raster_band(&self) -> Option<RasterBandCapture> {
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return None;
+        };
+        let height = surface.height();
+        let canvas = surface.canvas();
+        let clip = canvas.device_clip_bounds()?;
+        let top = clip.top.clamp(0, height) as usize;
+        let bottom = clip.bottom.clamp(0, height) as usize;
+        if top >= bottom || bottom - top == height as usize {
+            return None;
+        }
+        let save_count = canvas.save_count();
+        Some(RasterBandCapture {
+            painter: self.clone(),
+            before: surface.generation_id(),
+            top,
+            bottom,
+            save_count,
+            after: None,
+        })
+    }
+
+    /// Refresh a consumer's complete BGRA raster, reusing its storage.
+    /// A band receipt is usable only for its exact preceding raster contents.
+    pub fn refresh_bgra_premultiplied(&self, buffer: &mut RasterBuffer) -> Option<RasterUpdate> {
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return None;
+        };
+        let size = (surface.width(), surface.height());
+        let stride = usize::try_from(size.0).ok()?.checked_mul(4)?;
+        let height = usize::try_from(size.1).ok()?;
+        let len = height.checked_mul(stride)?;
+        let generation = surface.generation_id();
+        let previous = buffer.source.as_ref().and_then(|(source, generation)| {
+            (source.as_ptr() == Rc::as_ptr(&self.shared)
+                && buffer.size == size
+                && buffer.pixels.len() == len)
+                .then_some(*generation)
+        });
+        if previous == Some(generation) {
+            return Some(RasterUpdate::Unchanged);
+        }
+
+        let band = self
+            .shared
+            .raster_band
+            .get()
+            .filter(|band| previous == Some(band.before) && generation == band.after);
+        let rows = band.map_or(0..height, |band| band.top..band.bottom);
+        buffer.pixels.resize(len, 0);
+        if !copy_bgra_rows(surface, stride, rows.clone(), &mut buffer.pixels) {
+            *buffer = RasterBuffer::default();
+            return None;
+        }
+        buffer.size = size;
+        buffer.source = Some((Rc::downgrade(&self.shared), generation));
+        Some(band.map_or(RasterUpdate::Full, |_| RasterUpdate::Rows(rows)))
     }
 
     /// The surface's pixels as BGRA with premultiplied alpha, plus its size.
