@@ -87,20 +87,22 @@ impl<'a> Model<'a> {
             operands.push(order.clone());
         }
         self.map_scalar_arguments(&operands, cell, |model, values| {
-            let number = match model.cast_to_number(values[0].clone(), cell) {
+            let number = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
             if !number.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid rank number".into());
             }
-            let order = if values.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
+            let order = match values.get(1) {
+                Some(CalcResult::String(_)) => {
+                    return CalcResult::new_error(Error::VALUE, cell, "Invalid rank order".into());
+                }
+                Some(value) => match model.cast_to_number(value.clone(), cell) {
                     Ok(number) => number,
                     Err(error) => return error,
-                }
-            } else {
-                0.0
+                },
+                None => 0.0,
             };
             if !order.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid rank order".into());
