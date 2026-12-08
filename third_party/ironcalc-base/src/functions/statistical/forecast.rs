@@ -189,15 +189,18 @@ impl<'a> Model<'a> {
         if !(3..=7).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let confidence = match self.ets_option(args, 3, 0.95, cell) {
-            Ok(confidence) => confidence,
-            Err(error) => return error,
+        let confidence = match args.get(3) {
+            None | Some(Node::EmptyArgKind) => 0.95,
+            Some(argument) => match self.get_formatted_argument_number(argument, cell) {
+                Ok(confidence) => confidence,
+                Err(error) => return error,
+            },
         };
-        if confidence <= 0.0 || confidence >= 1.0 {
+        if !(0.0..1.0).contains(&confidence) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "The confidence level must be between 0 and 1".to_string(),
+                "The confidence level must be at least 0 and less than 1".to_string(),
             );
         }
         let (series, smoothed) = match self.ets_smoothed(args, (1, 2), Some(4), 5, cell) {

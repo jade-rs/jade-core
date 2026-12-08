@@ -374,7 +374,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -404,7 +404,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        if p <= 0.0 || p >= 1.0 {
+        if !(0.0 < p && p < 1.0) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
