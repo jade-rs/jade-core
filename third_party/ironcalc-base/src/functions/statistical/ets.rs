@@ -112,6 +112,7 @@ enum Steps {
         start_month: i64,
         anchor: MonthAnchor,
         months: i64,
+        dense_monthly: bool,
         calendar_confidence_window: bool,
     },
 }
@@ -288,7 +289,8 @@ impl Series {
             }
             let calendar_confidence_window =
                 every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
-            let step_size = if every == 1 && missing == 0 {
+            let dense_monthly = every == 1 && missing == 0;
+            let step_size = if dense_monthly {
                 // Excel reports the most common day interval, using the shorter one on ties.
                 differences.sort_unstable_by(f64::total_cmp);
                 differences
@@ -326,6 +328,7 @@ impl Series {
                         MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
                     },
                     months: every,
+                    dense_monthly,
                     calendar_confidence_window,
                 },
                 step_size,
@@ -399,19 +402,32 @@ impl Series {
                 start_month,
                 anchor,
                 months,
+                dense_monthly,
                 ..
             } => {
+                let anchor = if *dense_monthly && date > self.end {
+                    // Dense series with a reported 28-day step extrapolate using that
+                    // fixed width. The others project the last observed day forward.
+                    if self.step_size == 28.0 {
+                        return Some(
+                            (self.values.len() - 1) as f64 + (date - self.end) / self.step_size,
+                        );
+                    }
+                    MonthAnchor::LastObservationDay(month_of(self.end)?.1)
+                } else {
+                    *anchor
+                };
                 let whole = date.floor();
                 let (month, day, last) = month_of(whole)?;
                 let day = day as f64 + (date - whole);
                 let offset = match anchor {
                     MonthAnchor::CalendarDay(anchor) => {
-                        (day - (*anchor).min(last) as f64) / last as f64
+                        (day - anchor.min(last) as f64) / last as f64
                     }
                     MonthAnchor::LastObservationDay(anchor) => {
                         // Excel projects from the last observation's day. A
                         // nominal anchor such as February 30 can fall in March.
-                        let delta = day - *anchor as f64;
+                        let delta = day - anchor as f64;
                         if delta >= 0.0 {
                             delta / last as f64
                         } else {
