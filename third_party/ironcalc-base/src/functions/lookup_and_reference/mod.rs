@@ -521,7 +521,7 @@ impl<'a> Model<'a> {
         self.table_lookup(args, cell, false)
     }
 
-    fn table_lookup_scalar_operand(
+    fn legacy_lookup_scalar_operand(
         &mut self,
         argument: &Node,
         cell: CellReferenceIndex,
@@ -547,7 +547,7 @@ impl<'a> Model<'a> {
         argument: &Node,
         cell: CellReferenceIndex,
     ) -> Result<Option<i32>, CalcResult> {
-        let (value, collection) = self.table_lookup_scalar_operand(argument, cell);
+        let (value, collection) = self.legacy_lookup_scalar_operand(argument, cell);
         let Some(value) = value else {
             return Ok(None);
         };
@@ -565,6 +565,24 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn legacy_lookup_key(
+        &mut self,
+        argument: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<CalcResult, CalcResult> {
+        let (value, _) = self.legacy_lookup_scalar_operand(argument, cell);
+        match value {
+            Some(error @ CalcResult::Error { .. }) => Err(error),
+            Some(CalcResult::EmptyCell | CalcResult::EmptyArg) => Ok(CalcResult::Number(0.0)),
+            Some(value) => Ok(value),
+            None => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a single lookup value".into(),
+            )),
+        }
+    }
+
     fn table_lookup(
         &mut self,
         args: &[Node],
@@ -574,10 +592,9 @@ impl<'a> Model<'a> {
         if !(3..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let lookup_value = match self.evaluate_node_in_context(&args[0], cell) {
-            error @ CalcResult::Error { .. } => return error,
-            CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
-            target => target,
+        let lookup_value = match self.legacy_lookup_key(&args[0], cell) {
+            Ok(target) => target,
+            Err(error) => return error,
         };
         let table = match self.evaluate_node_with_reference(&args[1], cell) {
             CalcResult::Range { left, right } => Some(LookupTable::Range { left, right }),
@@ -593,7 +610,7 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         let approximate = if let Some(argument) = args.get(3) {
-            let (value, _) = self.table_lookup_scalar_operand(argument, cell);
+            let (value, _) = self.legacy_lookup_scalar_operand(argument, cell);
             let Some(value) = value else {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected boolean".into());
             };
@@ -656,10 +673,9 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let target = match self.evaluate_node_in_context(&args[0], cell) {
-            error @ CalcResult::Error { .. } => return error,
-            CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
-            target => target,
+        let target = match self.legacy_lookup_key(&args[0], cell) {
+            Ok(target) => target,
+            Err(error) => return error,
         };
         let not_found = CalcResult::new_error(Error::NA, cell, "Not found".into());
         let invalid = CalcResult::new_error(Error::VALUE, cell, "Invalid lookup argument".into());

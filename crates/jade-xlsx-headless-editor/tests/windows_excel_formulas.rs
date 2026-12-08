@@ -5685,6 +5685,13 @@ fn windows_excel_legacy_lookup_localized_tables_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_legacy_lookup_key_origins() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-key-origins.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
