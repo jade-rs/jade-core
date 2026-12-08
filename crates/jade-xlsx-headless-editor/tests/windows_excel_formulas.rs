@@ -3761,6 +3761,13 @@ fn windows_excel_error_function_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_base_zero_padding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-base-zero-padding.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
