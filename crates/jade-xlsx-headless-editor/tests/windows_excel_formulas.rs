@@ -2877,6 +2877,20 @@ fn windows_excel_dollarfr_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_fixed_arguments_and_rounding() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-fixed-arguments-and-rounding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_fixed_array_defaults() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-fixed-array-defaults.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
