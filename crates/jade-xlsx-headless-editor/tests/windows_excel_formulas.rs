@@ -3185,6 +3185,27 @@ fn r20_substitute_boundaries_match_windows_excel() {
     ));
 }
 
+#[test]
+fn windows_excel_lookup_scalar_arguments_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-scalar-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lookup_result_projection_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-result-projection.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lookup_result_grid_edge_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-result-grid-edge.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

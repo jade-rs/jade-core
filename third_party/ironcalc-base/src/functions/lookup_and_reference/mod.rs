@@ -564,23 +564,53 @@ impl<'a> Model<'a> {
         } else {
             table.first_column(self, cell)
         };
+        let position = lookup_approximate_index(&target, &keys);
         let result = if let Some(argument) = args.get(2) {
-            let results = match self.evaluate_node_with_reference(argument, cell) {
-                value @ (CalcResult::Range { .. } | CalcResult::Array(_)) => {
-                    match self.as_vector(value, cell) {
-                        Ok(results) => results,
-                        Err(_) => return not_found,
+            match self.evaluate_node_with_reference(argument, cell) {
+                CalcResult::Range { left, right } => {
+                    let Some(index) = position else {
+                        return not_found;
+                    };
+                    // An Excel result reference can extend from its first cell
+                    // beyond the declared range. Its own direction determines
+                    // which cell to read, including horizontal single cells.
+                    let (row, column) = if left.row == right.row {
+                        (left.row, left.column + index as i32)
+                    } else if left.column == right.column {
+                        (left.row + index as i32, left.column)
+                    } else {
+                        return not_found;
+                    };
+                    if row > LAST_ROW || column > LAST_COLUMN {
+                        CalcResult::EmptyCell
+                    } else {
+                        self.evaluate_cell(CellReferenceIndex {
+                            row,
+                            column,
+                            sheet: left.sheet,
+                        })
                     }
                 }
-                value @ CalcResult::Number(_) => vec![value],
+                value @ CalcResult::Array(_) => {
+                    let Ok(results) = self.as_vector(value, cell) else {
+                        return not_found;
+                    };
+                    position
+                        .and_then(|index| results.into_iter().nth(index))
+                        .unwrap_or(not_found)
+                }
+                value @ CalcResult::Number(_) => {
+                    if position == Some(0) {
+                        value
+                    } else {
+                        not_found
+                    }
+                }
                 error @ CalcResult::Error { .. } => return error,
                 _ => return invalid,
-            };
-            lookup_approximate_index(&target, &keys)
-                .and_then(|index| results.into_iter().nth(index))
-                .unwrap_or(not_found)
+            }
         } else {
-            match lookup_approximate_index(&target, &keys) {
+            match position {
                 Some(index) if horizontal => table.get(self, table.rows() - 1, index as i32, cell),
                 Some(index) => table.get(self, index as i32, table.columns() - 1, cell),
                 None => not_found,
