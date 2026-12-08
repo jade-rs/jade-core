@@ -523,8 +523,15 @@ impl<'a> Model<'a> {
         if !(1.0..=3.0).contains(&style) || !value.is_finite() || value < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "Out of range".to_string());
         }
-        let digits = if value < 1e16 {
-            (value.round() as u64).to_string()
+        let digits = if (1e14..1e16).contains(&value) {
+            let unit = if value < 1e15 { 1.0 } else { 10.0 };
+            let lower = (value / unit).floor() * unit;
+            let rounded = if value - lower > unit / 2.0 {
+                lower + unit
+            } else {
+                lower
+            };
+            format!("{rounded:.0}")
         } else {
             format_decimal_abs(value, 0)
         };
