@@ -45,6 +45,35 @@ use super::Node;
 ///
 /// Assumes formula return a scalar
 pub fn add_implicit_intersection(node: &mut Node, add: bool) {
+    add_implicit_intersection_in_context(node, add, false);
+}
+
+// Legacy ROW and COLUMN produce only their first coordinate unless their
+// enclosing expression requests arrays. That decision is independent of
+// whether an argument can also accept a multi-cell reference.
+fn coordinate_array_argument(kind: &Function, index: usize, inherited: bool) -> bool {
+    match kind {
+        Function::Sumproduct | Function::Mmult | Function::Rows | Function::Columns => true,
+        Function::Index if index == 0 => true,
+        Function::Lookup if index != 0 => true,
+        Function::If => false,
+        _ => inherited,
+    }
+}
+
+fn intersect_coordinates(node: &Node, coordinate_array: bool) -> bool {
+    !coordinate_array
+        && matches!(
+            node,
+            Node::FunctionKind {
+                kind: Function::Row | Function::Column,
+                ..
+            }
+        )
+        && !matches!(run_static_analysis_on_node(node), StaticResult::Scalar)
+}
+
+fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
     match node {
         Node::BooleanKind(_)
         | Node::NumberKind(_)
@@ -63,13 +92,13 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
         Node::ImplicitIntersection { child, .. } => {
             // We need to check wether the II can be automatic or not
             let mut new_node = child.as_ref().clone();
-            add_implicit_intersection(&mut new_node, add);
+            add_implicit_intersection_in_context(&mut new_node, add, coordinate_array);
             if matches!(&new_node, Node::ImplicitIntersection { .. }) {
                 *node = new_node
             }
         }
         Node::SpillRangeOperator { child } => {
-            add_implicit_intersection(child, add);
+            add_implicit_intersection_in_context(child, add, coordinate_array);
         }
         Node::RangeKind {
             row1,
@@ -103,7 +132,7 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
         }
         Node::ReferenceUnion(areas) => {
             for area in areas {
-                add_implicit_intersection(area, false);
+                add_implicit_intersection_in_context(area, false, coordinate_array);
             }
             if add {
                 *node = Node::ImplicitIntersection {
@@ -125,14 +154,16 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
         }
 
         // operations
-        Node::UnaryKind { right, .. } => add_implicit_intersection(right, add),
+        Node::UnaryKind { right, .. } => {
+            add_implicit_intersection_in_context(right, add, coordinate_array)
+        }
         Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right, .. }
         | Node::CompareKind { left, right, .. } => {
-            add_implicit_intersection(left, add);
-            add_implicit_intersection(right, add);
+            add_implicit_intersection_in_context(left, add, coordinate_array);
+            add_implicit_intersection_in_context(right, add, coordinate_array);
         }
 
         Node::DefinedNameKind(v) => {
@@ -175,16 +206,21 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
                             StaticResult::Range(_, _) | StaticResult::Unknown
                         )
                     };
-                add_implicit_intersection(&mut args[index], child_add);
+                add_implicit_intersection_in_context(
+                    &mut args[index],
+                    child_add,
+                    coordinate_array_argument(kind, index, coordinate_array),
+                );
             }
             // There are some function that will never add an automatic II:
             let new_function = matches!(kind, Function::Let | Function::Lambda);
-            if !new_function
-                && add
-                && matches!(
-                    run_static_analysis_on_node(node),
-                    StaticResult::Range(_, _) | StaticResult::Unknown
-                )
+            if intersect_coordinates(node, coordinate_array)
+                || (!new_function
+                    && add
+                    && matches!(
+                        run_static_analysis_on_node(node),
+                        StaticResult::Range(_, _) | StaticResult::Unknown
+                    ))
             {
                 *node = Node::ImplicitIntersection {
                     automatic: true,
@@ -214,6 +250,14 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
 /// `add` mirrors the flag in `add_implicit_intersection` and must start `true`
 /// (a formula is evaluated in a scalar context).
 pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
+    remove_redundant_implicit_intersection_in_context(node, add, false);
+}
+
+fn remove_redundant_implicit_intersection_in_context(
+    node: &mut Node,
+    add: bool,
+    coordinate_array: bool,
+) {
     match node {
         // Leaves and nodes that never contain a nested implicit intersection.
         Node::BooleanKind(_)
@@ -237,39 +281,45 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
         | Node::LambdaCallKind { .. } => {}
         Node::ReferenceUnion(areas) => {
             for area in areas {
-                remove_redundant_implicit_intersection(area, false);
+                remove_redundant_implicit_intersection_in_context(area, false, coordinate_array);
             }
         }
         Node::ImplicitIntersection { child, .. } => {
-            if add {
+            if add || intersect_coordinates(child, coordinate_array) {
                 // Would `add_implicit_intersection` re-insert this operator on
                 // import? Probe the child in a scalar context to find out.
                 let mut probe = child.as_ref().clone();
-                add_implicit_intersection(&mut probe, true);
+                add_implicit_intersection_in_context(&mut probe, add, coordinate_array);
                 if matches!(probe, Node::ImplicitIntersection { .. }) {
                     // Redundant: drop the operator and keep cleaning the child.
                     // The child is still in the same (scalar) context, so recurse
                     // with `add` to also remove any nested redundant operators.
                     let mut inner = child.as_ref().clone();
-                    remove_redundant_implicit_intersection(&mut inner, add);
+                    remove_redundant_implicit_intersection_in_context(
+                        &mut inner,
+                        add,
+                        coordinate_array,
+                    );
                     *node = inner;
                     return;
                 }
             }
             // Meaningful operator: keep it, but still clean any nested ones.
-            remove_redundant_implicit_intersection(child, false);
+            remove_redundant_implicit_intersection_in_context(child, false, coordinate_array);
         }
         Node::SpillRangeOperator { child } => {
-            remove_redundant_implicit_intersection(child, add);
+            remove_redundant_implicit_intersection_in_context(child, add, coordinate_array);
         }
-        Node::UnaryKind { right, .. } => remove_redundant_implicit_intersection(right, add),
+        Node::UnaryKind { right, .. } => {
+            remove_redundant_implicit_intersection_in_context(right, add, coordinate_array)
+        }
         Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right, .. }
         | Node::CompareKind { left, right, .. } => {
-            remove_redundant_implicit_intersection(left, add);
-            remove_redundant_implicit_intersection(right, add);
+            remove_redundant_implicit_intersection_in_context(left, add, coordinate_array);
+            remove_redundant_implicit_intersection_in_context(right, add, coordinate_array);
         }
         Node::FunctionKind { kind, args } => {
             let arg_count = args.len();
@@ -279,7 +329,11 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
                 // (ranges/arrays) are not.
                 let child_add = matches!(signature[index], Signature::Scalar)
                     && (*kind != Function::If || index == 0 || add);
-                remove_redundant_implicit_intersection(&mut args[index], child_add);
+                remove_redundant_implicit_intersection_in_context(
+                    &mut args[index],
+                    child_add,
+                    coordinate_array_argument(kind, index, coordinate_array),
+                );
             }
         }
     };
@@ -525,6 +579,27 @@ fn static_analysis_indirect(_args: &[Node]) -> StaticResult {
 fn static_analysis_index(_args: &[Node]) -> StaticResult {
     // INDEX has two forms, but they are indistinguishable at parse time.
     StaticResult::Unknown
+}
+
+fn static_analysis_coordinates(args: &[Node], by_row: bool) -> StaticResult {
+    let [arg] = args else {
+        return StaticResult::Scalar;
+    };
+    // A function such as IF can preserve the selected reference here even
+    // when its ordinary scalar analysis only considers the condition.
+    if matches!(arg, Node::FunctionKind { .. }) {
+        return StaticResult::Unknown;
+    }
+    match run_static_analysis_on_node(arg) {
+        StaticResult::Range(row_span, _) if by_row && row_span != 0 => {
+            StaticResult::Array(row_span.abs() + 1, 1)
+        }
+        StaticResult::Range(_, column_span) if !by_row && column_span != 0 => {
+            StaticResult::Array(1, column_span.abs() + 1)
+        }
+        StaticResult::Unknown => StaticResult::Unknown,
+        _ => StaticResult::Scalar,
+    }
 }
 
 #[derive(Clone)]
@@ -1023,7 +1098,15 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Atan => args_signature_scalars(arg_count, 1, 0),
         Function::Atan2 => args_signature_scalars(arg_count, 2, 0),
         Function::Atanh => args_signature_scalars(arg_count, 1, 0),
-        Function::Choose => vec![Signature::Scalar; arg_count],
+        Function::Choose => {
+            if arg_count == 0 {
+                vec![]
+            } else {
+                let mut signature = vec![Signature::Vector; arg_count];
+                signature[0] = Signature::Scalar;
+                signature
+            }
+        }
         Function::Column => args_signature_row(arg_count),
         Function::Columns => args_signature_one_vector(arg_count),
         Function::Ln => args_signature_scalars(arg_count, 1, 0),
@@ -1695,7 +1778,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Atan2 => scalar_arguments(args),
         Function::Atanh => scalar_arguments(args),
         Function::Choose => scalar_arguments(args),
-        Function::Column => not_implemented(args),
+        Function::Column => static_analysis_coordinates(args, false),
         Function::Columns => not_implemented(args),
         Function::Cos => scalar_arguments(args),
         Function::Cosh => scalar_arguments(args),
@@ -1748,7 +1831,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Lookup => not_implemented(args),
         Function::Match => scalar_argument_shapes(args.iter().take(1).chain(args.iter().skip(2))),
         Function::Offset => static_analysis_offset(args),
-        Function::Row => StaticResult::Scalar,
+        Function::Row => static_analysis_coordinates(args, true),
         Function::Rows => not_implemented(args),
         Function::Vlookup => not_implemented(args),
         Function::Vstack => StaticResult::Unknown,

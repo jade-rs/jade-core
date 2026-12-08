@@ -643,20 +643,52 @@ impl<'a> Model<'a> {
         }
     }
 
-    // ROW([reference])
-    // If reference is not present returns the row of the present cell.
-    // Otherwise returns the row number of reference
     pub(crate) fn fn_row(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.reference_coordinates(args, cell, true, false)
+    }
+
+    pub(crate) fn reference_coordinates(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        by_row: bool,
+        intersect: bool,
+    ) -> CalcResult {
         if args.len() > 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        if args.is_empty() {
-            return CalcResult::Number(cell.row as f64);
+        let coordinate = |reference: CellReferenceIndex| {
+            if by_row {
+                reference.row
+            } else {
+                reference.column
+            }
+        };
+        let Some(reference) = args.first() else {
+            return CalcResult::Number(coordinate(cell) as f64);
+        };
+        let range = match self.get_reference(reference, cell) {
+            Ok(range) => range,
+            Err(error) => return error,
+        };
+        let left = coordinate(range.left);
+        let right = coordinate(range.right);
+        let first = left.min(right);
+        let last = left.max(right);
+        if intersect || first == last {
+            return CalcResult::Number(first as f64);
         }
-        match self.get_reference(&args[0], cell) {
-            Ok(c) => CalcResult::Number(c.left.row as f64),
-            Err(s) => s,
+        let len = (last - first + 1) as usize;
+        let (rows, columns) = if by_row { (len, 1) } else { (1, len) };
+        if let Some((error, message)) = super::check_array_size(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
         }
+        let numbers = (first..=last).map(|number| ArrayNode::Number(number as f64));
+        CalcResult::Array(if by_row {
+            numbers.map(|number| vec![number]).collect()
+        } else {
+            vec![numbers.collect()]
+        })
     }
 
     // ROWS(range)
@@ -692,21 +724,8 @@ impl<'a> Model<'a> {
         }
     }
 
-    // COLUMN([reference])
-    // If reference is not present returns the column of the present cell.
-    // Otherwise returns the column number of reference
     pub(crate) fn fn_column(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        if args.is_empty() {
-            return CalcResult::Number(cell.column as f64);
-        }
-
-        match self.get_reference(&args[0], cell) {
-            Ok(range) => CalcResult::Number(range.left.column as f64),
-            Err(s) => s,
-        }
+        self.reference_coordinates(args, cell, false, false)
     }
 
     /// CHOOSE(index_num, value1, [value2], ...)

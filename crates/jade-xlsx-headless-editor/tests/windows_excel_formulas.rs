@@ -34,7 +34,10 @@ fn windows_excel_reference_union_scalars() {
 
 fn compare_imported_and_reauthored_formulas(bytes: &[u8]) {
     compare_formulas(bytes);
+    compare_imported_formulas(bytes);
+}
 
+fn compare_imported_formulas(bytes: &[u8]) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
     let expected: Vec<_> = (2..=rows)
@@ -837,14 +840,14 @@ fn windows_excel_trimmean_controls() {
 
 #[test]
 fn windows_excel_offset_geometry() {
-    compare_formulas(include_bytes!(
+    compare_imported_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-offset-geometry.xlsx"
     ));
 }
 
 #[test]
 fn windows_excel_offset_fractions() {
-    compare_formulas(include_bytes!(
+    compare_imported_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-offset-fractions.xlsx"
     ));
 }
@@ -1941,7 +1944,7 @@ fn windows_excel_indirect_a1() {
 
 #[test]
 fn windows_excel_indirect_r1c1() {
-    compare_formulas(include_bytes!(
+    compare_imported_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-indirect-r1c1.xlsx"
     ));
 }
@@ -2730,6 +2733,47 @@ fn windows_excel_amor_calendar_1904() {
 }
 
 #[test]
+fn windows_excel_reference_axis_vectors() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-reference-axis-vectors.xlsx");
+    compare_imported_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+    workbook
+        .set_cells(
+            "Cases",
+            &[
+                ("D2".to_string(), CellInput::Formula("=ROW(Z2:Z4)".into())),
+                (
+                    "E2".to_string(),
+                    CellInput::Formula("=COLUMN(Z2:AB2)".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    let reopened = HeadlessWorkbook::open(&workbook.export_bytes().unwrap()).unwrap();
+    for book in [&workbook, &reopened] {
+        for (cell, coordinate) in [
+            ("D2", 2.0),
+            ("D3", 3.0),
+            ("D4", 4.0),
+            ("E2", 26.0),
+            ("F2", 27.0),
+            ("G2", 28.0),
+        ] {
+            assert_eq!(book.cell("Cases", cell).unwrap().number, Some(coordinate));
+        }
+    }
+}
+
+#[test]
+fn windows_excel_reference_axis_legacy() {
+    compare_imported_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-axis-legacy.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_amor_date_operands() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-amor-date-operands.xlsx"
@@ -2789,6 +2833,13 @@ fn windows_excel_amordegrc_calendar() {
 fn windows_excel_amorlinc_calendar() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-amorlinc-calendar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_axis_cse() {
+    compare_imported_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-axis-cse.xlsx"
     ));
 }
 
