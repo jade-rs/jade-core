@@ -16,12 +16,20 @@ fn circular_trig(angle: f64, operation: fn((f64, f64)) -> f64) -> Result<f64, Er
     Ok(operation(excel_sin_cos(angle)))
 }
 
+fn flush_trig_underflow(value: f64) -> f64 {
+    if value.is_subnormal() {
+        0.0
+    } else {
+        value
+    }
+}
+
 fn hyperbolic_exponential(value: f64, operation: fn(f64) -> f64) -> Result<f64, Error> {
     // Excel's SINH and COSH stop at the overflow boundary of EXP(abs(value)).
     if value.abs() > f64::MAX.ln() {
         return Err(Error::NUM);
     }
-    Ok(operation(value))
+    Ok(flush_trig_underflow(operation(value)))
 }
 
 fn inverse_sine(value: f64) -> f64 {
@@ -745,8 +753,8 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_tan, |f| circular_trig(f, |(sine, cosine)| sine / cosine));
     single_number_fn!(fn_sinh, |f| hyperbolic_exponential(f, f64::sinh));
     single_number_fn!(fn_cosh, |f| hyperbolic_exponential(f, f64::cosh));
-    single_number_fn!(fn_tanh, |f| Ok(f64::tanh(f)));
-    single_number_fn!(fn_asin, |f| Ok(inverse_sine(f)));
+    single_number_fn!(fn_tanh, |f| Ok(flush_trig_underflow(f64::tanh(f))));
+    single_number_fn!(fn_asin, |f| Ok(flush_trig_underflow(inverse_sine(f))));
     single_number_fn!(fn_acos, |f| Ok(FRAC_PI_2 - inverse_sine(f)));
     single_number_fn!(fn_atan, |f| Ok(f64::atan(f)));
     single_number_fn!(fn_asinh, |f: f64| {
@@ -784,17 +792,20 @@ impl<'a> Model<'a> {
             Ok(v + PI)
         }
     });
-    single_number_fn!(fn_acoth, |f: f64| if f.abs() == 1.0 {
-        Err(Error::NUM)
-    } else {
-        Ok(0.5 * (f64::ln((f + 1.0) / (f - 1.0))))
+    single_number_fn!(fn_acoth, |f: f64| {
+        let magnitude = f.abs();
+        if magnitude <= 1.0 {
+            return Err(Error::NUM);
+        }
+        let inverse = (2.0 / (magnitude - 1.0)).ln_1p() * 0.5;
+        Ok(flush_trig_underflow(inverse.copysign(f)))
     });
-    single_number_fn!(fn_cot, |f| if f == 0.0 {
+    single_number_fn!(fn_cot, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else {
         circular_trig(f, |(sine, cosine)| cosine / sine)
     });
-    single_number_fn!(fn_coth, |f: f64| if f == 0.0 {
+    single_number_fn!(fn_coth, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else if f.abs() > 20.0 {
         // for values > 20.0 this is exact in f64
@@ -802,18 +813,18 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::cosh(f) / f64::sinh(f))
     });
-    single_number_fn!(fn_csc, |f| if f == 0.0 {
+    single_number_fn!(fn_csc, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else {
         circular_trig(f, |(sine, _)| sine.recip())
     });
-    single_number_fn!(fn_csch, |f| if f == 0.0 {
+    single_number_fn!(fn_csch, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else {
-        Ok(1.0 / f64::sinh(f))
+        Ok(flush_trig_underflow(f64::sinh(f).recip()))
     });
     single_number_fn!(fn_sec, |f| circular_trig(f, |(_, cosine)| cosine.recip()));
-    single_number_fn!(fn_sech, |f| Ok(1.0 / f64::cosh(f)));
+    single_number_fn!(fn_sech, |f| Ok(flush_trig_underflow(f64::cosh(f).recip())));
     single_number_fn!(fn_exp, |f: f64| Ok(f64::exp(f)));
     pub(crate) fn fn_fact(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.factorial_argument(args, cell, false)
@@ -872,8 +883,8 @@ impl<'a> Model<'a> {
             Ok(f64::signum(f))
         }
     });
-    single_number_fn!(fn_degrees, |f| Ok(f * (180.0 / PI)));
-    single_number_fn!(fn_radians, |f| Ok(f * (PI / 180.0)));
+    single_number_fn!(fn_degrees, |f| Ok(flush_trig_underflow(f * (180.0 / PI))));
+    single_number_fn!(fn_radians, |f| Ok(flush_trig_underflow(f * (PI / 180.0))));
     single_number_fn!(fn_odd, |f| {
         let sign = f64::signum(f);
         Ok(sign * (f64::ceil((f64::abs(f) - 1.0) / 2.0) * 2.0 + 1.0))

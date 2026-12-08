@@ -3108,6 +3108,27 @@ fn r20_replace_boundaries_match_windows_excel() {
     ));
 }
 
+#[test]
+fn windows_excel_reciprocal_trig_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reciprocal-trig-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reciprocal_trig_nested_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reciprocal-trig-nested-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trig_output_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-output-underflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
