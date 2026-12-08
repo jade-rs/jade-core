@@ -3537,6 +3537,13 @@ fn windows_excel_rounding_modern_multiple_boundaries_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_power_observed_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-power-observed-underflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
