@@ -70,24 +70,32 @@ fn address_sheet_prefix(name: &str) -> String {
 impl<'a> Model<'a> {
     // ── ADDRESS ───────────────────────────────────────────────────────────────
 
-    fn address_dated_clock_number(&self, text: &str) -> Option<f64> {
-        let (date, clock) = text.split_once(' ')?;
+    fn address_date_number(&self, text: &str) -> Option<f64> {
+        let text = text.trim_end_matches(' ');
+        let (date, clock) = text
+            .split_once(' ')
+            .map_or((text, None), |(date, clock)| (date, Some(clock)));
         let separator = if date.contains('/') { '/' } else { '-' };
         let mut parts = date.split(separator);
         let year = parts.next()?;
         let month = parts.next()?;
+        let day = parts.next();
         let month_or_day = |part: &str| {
             (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
         };
         if year.len() != 4
             || !year.bytes().all(|byte| byte.is_ascii_digit())
             || !month_or_day(month)
-            || parts.next().is_some_and(|day| !month_or_day(day))
+            || day.is_some_and(|day| clock.is_none() || !month_or_day(day))
             || parts.next().is_some()
         {
             return None;
         }
-        Some(self.conversion_temporal_number(date)? + parse_timevalue_clock(clock)?)
+        let time = match clock {
+            Some(clock) => parse_timevalue_clock(clock)?,
+            None => 0.0,
+        };
+        Some(self.conversion_temporal_number(date)? + time)
     }
 
     fn get_address_number(
@@ -115,7 +123,7 @@ impl<'a> Model<'a> {
                 if text.starts_with(char::is_whitespace) {
                     return None;
                 }
-                parse_timevalue_clock(text).or_else(|| self.address_dated_clock_number(&normalized))
+                parse_timevalue_clock(text).or_else(|| self.address_date_number(&normalized))
             });
             if let Some(number) = number {
                 return Ok(number);
