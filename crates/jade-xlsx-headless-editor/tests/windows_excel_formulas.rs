@@ -3740,6 +3740,13 @@ fn windows_excel_searchb_two_byte_literal_wildcard() {
     ));
 }
 
+#[test]
+fn windows_excel_decimal_rounding_clock_fractions() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-clock-fractions.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
