@@ -3038,6 +3038,27 @@ fn windows_excel_yieldmat_stable_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_mean_extreme_holdout_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mean-extreme-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_disc_epoch_edge_1904_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-disc-epoch-edge-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_disc_epoch_edge_1900_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-disc-epoch-edge-1900.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
