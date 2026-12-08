@@ -3,12 +3,9 @@ use std::fmt;
 use crate::{
     calc_result::CalcResult,
     constants::{LAST_COLUMN, LAST_ROW},
-    expressions::{
-        lexer::util::get_tokens,
-        parser::Node,
-        token::{Error, OpSum, TokenType},
-        types::CellReferenceIndex,
-    },
+    expressions::{parser::Node, token::Error, types::CellReferenceIndex},
+    formatter::format::parse_conversion_number_text,
+    locale::Locale,
     model::Model,
     number_format::to_precision,
 };
@@ -87,112 +84,48 @@ impl fmt::Display for Complex {
     }
 }
 
-fn parse_complex_number_with_suffix(s: &str) -> Result<(f64, f64, Option<Suffix>), String> {
-    // Check for i, j, -i, -j
-    let (sign, s) = match s.strip_prefix('-') {
-        Some(r) => (-1.0, r),
-        None => (1.0, s),
+fn parse_complex_number_with_suffix(
+    text: &str,
+    locale: &Locale,
+) -> Result<(f64, f64, Option<Suffix>), String> {
+    let s = text.trim_matches(' ');
+    let error = || format!("Not a complex number: {text}");
+    let number = |component| parse_conversion_number_text(component, locale).ok_or_else(error);
+    let (body, suffix) = if let Some(body) = s.strip_suffix('i') {
+        (body, Suffix::I)
+    } else if let Some(body) = s.strip_suffix('j') {
+        (body, Suffix::J)
+    } else {
+        return Ok((number(s)?, 0.0, None));
     };
-    match s {
-        "i" => return Ok((0.0, sign, Some(Suffix::I))),
-        "j" => return Ok((0.0, sign, Some(Suffix::J))),
-        _ => {
-            // Let it go
-        }
+
+    // With a suffix, the first sign outside an exponent separates the
+    // real part from the imaginary part. A leading sign belongs to a coefficient.
+    let bytes = body.as_bytes();
+    let split = bytes.iter().enumerate().skip(1).find_map(|(index, byte)| {
+        (matches!(byte, b'+' | b'-') && !matches!(bytes[index - 1], b'e' | b'E')).then_some(index)
+    });
+    let (real, imaginary) = if let Some(index) = split {
+        let sign = if bytes[index] == b'-' { -1.0 } else { 1.0 };
+        let coefficient = &body[index + 1..];
+        let magnitude = if coefficient.is_empty() {
+            1.0
+        } else {
+            number(coefficient)?
+        };
+        (number(&body[..index])?, sign * magnitude)
+    } else {
+        let imaginary = match body {
+            "" | "+" => 1.0,
+            "-" => -1.0,
+            coefficient => number(coefficient)?,
+        };
+        (0.0, imaginary)
     };
 
-    // TODO: This is an overuse
-    let tokens = get_tokens(s);
-
-    // There has to be 1, 2 3, or 4 tokens
-    // number
-    // number suffix
-    // number1+suffix
-    // number1+number2 suffix
-
-    match tokens.len() {
-        1 => {
-            // Real number
-            let number1 = match tokens[0].token {
-                TokenType::Number(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            Ok((sign * number1, 0.0, None))
-        }
-        2 => {
-            // number2 i
-            let number2 = match tokens[0].token {
-                TokenType::Number(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            let suffix = match &tokens[1].token {
-                TokenType::Ident(w) => match w.as_str() {
-                    "i" => Suffix::I,
-                    "j" => Suffix::J,
-                    _ => return Err(format!("Not a complex number: {s}")),
-                },
-                _ => {
-                    return Err(format!("Not a complex number: {s}"));
-                }
-            };
-            Ok((0.0, sign * number2, Some(suffix)))
-        }
-        3 => {
-            let number1 = match tokens[0].token {
-                TokenType::Number(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            let operation = match &tokens[1].token {
-                TokenType::Addition(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            let suffix = match &tokens[2].token {
-                TokenType::Ident(w) => match w.as_str() {
-                    "i" => Suffix::I,
-                    "j" => Suffix::J,
-                    _ => return Err(format!("Not a complex number: {s}")),
-                },
-                _ => {
-                    return Err(format!("Not a complex number: {s}"));
-                }
-            };
-            let number2 = if matches!(operation, OpSum::Minus) {
-                -1.0
-            } else {
-                1.0
-            };
-            Ok((sign * number1, number2, Some(suffix)))
-        }
-        4 => {
-            let number1 = match tokens[0].token {
-                TokenType::Number(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            let operation = match &tokens[1].token {
-                TokenType::Addition(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            let mut number2 = match tokens[2].token {
-                TokenType::Number(f) => f,
-                _ => return Err(format!("Not a complex number: {s}")),
-            };
-            let suffix = match &tokens[3].token {
-                TokenType::Ident(w) => match w.as_str() {
-                    "i" => Suffix::I,
-                    "j" => Suffix::J,
-                    _ => return Err(format!("Not a complex number: {s}")),
-                },
-                _ => {
-                    return Err(format!("Not a complex number: {s}"));
-                }
-            };
-            if matches!(operation, OpSum::Minus) {
-                number2 = -number2
-            }
-            Ok((sign * number1, number2, Some(suffix)))
-        }
-        _ => Err(format!("Not a complex number: {s}")),
-    }
+    // A written '-0i' represents the same axis as '+0i'.
+    let imaginary = if imaginary == 0.0 { 0.0 } else { imaginary };
+    Ok((real, imaginary, Some(suffix)))
 }
 
 impl<'a> Model<'a> {
@@ -222,7 +155,7 @@ impl<'a> Model<'a> {
             _ => {}
         }
         let text = self.cast_to_string(value, cell)?;
-        parse_complex_number_with_suffix(&text)
+        parse_complex_number_with_suffix(&text, self.locale)
             .map_err(|message| CalcResult::new_error(Error::NUM, cell, message))
     }
 
@@ -791,10 +724,11 @@ impl<'a> Model<'a> {
         }
         let (mut x, mut y) = (f64::from(product), 0.0);
         let mut suffix = None;
+        let locale = self.locale;
         let mut accumulate = |value| -> Result<(), CalcResult> {
             let (next_x, next_y, next_suffix) = match value {
                 CalcResult::Number(value) => (value, 0.0, None),
-                CalcResult::String(value) => parse_complex_number_with_suffix(&value)
+                CalcResult::String(value) => parse_complex_number_with_suffix(&value, locale)
                     .map_err(|message| CalcResult::new_error(Error::NUM, cell, message))?,
                 CalcResult::EmptyCell | CalcResult::EmptyArg => (0.0, 0.0, None),
                 error @ CalcResult::Error { .. } => return Err(error),
@@ -917,7 +851,8 @@ mod tests {
     use super::parse_complex_number_with_suffix;
 
     fn parse(text: &str) -> Result<(f64, f64, Suffix), String> {
-        parse_complex_number_with_suffix(text)
+        let locale = crate::locale::get_locale("en").unwrap();
+        parse_complex_number_with_suffix(text, locale)
             .map(|(x, y, suffix)| (x, y, suffix.unwrap_or(Suffix::I)))
     }
 
