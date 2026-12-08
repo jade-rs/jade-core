@@ -803,6 +803,13 @@ fn unary_full_columns_match_windows_excel() {
     compare_in_place_formulas(bytes, 2..=10, 0, 9);
 }
 
+#[test]
+fn choose_single_cell_indices_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-choose-single-cell-indices.xlsx");
+    compare_in_place_formulas(bytes, 2..=148, 8, 147);
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,

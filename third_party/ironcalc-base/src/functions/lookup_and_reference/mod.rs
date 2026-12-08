@@ -714,8 +714,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
+        let index = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
         // A scalar selects the whole value or reference without evaluating the other choices.
-        match self.get_number_or_array(&args[0], cell) {
+        match self.as_number_or_array(index, cell) {
             Ok(NumberOrArray::Number(index_num)) => {
                 let index_num = index_num as usize;
                 if index_num < 1 || index_num > (args.len() - 1) {
