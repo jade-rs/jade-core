@@ -488,6 +488,16 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         op: impl Fn(f64) -> Result<f64, Error>,
     ) -> CalcResult {
+        self.apply_number_unary_with_coercion(node, cell, Self::cast_to_number_with_finite_text, op)
+    }
+
+    pub(crate) fn apply_number_unary_with_coercion(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        cast: impl Fn(&mut Self, CalcResult, CellReferenceIndex) -> Result<f64, CalcResult>,
+        op: impl Fn(f64) -> Result<f64, Error>,
+    ) -> CalcResult {
         self.map_scalar_values_with_references(
             node,
             cell,
@@ -500,7 +510,7 @@ impl<'a> Model<'a> {
                         "LAMBDA cannot be used as a number".to_string(),
                     );
                 }
-                let number = match model.cast_to_number_with_finite_text(value, cell) {
+                let number = match cast(model, value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
