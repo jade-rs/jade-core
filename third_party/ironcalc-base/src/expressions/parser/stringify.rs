@@ -1034,7 +1034,7 @@ fn stringify(
         DefinedNameKind((name, ..), qualifier) => stringify_defined_name(name, qualifier.as_ref()),
         NamedVariableKind { name, id: _ } => name.to_string(),
         UnaryKind { kind, right } => match kind {
-            OpUnary::Minus => {
+            OpUnary::Plus | OpUnary::Minus => {
                 let needs_parentheses = match **right {
                     BooleanKind(_)
                     | NumberKind(_)
@@ -1067,7 +1067,7 @@ fn stringify(
                 };
                 if needs_parentheses {
                     format!(
-                        "-({})",
+                        "{kind}({})",
                         stringify(
                             right,
                             context,
@@ -1079,7 +1079,7 @@ fn stringify(
                     )
                 } else {
                     format!(
-                        "-{}",
+                        "{kind}{}",
                         stringify(
                             right,
                             context,

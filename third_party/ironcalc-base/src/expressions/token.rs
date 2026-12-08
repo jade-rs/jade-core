@@ -32,6 +32,7 @@ impl fmt::Display for OpCompare {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum OpUnary {
+    Plus,
     Minus,
     Percentage,
 }
@@ -39,6 +40,7 @@ pub enum OpUnary {
 impl fmt::Display for OpUnary {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            OpUnary::Plus => write!(fmt, "+"),
             OpUnary::Minus => write!(fmt, "-"),
             OpUnary::Percentage => write!(fmt, "%"),
         }

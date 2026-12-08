@@ -534,6 +534,10 @@ fn to_string_moved(
             to_string_moved(right, move_context, locale, language),
         ),
         UnaryKind { kind, right } => match kind {
+            OpUnary::Plus => format!(
+                "+({})",
+                to_string_moved(right, move_context, locale, language)
+            ),
             OpUnary::Minus => format!(
                 "-{}",
                 to_string_moved(right, move_context, locale, language)
