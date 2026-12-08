@@ -4632,6 +4632,20 @@ fn windows_excel_forecast_ets_gapped_monthly_step_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_short_month_anchors_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-short-month-anchors-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_short_month_anchors_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-short-month-anchors-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_dense_monthly_step_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-dense-monthly-step-1900.xlsx"

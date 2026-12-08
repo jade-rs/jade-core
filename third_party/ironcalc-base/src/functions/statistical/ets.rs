@@ -96,6 +96,12 @@ impl Aggregation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonthAnchor {
+    CalendarDay(u32),
+    LastObservationDay(u32),
+}
+
 /// How positions on the regular series map back to the timeline.
 #[derive(Debug, Clone, PartialEq)]
 enum Steps {
@@ -104,7 +110,7 @@ enum Steps {
     /// Dates a whole number of months apart, on the same day of the month.
     Months {
         start_month: i64,
-        start_day: u32,
+        anchor: MonthAnchor,
         months: i64,
         calendar_confidence_window: bool,
     },
@@ -153,6 +159,18 @@ fn preceding_months_length(serial: f64, months: u32) -> Option<f64> {
     Some(f64::from(
         convert_to_serial_number(current) - convert_to_serial_number(previous),
     ))
+}
+
+fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
+    let Some(anchor) = months.iter().map(|(_, day, _)| *day).max() else {
+        return false;
+    };
+    matches!(anchor, 29 | 30)
+        && months.iter().any(|(_, day, _)| *day < anchor)
+        && months
+            .iter()
+            .all(|(_, day, last)| *day == anchor.min(*last))
+        && months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -212,7 +230,17 @@ impl Series {
             let ratio = difference / step;
             (ratio - ratio.round()).abs() <= 1e-9 * ratio.max(1.0)
         });
-        let (positions, steps, step_size) = if even {
+        // Uninterrupted schedules can use the 29th or 30th even when February
+        // has fewer days. The 30th on either side of leap February can look even.
+        let may_clamp =
+            dates.len() >= 3 && step >= 28.0 && differences.iter().all(|gap| *gap <= 31.0);
+        let months: Option<Vec<_>> = if !even || may_clamp {
+            dates.iter().copied().map(month_of).collect()
+        } else {
+            None
+        };
+        let clamped = may_clamp && months.as_deref().is_some_and(is_clamped_monthly);
+        let (positions, steps, step_size) = if even && !clamped {
             let positions: Vec<usize> = dates
                 .iter()
                 .map(|date| ((date - dates[0]) / step).round() as usize)
@@ -226,14 +254,10 @@ impl Series {
                 step,
             )
         } else {
-            let months: Vec<(i64, u32, u32)> = dates
-                .iter()
-                .map(|date| month_of(*date))
-                .collect::<Option<_>>()
-                .ok_or(EtsError::Number)?;
+            let months = months.ok_or(EtsError::Number)?;
             let day = months[0].1;
             let month_ends = months.iter().all(|(_, day, last)| day == last);
-            if !month_ends && months.iter().any(|(_, other, _)| *other != day) {
+            if !clamped && !month_ends && months.iter().any(|(_, other, _)| *other != day) {
                 return Err(EtsError::Number);
             }
             let start_month = months[0].0;
@@ -296,7 +320,11 @@ impl Series {
                 positions,
                 Steps::Months {
                     start_month,
-                    start_day: if month_ends { 31 } else { day },
+                    anchor: if clamped {
+                        MonthAnchor::LastObservationDay(months[months.len() - 1].1)
+                    } else {
+                        MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
+                    },
                     months: every,
                     calendar_confidence_window,
                 },
@@ -358,17 +386,50 @@ impl Series {
             Steps::Even { start, step } => Some((date - start) / step),
             Steps::Months {
                 start_month,
-                start_day,
+                anchor,
                 months,
                 ..
             } => {
                 let whole = date.floor();
                 let (month, day, last) = month_of(whole)?;
-                let anchor = (*start_day).min(last) as f64;
-                let offset = (day as f64 + (date - whole) - anchor) / last as f64;
+                let day = day as f64 + (date - whole);
+                let offset = match anchor {
+                    MonthAnchor::CalendarDay(anchor) => {
+                        (day - (*anchor).min(last) as f64) / last as f64
+                    }
+                    MonthAnchor::LastObservationDay(anchor) => {
+                        // Excel projects from the last observation's day. A
+                        // nominal anchor such as February 30 can fall in March.
+                        let delta = day - *anchor as f64;
+                        if delta >= 0.0 {
+                            delta / last as f64
+                        } else {
+                            let preceding = preceding_months_length(whole, 1)?;
+                            if delta >= -preceding {
+                                delta / preceding
+                            } else {
+                                let before = preceding_months_length(whole, 2)? - preceding;
+                                -1.0 + (delta + preceding) / before
+                            }
+                        }
+                    }
+                };
                 Some(((month - start_month) as f64 + offset) / *months as f64)
             }
         }
+    }
+
+    pub(crate) fn accepts_target_position(&self, position: f64) -> bool {
+        position.is_finite()
+            && (position >= 0.0
+                || (position > -1.0
+                    && matches!(
+                        self.steps,
+                        Steps::Months {
+                            anchor: MonthAnchor::LastObservationDay(_),
+                            ..
+                        }
+                    )))
     }
 
     pub(crate) fn accepts_confidence_target(&self, date: f64) -> bool {
@@ -658,6 +719,9 @@ impl Smoothed {
     /// forecast within the series, the smoothed forecast past it, linearly
     /// between whole steps.
     pub(crate) fn forecast(&self, position: f64) -> f64 {
+        if position < 0.0 {
+            return self.fitted[0] + position * (self.fitted[1] - self.fitted[0]);
+        }
         let last = (self.values.len() - 1) as f64;
         let at = |whole: f64| {
             if whole <= last {
