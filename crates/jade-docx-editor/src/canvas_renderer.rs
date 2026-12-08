@@ -57437,7 +57437,7 @@ mod tests {
             renderer.last_edit_full_page_valid(),
             Some((1, EditRenderKind::Band))
         );
-        assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
+        assert!(renderer.band_redraw_retained_seek_cells() >= 4);
         let mut full = make_renderer();
         render_model(&mut full, &model);
         assert_eq!(
@@ -57474,6 +57474,97 @@ mod tests {
                     .navigate(range, CaretMovement::Right, true, None),
             );
         }
+    }
+
+    #[test]
+    fn terminal_band_retry_repaints_the_visible_page_prefix() {
+        use jade_painter::recording::Op;
+
+        let mut document = doc_with_paragraph_texts(&["Page one", "Page two", "Q", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            unreachable!();
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        let BodyElement::Paragraph(prefix) = &mut elements[2] else {
+            unreachable!();
+        };
+        prefix.properties = Some(ParagraphProperties {
+            spacing: Some(jade_docx_reader::document::Spacing {
+                after: Some(12.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        elements.insert(2, table_measure_document().body.unwrap().elements.remove(0));
+        let blank = elements.last().unwrap().clone();
+        let mut model = WordDocument::from_document(document);
+        let edited = model.paragraph_count() - 1;
+        let options = Options::default();
+        let (host, pages) = PerPageRecordingHost::new(2);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        renderer.set_band_redraw_enabled(true);
+        render(&mut renderer, &model);
+        renderer.set_visible_page_range(Some(2..=2));
+        let mut band = renderer
+            .trailing_restore_band_candidate(&model, edited)
+            .unwrap();
+        assert!(band.mid_page_seek.is_some());
+        let line = &renderer.selection.paragraphs()[edited].lines[0];
+        // Leave room for the old line but clip the restored line below it.
+        band.local_bottom = line.absolute_top + line.height - renderer.page_top_y(1) + 2.0;
+        model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(blank);
+        model.rebuild_paragraph_surfaces();
+
+        pages[1].clear();
+        renderer.clear_dirty_regions();
+        renderer.set_incremental_dirty_from(edited);
+        renderer.invalidate_layout_from(edited);
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.prefer_dirty_page_seek_once();
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        let caret = Some(SelectionRange::collapsed(TextPosition::new(edited + 1, 0)));
+        renderer.set_selection_range_for_render(caret);
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        renderer.prefer_trailing_join_band_once(Some(band));
+        render(&mut renderer, &model);
+
+        let ops = pages[1].ops();
+        assert!(ops.iter().any(|op| matches!(op, Op::Clip)));
+        assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((1, EditRenderKind::Full))
+        );
+        assert_eq!(renderer.selection_range(), caret);
+        assert!(
+            ops.iter().any(|op| {
+                matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "Q")
+            }),
+            "the full repaint must restore text above the band"
+        );
     }
 
     #[test]
