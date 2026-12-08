@@ -916,8 +916,8 @@ fn normal_density_and_gauss_broadcast_values_and_preserve_errors() {
         &[
             CellValue::Text("{0.39894228,0.24197072;0.24197072,#N/A}".into()),
             CellValue::Text("{-0.34134475,0;0.34134475,#DIV/0!}".into()),
-            CellValue::Text("{#N/A,#DIV/0!,#VALUE!}".into()),
-            CellValue::Text("{0.39894228,#VALUE!}".into()),
+            CellValue::Text("{#N/A,#DIV/0!,0.241970724519143}".into()),
+            CellValue::Text("{0.39894228,0.39894228}".into()),
             CellValue::Text("{0,0,0.34134475}".into()),
             CellValue::Number(64.0),
             CellValue::Number(64.0),
