@@ -576,9 +576,16 @@ fn static_analysis_indirect(_args: &[Node]) -> StaticResult {
     StaticResult::Unknown
 }
 
-fn static_analysis_index(_args: &[Node]) -> StaticResult {
-    // INDEX has two forms, but they are indistinguishable at parse time.
-    StaticResult::Unknown
+fn static_analysis_index(args: &[Node]) -> StaticResult {
+    match args {
+        [Node::ArrayKind(rows), Node::NumberKind(index)]
+            if *index >= 1.0
+                && (rows.len() == 1 || rows.first().is_some_and(|row| row.len() == 1)) =>
+        {
+            StaticResult::Scalar
+        }
+        _ => StaticResult::Unknown,
+    }
 }
 
 fn static_analysis_coordinates(args: &[Node], by_row: bool) -> StaticResult {
