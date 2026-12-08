@@ -3444,3 +3444,10 @@ fn compare_exported_formula_results(
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     reopened
 }
+
+#[test]
+fn windows_excel_r21_timevalue_clock() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-timevalue-clock-r21.xlsx"
+    ));
+}
