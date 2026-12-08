@@ -5778,6 +5778,20 @@ fn windows_excel_legacy_lookup_ascii_word_order_1904() {
 }
 
 #[test]
+fn windows_excel_legacy_match_ascii_word_order_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-match-ascii-word-order-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_match_ascii_word_order_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-match-ascii-word-order-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_linear_localized_target_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-linear-localized-target-1900.xlsx"
