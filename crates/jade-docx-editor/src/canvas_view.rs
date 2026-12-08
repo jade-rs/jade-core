@@ -3056,6 +3056,34 @@ impl OffscreenDocumentView {
         self.renderer.borrow().page_for_y(y)
     }
 
+    /// Points header/footer edits at the section that owns the page under
+    /// `y`, as the ribbon's `beginHeaderFooterEditing` does. Without it the
+    /// edit falls back to the document-wide reference (the last section), so
+    /// a double-click on a section-1 page typed into the last section's
+    /// story and gave it a new empty part.
+    fn target_hf_section_at_y(
+        &self,
+        y: f64,
+        mode: EditingMode,
+        variant: HfVariant,
+    ) -> Result<(), JsValue> {
+        let section = self
+            .renderer
+            .borrow()
+            .section_index_for_zero_based_page(self.page_index_at_y(y));
+        let mut state = self.state.borrow_mut();
+        let Some(word_doc) = state.word_doc.as_mut() else {
+            return Ok(());
+        };
+        word_doc.hf_edit_section = Some(section);
+        if let Some((role, hf_variant)) = Self::hf_role_variant(mode, variant) {
+            word_doc
+                .ensure_hf_part_for_edit(role, hf_variant)
+                .map_err(|err| JsValue::from_str(&err))?;
+        }
+        Ok(())
+    }
+
     /// Picks the header/footer variant that is visible on a given 0-based
     /// page, matching the renderer's per-page selection rules
     /// (`title_page` / `even_and_odd_headers`). Callers should only invoke
@@ -6661,14 +6689,7 @@ impl OffscreenDocumentView {
             EditingMode::Header | EditingMode::Footer => {
                 let variant = self
                     .variant_for_page_index(self.page_index_at_y(y), zone == EditingMode::Header);
-                if let Some((role, hf_variant)) = Self::hf_role_variant(zone, variant) {
-                    let mut state_mut = self.state.borrow_mut();
-                    if let Some(word_doc) = state_mut.word_doc.as_mut() {
-                        word_doc
-                            .ensure_hf_part_for_edit(role, hf_variant)
-                            .map_err(|err| JsValue::from_str(&err))?;
-                    }
-                }
+                self.target_hf_section_at_y(y, zone, variant)?;
                 let cursor = self.resolve_hf_cursor(x, y, zone, variant);
                 {
                     let mut state_mut = self.state.borrow_mut();
@@ -6906,6 +6927,7 @@ impl OffscreenDocumentView {
                         self.page_index_at_y(y),
                         current_mode == EditingMode::Header,
                     );
+                    self.target_hf_section_at_y(y, current_mode, variant)?;
                     let cursor = self.resolve_hf_cursor(x, y, current_mode, variant);
                     {
                         let mut state_mut = self.state.borrow_mut();
@@ -6925,6 +6947,7 @@ impl OffscreenDocumentView {
                         self.page_index_at_y(y),
                         zone == EditingMode::Header,
                     );
+                    self.target_hf_section_at_y(y, zone, variant)?;
                     let cursor = self.resolve_hf_cursor(x, y, zone, variant);
                     {
                         let mut state_mut = self.state.borrow_mut();
