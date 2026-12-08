@@ -190,6 +190,13 @@ impl<'a> Model<'a> {
                 "degrees of freedom must be in [1, 10^10] in F.DIST".to_string(),
             );
         }
+        if (df1 * x).is_infinite() {
+            return CalcResult::new_error(
+                if cumulative { Error::DIV } else { Error::NUM },
+                cell,
+                "Weighted F value exceeds the numeric range".into(),
+            );
+        }
 
         let dist = match FisherSnedecor::new(df1, df2) {
             Ok(d) => d,
@@ -275,6 +282,18 @@ impl<'a> Model<'a> {
             );
         }
 
+        let weighted_x = df1 * x;
+        if weighted_x.is_infinite() {
+            return CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "Weighted F value exceeds the numeric range".into(),
+            );
+        }
+        // Excel flushes the beta argument before it evaluates the right tail.
+        if (df2 / (weighted_x + df2)).is_subnormal() {
+            return CalcResult::Number(0.0);
+        }
         let result = f_right_tail(x, df1, df2);
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
