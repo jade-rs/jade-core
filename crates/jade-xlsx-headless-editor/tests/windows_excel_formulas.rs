@@ -3600,6 +3600,13 @@ fn windows_excel_formatted_clocks_trailing_colon() {
     ));
 }
 
+#[test]
+fn windows_excel_dbcs_slice_byte_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-slice-byte-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
