@@ -4747,6 +4747,20 @@ fn windows_excel_forecast_ets_dense_monthly_projection_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_monthly_day_shift_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-monthly-day-shift-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_monthly_day_shift_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-monthly-day-shift-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_sparse_even_timeline() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"

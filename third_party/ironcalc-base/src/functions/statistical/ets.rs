@@ -100,6 +100,7 @@ impl Aggregation {
 enum MonthAnchor {
     CalendarDay(u32),
     LastObservationDay(u32),
+    ShiftedMonthly { last_day: u32 },
 }
 
 /// How positions on the regular series map back to the timeline.
@@ -174,6 +175,29 @@ fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
         && months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
 }
 
+fn has_one_shifted_observation(months: &[(i64, u32, u32)]) -> bool {
+    months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
+        && (1..=31).any(|anchor| {
+            let mut offsets = months
+                .iter()
+                .map(|(_, day, last)| day.abs_diff(anchor.min(*last)))
+                .filter(|offset| *offset != 0);
+            offsets.next() == Some(1) && offsets.next().is_none()
+        })
+}
+
+fn even_position(date: f64, start: f64, step: f64) -> f64 {
+    let position = (date - start) / step;
+    let nearest = position.round();
+    // Excel uses a relative window on either side of each whole step.
+    let offset = date - (start + nearest * step);
+    if offset.abs() < step * 0.001 {
+        nearest
+    } else {
+        position
+    }
+}
+
 fn gcd(a: i64, b: i64) -> i64 {
     if b == 0 {
         a.abs()
@@ -233,14 +257,14 @@ impl Series {
         });
         // Uninterrupted schedules can use the 29th or 30th even when February
         // has fewer days. The 30th on either side of leap February can look even.
-        let may_clamp =
+        let may_be_dense_monthly =
             dates.len() >= 3 && step >= 28.0 && differences.iter().all(|gap| *gap <= 31.0);
-        let months: Option<Vec<_>> = if !even || may_clamp {
+        let months: Option<Vec<_>> = if !even || may_be_dense_monthly {
             dates.iter().copied().map(month_of).collect()
         } else {
             None
         };
-        let clamped = may_clamp && months.as_deref().is_some_and(is_clamped_monthly);
+        let clamped = may_be_dense_monthly && months.as_deref().is_some_and(is_clamped_monthly);
         let (positions, steps, step_size) = if even && !clamped {
             let positions: Vec<usize> = dates
                 .iter()
@@ -258,7 +282,10 @@ impl Series {
             let months = months.ok_or(EtsError::Number)?;
             let day = months[0].1;
             let month_ends = months.iter().all(|(_, day, last)| day == last);
-            if !clamped && !month_ends && months.iter().any(|(_, other, _)| *other != day) {
+            let ordinary =
+                clamped || month_ends || months.iter().all(|(_, other, _)| *other == day);
+            let shifted = !ordinary && may_be_dense_monthly && has_one_shifted_observation(&months);
+            if !ordinary && !shifted {
                 return Err(EtsError::Number);
             }
             let start_month = months[0].0;
@@ -322,7 +349,11 @@ impl Series {
                 positions,
                 Steps::Months {
                     start_month,
-                    anchor: if clamped {
+                    anchor: if shifted {
+                        MonthAnchor::ShiftedMonthly {
+                            last_day: months[months.len() - 1].1,
+                        }
+                    } else if clamped {
                         MonthAnchor::LastObservationDay(months[months.len() - 1].1)
                     } else {
                         MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
@@ -386,18 +417,7 @@ impl Series {
     /// Where `date` falls on the series, in steps from its first point.
     pub(crate) fn position(&self, date: f64) -> Option<f64> {
         match &self.steps {
-            Steps::Even { start, step } => {
-                let position = (date - start) / step;
-                let nearest = position.round();
-                // Windows Excel uses a relative window on either side of a
-                // whole step, including on the step before the first point.
-                let offset = date - (start + nearest * step);
-                Some(if offset.abs() < step * 0.001 {
-                    nearest
-                } else {
-                    position
-                })
-            }
+            Steps::Even { start, step } => Some(even_position(date, *start, *step)),
             Steps::Months {
                 start_month,
                 anchor,
@@ -405,6 +425,12 @@ impl Series {
                 dense_monthly,
                 ..
             } => {
+                // A shifted schedule regularized to a 28-day step uses the same
+                // fixed-width target placement as a uniform numeric timeline.
+                if matches!(anchor, MonthAnchor::ShiftedMonthly { .. }) && self.step_size == 28.0 {
+                    let start = self.end - (self.values.len() - 1) as f64 * self.step_size;
+                    return Some(even_position(date, start, self.step_size));
+                }
                 let anchor = if *dense_monthly && date > self.end {
                     // Dense series with a reported 28-day step extrapolate using that
                     // fixed width. The others project the last observed day forward.
@@ -424,7 +450,8 @@ impl Series {
                     MonthAnchor::CalendarDay(anchor) => {
                         (day - anchor.min(last) as f64) / last as f64
                     }
-                    MonthAnchor::LastObservationDay(anchor) => {
+                    MonthAnchor::LastObservationDay(anchor)
+                    | MonthAnchor::ShiftedMonthly { last_day: anchor } => {
                         // Excel projects from the last observation's day. A
                         // nominal anchor such as February 30 can fall in March.
                         let delta = day - anchor as f64;
@@ -454,27 +481,36 @@ impl Series {
                         self.steps,
                         Steps::Even { .. }
                             | Steps::Months {
-                                anchor: MonthAnchor::LastObservationDay(_),
+                                anchor: MonthAnchor::LastObservationDay(_)
+                                    | MonthAnchor::ShiftedMonthly { .. },
                                 ..
                             }
                     )))
     }
 
     pub(crate) fn accepts_confidence_target(&self, date: f64) -> bool {
+        let fixed_step = match self.steps {
+            Steps::Even { step, .. } => Some(step),
+            Steps::Months {
+                anchor: MonthAnchor::ShiftedMonthly { .. },
+                ..
+            } if self.step_size == 28.0 => Some(self.step_size),
+            _ => None,
+        };
+        if let Some(step) = fixed_step {
+            // Excel measures both endpoint tolerances in units of the series step.
+            let from_previous = (date - (self.end - step)) / step;
+            let from_end = (date - self.end) / step;
+            return from_previous > 0.001 && from_end.abs() > 0.001;
+        }
         match self.steps {
-            Steps::Even { step, .. } => {
-                // Excel measures both endpoint tolerances in units of the series step.
-                let from_previous = (date - (self.end - step)) / step;
-                let from_end = (date - self.end) / step;
-                from_previous > 0.001 && from_end.abs() > 0.001
-            }
             Steps::Months {
                 months,
                 calendar_confidence_window: true,
                 ..
             } => preceding_months_length(self.end, months as u32)
                 .is_some_and(|days| date > self.end - days && date != self.end),
-            Steps::Months { .. } => true,
+            _ => true,
         }
     }
 }
