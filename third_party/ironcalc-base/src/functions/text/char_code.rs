@@ -133,14 +133,26 @@ impl<'a> Model<'a> {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
-            if !number.is_finite() || !(1.0..=0x10ffff as f64).contains(&number) {
+            if !(1.0..=f64::from(i32::MAX)).contains(&number) {
                 return CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "Invalid Unicode code point".into(),
                 );
             }
-            match char::from_u32(number as u32) {
+            let code = number as u32;
+            // Excel checks noncharacters before checking the Unicode upper bound.
+            if (0xfdd0..=0xfdef).contains(&code) || (code & 0xffff) >= 0xfffe {
+                return CalcResult::new_error(Error::NA, cell, "Unicode noncharacter".into());
+            }
+            if code > 0x10ffff {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Invalid Unicode code point".into(),
+                );
+            }
+            match char::from_u32(code) {
                 Some(c) => CalcResult::String(c.to_string()),
                 None => CalcResult::new_error(Error::NA, cell, "Partial surrogate".into()),
             }

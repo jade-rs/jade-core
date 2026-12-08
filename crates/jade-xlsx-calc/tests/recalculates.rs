@@ -3451,7 +3451,7 @@ fn exact_range_compares_blank_cells_and_empty_formula_text() {
 }
 
 #[test]
-fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
+fn unichar_distinguishes_reserved_and_out_of_range_numbers() {
     assert_formulas(
         &[
             "UNICHAR(55296)",
@@ -3460,6 +3460,7 @@ fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
             "UNICHAR(57343)",
             "UNICODE(UNICHAR(55295))",
             "UNICODE(UNICHAR(57344))",
+            "UNICODE(UNICHAR(1114109))",
             "UNICODE(UNICHAR(1114111))",
             "UNICHAR(1114112)",
             "UNICHAR(0)",
@@ -3475,7 +3476,8 @@ fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
             CellValue::Error("#N/A".into()),
             CellValue::Number(55295.0),
             CellValue::Number(57344.0),
-            CellValue::Number(1114111.0),
+            CellValue::Number(1114109.0),
+            CellValue::Error("#N/A".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
