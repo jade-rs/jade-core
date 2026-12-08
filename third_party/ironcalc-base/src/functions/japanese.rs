@@ -603,15 +603,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn dbcs_argument_number(
-        &mut self,
-        node: &Node,
-        cell: CellReferenceIndex,
-    ) -> Result<f64, CalcResult> {
-        let value = self.evaluate_node_in_context(node, cell);
-        self.cast_to_formatted_argument_number(&value, cell)
-    }
-
     /// LEFTB, RIGHTB, MIDB: a byte range with padding at split boundaries.
     pub(crate) fn dbcs_slice(
         &mut self,
@@ -619,17 +610,28 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         which: char,
     ) -> CalcResult {
-        let (text_arg, rest) = match args.split_first() {
-            Some(split) => split,
-            None => return CalcResult::new_args_number_error(cell),
-        };
-        let text = match self.get_string(text_arg, cell) {
+        if args.is_empty() {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.map_scalar_arguments(args, cell, |model, values| {
+            model.dbcs_slice_values(values, cell, which)
+        })
+    }
+
+    fn dbcs_slice_values(
+        &mut self,
+        values: &[CalcResult],
+        cell: CellReferenceIndex,
+        which: char,
+    ) -> CalcResult {
+        let (text_arg, rest) = values.split_first().unwrap();
+        let text = match self.cast_to_string(text_arg.clone(), cell) {
             Ok(text) => text,
             Err(error) => return error,
         };
         let mut numbers = Vec::new();
         for arg in rest {
-            match self.dbcs_argument_number(arg, cell) {
+            match self.cast_to_localized_argument_number(arg, cell) {
                 Ok(value) if value >= 0.0 => numbers.push(value.trunc() as usize),
                 Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Negative count".into()),
                 Err(error) => return error,
@@ -659,22 +661,32 @@ impl<'a> Model<'a> {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
         }
-        let text = match self.get_string(&args[0], cell) {
+        self.map_scalar_arguments(args, cell, |model, values| {
+            model.dbcs_replace_values(values, cell)
+        })
+    }
+
+    fn dbcs_replace_values(
+        &mut self,
+        values: &[CalcResult],
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let text = match self.cast_to_string(values[0].clone(), cell) {
             Ok(text) => text,
             Err(error) => return error,
         };
         const REPLACE_BYTE_LIMIT: f64 = 32_768.0;
-        let start = match self.dbcs_argument_number(&args[1], cell) {
+        let start = match self.cast_to_localized_argument_number(&values[1], cell) {
             Ok(value) if (1.0..REPLACE_BYTE_LIMIT).contains(&value) => value.trunc() as usize,
             Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Invalid byte start".into()),
             Err(error) => return error,
         };
-        let count = match self.dbcs_argument_number(&args[2], cell) {
+        let count = match self.cast_to_localized_argument_number(&values[2], cell) {
             Ok(value) if (0.0..REPLACE_BYTE_LIMIT).contains(&value) => value.trunc() as usize,
             Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Invalid byte count".into()),
             Err(error) => return error,
         };
-        let new_text = match self.get_string(&args[3], cell) {
+        let new_text = match self.cast_to_string(values[3].clone(), cell) {
             Ok(text) => text,
             Err(error) => return error,
         };
