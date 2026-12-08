@@ -1216,7 +1216,7 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             use crate::constants::{EXCEL_DATE_BASE, MAXIMUM_DATE_SERIAL_NUMBER};
             use crate::date_system::{base, maximum_serial, with_date_system, DateSystem};
             use crate::formatter::dates::convert_to_serial_number;
@@ -1787,7 +1787,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| {
+        self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| {
             let text = match model.cast_to_string(value, cell) {
                 Ok(text) => text,
                 Err(error) => return error,
@@ -1862,7 +1862,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| {
+        self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| {
             let text = match model.cast_to_string(value, cell) {
                 Ok(text) => text,
                 Err(error) => return error,
