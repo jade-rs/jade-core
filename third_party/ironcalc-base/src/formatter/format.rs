@@ -1116,6 +1116,26 @@ pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> O
     Some(if negative { -number } else { number })
 }
 
+pub(crate) fn parse_mixed_fraction_text(text: &str) -> Option<f64> {
+    let (whole, fraction) = text.trim_matches(' ').split_once(' ')?;
+    let (numerator, denominator) = fraction.split_once('/')?;
+    let integer = |part: &str| {
+        if part.bytes().all(|byte| byte.is_ascii_digit()) {
+            part.parse::<f64>().ok().filter(|value| value.is_finite())
+        } else {
+            None
+        }
+    };
+    let denominator = integer(denominator)?;
+    if denominator == 0.0 {
+        return None;
+    }
+    let negative = whole.starts_with('-');
+    let whole = integer(whole.strip_prefix(['+', '-']).unwrap_or(whole))?;
+    let value = whole + integer(numerator)? / denominator;
+    Some(if negative { -value } else { value })
+}
+
 struct NumberOptions {
     has_commas: bool,
     is_scientific: bool,

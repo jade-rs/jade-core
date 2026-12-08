@@ -1,4 +1,5 @@
 use super::lookup_and_reference::array_node_to_calc_result;
+use crate::formatter::format::{parse_conversion_number_text, parse_mixed_fraction_text};
 use crate::tz::Tz;
 use chrono::DateTime;
 use chrono::Datelike;
@@ -1070,6 +1071,19 @@ impl<'a> Model<'a> {
         self.month_shift(args, cell, true)
     }
 
+    fn month_shift_text_number(&self, text: &str) -> Option<f64> {
+        parse_conversion_number_text(text, self.locale)
+            .or_else(|| parse_mixed_fraction_text(text))
+            .or_else(|| self.conversion_temporal_number(text))
+            .or_else(|| {
+                // The date helper also parses raw floats. Rejected numeric text must stay invalid.
+                if text.trim().parse::<f64>().is_ok() {
+                    return None;
+                }
+                self.worksheet_date_number(text)
+            })
+    }
+
     fn month_shift(
         &mut self,
         args: &[Node],
@@ -1097,7 +1111,7 @@ impl<'a> Model<'a> {
                         "Expected numeric date".into(),
                     );
                 }
-                CalcResult::String(text) => match model.worksheet_date_number(text) {
+                CalcResult::String(text) => match model.month_shift_text_number(text) {
                     Some(number) => number.floor(),
                     None => {
                         return CalcResult::new_error(
@@ -1131,9 +1145,21 @@ impl<'a> Model<'a> {
             if matches!(values[1], CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected numeric months".into());
             }
-            let months = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(number) => number.trunc(),
-                Err(error) => return error,
+            let months = match &values[1] {
+                CalcResult::String(text) => match model.month_shift_text_number(text) {
+                    Some(number) => number.trunc(),
+                    None => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Invalid month text".into(),
+                        );
+                    }
+                },
+                value => match model.cast_to_number(value.clone(), cell) {
+                    Ok(number) => number.trunc(),
+                    Err(error) => return error,
+                },
             };
             if !months.is_finite() || months.abs() > f64::from(u32::MAX) {
                 return out_of_range();
