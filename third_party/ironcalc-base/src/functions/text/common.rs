@@ -11,7 +11,7 @@ use crate::{
         types::CellReferenceIndex,
     },
     formatter::format::{
-        format_number, parse_conversion_number_text, parse_date, parse_formatted_number,
+        format_number, parse_conversion_number_text, parse_formatted_number,
         parse_mixed_fraction_text, parse_prefixed_percent_number_text,
     },
     functions::{
@@ -41,51 +41,6 @@ enum DelimitedPart {
 pub(super) enum TextArg {
     Scalar(ArrayNode),
     Array(Vec<Vec<ArrayNode>>),
-}
-
-/// Time constants for VALUE retain complete elapsed days, unlike TIMEVALUE's
-/// time-of-day result. A date prefix is handled separately in the cell's locale.
-fn value_time_fraction(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let period = [("am", false), ("pm", true), (" a", false), (" p", true)]
-        .into_iter()
-        .find_map(|(suffix, pm)| {
-            text.get(text.len().checked_sub(suffix.len())?..)
-                .filter(|end| end.eq_ignore_ascii_case(suffix))
-                .map(|_| (suffix.len(), pm))
-        });
-    let time = period.map_or(text, |(length, _)| text[..text.len() - length].trim_end());
-    let parts: Vec<_> = time.split(':').collect();
-    if !(1..=3).contains(&parts.len()) || (parts.len() == 1 && period.is_none()) {
-        return None;
-    }
-    let integer = |part: &str| -> Option<u32> {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let mut hours = integer(parts[0])?;
-    let minutes = parts.get(1).map_or(Some(0), |part| integer(part))?;
-    let seconds = match parts.get(2) {
-        None => 0.0,
-        Some(part) => {
-            if !part.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return None;
-            }
-            part.parse::<f64>().ok()?
-        }
-    };
-    if minutes >= 60 || !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
-        return None;
-    }
-    if let Some((_, pm)) = period {
-        if !(1..=12).contains(&hours) {
-            return None;
-        }
-        hours = hours % 12 + if pm { 12 } else { 0 };
-    }
-    Some((f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds) / 86400.0)
 }
 
 /// A bounded TEXTJOIN result. Empty runs advance delimiter cycling without
@@ -1296,22 +1251,10 @@ impl<'a> Model<'a> {
                 if let Some(number) = parse_prefixed_percent_number_text(&text, model.locale) {
                     return CalcResult::Number(number);
                 }
-                if let Some(time) = value_time_fraction(&text) {
-                    return CalcResult::Number(time);
-                }
-                let text = text.trim();
-                for (at, separator) in text.char_indices() {
-                    if !matches!(separator, ' ' | 'T') {
-                        continue;
-                    }
-                    if let (Ok((day, _)), Some(time)) = (
-                        parse_date(text[..at].trim_end(), model.locale),
-                        value_time_fraction(text[at + separator.len_utf8()..].trim_start()),
-                    ) {
-                        if time < 1.0 {
-                            return CalcResult::Number(f64::from(day) + time);
-                        }
-                    }
+                if let Some(number) = parse_mixed_fraction_text(&text)
+                    .or_else(|| model.conversion_temporal_number(text.trim()))
+                {
+                    return CalcResult::Number(number);
                 }
                 CalcResult::Error {
                     error: Error::VALUE,

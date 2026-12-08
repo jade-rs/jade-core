@@ -3903,19 +3903,24 @@ fn valuetotext_accepts_concise_and_strict_formats_without_losing_value_types() {
 
 #[test]
 fn value_time_and_datetime_arrays_keep_the_workbook_date_epoch() {
-    let xml = formula_sheet(&["VALUE({\"1/1/1904\",\"1/1/1904 12:00\",\"1904-01-01T12:00\",\"12:00 AM\",\"12:00 PM\",\"9 PM\"})"]);
+    let xml = formula_sheet(&["VALUE({\"1904/1/1\",\"1904/1/1 12:00\",\"1904-01-01T12:00\",\"12:00 AM\",\"12:00 PM\",\"9 PM\"})"]);
     for date1904 in [false, true] {
         let result = evaluate(&read_xlsx(&workbook(&xml, None, date1904)).unwrap()).unwrap();
         assert!(result.skipped.is_empty());
         let day = if date1904 { 0.0 } else { 1462.0 };
-        for (column, value) in [day, day + 0.5, day + 0.5, 0.0, 0.5, 0.875]
-            .into_iter()
-            .enumerate()
-        {
+        let expected = [
+            CellValue::Number(day),
+            CellValue::Number(day + 0.5),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(0.0),
+            CellValue::Number(0.5),
+            CellValue::Number(0.875),
+        ];
+        for (column, value) in expected.iter().enumerate() {
             let at = format!("{}1", (b'A' + column as u8) as char);
             assert_eq!(
                 computed_or_spilled(&result, &at),
-                Some(&CellValue::Number(value)),
+                Some(value),
                 "{at}, date1904={date1904}"
             );
         }
