@@ -90,6 +90,26 @@ fn format_complex_component(value: f64) -> String {
     }
 }
 
+fn magnitude_from_squares(x: f64, y: f64) -> f64 {
+    let square = |component: f64| {
+        let squared = component * component;
+        if squared.is_subnormal() {
+            0.0
+        } else {
+            squared
+        }
+    };
+    (square(x) + square(y)).sqrt()
+}
+
+fn logarithm_magnitude(x: f64, y: f64) -> f64 {
+    if x == 0.0 || y == 0.0 {
+        x.abs().max(y.abs())
+    } else {
+        magnitude_from_squares(x, y)
+    }
+}
+
 fn parse_complex_number_with_suffix(
     text: &str,
     locale: &Locale,
@@ -478,7 +498,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
 
-            let r = f64::sqrt(x * x + y * y);
+            let r = logarithm_magnitude(x, y);
             let a = f64::atan2(y, x);
 
             let complex = Complex {
@@ -499,7 +519,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
 
-            let r = f64::sqrt(x * x + y * y);
+            let r = logarithm_magnitude(x, y);
             let a = f64::atan2(y, x);
 
             let complex = Complex {
@@ -520,7 +540,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
 
-            let r = f64::sqrt(x * x + y * y);
+            let r = logarithm_magnitude(x, y);
             let a = f64::atan2(y, x);
 
             let complex = Complex {
@@ -564,11 +584,19 @@ impl<'a> Model<'a> {
             //     return complex.into_result(cell);
             // };
 
-            let r = f64::sqrt(x * x + y * y);
-            let a = f64::atan2(y, x);
+            let r = if x == 0.0 || (x > 0.0 && y == 0.0) {
+                x.abs().max(y.abs())
+            } else {
+                magnitude_from_squares(x, y)
+            };
+            if !r.is_finite() || (r == 0.0 && n <= 0.0) {
+                return CalcResult::new_error(Error::NUM, cell, "Invalid operation".into());
+            }
 
-            let x = r.powf(n) * f64::cos(a * n);
-            let y = r.powf(n) * f64::sin(a * n);
+            let magnitude = r.powf(n);
+            let angle = f64::atan2(y, x) * n;
+            let x = magnitude * angle.cos();
+            let y = magnitude * angle.sin();
 
             let complex = Complex { x, y, suffix };
             complex.into_result(cell)
@@ -686,7 +714,7 @@ impl<'a> Model<'a> {
                 Err(error) => return error,
             };
 
-            let r = f64::sqrt(x * x + y * y).sqrt();
+            let r = magnitude_from_squares(x, y).sqrt();
             let a = f64::atan2(y, x);
 
             let complex = Complex {
