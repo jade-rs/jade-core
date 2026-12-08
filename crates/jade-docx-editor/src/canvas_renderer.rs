@@ -57748,6 +57748,135 @@ mod tests {
     }
 
     #[test]
+    fn terminal_join_retains_painted_header_footer_until_font_cache_is_cleared() {
+        use jade_painter::recording::Op;
+
+        let mut document = doc_with_paragraph_texts(&[
+            "Page one",
+            "Page two",
+            "Before tail",
+            "Before tail",
+            "Before tail",
+            "Q",
+            "",
+        ]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let [_, BodyElement::Paragraph(second_page), .., BodyElement::Paragraph(prefix), _, _] =
+            elements.as_mut_slice()
+        else {
+            unreachable!();
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        prefix.properties = Some(ParagraphProperties {
+            spacing: Some(Spacing {
+                after: Some(12.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let options = Options::default();
+        let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        for clear_font_cache in [false, true] {
+            let mut model = WordDocument::from_document(document.clone());
+            let (host, pages) = PerPageRecordingHost::new(2);
+            let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+            renderer.set_band_redraw_enabled(true);
+            renderer.set_header_footer_bodies(
+                doc_with_paragraph_texts(&["H"]).body.map(Rc::new),
+                doc_with_paragraph_texts(&["F"]).body.map(Rc::new),
+                None,
+                None,
+                None,
+                None,
+            );
+            render(&mut renderer, &model);
+            let paints_text = |text: &str| {
+                pages[1].ops().iter().any(|op| match op {
+                    Op::FillText(value, ..) | Op::FillShapedText(value, ..) => value == text,
+                    _ => false,
+                })
+            };
+            let story_lines = |renderer: &CanvasRenderer<_>| {
+                [true, false].map(|is_header| {
+                    renderer.hf_story_layouts[&(1, is_header)]
+                        .borrow()
+                        .paragraphs()[0]
+                        .lines
+                        .clone()
+                })
+            };
+            assert!(paints_text("H") && paints_text("F"));
+            let original = story_lines(&renderer);
+
+            renderer.set_visible_page_range(Some(2..=2));
+            let edited = model.paragraph_count() - 2;
+            let band = renderer
+                .trailing_join_band_candidate(&model, edited)
+                .unwrap();
+            model
+                .document_mut()
+                .unwrap()
+                .body
+                .as_mut()
+                .unwrap()
+                .elements
+                .pop();
+            model.rebuild_paragraph_surfaces();
+
+            pages[1].clear();
+            renderer.hf_story_layout_count = 0;
+            if clear_font_cache {
+                renderer.clear_text_measure_cache();
+            }
+            renderer.clear_dirty_regions();
+            renderer.set_incremental_dirty_from(edited);
+            renderer.invalidate_layout_from(edited);
+            renderer.invalidate_paragraph_wrap_cache_from(edited);
+            renderer.prefer_dirty_page_seek_once();
+            renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+            renderer.set_selection_range_for_render(Some(SelectionRange::collapsed(
+                TextPosition::new(edited, 0),
+            )));
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            renderer.prefer_trailing_join_band_once(Some(band));
+            render(&mut renderer, &model);
+
+            assert_eq!(
+                renderer.last_edit_full_page_valid(),
+                Some((1, EditRenderKind::Band)),
+                "band stats: {:?}",
+                renderer.band_redraw_stats(),
+            );
+            assert_eq!(
+                renderer.band_redraw_retained_chrome_pages(),
+                u64::from(!clear_font_cache)
+            );
+            if clear_font_cache {
+                // The band stays clipped, but its header and footer must be laid out again.
+                assert!(renderer.hf_story_layout_count >= 2);
+            } else {
+                assert_eq!(renderer.hf_story_layout_count, 0);
+                assert!(!paints_text("H") && !paints_text("F"));
+            }
+            assert_eq!(story_lines(&renderer), original);
+        }
+    }
+
+    #[test]
     fn final_empty_join_band_checks_markup_snapshot_and_nearby_revisions() {
         let options = Options {
             render_changes: true,
