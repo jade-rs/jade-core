@@ -337,13 +337,12 @@ impl Series {
                             .then_with(|| second[0].total_cmp(&first[0]))
                     })
                     .map_or(step, |intervals| intervals[0])
-            } else if every == 1
-                && one_step_majority
+            } else if one_step_majority
                 && missing > 0
-                && (30.0..=31.0).contains(&step)
+                && (every > 1 || (30.0..=31.0).contains(&step))
             {
-                // Gapped monthly series with a clear cadence and no short
-                // February intervals report their shortest observed gap.
+                // With a clear calendar cadence, Excel reports the shortest observed gap
+                // for gapped multi-month schedules and for 30–31-day monthly intervals.
                 step
             } else {
                 dates
