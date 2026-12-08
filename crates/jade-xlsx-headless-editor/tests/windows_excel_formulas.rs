@@ -4611,6 +4611,13 @@ fn windows_excel_forecast_ets_calendar_spacing_ties_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_numeric_observations() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-numeric-observations.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_weeknum_text_origin_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-weeknum-text-origin-1900.xlsx"
