@@ -507,6 +507,24 @@ impl<'a> Model<'a> {
         self.cast_to_number(result, cell)
     }
 
+    pub(crate) fn get_number_with_finite_text(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        let is_text = matches!(value, CalcResult::String(_));
+        let number = self.cast_to_number(value, cell)?;
+        if is_text && !number.is_finite() {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting finite number text".into(),
+            ));
+        }
+        Ok(number)
+    }
+
     pub(crate) fn cast_to_number(
         &mut self,
         result: CalcResult,
