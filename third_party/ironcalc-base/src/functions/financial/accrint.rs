@@ -35,10 +35,6 @@ fn acc_is_last_day(d: NaiveDate) -> bool {
     d.day() == last_day_of_month(d.year(), d.month())
 }
 
-fn acc_is_last_feb(d: NaiveDate) -> bool {
-    d.month() == 2 && acc_is_last_day(d)
-}
-
 // .NET DateTime.AddMonths semantics: shift the month, clamping the
 // day-of-month to the last day of the target month when it overflows
 // (e.g. Jan 31 + 1 month = Feb 28).
@@ -78,9 +74,22 @@ fn acc_date_diff_360(sd: i32, sm: i32, sy: i32, ed: i32, em: i32, ey: i32) -> f6
 // US (NASD) 30/360 day count, basis 0 and the denominator convention of the
 // Actual/360 basis. `modify_both` selects Excel's `ModifyBothDates` variant.
 fn acc_date_diff_360_us(start: NaiveDate, end: NaiveDate, modify_both: bool) -> f64 {
-    let (mut sd, sm, sy) = (start.day() as i32, start.month() as i32, start.year());
-    let (mut ed, em, ey) = (end.day() as i32, end.month() as i32, end.year());
-    if acc_is_last_feb(end) && (acc_is_last_feb(start) || modify_both) {
+    acc_date_diff_360_us_parts(
+        (start.year(), start.month(), start.day()),
+        (end.year(), end.month(), end.day()),
+        modify_both,
+    )
+}
+
+pub(super) fn acc_date_diff_360_us_parts(
+    (sy, sm, sd): (i32, u32, u32),
+    (ey, em, ed): (i32, u32, u32),
+    modify_both: bool,
+) -> f64 {
+    let start_last_feb = sm == 2 && sd == last_day_of_month(sy, sm);
+    let end_last_feb = em == 2 && ed == last_day_of_month(ey, em);
+    let (mut sd, mut ed) = (sd as i32, ed as i32);
+    if end_last_feb && (start_last_feb || modify_both) {
         ed = 30;
     }
     if ed == 31 && (sd >= 30 || modify_both) {
@@ -89,10 +98,10 @@ fn acc_date_diff_360_us(start: NaiveDate, end: NaiveDate, modify_both: bool) -> 
     if sd == 31 {
         sd = 30;
     }
-    if acc_is_last_feb(start) {
+    if start_last_feb {
         sd = 30;
     }
-    acc_date_diff_360(sd, sm, sy, ed, em, ey)
+    acc_date_diff_360(sd, sm as i32, sy, ed, em as i32, ey)
 }
 
 // European 30/360 day count, basis 4.

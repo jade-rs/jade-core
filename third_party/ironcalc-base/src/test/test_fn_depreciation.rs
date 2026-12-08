@@ -113,7 +113,7 @@ fn fn_amorlinc_errors() {
         "A2",
         "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 300, 1, 0.15, 2)",
     );
-    // date_purchased >= first_period
+    // date_purchased > first_period
     model._set(
         "A3",
         "=AMORLINC(2400, DATE(2009,1,1), DATE(2008,12,31), 300, 1, 0.15, 1)",
