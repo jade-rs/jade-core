@@ -330,25 +330,27 @@ impl<'a> Model<'a> {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[3], cell) {
+        let rate = match self.get_accrued_interest_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let par = match self.get_number(&args[4], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+        let par = match &args[4] {
+            Node::EmptyArgKind => 1000.0,
+            node => match self.get_accrued_interest_number(node, cell) {
+                Ok(f) => f,
+                Err(s) => return s,
+            },
         };
-        let frequency = match self.get_number(&args[5], cell) {
+        let frequency = match self.get_accrued_interest_number(&args[5], cell) {
             Ok(f) => f.floor() as i32,
             Err(s) => return s,
         };
-        let basis = if arg_count > 6 {
-            match self.get_number(&args[6], cell) {
+        let basis = match args.get(6) {
+            None | Some(Node::EmptyArgKind) => 0,
+            Some(node) => match self.get_accrued_interest_number(node, cell) {
                 Ok(f) => f.floor() as i32,
                 Err(s) => return s,
-            }
-        } else {
-            0
+            },
         };
         let calc_method = if arg_count > 7 {
             match self.get_boolean(&args[7], cell) {

@@ -8,7 +8,10 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::{dates::from_excel_date, format::parse_conversion_number_text},
+    formatter::{
+        dates::from_excel_date,
+        format::{parse_conversion_number_text, parse_mixed_fraction_text},
+    },
     model::Model,
 };
 
@@ -17,6 +20,7 @@ mod financial_bonds;
 mod financial_depreciation;
 mod financial_util;
 
+use super::date_and_time::parse_timevalue_clock;
 use financial_util::{compute_irr, compute_npv, compute_rate, compute_xirr, compute_xnpv};
 
 // See:
@@ -1909,6 +1913,22 @@ impl<'a> Model<'a> {
         CalcResult::from_number(result, cell)
     }
 
+    fn get_accrued_interest_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match self.evaluate_node_in_context(node, cell) {
+            CalcResult::String(text) => parse_conversion_number_text(&text, self.locale)
+                .or_else(|| parse_mixed_fraction_text(&text))
+                .or_else(|| parse_timevalue_clock(&text))
+                .ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+                }),
+            value => self.required_financial_number(value, cell),
+        }
+    }
+
     // ACCRINTM(issue, settlement, rate, [par], [basis])
     pub(crate) fn fn_accrintm(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let arg_count = args.len();
@@ -1923,17 +1943,23 @@ impl<'a> Model<'a> {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[2], cell) {
+        let rate = match self.get_accrued_interest_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let par = if arg_count > 3 {
-            match self.get_number(&args[3], cell) {
+        let par = match args.get(3) {
+            None | Some(Node::EmptyArgKind) => 1000.0,
+            Some(node) => match self.get_accrued_interest_number(node, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
-            }
-        } else {
-            1000.0
+            },
+        };
+        let basis = match args.get(4) {
+            None | Some(Node::EmptyArgKind) => 0.0,
+            Some(node) => match self.get_accrued_interest_number(node, cell) {
+                Ok(f) => f,
+                Err(s) => return s,
+            },
         };
         if rate <= 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "rate must be > 0".to_string());
@@ -1948,19 +1974,9 @@ impl<'a> Model<'a> {
                 "issue must be before settlement".to_string(),
             );
         }
-        let basis_node = if arg_count > 4 {
-            args[4].clone()
-        } else {
-            Node::NumberKind(0.0)
-        };
-        let yearfrac_args = [
-            Node::NumberKind(issue_serial as f64),
-            Node::NumberKind(settlement_serial as f64),
-            basis_node,
-        ];
-        match self.fn_yearfrac(&yearfrac_args, cell) {
-            CalcResult::Number(yf) => CalcResult::Number(par * rate * yf),
-            error => error,
+        match self.get_yearfrac(issue_serial, settlement_serial, basis, cell) {
+            Ok(yf) => CalcResult::Number(par * rate * yf),
+            Err(error) => error,
         }
     }
 
