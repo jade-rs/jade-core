@@ -15,6 +15,11 @@ pub(in crate::functions) enum StatisticalArgumentMode {
     AverageA,
 }
 
+enum StatisticalNumberOrigin {
+    Argument,
+    CoercedCollection,
+}
+
 fn standard_deviation_for_moments(
     values: &[f64],
     mean: f64,
@@ -125,6 +130,19 @@ impl<'a> Model<'a> {
     where
         F: FnMut(f64),
     {
+        self.for_each_statistical_argument_with_origin(args, cell, mode, |value, _| f(value))
+    }
+
+    fn for_each_statistical_argument_with_origin<F>(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        mode: StatisticalArgumentMode,
+        mut f: F,
+    ) -> Result<(), CalcResult>
+    where
+        F: FnMut(f64, StatisticalNumberOrigin),
+    {
         let coerce_reference_values = matches!(
             mode,
             StatisticalArgumentMode::ExtremaA | StatisticalArgumentMode::AverageA
@@ -156,11 +174,15 @@ impl<'a> Model<'a> {
                 Ok(areas) => {
                     if let Err(error) = self.visit_reference_values(areas, cell, |value| {
                         match value {
-                            CalcResult::Number(value) => f(value),
-                            CalcResult::Boolean(value) if coerce_reference_values => {
-                                f(f64::from(value));
+                            CalcResult::Number(value) => {
+                                f(value, StatisticalNumberOrigin::Argument);
                             }
-                            CalcResult::String(_) if coerce_reference_values => f(0.0),
+                            CalcResult::Boolean(value) if coerce_reference_values => {
+                                f(f64::from(value), StatisticalNumberOrigin::CoercedCollection);
+                            }
+                            CalcResult::String(_) if coerce_reference_values => {
+                                f(0.0, StatisticalNumberOrigin::CoercedCollection);
+                            }
                             error @ CalcResult::Error { .. } => return Err(error),
                             _ => {}
                         }
@@ -179,16 +201,26 @@ impl<'a> Model<'a> {
                 | CalcResult::String(_)
                 | CalcResult::EmptyCell
                 | CalcResult::EmptyArg) => {
-                    f(self.cast_to_localized_argument_number(&value, cell)?);
+                    f(
+                        self.cast_to_localized_argument_number(&value, cell)?,
+                        StatisticalNumberOrigin::Argument,
+                    );
                 }
                 value @ CalcResult::Lambda(_) if mode == StatisticalArgumentMode::Product => {
-                    f(self.cast_to_number(value, cell)?);
+                    f(
+                        self.cast_to_number(value, cell)?,
+                        StatisticalNumberOrigin::Argument,
+                    );
                 }
                 CalcResult::Array(array) => {
                     for value in array.into_iter().flatten() {
                         match value {
-                            ArrayNode::Number(value) => f(value),
-                            ArrayNode::String(_) if count_array_text => f(0.0),
+                            ArrayNode::Number(value) => {
+                                f(value, StatisticalNumberOrigin::Argument);
+                            }
+                            ArrayNode::String(_) if count_array_text => {
+                                f(0.0, StatisticalNumberOrigin::CoercedCollection);
+                            }
                             ArrayNode::Error(error) => {
                                 defer_collection_error(CalcResult::new_error(
                                     error,
@@ -218,54 +250,43 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_average(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.is_empty() {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let mut count = 0.0;
-        let mut sum = 0.0;
-        if let Err(e) = self.for_each_statistical_argument_value(
-            args,
-            cell,
-            StatisticalArgumentMode::NumericCollections,
-            |value| {
-                count += 1.0;
-                sum += value;
-            },
-        ) {
-            return e;
-        }
-
-        if count == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Division by Zero".to_string(),
-            };
-        }
-        CalcResult::from_number(sum / count, cell)
+        self.statistical_average(args, cell, StatisticalArgumentMode::NumericCollections)
     }
 
     pub(crate) fn fn_averagea(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.statistical_average(args, cell, StatisticalArgumentMode::AverageA)
+    }
+
+    fn statistical_average(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        mode: StatisticalArgumentMode,
+    ) -> CalcResult {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
         let mut count = 0.0;
         let mut sum = 0.0;
-        if let Err(error) = self.for_each_statistical_argument_value(
-            args,
-            cell,
-            StatisticalArgumentMode::AverageA,
-            |value| {
+        let mut last_addends = (0.0, 0.0);
+        if let Err(error) =
+            self.for_each_statistical_argument_with_origin(args, cell, mode, |value, origin| {
+                // AVERAGEA includes coerced collection elements in the total,
+                // but they do not replace the final addends used for cancellation.
+                if matches!(origin, StatisticalNumberOrigin::Argument) {
+                    last_addends = (sum, value);
+                }
                 count += 1.0;
                 sum += value;
-            },
-        ) {
+            })
+        {
             return error;
         }
         if count == 0.0 {
             return CalcResult::new_error(Error::DIV, cell, "Division by Zero".into());
         }
-        CalcResult::Number(sum / count)
+        let sum = crate::arithmetic::correct_cancellation(last_addends.0, last_addends.1, sum);
+        CalcResult::from_number(sum / count, cell)
     }
 
     pub(crate) fn fn_count(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
