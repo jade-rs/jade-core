@@ -484,20 +484,7 @@ impl<'a> Model<'a> {
             let needle = array_node_to_string(values[0])?;
             let text = array_node_to_string(values[1])?;
             let start = if let Some(value) = values.get(2) {
-                match value {
-                    ArrayNode::Number(n) => *n,
-                    ArrayNode::Boolean(b) => {
-                        if *b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    ArrayNode::Empty => 0.0,
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
-                    ArrayNode::Error(error) => return Err(error.clone()),
-                }
-                .floor()
+                text_num_arg(value, self)?.floor()
             } else {
                 1.0
             };
