@@ -3858,6 +3858,13 @@ fn windows_excel_ddb_direct_depreciation() {
     ));
 }
 
+#[test]
+fn windows_excel_statistical_distributions_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-distributions-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
