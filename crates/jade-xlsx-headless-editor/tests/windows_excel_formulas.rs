@@ -1800,6 +1800,13 @@ fn windows_excel_hypgeom_bounds() {
 }
 
 #[test]
+fn windows_excel_beta_inverse_probability_floor() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-inverse-probability-floor.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_beta_arguments() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-beta-arguments.xlsx"

@@ -415,7 +415,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        if !(0.0 < p && p < 1.0) {
+        if !(0.0..1.0).contains(&p) || crate::arithmetic::is_zero_for_sign(p) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
