@@ -93,6 +93,7 @@ enum Steps {
         start_month: i64,
         start_day: u32,
         months: i64,
+        contiguous: bool,
     },
 }
 
@@ -133,9 +134,9 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-fn preceding_month_length(serial: f64) -> Option<f64> {
+fn preceding_months_length(serial: f64, months: u32) -> Option<f64> {
     let current = from_excel_date(serial as i64).ok()?.with_day(1)?;
-    let previous = current.checked_sub_months(Months::new(1))?;
+    let previous = current.checked_sub_months(Months::new(months))?;
     Some(f64::from(
         convert_to_serial_number(current) - convert_to_serial_number(previous),
     ))
@@ -228,6 +229,7 @@ impl Series {
                 .iter()
                 .map(|(month, _, _)| ((month - start_month) / every) as usize)
                 .collect();
+            let contiguous = positions.last() == Some(&(dates.len() - 1));
             // Excel reports the longest step in days.
             let step_size = dates
                 .windows(2)
@@ -241,6 +243,7 @@ impl Series {
                     start_month,
                     start_day: if month_ends { 31 } else { day },
                     months: every,
+                    contiguous,
                 },
                 step_size,
             )
@@ -296,6 +299,7 @@ impl Series {
                 start_month,
                 start_day,
                 months,
+                ..
             } => {
                 let whole = date.floor();
                 let (month, day, last) = month_of(whole)?;
@@ -314,8 +318,12 @@ impl Series {
                 let from_end = (date - self.end) / step;
                 from_previous > 0.001 && from_end.abs() > 0.001
             }
-            Steps::Months { months: 1, .. } => preceding_month_length(self.end)
-                .is_some_and(|days| date > self.end - days && date != self.end),
+            Steps::Months {
+                months, contiguous, ..
+            } if months == 1 || (contiguous && (matches!(months, 3 | 6) || months % 12 == 0)) => {
+                preceding_months_length(self.end, months as u32)
+                    .is_some_and(|days| date > self.end - days && date != self.end)
+            }
             Steps::Months { .. } => true,
         }
     }

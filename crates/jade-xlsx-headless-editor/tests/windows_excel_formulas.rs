@@ -4369,6 +4369,16 @@ fn windows_excel_datestring_era_text_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_ets_multimonth_confidence_window() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-multimonth-confidence-window.xlsx"
+    ));
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-multimonth-confidence-window-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
