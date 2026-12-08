@@ -15,22 +15,50 @@ fn negative_binomial_small_failures(
     p: f64,
     cumulative: bool,
 ) -> Option<f64> {
-    let q = 1.0 - p;
-    let mut mass = (successes * p.ln()).exp();
-    if !mass.is_normal() {
-        return None;
-    }
+    let mass = (successes * p.ln()).exp();
+    mass.is_normal().then(|| {
+        negative_binomial_failure_recurrence(failures, successes, 1.0 - p, mass, cumulative)
+    })
+}
+
+fn negative_binomial_failure_recurrence(
+    failures: u32,
+    successes: f64,
+    q: f64,
+    mut mass: f64,
+    cumulative: bool,
+) -> f64 {
     let expected_failures = q * successes;
     let mut probability = mass;
     for count in 1..=failures {
         mass *= (expected_failures + q * f64::from(count - 1)) / f64::from(count);
         probability += mass;
     }
-    Some(if cumulative {
+    if cumulative {
         probability.min(1.0)
     } else {
         mass
-    })
+    }
+}
+
+fn negative_binomial_wide_mass(failures: u32, successes: f64, p: f64) -> f64 {
+    let log_mass = successes * p.ln();
+    let mass = log_mass.exp();
+    let (seed, scale) = if mass.is_normal() {
+        (mass, 1.0)
+    } else {
+        // Keep a scale factor outside the recurrence so later terms can
+        // recover from an unrepresentable starting probability.
+        let half_mass = (0.5 * log_mass).exp();
+        (half_mass, half_mass)
+    };
+    let mass =
+        negative_binomial_failure_recurrence(failures, successes, 1.0 - p, seed, false) * scale;
+    if mass.is_subnormal() {
+        0.0
+    } else {
+        mass
+    }
 }
 
 fn negative_binomial_small_successes(
@@ -546,6 +574,27 @@ impl<'a> Model<'a> {
             };
             if let Some(result) = stable_probability {
                 return CalcResult::Number(result);
+            }
+        }
+
+        if !cumulative && total >= NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT {
+            // Excel forms the beta density using binomial counts (s + (f + 1)) - 2
+            // and s - 1. The remainder loses precision when those counts are wide.
+            let trials = (number_s + (failures + 1.0)) - 2.0;
+            let effective_failures = trials - (number_s - 1.0);
+            if effective_failures <= 0.0 {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative binomial trial counts round to the same value".into(),
+                );
+            }
+            if effective_failures <= 64.0 {
+                return CalcResult::Number(negative_binomial_wide_mass(
+                    effective_failures as u32,
+                    number_s,
+                    probability_s,
+                ));
             }
         }
 
