@@ -41,7 +41,10 @@ pub(crate) enum Aggregation {
 
 impl Aggregation {
     pub(crate) fn from_code(code: f64) -> Option<Aggregation> {
-        Some(match code.trunc() as i64 {
+        if code.fract() != 0.0 {
+            return None;
+        }
+        Some(match code as i64 {
             1 => Aggregation::Average,
             2 => Aggregation::Count,
             3 => Aggregation::CountA,
