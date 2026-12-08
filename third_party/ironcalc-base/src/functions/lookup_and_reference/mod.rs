@@ -196,10 +196,54 @@ fn lookup_approximate_index(target: &CalcResult, keys: &[CalcResult]) -> Option<
             )
         })
         .collect();
-    positions
+    let position = positions
         .partition_point(|(_, key)| compare_lookup_values(key, target) <= 0)
         .checked_sub(1)
-        .map(|position| positions[position].0)
+        .map(|position| positions[position].0);
+    let CalcResult::String(text) = target else {
+        return position;
+    };
+
+    // Excel sorts fullwidth text alongside ASCII. Ordinal search can miss an
+    // exact hit in such a sorted table, even though width distinguishes keys.
+    if !width_order_text(text)
+        || position.is_some_and(|index| compare_lookup_values(&keys[index], target) == 0)
+    {
+        return position;
+    }
+    if text.is_ascii()
+        && !positions.iter().any(|(_, key)| {
+            matches!(key, CalcResult::String(key) if !key.is_ascii() && key.chars().any(is_fullwidth_ascii))
+        })
+    {
+        return position;
+    }
+    let exact = positions.iter().rev().find_map(|(index, key)| {
+        let CalcResult::String(key) = key else {
+            return None;
+        };
+        key.chars()
+            .flat_map(char::to_uppercase)
+            .eq(text.chars().flat_map(char::to_uppercase))
+            .then_some(*index)
+    });
+    if exact.is_some()
+        && positions
+            .iter()
+            .all(|(_, key)| matches!(key, CalcResult::String(key) if width_order_text(key)))
+    {
+        return exact;
+    }
+    position
+}
+
+fn width_order_text(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, ' '..='~') || is_fullwidth_ascii(c))
+}
+
+fn is_fullwidth_ascii(c: char) -> bool {
+    matches!(c, '　' | '！'..='～')
 }
 
 fn offset_bounds(origin: i32, offset: f64, extent: f64, limit: i32) -> Option<(i32, i32)> {
