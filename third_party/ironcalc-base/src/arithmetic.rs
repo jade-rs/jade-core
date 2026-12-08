@@ -116,7 +116,7 @@ fn to_f64(model: &Model<'_>, value: &ArrayNode) -> Result<f64, Error> {
     match value {
         ArrayNode::Number(f) => Ok(*f),
         ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        ArrayNode::String(text) => model.text_position_number(text).ok_or(Error::VALUE),
+        ArrayNode::String(text) => model.formatted_scalar_number(text).ok_or(Error::VALUE),
         ArrayNode::Error(err) => Err(err.clone()),
         ArrayNode::Empty => Ok(0.0),
     }
