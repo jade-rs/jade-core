@@ -276,7 +276,8 @@ fn compute_accrint(
             } else {
                 acc_days_between(issue, period_end, true, basis)?
             };
-            let denominator = if basis == 0 {
+            // Actual/360 uses the US 30/360 convention for the full stub period.
+            let denominator = if matches!(basis, 0 | 2) {
                 acc_date_diff_360_us(period_start, period_end, true)
             } else if basis == 3 {
                 365.0 / freq
