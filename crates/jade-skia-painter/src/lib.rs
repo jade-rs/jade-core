@@ -2245,6 +2245,19 @@ impl SkiaPainter {
     /// Draws `text` from `x`, each segment in its face, on the first
     /// segment's baseline.
     fn draw_segments(&self, text: &str, x: f64, y: f64, paint: &Paint) {
+        #[cfg(target_os = "windows")]
+        if text.chars().next().is_some_and(|ch| {
+            ch.len_utf8() == text.len()
+                && !jade_painter::is_thai(ch)
+                && !jade_painter::is_arabic(ch)
+        }) && matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_))
+        {
+            let font = self.font_covering(text);
+            let baseline_y = self.baseline_y(&font, y);
+            self.draw_text(text, &font, x as f32, baseline_y, paint);
+            return;
+        }
+
         let text = jade_painter::bidi::VisualText::new(text);
         let mut segments = text.iter().flat_map(|run| self.segments(run)).peekable();
         let Some(first) = segments.peek() else {
