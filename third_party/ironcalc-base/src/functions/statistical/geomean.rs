@@ -10,7 +10,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let values = match self.mean_values(args, cell) {
+        let values = match self.numeric_statistical_values(args, cell) {
             Ok(values) => values,
             Err(error) => return error,
         };

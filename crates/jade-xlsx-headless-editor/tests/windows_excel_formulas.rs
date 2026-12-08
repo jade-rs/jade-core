@@ -3059,6 +3059,27 @@ fn windows_excel_disc_epoch_edge_1900_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_statistical_moments_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_direct_errors_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-direct-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_devsq_precision_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-devsq-precision.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
