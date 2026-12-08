@@ -821,7 +821,7 @@ impl<'a> Model<'a> {
         if arg_count < 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_number(&args[0], cell) {
+        let rate = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(rate) => rate,
             Err(error) => return error,
         };
@@ -832,7 +832,7 @@ impl<'a> Model<'a> {
             let value = self.evaluate_node_with_reference(arg, cell);
             let value = match value {
                 CalcResult::String(_) | CalcResult::Boolean(_) | CalcResult::EmptyArg => {
-                    match self.cast_to_number(value, cell) {
+                    match self.cast_to_formatted_argument_number(&value, cell) {
                         Ok(value) => CalcResult::Number(value),
                         Err(error) => return error,
                     }

@@ -3830,6 +3830,13 @@ fn windows_excel_db_ddb_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_npv_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-npv-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
