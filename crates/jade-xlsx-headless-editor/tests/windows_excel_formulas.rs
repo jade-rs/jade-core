@@ -5987,6 +5987,20 @@ fn windows_excel_dbcs_array_operands_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_long_interest_nonzero_present_value_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-interest-nonzero-present-value-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_interest_nonzero_present_value_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-interest-nonzero-present-value-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -184,10 +184,13 @@ fn compute_ipmt(
     future_value: f64,
     period_start: bool,
 ) -> Result<f64, (Error, String)> {
-    if present_value == 0.0 && rate > 0.0 {
+    if rate > 0.0 {
         let log_rate = rate.ln_1p();
         if payment_discount_denominator(period_count * log_rate) == 1.0 {
             validate_installment_period(period, period_count)?;
+            if period_start && period == 1.0 {
+                return Ok(0.0);
+            }
             // Once the full-term denominator rounds to one, discount the
             // future value over the remaining term to recover the balance.
             let remaining_exponent = (period_count - (period - 1.0)) * log_rate;
@@ -197,7 +200,8 @@ fn compute_ipmt(
             } else {
                 rate
             };
-            let interest = (future_value - future_value * remaining_discount) * interest_rate;
+            let balance = future_value - (present_value + future_value) * remaining_discount;
+            let interest = balance * interest_rate;
             if !interest.is_finite() {
                 return Err((Error::NUM, "Invalid result".to_string()));
             }
