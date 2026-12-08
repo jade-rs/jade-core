@@ -3844,6 +3844,13 @@ fn windows_excel_xnpv_mirr_rate_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_db_fractional_period_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-fractional-period-bounds.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

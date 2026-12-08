@@ -1871,11 +1871,13 @@ impl<'a> Model<'a> {
         } else {
             12.0
         };
-        if month == 12.0 && period > life
-            || (period > life + 1.0)
+        let whole_period = period.trunc();
+        if month == 12.0 && whole_period > life
+            || whole_period > life + 1.0
             || month <= 0.0
             || month > 12.0
             || period <= 0.0
+            || life <= 0.0
             || cost < 0.0
             || salvage < 0.0
         {
