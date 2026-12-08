@@ -235,12 +235,13 @@ impl Series {
                 .windows(2)
                 .filter(|pair| pair[1] - pair[0] == 1)
                 .count();
-            // Excel keeps the multi-month window when one-step intervals are
-            // a majority and at most 30% of the calendar positions are missing.
-            let calendar_confidence_window = every == 1
-                || ((matches!(every, 3 | 6) || every % 12 == 0)
-                    && one_step_intervals > (positions.len() - 1) / 2
-                    && missing <= length * 3 / 10);
+            let one_step_majority = one_step_intervals > (positions.len() - 1) / 2;
+            // A majority of one-step intervals establishes the calendar cadence.
+            if one_step_majority && missing > length * 3 / 10 {
+                return Err(EtsError::Number);
+            }
+            let calendar_confidence_window =
+                every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
             // Excel reports the longest step in days.
             let step_size = dates
                 .windows(2)
