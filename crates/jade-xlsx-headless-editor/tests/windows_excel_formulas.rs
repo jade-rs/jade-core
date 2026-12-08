@@ -4932,6 +4932,21 @@ fn windows_excel_accrint_calc_method_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_indirect_reference_arguments_cse() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-reference-arguments-cse.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=126, 5, 125);
+}
+
+#[test]
+fn windows_excel_indirect_reference_arguments() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-reference-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
