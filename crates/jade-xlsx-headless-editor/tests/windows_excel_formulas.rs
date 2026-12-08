@@ -811,6 +811,12 @@ fn choose_single_cell_indices_match_windows_excel() {
 }
 
 #[test]
+fn choose_fraction_indices_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-choose-fraction-indices.xlsx");
+    compare_in_place_formulas(bytes, 2..=180, 2, 0);
+}
+
+#[test]
 fn countblank_reference_arguments_match_windows_excel() {
     let bytes = include_bytes!(
         "../../../public/fixtures/windows-excel-countblank-reference-arguments.xlsx"

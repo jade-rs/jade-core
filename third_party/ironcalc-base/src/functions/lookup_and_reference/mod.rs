@@ -9,6 +9,7 @@ use crate::{
     utils::ParsedReference,
 };
 
+use super::japanese::to_halfwidth;
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
@@ -36,6 +37,14 @@ fn floor_integer_argument(number: f64) -> f64 {
         ceiling
     } else {
         number.floor()
+    }
+}
+
+fn coerce_choose_index(index: CalcResult) -> CalcResult {
+    match index {
+        CalcResult::String(text) => parse_mixed_fraction_text(&to_halfwidth(&text))
+            .map_or(CalcResult::String(text), CalcResult::Number),
+        value => value,
     }
 }
 
@@ -753,7 +762,7 @@ impl<'a> Model<'a> {
             value => value,
         };
         // A scalar selects the whole value or reference without evaluating the other choices.
-        match self.as_number_or_array(index, cell) {
+        match self.as_number_or_array(coerce_choose_index(index), cell) {
             Ok(NumberOrArray::Number(index_num)) => {
                 let index_num = index_num as usize;
                 if index_num < 1 || index_num > (args.len() - 1) {
@@ -803,7 +812,7 @@ impl<'a> Model<'a> {
             let mut elements = Vec::with_capacity(columns);
             for column in 0..columns {
                 let index = indices.get_broadcast(self, row, column, cell);
-                let result = match self.cast_to_number(index, cell) {
+                let result = match self.cast_to_number(coerce_choose_index(index), cell) {
                     Ok(index) => match (index as usize).checked_sub(1).and_then(|i| choices.get(i))
                     {
                         Some(choice) => choice.get_broadcast(self, row, column, cell),
