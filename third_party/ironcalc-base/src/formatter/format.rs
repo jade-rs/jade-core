@@ -965,7 +965,7 @@ pub(crate) fn parse_formatted_number(
     let symbols = &locale.numbers.symbols;
     let decimal_separator = symbols.decimal.chars().next().unwrap_or('.');
     let group_separator = symbols.group.chars().next().unwrap_or(',');
-    let parse_number = |text| parse_number(text, decimal_separator, group_separator, None);
+    let parse_number = |text| parse_number(text, decimal_separator, group_separator, None, 0);
 
     // Check if it is a percentage
     if let Some(p) = value.strip_suffix('%') {
@@ -1080,11 +1080,10 @@ pub(crate) fn parse_prefixed_percent_number_text(original: &str, locale: &Locale
         .collect();
     let group = locale.numbers.symbols.group.chars().next().unwrap_or(',');
     let decimal = locale.numbers.symbols.decimal.chars().next().unwrap_or('.');
-    let number = parse_number(&digits, decimal, group, Some(EXCEL_PRECISION))
+    let number = parse_number(&digits, decimal, group, Some(EXCEL_PRECISION), -2)
         .ok()
         .map(|(number, _)| number)
-        .or_else(|| parse_mixed_fraction_text(&digits))?
-        / 100.0;
+        .or_else(|| parse_percent_fraction(original, &digits))?;
     if !number.is_finite() {
         return None;
     }
@@ -1119,7 +1118,11 @@ pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> O
         return None;
     }
 
-    let (outer_accounting, text) = strip_accounting(original.trim_matches(' '));
+    let original = original.trim_matches(' ');
+    let (text, suffix_percent) = original
+        .strip_suffix('%')
+        .map_or((original, false), |text| (text.trim_end_matches(' '), true));
+    let (outer_accounting, text) = strip_accounting(text);
     let (leading_sign, text) = strip_sign(text);
     if outer_accounting && leading_sign.is_some() {
         return None;
@@ -1155,20 +1158,31 @@ pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> O
     if text.starts_with(['+', '-']) {
         return None;
     }
-    let (text, divisor) = match text.strip_suffix('%') {
-        Some(_) if has_currency => return None,
-        Some(text) => (text.trim_end_matches(' '), 100.0),
-        None => (text, 1.0),
+    let (text, percent) = match text.strip_suffix('%') {
+        Some(_) if suffix_percent => return None,
+        Some(text) => (text.trim_end_matches(' '), true),
+        None => (text, suffix_percent),
     };
+    if percent && has_currency {
+        return None;
+    }
 
-    let (number, _) = parse_number(
+    let number = parse_number(
         text,
         decimal_separator,
         group_separator,
         Some(EXCEL_PRECISION),
+        if percent { -2 } else { 0 },
     )
-    .ok()?;
-    let number = number / divisor;
+    .ok()
+    .map(|(number, _)| number)
+    .or_else(|| {
+        if percent {
+            parse_percent_fraction(original, text)
+        } else {
+            None
+        }
+    })?;
     if number.is_subnormal() {
         return Some(0.0);
     }
@@ -1177,23 +1191,51 @@ pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> O
     Some(if negative { -number } else { number })
 }
 
+const MAX_FRACTION_TEXT_LENGTH: usize = 255;
+
+fn parse_percent_fraction(original: &str, fraction: &str) -> Option<f64> {
+    if original.len() > MAX_FRACTION_TEXT_LENGTH {
+        return None;
+    }
+    parse_fraction(fraction, true)
+}
+
 pub(crate) fn parse_mixed_fraction_text(text: &str) -> Option<f64> {
+    parse_fraction(text, false)
+}
+
+fn parse_fraction(text: &str, percent: bool) -> Option<f64> {
+    if text.len() > MAX_FRACTION_TEXT_LENGTH {
+        return None;
+    }
     let (whole, fraction) = text.trim_matches(' ').split_once(' ')?;
     let (numerator, denominator) = fraction.split_once('/')?;
-    let integer = |part: &str| {
-        if part.bytes().all(|byte| byte.is_ascii_digit()) {
-            part.parse::<f64>().ok().filter(|value| value.is_finite())
-        } else {
-            None
+    let component = |part: &str| {
+        if part.len() > 5 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
         }
+        part.parse::<i16>().ok().map(f64::from)
     };
-    let denominator = integer(denominator)?;
+    let denominator = component(denominator)?;
     if denominator == 0.0 {
         return None;
     }
     let negative = whole.starts_with('-');
-    let whole = integer(whole.strip_prefix(['+', '-']).unwrap_or(whole))?;
-    let value = whole + integer(numerator)? / denominator;
+    let whole = whole.strip_prefix(['+', '-']).unwrap_or(whole);
+    if !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (whole, _) = parse_number(
+        whole,
+        '.',
+        ',',
+        Some(EXCEL_PRECISION),
+        if percent { -2 } else { 0 },
+    )
+    .ok()?;
+    let fraction = component(numerator)? / denominator;
+    // Excel scales both parts before adding them, which can affect rounding.
+    let value = whole + if percent { fraction / 100.0 } else { fraction };
     Some(if negative { -value } else { value })
 }
 
@@ -1204,9 +1246,12 @@ struct NumberOptions {
 }
 
 pub(crate) fn number_text_exponent_in_range(coefficient: &str, exponent: &str) -> bool {
-    let Ok(exponent) = exponent.parse::<i32>() else {
-        return false;
-    };
+    exponent
+        .parse::<i32>()
+        .is_ok_and(|exponent| decimal_exponent_in_range(coefficient, exponent))
+}
+
+fn decimal_exponent_in_range(coefficient: &str, exponent: i32) -> bool {
     let coefficient = coefficient.trim_start_matches(['+', '-']);
     let point = coefficient.find('.').unwrap_or(coefficient.len()) as i32;
     let leading_zeros = coefficient
@@ -1227,6 +1272,7 @@ fn parse_number(
     decimal_separator: char,
     group_separator: char,
     text_precision: Option<usize>,
+    exponent_adjustment: i32,
 ) -> Result<(f64, NumberOptions), String> {
     let mut position = 0;
     let characters: Vec<char> = value.chars().collect();
@@ -1341,8 +1387,17 @@ fn parse_number(
     };
     if text_precision.is_some() {
         let (coefficient, exponent) = chars.split_once('e').unwrap_or((&chars, "0"));
-        if !number_text_exponent_in_range(coefficient, exponent) {
+        // Formula text applies the percent shift before validating the range
+        // or converting to binary64, including values such as 1E309%.
+        let exponent = exponent
+            .parse::<i32>()
+            .map_err(|_| "Number is out of range".to_string())?
+            .saturating_add(exponent_adjustment);
+        if !decimal_exponent_in_range(coefficient, exponent) {
             return Err("Number is out of range".to_string());
+        }
+        if exponent_adjustment != 0 {
+            chars = format!("{coefficient}e{exponent}");
         }
     }
     let number = chars

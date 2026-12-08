@@ -5067,7 +5067,7 @@ fn date_text_coercion_and_text_formatting_use_the_same_epoch() {
             "TEXT(A1,\"yyyy-mm-dd\")",
             "DATEVALUE(\"2024-01-01\")",
             "TEXT(A3,\"yyyy-mm-dd\")",
-            "VALUE(\"1/1/1904\")",
+            "VALUE(\"1904/1/1\")",
             "TEXT(12.5,\"0.00\")",
             "N(\"DATE(1904,1,1)\")",
         ],

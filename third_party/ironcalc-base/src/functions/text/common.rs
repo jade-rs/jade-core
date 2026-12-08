@@ -10,10 +10,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::{
-        format_number, parse_conversion_number_text, parse_formatted_number,
-        parse_mixed_fraction_text, parse_prefixed_percent_number_text,
-    },
+    formatter::format::{format_number, parse_conversion_number_text, parse_mixed_fraction_text},
     functions::{
         date_and_time::parse_timevalue_clock,
         japanese::{byte_length, byte_width},
@@ -1225,22 +1222,7 @@ impl<'a> Model<'a> {
         self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| match value
         {
             CalcResult::String(text) => {
-                let currency = model.locale.currency.symbol.as_str();
-                let mut currencies = vec!["$", "€"];
-                if !currencies.contains(&currency) {
-                    currencies.push(currency);
-                }
-                if let Ok((value, _)) = parse_formatted_number(&text, &currencies, model.locale) {
-                    if value.is_finite() {
-                        return CalcResult::Number(value);
-                    }
-                };
-                if let Some(number) = parse_prefixed_percent_number_text(&text, model.locale) {
-                    return CalcResult::Number(number);
-                }
-                if let Some(number) = parse_mixed_fraction_text(&text)
-                    .or_else(|| model.conversion_temporal_number(text.trim()))
-                {
+                if let Some(number) = model.formatted_scalar_number(text.trim_matches(' ')) {
                     return CalcResult::Number(number);
                 }
                 CalcResult::Error {
