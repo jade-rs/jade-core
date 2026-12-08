@@ -4761,6 +4761,20 @@ fn windows_excel_forecast_ets_monthly_day_shift_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_aligned_31_day_timeline_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-aligned-31-day-timeline-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_aligned_31_day_timeline_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-aligned-31-day-timeline-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_sparse_even_timeline() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"

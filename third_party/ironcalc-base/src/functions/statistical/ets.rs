@@ -186,6 +186,12 @@ fn has_one_shifted_observation(months: &[(i64, u32, u32)]) -> bool {
         })
 }
 
+fn is_aligned_monthly(months: &[(i64, u32, u32)]) -> bool {
+    months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
+        && (months.iter().all(|(_, day, _)| *day == months[0].1)
+            || months.iter().all(|(_, day, last)| day == last))
+}
+
 fn even_position(date: f64, start: f64, step: f64) -> f64 {
     let position = (date - start) / step;
     let nearest = position.round();
@@ -265,7 +271,9 @@ impl Series {
             None
         };
         let clamped = may_be_dense_monthly && months.as_deref().is_some_and(is_clamped_monthly);
-        let (positions, steps, step_size) = if even && !clamped {
+        // Three consecutive monthly observations can all be 31 days apart.
+        let aligned_31 = even && step == 31.0 && months.as_deref().is_some_and(is_aligned_monthly);
+        let (positions, steps, step_size) = if even && !clamped && !aligned_31 {
             let positions: Vec<usize> = dates
                 .iter()
                 .map(|date| ((date - dates[0]) / step).round() as usize)
@@ -353,7 +361,7 @@ impl Series {
                         MonthAnchor::ShiftedMonthly {
                             last_day: months[months.len() - 1].1,
                         }
-                    } else if clamped {
+                    } else if clamped || aligned_31 {
                         MonthAnchor::LastObservationDay(months[months.len() - 1].1)
                     } else {
                         MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
