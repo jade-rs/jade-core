@@ -13,7 +13,7 @@ use crate::{
         utils::{number_to_column, quote_name},
     },
     get_all_timezones, host,
-    model::{Model, ParsedDefinedName},
+    model::Model,
     types::HorizontalAlignment,
 };
 
@@ -328,110 +328,33 @@ impl<'a> Model<'a> {
         }
     }
     pub(crate) fn fn_sheet(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if arg_count > 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        if arg_count == 0 {
-            // Sheets are 0-indexed`
-            return CalcResult::Number(cell.sheet as f64 + 1.0);
-        }
-        // The arg could be a defined name or a table
-        // let  = &args[0];
-        match &args[0] {
-            Node::DefinedNameKind((name, scope, _)) => {
-                // Let's see if it is a defined name
-                if let Some(defined_name) = self
-                    .parsed_defined_names
-                    .get(&(*scope, name.to_lowercase()))
-                {
-                    match defined_name {
-                        ParsedDefinedName::CellReference(reference) => {
-                            return CalcResult::Number(reference.sheet as f64 + 1.0)
-                        }
-                        ParsedDefinedName::RangeReference(range) => {
-                            return CalcResult::Number(range.left.sheet as f64 + 1.0)
-                        }
-                        ParsedDefinedName::InvalidDefinedNameFormula
-                        | ParsedDefinedName::FormulaDefinition(..)
-                        | ParsedDefinedName::LambdaDefinition(..) => {
-                            return CalcResult::Error {
-                                error: Error::ERROR,
-                                origin: cell,
-                                message: "Invalid name".to_string(),
-                            };
-                        }
-                    }
-                } else {
-                    // This should never happen
-                    return CalcResult::Error {
-                        error: Error::ERROR,
-                        origin: cell,
-                        message: "Invalid name".to_string(),
-                    };
-                }
-            }
-            Node::TableNameKind(name) => {
-                // Now let's see if it is a table
-                for (table_name, table) in &self.workbook.tables {
-                    if table_name == name {
-                        if let Some(sheet_index) = self.get_sheet_index_by_name(&table.sheet_name) {
-                            return CalcResult::Number(sheet_index as f64 + 1.0);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            Node::NamedVariableKind { name, id: _ } => {
-                return CalcResult::Error {
-                    error: Error::NAME,
-                    origin: cell,
-                    message: format!("Name not found: {name}"),
-                }
-            }
-            arg @ (Node::ReferenceKind { .. }
-            | Node::RangeKind { .. }
-            | Node::Range3DKind { .. }
-            | Node::ReferenceUnion(_)
-            | Node::ImplicitIntersection {
-                automatic: true, ..
-            }
-            | Node::FunctionKind { .. }) => {
-                // A reference: the sheet it is on. A function giving one
-                // (INDIRECT, OFFSET) counts; one giving a value names a sheet.
-                match self.evaluate_node_with_reference(arg, cell) {
-                    CalcResult::Range { left, .. } => {
-                        return CalcResult::Number(left.sheet as f64 + 1.0)
-                    }
-                    CalcResult::ReferenceUnion(areas) => {
-                        return CalcResult::Number(areas[0].left.sheet as f64 + 1.0)
-                    }
-                    _ => {}
-                }
-                let sheet_name = match self.get_string(arg, cell) {
-                    Ok(s) => s,
-                    Err(e) => return e,
-                };
-                if let Some(sheet_index) = self.get_sheet_index_by_name(&sheet_name) {
-                    return CalcResult::Number(sheet_index as f64 + 1.0);
-                }
-            }
-            arg => {
-                // Now it should be the name of a sheet
-                let sheet_name = match self.get_string(arg, cell) {
-                    Ok(s) => s,
-                    Err(e) => return e,
-                };
-                if let Some(sheet_index) = self.get_sheet_index_by_name(&sheet_name) {
-                    return CalcResult::Number(sheet_index as f64 + 1.0);
-                }
+        let argument = match args {
+            [] => return CalcResult::Number(cell.sheet as f64 + 1.0),
+            [argument] => argument,
+            _ => return CalcResult::new_args_number_error(cell),
+        };
+        if let Node::TableNameKind(name) = argument {
+            let table_sheet = self
+                .workbook
+                .tables
+                .get(name)
+                .and_then(|table| self.get_sheet_index_by_name(&table.sheet_name));
+            if let Some(sheet) = table_sheet {
+                return CalcResult::Number(sheet as f64 + 1.0);
             }
         }
-        CalcResult::Error {
-            error: Error::NA,
-            origin: cell,
-            message: "Invalid name".to_string(),
+        let sheet = match self.evaluate_node_with_reference(argument, cell) {
+            CalcResult::Range { left, .. } => Some(left.sheet),
+            CalcResult::ReferenceUnion(areas) => Some(areas[0].left.sheet),
+            CalcResult::Array(_) => None,
+            value => match self.cast_to_string(value, cell) {
+                Ok(name) => self.get_sheet_index_by_name(&name),
+                Err(error) => return error,
+            },
+        };
+        match sheet {
+            Some(sheet) => CalcResult::Number(sheet as f64 + 1.0),
+            None => CalcResult::new_error(Error::NA, cell, "Invalid sheet name".into()),
         }
     }
 
@@ -470,6 +393,11 @@ impl<'a> Model<'a> {
                     CalcResult::Number((right.sheet as f64 - left.sheet as f64).abs() + 1.0)
                 }
                 CalcResult::ReferenceUnion(_) => CalcResult::Number(1.0),
+                CalcResult::Number(_) | CalcResult::Array(_) => CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Argument is not a worksheet reference".into(),
+                ),
                 error @ CalcResult::Error { .. } => error,
                 _ => CalcResult::Error {
                     error: Error::VALUE,
