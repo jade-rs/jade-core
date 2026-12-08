@@ -446,11 +446,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
+            let value = match model.cast_to_conversion_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            let decimals = match model.cast_to_number(values[1].clone(), cell) {
+            let decimals = match model.cast_to_conversion_number(&values[1], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -722,12 +722,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
+            let value = match model.cast_to_conversion_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
             let digits = if values.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_conversion_number(&values[1], cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 }

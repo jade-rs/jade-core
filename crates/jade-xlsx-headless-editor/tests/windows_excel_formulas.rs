@@ -3241,6 +3241,13 @@ fn windows_excel_legacy_lookup_key_types_matches() {
     ));
 }
 
+#[test]
+fn round_decimal_text_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-round-decimal-text.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
