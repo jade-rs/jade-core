@@ -802,6 +802,9 @@ impl<'a> Model<'a> {
                 return Err(Error::VALUE);
             }
             let times = times.trunc();
+            if times > f64::from(i32::MAX) {
+                return Err(Error::VALUE);
+            }
             let units = text.encode_utf16().count();
             if times == 0.0 || units == 0 {
                 return Ok(ArrayNode::String(String::new()));

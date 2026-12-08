@@ -3630,7 +3630,7 @@ fn rept_counts_unicode_cell_units_and_rejects_large_counts_without_overflow() {
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
-            CellValue::Text("".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Text("".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Text("1212".into()),
