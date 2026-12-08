@@ -352,13 +352,12 @@ impl<'a> Model<'a> {
                 Err(s) => return s,
             },
         };
-        let calc_method = if arg_count > 7 {
-            match self.get_boolean(&args[7], cell) {
-                Ok(b) => b,
-                Err(s) => return s,
-            }
-        } else {
-            true
+        let calc_method = match args.get(7) {
+            None | Some(Node::EmptyArgKind) => true,
+            Some(node) => match self.get_accrint_calc_method(node, cell) {
+                Ok(method) => method,
+                Err(error) => return error,
+            },
         };
         if rate <= 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "rate must be > 0".to_string());
@@ -414,5 +413,24 @@ impl<'a> Model<'a> {
             Ok(value) => CalcResult::Number(value),
             Err(e) => CalcResult::new_error(Error::NUM, cell, e),
         }
+    }
+
+    fn get_accrint_calc_method(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<bool, CalcResult> {
+        let value = match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        if matches!(value, CalcResult::String(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected numeric or logical calc_method".into(),
+            ));
+        }
+        self.cast_to_bool(value, cell)
     }
 }
