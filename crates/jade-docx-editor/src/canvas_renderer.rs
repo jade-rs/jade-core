@@ -21692,7 +21692,9 @@ where
             // entire visible window, including its unchanged paragraph tail.
             self.clear_fast_replay();
             self.layout_page_limit = render_entry_layout_page_limit;
+            let was_painting_band_retry = self.host.set_band_retry_painting(true);
             let result = self.rerender_with_cached_state();
+            self.host.set_band_retry_painting(was_painting_band_retry);
             self.record_escalated_edit_render(edited);
             return result;
         }

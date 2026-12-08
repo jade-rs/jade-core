@@ -287,6 +287,8 @@ fn with_font_mgr<R>(f: impl FnOnce(&FontMgr) -> R) -> R {
 #[derive(Clone)]
 pub struct SkiaPainter {
     shared: Rc<SharedSurface>,
+    #[cfg(target_os = "windows")]
+    positioned_glyph_batch: bool,
 }
 
 /// A consumer's retained packed, premultiplied BGRA raster.
@@ -616,6 +618,8 @@ impl SkiaPainter {
 
     fn with_surface(surface: PaintSurface) -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            positioned_glyph_batch: false,
             shared: Rc::new(SharedSurface {
                 surface: RefCell::new(surface),
                 raster_band: Cell::new(None),
@@ -635,6 +639,12 @@ impl SkiaPainter {
                 pdf_color_glyphs_at_text_size: std::cell::Cell::new(false),
             }),
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn with_positioned_glyph_batch(mut self, enabled: bool) -> Self {
+        self.positioned_glyph_batch = enabled;
+        self
     }
 
     /// The recording's logical page dimensions in PDF points.
@@ -2949,6 +2959,93 @@ impl Painter for SkiaPainter {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    fn try_fill_glyph_run_batch(
+        &self,
+        text: &str,
+        x_positions: &[f64],
+        y: f64,
+    ) -> Result<bool, Self::Error> {
+        const MAX_GLYPHS: usize = 128;
+        let count = x_positions.len();
+        if !self.positioned_glyph_batch || !(4..=MAX_GLYPHS).contains(&count) || !y.is_finite() {
+            return Ok(false);
+        }
+
+        let mut points = [Point::default(); MAX_GLYPHS];
+        let points = &mut points[..count];
+        let mut chars = text.chars();
+        for (point, &x) in points.iter_mut().zip(x_positions) {
+            let x = x as f32;
+            let Some(ch) = chars.next() else {
+                return Ok(false);
+            };
+            if !x.is_finite()
+                || !matches!(
+                    ch,
+                    ' '..='~'
+                        | '\u{00a0}'..='\u{024f}'
+                        | '\u{3000}'..='\u{303f}'
+                        | '\u{3041}'..='\u{3096}'
+                        | '\u{30a1}'..='\u{30fa}'
+                        | '\u{3400}'..='\u{4dbf}'
+                        | '\u{4e00}'..='\u{9fff}'
+                )
+            {
+                return Ok(false);
+            }
+            *point = Point::new(x, 0.0);
+        }
+        if chars.next().is_some() {
+            return Ok(false);
+        }
+
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return Ok(false);
+        };
+        let style = self.shared.style.borrow();
+        if style.decorative_text
+            || style.decorative_text_path
+            || self.shared.preserve_clipped_pdf_text.get()
+        {
+            return Ok(false);
+        }
+        drop(style);
+        let paint = self.fill_paint();
+        if paint.alpha_f() != 1.0 || paint.image_filter().is_some() || paint.mask_filter().is_some()
+        {
+            return Ok(false);
+        }
+        let font = self.font();
+        let y = self.baseline_y(&font, y);
+        let mut glyphs = [0; MAX_GLYPHS];
+        let glyphs = &mut glyphs[..count];
+        if !y.is_finite() || font.str_to_glyphs(text, glyphs) != count || glyphs.contains(&0) {
+            return Ok(false);
+        }
+
+        let canvas = surface.canvas();
+        let Some([a, b, c, d, e, f]) = canvas.local_to_device_as_3x3().to_affine() else {
+            return Ok(false);
+        };
+        if !a.is_finite()
+            || a <= 0.0
+            || a != d
+            || b != 0.0
+            || c != 0.0
+            || !e.is_finite()
+            || !f.is_finite()
+        {
+            return Ok(false);
+        }
+        canvas.draw_glyphs_at(glyphs, &points[..], (0.0, y), &font, &paint);
+        self.shared
+            .fill_text_calls
+            .set(self.shared.fill_text_calls.get() + count as u64);
+        Ok(true)
+    }
+
     fn fill_upright_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {
         // Single-grapheme cells that shape to one glyph retain layout's column origin.
         if text.graphemes(true).count() != 1 {
@@ -3453,6 +3550,69 @@ impl Painter for SkiaPainter {
 mod print_target_tests {
     use super::*;
     use jade_painter::capture::RoutedPainter;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn positioned_glyph_batch_matches_individual_raster_draws() {
+        let font = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf"
+        ))
+        .unwrap();
+        let prepare = |scale| {
+            let painter = SkiaPainter::new_scaled(100.0, 40.0, scale).unwrap();
+            painter.register_font_bytes("Fixture", 400, &font).unwrap();
+            painter.set_font("16px Fixture");
+            painter.set_text_baseline("top");
+            painter.translate(0.25, 1.25).unwrap();
+            painter.begin_path();
+            painter.rect(2.0, 2.0, 82.0, 22.0);
+            painter.clip();
+            painter
+        };
+        let text = "AV日本eéカw";
+        let positions = [1.5, 9.25, 16.0, 32.125, 48.5, 56.75, 67.0, 83.625];
+        for scale in [1.0, 1.25, 2.0] {
+            let raster = prepare(scale);
+            let batch = raster.clone().with_positioned_glyph_batch(true);
+            let scalar = prepare(scale);
+            let empty = raster.read_bgra_premultiplied().unwrap();
+            assert!(!raster
+                .try_fill_glyph_run_batch(text, &positions, 7.375)
+                .unwrap());
+            assert!(batch
+                .try_fill_glyph_run_batch(text, &positions, 7.375)
+                .unwrap());
+            for ((offset, ch), x) in text.char_indices().zip(positions) {
+                scalar
+                    .fill_text(&text[offset..offset + ch.len_utf8()], x, 7.375)
+                    .unwrap();
+            }
+            let actual = raster.read_bgra_premultiplied().unwrap();
+            assert!(actual != empty);
+            assert!(
+                actual == scalar.read_bgra_premultiplied().unwrap(),
+                "{scale}"
+            );
+        }
+
+        let painter = prepare(1.0).with_positioned_glyph_batch(true);
+        let empty = painter.read_bgra_premultiplied().unwrap();
+        assert!(!painter
+            .try_fill_glyph_run_batch(text, &positions[..7], 7.375)
+            .unwrap());
+        assert!(!painter
+            .try_fill_glyph_run_batch("AV日\u{200d}eéカw", &positions, 7.375)
+            .unwrap());
+        assert!(!painter
+            .try_fill_glyph_run_batch(text, &positions, f64::NAN)
+            .unwrap());
+        painter.set_global_alpha(0.5);
+        assert!(!painter
+            .try_fill_glyph_run_batch(text, &positions, 7.375)
+            .unwrap());
+        assert!(painter.read_bgra_premultiplied().unwrap() == empty);
+    }
 
     #[test]
     fn rgba_copy_preserves_alpha_for_complete_blocks_and_tails() {
