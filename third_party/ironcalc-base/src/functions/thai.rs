@@ -4,7 +4,7 @@ use crate::calc_result::CalcResult;
 use crate::expressions::parser::Node;
 use crate::expressions::types::CellReferenceIndex;
 use crate::model::Model;
-use crate::number_format::{round_decimal, DecimalRounding};
+use crate::number_format::format_decimal_abs;
 
 const DIGITS: [&str; 10] = [
     "ศูนย์",
@@ -50,32 +50,39 @@ fn group(value: u64, after_higher: bool, text: &mut String) {
 }
 
 /// A whole number in words, the millions read as a number of ล้าน.
-fn whole(value: u64, text: &mut String) {
-    if value >= 1_000_000 {
-        whole(value / 1_000_000, text);
+fn whole(digits: &str, text: &mut String) {
+    let (millions, remainder) = digits.split_at(digits.len().saturating_sub(6));
+    let after_higher = !millions.is_empty();
+    if after_higher {
+        whole(millions, text);
         text.push_str("ล้าน");
-        group(value % 1_000_000, true, text);
-    } else {
-        group(value, false, text);
     }
+    group(
+        remainder
+            .parse()
+            .expect("decimal group contains at most six digits"),
+        after_higher,
+        text,
+    );
 }
 
 /// `value` rounded to the satang, in words: บาท then ถ้วน (exact) or the
 /// satang and สตางค์; ลบ before a negative amount.
 pub(crate) fn baht_text(value: f64) -> String {
-    let magnitude = value.abs();
-    let amount = round_decimal(magnitude, 2.0, DecimalRounding::Nearest).unwrap_or(magnitude);
-    let satang_total = (amount * 100.0).round() as u64;
-    let (baht, satang) = (satang_total / 100, satang_total % 100);
+    let amount = format_decimal_abs(value.abs(), 2);
+    let (baht, satang) = amount
+        .split_once('.')
+        .expect("amount has two decimal places");
+    let satang: u64 = satang.parse().expect("satang contains two digits");
     let mut text = String::new();
     if value < 0.0 {
         text.push_str("ลบ");
     }
-    if satang_total == 0 {
+    if baht == "0" && satang == 0 {
         text.push_str("ศูนย์บาทถ้วน");
         return text;
     }
-    if baht > 0 {
+    if baht != "0" {
         whole(baht, &mut text);
         text.push_str("บาท");
     }
