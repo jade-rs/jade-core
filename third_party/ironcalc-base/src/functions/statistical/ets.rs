@@ -383,7 +383,8 @@ impl Series {
                 .count();
             let intervals = positions.len() - 1;
             if one_step_intervals * 2 == intervals
-                || (one_step_intervals > intervals / 2 && length - positions.len() > length * 3 / 10)
+                || (one_step_intervals > intervals / 2
+                    && length - positions.len() > length * 3 / 10)
             {
                 return Err(EtsError::Number);
             }
@@ -624,7 +625,15 @@ struct Start {
     seasonal: Vec<f64>,
 }
 
-fn start(values: &[f64], season: usize) -> Start {
+fn constant_trend(values: &[f64]) -> Option<f64> {
+    let [first, second, ..] = values else {
+        return None;
+    };
+    let trend = second - first;
+    (trend.is_finite() && values.windows(2).all(|pair| pair[1] - pair[0] == trend)).then_some(trend)
+}
+
+fn start(values: &[f64], season: usize, constant_trend: Option<f64>) -> Start {
     let (slope, intercept) = regression(values);
     if season < 2 {
         return Start {
@@ -633,8 +642,7 @@ fn start(values: &[f64], season: usize) -> Start {
             seasonal: Vec::new(),
         };
     }
-    let trend = values[1] - values[0];
-    if values.windows(2).all(|pair| pair[1] - pair[0] == trend) {
+    if let Some(trend) = constant_trend {
         // A fixed trend has no seasonal deviations, even with a forced period.
         return Start {
             level: values[0] - trend,
@@ -724,7 +732,22 @@ pub(crate) fn smooth(values: &[f64], season: usize) -> Smoothed {
     } else {
         0
     };
-    let initial = start(values, season);
+    let constant_trend = constant_trend(values);
+    if let (0, Some(trend)) = (season, constant_trend) {
+        // Excel reports its default weights for an exact nonseasonal fit.
+        return Smoothed {
+            alpha: 0.9,
+            beta: LOWEST,
+            gamma: f64::EPSILON,
+            season,
+            level: values[values.len() - 1],
+            trend,
+            seasonal: Vec::new(),
+            fitted: values.to_vec(),
+            values: values.to_vec(),
+        };
+    }
+    let initial = start(values, season, constant_trend);
     let error = |parameters: (f64, f64, f64)| run(values, season, parameters, &initial, None).0;
     // A coarse grid, then halving steps around the best point.
     let grid = [LOWEST, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, HIGHEST];
