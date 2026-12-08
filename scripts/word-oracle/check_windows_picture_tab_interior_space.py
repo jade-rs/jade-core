@@ -19,22 +19,28 @@ def main():
     capture = json.loads(reference.read_bytes())
     require(capture["word_version"] == "16.0.19127.20936", "Unexpected Word version")
 
+    revision_views = {
+        "final-no-markup": "--final-view",
+        "original-no-markup": "--original-view",
+    }
     for expected in capture["fixtures"]:
         name = expected["name"]
         fixture = ROOT / "public/fixtures" / (name + ".docx")
         digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
         require(digest == expected["input_sha256"], f"{name}: fixture differs from Word input")
 
+        view = expected["word_display"]
+        require(view in revision_views, f"{name}: unexpected Word display mode {view}")
         output = args.output_directory / name / "native.json"
         output.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [str(args.native_executable.resolve()), str(fixture), str(output), "windows",
-             "--without-formatting-marks", "--without-page-image"],
+             revision_views[view], "--without-formatting-marks", "--without-page-image"],
             check=True, timeout=60,
         )
         actual = json.loads(output.read_bytes())
         require(actual["input_sha256"] == digest, f"{name}: renderer opened a different fixture")
-        compare(expected, actual, name)
+        compare(expected, actual, f"{name} ({view})")
 
 
 if __name__ == "__main__":
