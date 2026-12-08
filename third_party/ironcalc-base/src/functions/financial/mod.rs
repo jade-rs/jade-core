@@ -1500,17 +1500,37 @@ impl<'a> Model<'a> {
         CalcResult::Number(result)
     }
 
+    fn required_financial_number(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::EmptyArg => Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Missing argument".into(),
+            )),
+            CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting number".into(),
+            )),
+            value => self.cast_to_number_with_finite_text(value, cell),
+        }
+    }
+
     // DOLLARDE(fractional_dollar, fraction)
     pub(crate) fn fn_dollarde(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let fractional_dollar = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let fractional_dollar = match model.required_financial_number(values[0].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let fraction = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+            let fraction = match model.required_financial_number(values[1].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
@@ -1545,11 +1565,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let decimal_dollar = match model.cast_to_number_no_bools(values[0].clone(), cell) {
+            let decimal_dollar = match model.required_financial_number(values[0].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let fraction = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+            let fraction = match model.required_financial_number(values[1].clone(), cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };

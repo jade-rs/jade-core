@@ -2863,6 +2863,20 @@ fn windows_excel_standardize_array() {
     compare_in_place_formulas(bytes, 2..=9, 0, 8);
 }
 
+#[test]
+fn windows_excel_dollarde_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dollarde-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dollarfr_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dollarfr-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
