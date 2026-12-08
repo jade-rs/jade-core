@@ -1079,7 +1079,11 @@ impl<'a> Model<'a> {
             .or_else(|| parse_mixed_fraction_text(text))
             .or_else(|| self.conversion_temporal_number(text))
             .or_else(|| {
-                let (first, second) = text.trim_end_matches(' ').split_once('/')?;
+                let text = text.trim_end_matches(' ');
+                let (date, clock) = text
+                    .find(' ')
+                    .map_or((text, ""), |position| text.split_at(position));
+                let (first, second) = date.split_once('/')?;
                 if ![first, second].into_iter().all(|part| {
                     (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
                 }) {
@@ -1090,13 +1094,13 @@ impl<'a> Model<'a> {
                 if !(1..=12).contains(&month) || first < 13 {
                     return None;
                 }
-                // A leading field above 31 is the two-digit year of a year/month pair.
-                let date = if first > 31 {
-                    format!("{}/{month}/1", 1900 + first)
-                } else {
-                    format!("{month}/{first}")
-                };
-                self.conversion_temporal_number(&date)
+                let reversed_day = (first <= 31)
+                    .then(|| self.conversion_temporal_number(&format!("{month}/{first}{clock}")))
+                    .flatten();
+                reversed_day.or_else(|| {
+                    let year = first + if first < 30 { 2000 } else { 1900 };
+                    self.conversion_temporal_number(&format!("{year}/{month}/1{clock}"))
+                })
             })
     }
 
