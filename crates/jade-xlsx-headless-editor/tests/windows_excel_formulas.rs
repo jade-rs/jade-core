@@ -2465,6 +2465,13 @@ fn windows_excel_negative_binomial_first_probability() {
 }
 
 #[test]
+fn windows_excel_negative_binomial_general_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-general-underflow.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_negative_binomial_wide_underflow() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-negative-binomial-wide-underflow.xlsx"
