@@ -411,6 +411,33 @@ fn low_surrogate_marker(c: char) -> bool {
     (SURROGATE_MARKER_START + 0x400..SURROGATE_MARKER_START + 0x800).contains(&(c as u32))
 }
 
+fn search_wildcard_pattern(needle: &str, dbcs: bool) -> String {
+    let mut pattern = wildcard_regex_pattern(&utf16_search_text(needle), false);
+    if !dbcs {
+        return pattern;
+    }
+
+    // A single question mark without a star matches one byte in SEARCHB.
+    // The wildcard converter escapes literal dots and stars in the pattern.
+    let mut chars = pattern.char_indices();
+    let mut question = None;
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '.' if question.is_none() => question = Some(offset),
+            '.' | '*' => return pattern,
+            _ => {}
+        }
+    }
+    if let Some(offset) = question {
+        const SINGLE_DBCS_BYTE: &str = r"(?-i:[\x00-\x7F\u{FF61}-\u{FF9F}\u{F0000}-\u{F07FF}])";
+        pattern.replace_range(offset..offset + 1, SINGLE_DBCS_BYTE);
+    }
+    pattern
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn fn_concat(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(1..=253).contains(&args.len()) {
@@ -572,14 +599,11 @@ impl<'a> Model<'a> {
                     patterns.clear();
                 }
                 let regex = patterns.entry(needle.clone()).or_insert_with(|| {
-                    regex::RegexBuilder::new(&wildcard_regex_pattern(
-                        &utf16_search_text(&needle),
-                        false,
-                    ))
-                    .case_insensitive(true)
-                    .dot_matches_new_line(true)
-                    .build()
-                    .ok()
+                    regex::RegexBuilder::new(&search_wildcard_pattern(&needle, dbcs))
+                        .case_insensitive(true)
+                        .dot_matches_new_line(true)
+                        .build()
+                        .ok()
                 });
                 let regex = regex.as_ref().ok_or(Error::VALUE)?;
                 let mut next = byte_start;
