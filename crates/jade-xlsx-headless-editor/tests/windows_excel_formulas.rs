@@ -832,6 +832,12 @@ fn countblank_reference_arguments_match_windows_excel() {
 }
 
 #[test]
+fn cell_reference_errors_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-cell-reference-errors.xlsx");
+    compare_in_place_formulas(bytes, 2..=300, 4, 0);
+}
+
+#[test]
 fn index_argument_error_order_matches_windows_excel() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-index-argument-error-order.xlsx"
