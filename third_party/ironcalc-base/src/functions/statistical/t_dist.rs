@@ -456,7 +456,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let tails = match self.get_number(&args[2], cell) {
+        let tails = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => {
                 let tf = f.trunc();
                 if tf == 1.0 {
@@ -473,7 +473,7 @@ impl<'a> Model<'a> {
             }
             Err(e) => return e,
         };
-        let test_type = match self.get_number(&args[3], cell) {
+        let test_type = match self.get_formatted_argument_number(&args[3], cell) {
             Ok(f) => {
                 let tf = f.trunc();
                 match tf {

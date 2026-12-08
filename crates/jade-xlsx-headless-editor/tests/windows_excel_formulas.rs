@@ -4142,6 +4142,13 @@ fn windows_excel_accrued_interest_number_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_t_test_formatted_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-test-formatted-operands.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
