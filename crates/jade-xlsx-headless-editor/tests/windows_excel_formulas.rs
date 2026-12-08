@@ -6013,3 +6013,17 @@ fn windows_excel_r21_timevalue_dated_clock_1904() {
         "../../../public/fixtures/windows-excel-timevalue-dated-clock-1904-r21.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_lenb_array_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-lenb-array-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lenb_array_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-lenb-array-operands-1904.xlsx"
+    ));
+}
