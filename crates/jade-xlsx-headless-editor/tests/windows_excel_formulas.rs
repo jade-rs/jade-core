@@ -3514,3 +3514,17 @@ fn windows_excel_r21_datevalue_calendar_1904() {
         "../../../public/fixtures/windows-excel-datevalue-calendar-1904-r21.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_r21_timevalue_dated_clock_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-timevalue-dated-clock-1900-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_timevalue_dated_clock_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-timevalue-dated-clock-1904-r21.xlsx"
+    ));
+}

@@ -24,7 +24,7 @@ fn timevalue_accepts_localized_month_name_date_prefixes() {
             "{locale}: {text}"
         );
     }
-    for text in ["31 June 2000 18:45", "22 June 2000 25:45", "junk 18:45"] {
+    for text in ["31 June 2000 18:45", "22 June 2000 25:60", "junk 18:45"] {
         let mut model = new_empty_model();
         model._set("A1", &format!("=TIMEVALUE(\"{text}\")"));
         model.evaluate();
