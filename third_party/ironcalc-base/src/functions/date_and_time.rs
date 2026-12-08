@@ -94,6 +94,10 @@ pub(super) fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
 
 // DAYS360 and WEEKDAY round the time to the nearest second before taking the date.
 fn rounded_calendar_serial(raw: f64) -> i64 {
+    // Keep an out-of-range negative date below serial zero after rounding.
+    if raw < 0.0 {
+        return raw.floor() as i64;
+    }
     ((raw * SECONDS_PER_DAY_F64).round() / SECONDS_PER_DAY_F64).floor() as i64
 }
 
