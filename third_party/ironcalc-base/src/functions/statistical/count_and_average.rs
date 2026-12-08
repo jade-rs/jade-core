@@ -46,18 +46,6 @@ fn standard_deviation_for_moments(
 }
 
 impl<'a> Model<'a> {
-    pub(crate) fn for_each_value<F>(
-        &mut self,
-        args: &[Node],
-        cell: CellReferenceIndex,
-        f: F,
-    ) -> Result<(), CalcResult>
-    where
-        F: FnMut(f64),
-    {
-        self.for_each_value_with_reference_coercion(args, cell, false, f)
-    }
-
     pub(super) fn for_each_value_with_reference_coercion<F>(
         &mut self,
         args: &[Node],
@@ -141,7 +129,7 @@ impl<'a> Model<'a> {
             mode,
             StatisticalArgumentMode::ExtremaA | StatisticalArgumentMode::AverageA
         );
-        let formatted_operands = matches!(
+        let skip_omitted_arguments = matches!(
             mode,
             StatisticalArgumentMode::Product | StatisticalArgumentMode::SumOfSquares
         );
@@ -185,21 +173,15 @@ impl<'a> Model<'a> {
                 Err(value) => value,
             };
             match value {
-                CalcResult::EmptyArg if formatted_operands => {}
+                CalcResult::EmptyArg if skip_omitted_arguments => {}
                 value @ (CalcResult::Number(_)
                 | CalcResult::Boolean(_)
                 | CalcResult::String(_)
+                | CalcResult::EmptyCell
                 | CalcResult::EmptyArg) => {
-                    let number = if formatted_operands {
-                        self.cast_to_formatted_argument_number(&value, cell)?
-                    } else {
-                        self.cast_to_conversion_number(&value, cell)?
-                    };
-                    f(number);
+                    f(self.cast_to_localized_argument_number(&value, cell)?);
                 }
-                value @ (CalcResult::EmptyCell | CalcResult::Lambda(_))
-                    if mode == StatisticalArgumentMode::Product =>
-                {
+                value @ CalcResult::Lambda(_) if mode == StatisticalArgumentMode::Product => {
                     f(self.cast_to_number(value, cell)?);
                 }
                 CalcResult::Array(array) => {
@@ -241,10 +223,15 @@ impl<'a> Model<'a> {
         }
         let mut count = 0.0;
         let mut sum = 0.0;
-        if let Err(e) = self.for_each_value(args, cell, |f| {
-            count += 1.0;
-            sum += f;
-        }) {
+        if let Err(e) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::NumericCollections,
+            |value| {
+                count += 1.0;
+                sum += value;
+            },
+        ) {
             return e;
         }
 
@@ -431,7 +418,12 @@ impl<'a> Model<'a> {
         }
 
         let mut values: Vec<f64> = Vec::new();
-        if let Err(e) = self.for_each_value(args, cell, |f| values.push(f)) {
+        if let Err(e) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::NumericCollections,
+            |value| values.push(value),
+        ) {
             return e;
         }
 

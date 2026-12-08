@@ -160,9 +160,12 @@ impl<'a> Model<'a> {
         choose: fn(f64, f64) -> f64,
     ) -> CalcResult {
         let mut result = None;
-        if let Err(error) = self.for_each_value(args, cell, |value| {
-            result = Some(result.map_or(value, |current| choose(current, value)));
-        }) {
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::NumericCollections,
+            |value| result = Some(result.map_or(value, |current| choose(current, value))),
+        ) {
             return error;
         }
         CalcResult::from_number(result.unwrap_or(0.0), cell)
