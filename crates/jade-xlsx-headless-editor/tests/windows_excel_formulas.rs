@@ -3248,6 +3248,34 @@ fn round_decimal_text_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn windows_excel_division_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_division_finite_limits_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-finite-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_division_errors_and_arrays_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-errors-and-arrays.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_mod_canonical_remainders_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mod-canonical-remainders.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

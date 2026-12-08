@@ -590,6 +590,19 @@ impl<'a> Model<'a> {
         }
     }
 
+    pub(crate) fn cast_to_formatted_argument_number(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(text) => self.text_position_number(text).ok_or_else(|| {
+                CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+            }),
+            value => self.cast_to_number(value.clone(), cell),
+        }
+    }
+
     pub(crate) fn get_number_no_bools(
         &mut self,
         node: &Node,
