@@ -178,15 +178,19 @@ macro_rules! date_part_fn {
             if args.len() != 1 {
                 return CalcResult::new_args_number_error(cell);
             }
-            // Read the serial as Excel does — 0 is 0 January 1900 and 60 the
-            // fictional 29 February — and return the requested component.
-            // Broadcasts element-wise over ranges/arrays.
-            self.apply_number_unary(&args[0], cell, |f| {
-                match excel_serial_to_ymd(f.floor() as i64) {
-                    Some(ymd) => Ok(ymd.$part as f64),
-                    None => Err(Error::NUM),
-                }
-            })
+            self.apply_number_unary_with_coercion(
+                &args[0],
+                cell,
+                |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+                |serial| {
+                    if !serial.is_finite() || serial < 0.0 {
+                        return Err(Error::NUM);
+                    }
+                    excel_serial_to_ymd(rounded_calendar_serial(serial))
+                        .map(|ymd| ymd.$part as f64)
+                        .ok_or(Error::NUM)
+                },
+            )
         }
     };
 }

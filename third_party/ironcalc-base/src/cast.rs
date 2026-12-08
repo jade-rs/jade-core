@@ -548,15 +548,6 @@ impl<'a> Model<'a> {
     }
 
     /// Applies a scalar numeric transform to values from a scalar, array, or range.
-    pub(crate) fn apply_number_unary(
-        &mut self,
-        node: &Node,
-        cell: CellReferenceIndex,
-        op: impl Fn(f64) -> Result<f64, Error>,
-    ) -> CalcResult {
-        self.apply_number_unary_with_coercion(node, cell, Self::cast_to_number_with_finite_text, op)
-    }
-
     pub(crate) fn apply_number_unary_with_coercion(
         &mut self,
         node: &Node,
