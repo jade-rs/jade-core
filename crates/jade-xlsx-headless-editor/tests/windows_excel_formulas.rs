@@ -2575,6 +2575,20 @@ fn windows_excel_avedev_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_inverse_circular_sweep() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-inverse-circular-sweep.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_inverse_circular_holdout() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-inverse-circular-holdout.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

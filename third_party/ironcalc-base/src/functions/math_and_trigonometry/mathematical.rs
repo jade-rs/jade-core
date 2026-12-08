@@ -7,7 +7,7 @@ use crate::single_number_fn;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 fn circular_trig(angle: f64, operation: fn((f64, f64)) -> f64) -> Result<f64, Error> {
     if angle.abs() >= EXCEL_TRIG_ANGLE_LIMIT {
@@ -22,6 +22,16 @@ fn hyperbolic_exponential(value: f64, operation: fn(f64) -> f64) -> Result<f64, 
         return Err(Error::NUM);
     }
     Ok(operation(value))
+}
+
+fn inverse_sine(value: f64) -> f64 {
+    // Excel rounds the negative branch through the complement before evaluating ASIN.
+    let value = if (-1.0..-0.5).contains(&value) {
+        1.0 - (1.0 - value)
+    } else {
+        value
+    };
+    libm::asin(value)
 }
 
 fn round_formula_number(
@@ -716,8 +726,8 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_sinh, |f| hyperbolic_exponential(f, f64::sinh));
     single_number_fn!(fn_cosh, |f| hyperbolic_exponential(f, f64::cosh));
     single_number_fn!(fn_tanh, |f| Ok(f64::tanh(f)));
-    single_number_fn!(fn_asin, |f| Ok(f64::asin(f)));
-    single_number_fn!(fn_acos, |f| Ok(f64::acos(f)));
+    single_number_fn!(fn_asin, |f| Ok(inverse_sine(f)));
+    single_number_fn!(fn_acos, |f| Ok(FRAC_PI_2 - inverse_sine(f)));
     single_number_fn!(fn_atan, |f| Ok(f64::atan(f)));
     single_number_fn!(fn_asinh, |f| Ok(f64::asinh(f)));
     single_number_fn!(fn_acosh, |f| Ok(f64::acosh(f)));
