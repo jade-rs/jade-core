@@ -41,7 +41,7 @@ impl<'a> Model<'a> {
                 self.array_from_result(data, cell)?
             }
             scalar => vec![vec![ArrayNode::Number(
-                self.cast_to_formatted_argument_number_no_bools(&scalar, cell)?,
+                self.seriessum_scalar_number(&scalar, cell)?,
             )]],
         };
 
@@ -109,7 +109,18 @@ impl<'a> Model<'a> {
             }
             scalar => scalar,
         };
-        self.cast_to_formatted_argument_number_no_bools(&value, cell)
+        self.seriessum_scalar_number(&value, cell)
+    }
+
+    fn seriessum_scalar_number(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(_) => self.cast_to_localized_argument_number(value, cell),
+            _ => self.cast_to_formatted_argument_number_no_bools(value, cell),
+        }
     }
 
     fn seriessum_single_cell(&mut self, value: CalcResult) -> CalcResult {
