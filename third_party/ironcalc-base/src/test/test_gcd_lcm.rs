@@ -46,26 +46,28 @@ fn invalid_inputs() {
     model._set("A7", "=GCD({1, 2, 3}, {4, -5, 6})");
     model._set("A8", "=GCD({1, 2, 3}, {4, \"-5\", 6})");
 
-    model._set("B1", &format!("=LCM({}, 6)", MAX_LCM_GCD + 1));
-    model._set("B2", &format!("=LCM(\"{}\", 6)", MAX_LCM_GCD + 1));
-    model._set("B3", &format!("=GCD({}, 6)", MAX_LCM_GCD + 1));
-    model._set("B4", &format!("=GCD(\"{}\", 6)", MAX_LCM_GCD + 1));
+    // This value is above the limit and is exactly representable in binary64.
+    let above_limit = MAX_LCM_GCD + 8;
+    model._set("B1", &format!("=LCM({}, 6)", above_limit));
+    model._set("B2", &format!("=LCM(\"{}\", 6)", above_limit));
+    model._set("B3", &format!("=GCD({}, 6)", above_limit));
+    model._set("B4", &format!("=GCD(\"{}\", 6)", above_limit));
 
     model._set(
         "B5",
-        &format!("=LCM({{1, 2, 3}}, {{4, {}, 6}})", MAX_LCM_GCD + 1),
+        &format!("=LCM({{1, 2, 3}}, {{4, {}, 6}})", above_limit),
     );
     model._set(
         "B6",
-        &format!("=LCM({{1, 2, 3}}, {{4, \"{}\", 6}})", MAX_LCM_GCD + 1),
+        &format!("=LCM({{1, 2, 3}}, {{4, \"{}\", 6}})", above_limit),
     );
     model._set(
         "B7",
-        &format!("=GCD({{1, 2, 3}}, {{4, {}, 6}})", MAX_LCM_GCD + 1),
+        &format!("=GCD({{1, 2, 3}}, {{4, {}, 6}})", above_limit),
     );
     model._set(
         "B8",
-        &format!("=GCD({{1, 2, 3}}, {{4, \"{}\", 6}})", MAX_LCM_GCD + 1),
+        &format!("=GCD({{1, 2, 3}}, {{4, \"{}\", 6}})", above_limit),
     );
 
     model.evaluate();

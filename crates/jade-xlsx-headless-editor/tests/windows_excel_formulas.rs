@@ -2436,6 +2436,13 @@ fn windows_excel_negative_binomial_wide_balanced() {
     ));
 }
 
+#[test]
+fn windows_excel_gcd_lcm_exact_threshold() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-exact-threshold.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
