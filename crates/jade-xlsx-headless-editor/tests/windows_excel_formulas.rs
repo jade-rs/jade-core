@@ -1902,6 +1902,13 @@ fn windows_excel_address_grid() {
 }
 
 #[test]
+fn windows_excel_address_r1c1_offsets() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-r1c1-offsets.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_db_field_selection() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-db-field-selection.xlsx"

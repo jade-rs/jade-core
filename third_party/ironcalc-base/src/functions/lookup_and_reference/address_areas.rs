@@ -64,11 +64,11 @@ impl<'a> Model<'a> {
         }
 
         let row_num = match self.get_number(&args[0], cell) {
-            Ok(n) => n as i32,
+            Ok(n) => n,
             Err(e) => return e,
         };
         let col_num = match self.get_number(&args[1], cell) {
-            Ok(n) => n as i32,
+            Ok(n) => n,
             Err(e) => return e,
         };
         let abs_num = match args.get(2) {
@@ -94,10 +94,24 @@ impl<'a> Model<'a> {
                 Err(e) => return e,
             },
         };
-        let max_row = LAST_ROW - i32::from(!use_a1 && matches!(abs_num, 3 | 4));
-        let max_column = LAST_COLUMN - i32::from(!use_a1 && matches!(abs_num, 2 | 4));
-        if !(1..=max_row).contains(&row_num)
-            || !(1..=max_column).contains(&col_num)
+        let relative_row = !use_a1 && matches!(abs_num, 3 | 4);
+        let relative_col = !use_a1 && matches!(abs_num, 2 | 4);
+        let row_range = if relative_row {
+            (1 - LAST_ROW)..=(LAST_ROW - 1)
+        } else {
+            1..=LAST_ROW
+        };
+        let col_range = if relative_col {
+            (1 - LAST_COLUMN)..=(LAST_COLUMN - 1)
+        } else {
+            1..=LAST_COLUMN
+        };
+        let finite_coordinates = row_num.is_finite() && col_num.is_finite();
+        let row_num = row_num.floor() as i32;
+        let col_num = col_num.floor() as i32;
+        if !finite_coordinates
+            || !row_range.contains(&row_num)
+            || !col_range.contains(&col_num)
             || !(1..=4).contains(&abs_num)
         {
             return CalcResult::new_error(Error::VALUE, cell, "Invalid address".to_string());
@@ -129,17 +143,13 @@ impl<'a> Model<'a> {
                 }
             }
         } else {
-            // R1C1 style
-            let row_part = if abs_num == 1 || abs_num == 2 {
-                format!("R{}", row_num)
-            } else {
-                format!("R[{}]", row_num)
+            let format_axis = |axis: char, number: i32, relative: bool| match (relative, number) {
+                (true, 0) => axis.to_string(),
+                (true, _) => format!("{axis}[{number}]"),
+                (false, _) => format!("{axis}{number}"),
             };
-            let col_part = if abs_num == 1 || abs_num == 3 {
-                format!("C{}", col_num)
-            } else {
-                format!("C[{}]", col_num)
-            };
+            let row_part = format_axis('R', row_num, relative_row);
+            let col_part = format_axis('C', col_num, relative_col);
             format!("{}{}{}", sheet_prefix, row_part, col_part)
         };
 
