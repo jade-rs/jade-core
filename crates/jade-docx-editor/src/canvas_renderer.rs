@@ -20072,14 +20072,21 @@ where
                 .filter(|_| !stable_keeps_tail)
                 .map(|paragraph| {
                     let from = paragraph.saturating_add(1);
-                    (
-                        from,
-                        self.selection.cell_registry_snapshot(),
+                    let hyperlinks = if incremental_dirty_from.is_none_or(|dirty| dirty <= from) {
+                        self.hyperlink_regions
+                            .extract_if(.., |region| region.paragraph >= from)
+                            .collect()
+                    } else {
                         self.hyperlink_regions
                             .iter()
                             .filter(|region| region.paragraph >= from)
                             .cloned()
-                            .collect::<Vec<_>>(),
+                            .collect()
+                    };
+                    (
+                        from,
+                        self.selection.cell_registry_snapshot(),
+                        hyperlinks,
                         self.object_debug_regions
                             .borrow()
                             .iter()
