@@ -825,6 +825,13 @@ fn index_argument_error_order_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn sqrtpi_reference_arguments_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-sqrtpi-reference-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=28, 2, 27);
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
