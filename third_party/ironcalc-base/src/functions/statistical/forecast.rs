@@ -2,9 +2,19 @@ use statrs::distribution::{ContinuousCDF, Normal};
 
 use super::ets;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::lookup_and_reference::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+fn ets_datum(value: CalcResult) -> Result<ets::Datum, CalcResult> {
+    match value {
+        CalcResult::Number(value) => Ok(ets::Datum::Number(value)),
+        CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(ets::Datum::Empty),
+        error @ CalcResult::Error { .. } => Err(error),
+        _ => Ok(ets::Datum::NonNumeric),
+    }
+}
 
 impl<'a> Model<'a> {
     // FORECAST(x, known_y's, known_x's) / FORECAST.LINEAR(x, known_y's, known_x's)
@@ -14,63 +24,21 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-
-        let (_, _, values_y, values_x) = match self.fn_get_two_matrices(&args[1..], cell) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-
-        let mut n = 0.0_f64;
-        let mut sum_x = 0.0_f64;
-        let mut sum_y = 0.0_f64;
-        let mut sum_x2 = 0.0_f64;
-        let mut sum_xy = 0.0_f64;
-
-        let len = values_y.len().min(values_x.len());
-        for i in 0..len {
-            if let (Some(y), Some(xi)) = (values_y[i], values_x[i]) {
-                n += 1.0;
-                sum_x += xi;
-                sum_y += y;
-                sum_x2 += xi * xi;
-                sum_xy += xi * y;
+        let mut moments = None;
+        self.map_scalar_values(&args[0], cell, |model, value| {
+            let x = match model.cast_to_localized_argument_number(&value, cell) {
+                Ok(x) => x,
+                Err(error) => return error,
+            };
+            let moments = moments.get_or_insert_with(|| model.paired_moments(&args[1..], cell));
+            match moments {
+                Ok(moments) => match moments.forecast(x, cell) {
+                    Ok(value) => CalcResult::from_number(value, cell),
+                    Err(error) => error,
+                },
+                Err(error) => error.clone(),
             }
-        }
-
-        if n < 2.0 {
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "FORECAST requires at least two numeric data points".to_string(),
-            );
-        }
-
-        let denom = n * sum_x2 - sum_x * sum_x;
-        if denom == 0.0 || !denom.is_finite() {
-            return CalcResult::new_error(
-                Error::DIV,
-                cell,
-                "Division by zero in FORECAST: all x values are equal".to_string(),
-            );
-        }
-
-        let slope = (n * sum_xy - sum_x * sum_y) / denom;
-        let intercept = (sum_y - slope * sum_x) / n;
-        let result = intercept + slope * x;
-
-        if !result.is_finite() {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "Numerical error in FORECAST".to_string(),
-            );
-        }
-
-        CalcResult::Number(result)
+        })
     }
 
     pub(crate) fn fn_forecast(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -85,14 +53,13 @@ impl<'a> Model<'a> {
         self.fn_forecast_linear_impl(args, cell)
     }
 
-    /// A vector argument of the ETS functions: each number, `None` for
-    /// anything else.
+    /// Preserve the difference between blank and nonnumeric cells for COUNTA.
     fn ets_vector(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
-    ) -> Result<Vec<Option<f64>>, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
+    ) -> Result<Vec<ets::Datum>, CalcResult> {
+        match self.evaluate_node_with_reference(node, cell) {
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -101,12 +68,24 @@ impl<'a> Model<'a> {
                         "Ranges are in different sheets".to_string(),
                     ));
                 }
-                self.values_from_range(left, right)
+                let mut values = Vec::new();
+                for row in left.row..=right.row {
+                    for column in left.column..=right.column {
+                        values.push(ets_datum(self.evaluate_cell(CellReferenceIndex {
+                            sheet: left.sheet,
+                            row,
+                            column,
+                        }))?);
+                    }
+                }
+                Ok(values)
             }
-            CalcResult::Array(array) => self
-                .values_from_array(array)
-                .map_err(|error| CalcResult::new_error(error, cell, "Error in array".to_string())),
-            CalcResult::Number(value) => Ok(vec![Some(value)]),
+            CalcResult::Array(array) => array
+                .iter()
+                .flatten()
+                .map(|value| ets_datum(array_node_to_calc_result(value, cell)))
+                .collect(),
+            CalcResult::Number(value) => Ok(vec![ets::Datum::Number(value)]),
             error @ CalcResult::Error { .. } => Err(error),
             _ => Err(CalcResult::new_error(
                 Error::VALUE,
@@ -114,6 +93,11 @@ impl<'a> Model<'a> {
                 "Expected numbers".to_string(),
             )),
         }
+    }
+
+    fn ets_number(&mut self, node: &Node, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_localized_argument_number(&value, cell)
     }
 
     /// The optional number at `index`, `default` when left out.
@@ -126,7 +110,7 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         match args.get(index) {
             None | Some(Node::EmptyArgKind) => Ok(default),
-            Some(node) => self.get_number(node, cell),
+            Some(node) => self.ets_number(node, cell),
         }
     }
 
@@ -145,19 +129,23 @@ impl<'a> Model<'a> {
         let values = self.ets_vector(&args[values], cell)?;
         let timeline = self.ets_vector(&args[timeline], cell)?;
         let seasonality = match options {
-            Some(index) => self.ets_option(args, index, 1.0, cell)?.trunc(),
+            Some(index) => self.ets_option(args, index, 1.0, cell)?,
             None => 1.0,
         };
-        let completion = self.ets_option(args, completion_at, 1.0, cell)?.trunc();
+        let completion = self.ets_option(args, completion_at, 1.0, cell)?;
         let aggregation = self.ets_option(args, completion_at + 1, 1.0, cell)?;
-        if !(0.0..=8760.0).contains(&seasonality) {
-            return Err(number_error("Seasonality must be between 0 and 8760"));
+        if !(0.0..=8784.0).contains(&seasonality) || seasonality.fract() != 0.0 {
+            return Err(number_error(
+                "Seasonality must be an integer between 0 and 8784",
+            ));
         }
         if completion != 0.0 && completion != 1.0 {
             return Err(number_error("Data completion must be 0 or 1"));
         }
         let Some(aggregation) = ets::Aggregation::from_code(aggregation) else {
-            return Err(number_error("Aggregation must be between 1 and 7"));
+            return Err(number_error(
+                "Aggregation must be an integer between 1 and 7",
+            ));
         };
         let series = match ets::Series::new(&values, &timeline, completion == 1.0, aggregation) {
             Ok(series) => series,
@@ -166,6 +154,13 @@ impl<'a> Model<'a> {
                     Error::NA,
                     cell,
                     "Values and timeline must be the same size".to_string(),
+                ))
+            }
+            Err(ets::EtsError::InsufficientObservations) => {
+                return Err(CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "At least two observations are needed".to_string(),
                 ))
             }
             Err(ets::EtsError::Number) => {
@@ -177,9 +172,6 @@ impl<'a> Model<'a> {
         } else {
             seasonality as usize
         };
-        if season >= 2 && season >= series.values.len() {
-            return Err(number_error("Seasonality is longer than the data"));
-        }
         let smoothed = ets::smooth(&series.values, season);
         Ok((series, smoothed))
     }
@@ -190,10 +182,10 @@ impl<'a> Model<'a> {
         node: &Node,
         series: &ets::Series,
         cell: CellReferenceIndex,
-    ) -> Result<f64, CalcResult> {
-        let target = self.get_number(node, cell)?;
+    ) -> Result<(f64, f64), CalcResult> {
+        let target = self.ets_number(node, cell)?;
         match series.position(target) {
-            Some(position) if position >= 0.0 && position.is_finite() => Ok(position),
+            Some(position) if series.accepts_target_position(position) => Ok((target, position)),
             _ => Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -216,7 +208,7 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         match self.ets_target(&args[0], &series, cell) {
-            Ok(position) => CalcResult::Number(smoothed.forecast(position)),
+            Ok((_, position)) => CalcResult::Number(smoothed.forecast(position)),
             Err(error) => error,
         }
     }
@@ -231,15 +223,18 @@ impl<'a> Model<'a> {
         if !(3..=7).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let confidence = match self.ets_option(args, 3, 0.95, cell) {
-            Ok(confidence) => confidence,
-            Err(error) => return error,
+        let confidence = match args.get(3) {
+            None | Some(Node::EmptyArgKind) => 0.95,
+            Some(argument) => match self.ets_number(argument, cell) {
+                Ok(confidence) => confidence,
+                Err(error) => return error,
+            },
         };
-        if confidence <= 0.0 || confidence >= 1.0 {
+        if !(0.0..1.0).contains(&confidence) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "The confidence level must be between 0 and 1".to_string(),
+                "The confidence level must be at least 0 and less than 1".to_string(),
             );
         }
         let (series, smoothed) = match self.ets_smoothed(args, (1, 2), Some(4), 5, cell) {
@@ -247,7 +242,14 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         let position = match self.ets_target(&args[0], &series, cell) {
-            Ok(position) => position,
+            Ok((target, position)) if series.accepts_confidence_target(target) => position,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "The confidence interval is unavailable at the target date".to_string(),
+                );
+            }
             Err(error) => return error,
         };
         let z = match Normal::new(0.0, 1.0) {
@@ -282,15 +284,15 @@ impl<'a> Model<'a> {
         if !(3..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let statistic = match self.get_number(&args[2], cell) {
-            Ok(statistic) => statistic.trunc(),
+        let statistic = match self.ets_number(&args[2], cell) {
+            Ok(statistic) => statistic,
             Err(error) => return error,
         };
-        if !(1.0..=8.0).contains(&statistic) {
+        if !(1.0..=8.0).contains(&statistic) || statistic.fract() != 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "The statistic type must be between 1 and 8".to_string(),
+                "The statistic type must be an integer between 1 and 8".to_string(),
             );
         }
         let (series, smoothed) = match self.ets_smoothed(args, (0, 1), Some(3), 4, cell) {

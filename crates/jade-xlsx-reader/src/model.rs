@@ -1496,6 +1496,7 @@ pub struct Workbook {
     pub defined_names: Vec<DefinedName>,
     /// From `workbookPr/@date1904`.
     pub date_system: DateSystem,
+    pub compatibility_version: Option<u32>,
     /// Saved `workbookView/@activeTab`, in workbook order.
     #[serde(default)]
     pub active_sheet_index: Option<usize>,
@@ -1548,6 +1549,7 @@ impl Default for Workbook {
             structure_protected: false,
             defined_names: Vec::new(),
             date_system: DateSystem::default(),
+            compatibility_version: None,
             active_sheet_index: None,
             full_calculation_on_load: false,
             calculation_mode: CalculationMode::default(),

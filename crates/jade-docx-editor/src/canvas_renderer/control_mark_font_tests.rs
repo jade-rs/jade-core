@@ -1,4 +1,5 @@
 use super::recording_host::RecordingHost;
+use super::tests::effective_fill_text_fonts;
 use super::*;
 use jade_painter::recording::{Op, RecordingPainter};
 use proptest::prelude::*;
@@ -111,6 +112,49 @@ fn control_mark_fonts_keep_opentype_features_when_document_compatibility_changes
 }
 
 #[test]
+fn line_end_marks_measure_only_the_scaled_font_and_replay_in_the_same_style() {
+    let (renderer, painter) = renderer();
+    let props = properties(16.0, true, true, true);
+    let style = renderer.resolve_applied_run_style_uncached(Some(&props));
+    let symbol = "\u{21B5}";
+    renderer.activate_applied_run_style(&style);
+    renderer
+        .draw_control_mark(&painter, symbol, 10.0, 100.0, &style)
+        .unwrap();
+
+    let painted = effective_fill_text_fonts(&painter.ops());
+    assert_eq!(painted.len(), 1);
+    assert_eq!(painted[0].1, style.control_mark_descriptor());
+    assert!(renderer
+        .text_measure_cache
+        .borrow_mut()
+        .get_fast(style.control_mark_descriptor(), symbol)
+        .is_none());
+    renderer
+        .measure_text_cached(symbol, style.control_mark_descriptor())
+        .unwrap();
+    assert!(renderer
+        .text_measure_cache
+        .borrow_mut()
+        .get_fast(&style.resolved.font_descriptor_latin_ascii, symbol)
+        .is_none());
+
+    let replay = RecordingPainter::new();
+    crate::draw_command::executor::execute_command(
+        &replay,
+        &DrawCommand::ControlMark {
+            symbol: symbol.into(),
+            x: 10.0,
+            baseline: 100.0,
+            style: renderer.cmd_control_mark_style(&style),
+        },
+    )
+    .unwrap();
+    assert_eq!(effective_fill_text_fonts(&replay.ops()), painted);
+    assert_eq!(replay.count(|op| matches!(op, Op::MeasureText(_))), 0);
+}
+
+#[test]
 fn warm_and_cloned_mark_styles_emit_the_uncached_painter_trace() {
     let (actual, actual_painter) = renderer();
     let (reference, reference_painter) = renderer();
@@ -136,13 +180,12 @@ fn warm_and_cloned_mark_styles_emit_the_uncached_painter_trace() {
                 .unwrap();
             actual.activate_applied_run_style(&styles[index]);
             reference.activate_applied_run_style(&expected_style);
-            let width = actual
+            actual
                 .draw_control_mark(&actual_painter, symbol, 5.0, 30.0, &styles[index])
                 .unwrap();
-            let expected_width = reference
+            reference
                 .draw_control_mark(&reference_painter, symbol, 5.0, 30.0, &expected_style)
                 .unwrap();
-            assert_eq!(width, expected_width);
             assert_eq!(actual_painter.ops(), reference_painter.ops());
             actual_painter.clear();
             reference_painter.clear();

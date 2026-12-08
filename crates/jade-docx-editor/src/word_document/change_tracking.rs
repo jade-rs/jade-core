@@ -18,15 +18,15 @@ impl WordDocument {
         let Some(part) = self.document_part.as_ref() else {
             return std::borrow::Cow::Borrowed("word/settings.xml");
         };
-        let target = part
-            .relationships
-            .iter()
-            // Full equality rejects different-length relationship kinds before
-            // reading their shared namespace prefix. Settings can follow hundreds
-            // of hyperlinks, so a suffix comparison here adds work per keystroke.
-            .find(|rel| rel.r#type == RelationshipTypes::Settings.as_str())
-            .map(|rel| rel.target.as_str())
-            .unwrap_or("settings.xml");
+        let relationships = &part.relationships;
+        let relationship = if relationships.len() < 16 {
+            relationships
+                .iter()
+                .find(|rel| rel.r#type == RelationshipTypes::Settings.as_str())
+        } else {
+            Self::find_settings_relationship_grouped(relationships)
+        };
+        let target = relationship.map_or("settings.xml", |rel| rel.target.as_str());
         if target == "settings.xml" && part.path == "word/document.xml" {
             std::borrow::Cow::Borrowed("word/settings.xml")
         } else if target.starts_with('/') {
@@ -34,6 +34,23 @@ impl WordDocument {
         } else {
             std::borrow::Cow::Owned(Self::resolve_target_path(&part.path, target))
         }
+    }
+
+    #[inline(never)]
+    fn find_settings_relationship_grouped(relationships: &[Relationship]) -> Option<&Relationship> {
+        let settings = RelationshipTypes::Settings.as_str();
+        let (groups, rest) = relationships.as_chunks::<8>();
+        groups
+            .iter()
+            .find_map(|group| {
+                // Skip whole groups of unrelated types before comparing strings.
+                if group.iter().any(|rel| rel.r#type.len() == settings.len()) {
+                    group.iter().find(|rel| rel.r#type == settings)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| rest.iter().find(|rel| rel.r#type == settings))
     }
 
     pub(super) fn saved_change_tracking_enabled(&self) -> bool {

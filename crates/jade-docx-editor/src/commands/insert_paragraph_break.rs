@@ -1062,6 +1062,149 @@ mod tests {
         cursor.into_inner()
     }
 
+    #[test]
+    fn canonical_terminal_text_split_preserves_xml_bindings_and_formatting() {
+        let head = concat!(
+            r#"<w:p w:rsidR="00000011"><w:pPr><w:spacing w:after="120"/></w:pPr>"#,
+            r#"<w:r><w:rPr><w:b/><w:sz w:val="30"/></w:rPr><w:t>末尾 End</w:t></w:r></w:p>"#,
+        );
+        let tail = concat!(
+            r#"<w:p w:rsidR="00000011"><w:pPr><w:spacing w:after="120"/></w:pPr>"#,
+            r#"<w:r><w:rPr><w:b/><w:sz w:val="30"/></w:rPr></w:r></w:p>"#,
+        );
+        let data = build_docx_with_body(&format!(
+            r#"<w:p><w:r><w:t>Prefix</w:t></w:r></w:p>{head}<w:sectPr/>"#
+        ));
+        let bindings = |doc: &WordDocument| {
+            let paragraph = doc.paragraph(1).unwrap();
+            let run = &paragraph.runs[0];
+            let raw = doc.raw_document.as_ref().unwrap();
+            let paragraph = paragraph.node_id.unwrap();
+            let run_id = run.node_id.unwrap();
+            let text = run.text_node_id.unwrap();
+            assert_eq!(raw.parent_id(text), Some(run_id));
+            assert_eq!(raw.parent_id(run_id), Some(paragraph));
+            (paragraph, run_id, text)
+        };
+        for batch in [false, true] {
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            let original_xml = document_xml(&doc);
+            assert!(original_xml.contains(head));
+            let original_bindings = bindings(&doc);
+            doc.raw_document.as_mut().unwrap().track_changes();
+            let start = SelectionRange::collapsed(TextPosition::new(1, "末尾 End".len()));
+            let end = SelectionRange::collapsed(TextPosition::new(2, 0));
+            let mut selection = Some(start);
+            let command: Box<dyn Command> = if batch {
+                Box::new(InsertParagraphBreaksCommand::new(start, 1))
+            } else {
+                Box::new(InsertParagraphBreakCommand::new(start))
+            };
+            let mut history = CommandExecutor::new();
+            history
+                .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap();
+            assert!(!doc
+                .raw_document
+                .as_ref()
+                .unwrap()
+                .changed_elements()
+                .unwrap()
+                .contains(&original_bindings.0));
+            let split_xml = original_xml.replacen(head, &format!("{head}{tail}"), 1);
+            assert_eq!(document_xml(&doc), split_xml);
+            assert_eq!(bindings(&doc), original_bindings);
+            assert_eq!(selection, Some(end));
+
+            let reopened = executor::block_on(WordDocument::load(
+                &doc.export_docx().unwrap(),
+                &Options::default(),
+            ))
+            .unwrap();
+            let carrier = &reopened.paragraph(2).unwrap().runs[0];
+            assert!(carrier.text.is_empty());
+            let properties = carrier.properties.as_ref().unwrap();
+            assert_eq!(properties.bold, Some(true));
+            assert_eq!(properties.font_size, Some(15.0));
+
+            assert!(history
+                .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+            assert_eq!(document_xml(&doc), original_xml);
+            assert_eq!(bindings(&doc), original_bindings);
+            assert_eq!(selection, Some(start));
+            assert!(history
+                .redo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+            assert_eq!(document_xml(&doc), split_xml);
+            assert_eq!(bindings(&doc), original_bindings);
+            assert_eq!(selection, Some(end));
+        }
+    }
+
+    #[test]
+    fn consecutive_breaks_preserve_the_terminal_empty_paragraph_xml() {
+        let text = "末尾";
+        let head =
+            r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>末尾</w:t></w:r></w:p>"#;
+        let blank = r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr></w:p>"#;
+        let data = build_docx_with_body(&format!("{head}<w:sectPr/>"));
+        let mut doc = executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+        let original_xml = document_xml(&doc);
+        assert!(original_xml.contains(head));
+        let start = SelectionRange::collapsed(TextPosition::new(0, text.len()));
+        let first = SelectionRange::collapsed(TextPosition::new(1, 0));
+        let second = SelectionRange::collapsed(TextPosition::new(2, 0));
+        let mut selection = Some(start);
+        let mut history = CommandExecutor::new();
+
+        for (before, after, blank_count) in [(start, first, 1), (first, second, 2)] {
+            let old_head = doc
+                .paragraph(before.focus.paragraph)
+                .unwrap()
+                .node_id
+                .unwrap();
+            doc.raw_document.as_mut().unwrap().track_changes();
+            history
+                .execute(
+                    Box::new(InsertParagraphBreaksCommand::new(before, 1)),
+                    &mut CommandContext::new(&mut doc, &mut selection),
+                )
+                .unwrap();
+            assert!(!doc
+                .raw_document
+                .as_ref()
+                .unwrap()
+                .changed_elements()
+                .unwrap()
+                .contains(&old_head));
+            assert_eq!(selection, Some(after));
+            assert!(doc.paragraph(blank_count).unwrap().runs.is_empty());
+            assert_eq!(
+                document_xml(&doc),
+                original_xml.replacen(head, &format!("{head}{}", blank.repeat(blank_count)), 1),
+            );
+        }
+
+        assert!(history
+            .undo(&mut CommandContext::new(&mut doc, &mut selection))
+            .unwrap());
+        assert_eq!(selection, Some(first));
+        assert_eq!(
+            document_xml(&doc),
+            original_xml.replacen(head, &format!("{head}{blank}"), 1),
+        );
+        assert!(history
+            .redo(&mut CommandContext::new(&mut doc, &mut selection))
+            .unwrap());
+        assert_eq!(selection, Some(second));
+        assert_eq!(
+            document_xml(&doc),
+            original_xml.replacen(head, &format!("{head}{blank}{blank}"), 1),
+        );
+    }
+
     /// Enter before a complex field moves the whole field into the new
     /// paragraph with its `fldChar` runs. Its result run used to be rebuilt
     /// from the model instead, which dropped the `end`: the field stayed open

@@ -6,7 +6,9 @@
 //! every occurrence. Nothing could set it before, so a document that used
 //! character styles could be read but never edited without losing them.
 
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
+};
 use super::text_edit::mutate_run_properties;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, ParagraphProperties};
@@ -83,16 +85,18 @@ impl Command for SetCharacterStyleCommand {
             None => None,
         };
 
-        self.previous_runs = Some(capture_paragraph_runs(ctx, start.paragraph, end.paragraph)?);
+        let backups =
+            self.previous_runs
+                .insert(capture_paragraph_runs(ctx, start.paragraph, end.paragraph)?);
         self.previous_selection = *ctx.selection;
         self.previous_mark_properties.clear();
 
         let style: Option<Rc<str>> = resolved.map(|id| Rc::from(id.as_str()));
 
-        for paragraph_index in start.paragraph..=end.paragraph {
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let paragraph = ctx
-                .document
+        format_paragraph_runs(ctx.document, backups, |document, backup, notes| {
+            let paragraph_index = backup.paragraph_index;
+            let zero_width = document.zero_width_runs(paragraph_index);
+            let paragraph = document
                 .paragraph_mut(paragraph_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
             let paragraph_len = paragraph_len(paragraph);
@@ -120,32 +124,15 @@ impl Command for SetCharacterStyleCommand {
                     .style = style.clone();
             }
             if range_start >= range_end {
+                document.flush_note_run_batch(notes.take());
                 if selects_mark {
                     super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                        ctx.document,
+                        document,
                         paragraph_index,
                     );
                 }
-                continue;
+                return Ok(());
             }
-
-            // Each piece's character style before, by where it starts.
-            let mut offset = 0;
-            let previous: Vec<(usize, usize, Option<Rc<str>>)> = paragraph
-                .runs
-                .iter()
-                .map(|run| {
-                    let start = offset;
-                    offset += run.text.len();
-                    (
-                        start,
-                        offset,
-                        run.properties
-                            .as_ref()
-                            .and_then(|props| props.style.clone()),
-                    )
-                })
-                .collect();
 
             let style = style.clone();
             let restyled = mutate_run_properties(
@@ -157,6 +144,20 @@ impl Command for SetCharacterStyleCommand {
                     props.style = style.clone();
                 },
             );
+            // A split fragment keeps the old style of the run covering its
+            // first byte. The undo backup has those runs in text order.
+            let mut previous = backup
+                .runs
+                .iter()
+                .scan(0, |end, run| {
+                    *end += run.text.len();
+                    let style = run
+                        .properties
+                        .as_ref()
+                        .and_then(|props| props.style.as_ref());
+                    Some((*end, style))
+                })
+                .peekable();
             let mut offset = 0;
             let mut changes = Vec::new();
             for (index, run) in paragraph.runs.iter().enumerate() {
@@ -165,30 +166,28 @@ impl Command for SetCharacterStyleCommand {
                 if run.text.is_empty() || start < range_start || start >= range_end {
                     continue;
                 }
-                let before = previous
-                    .iter()
-                    .find(|(from, to, _)| *from <= start && start < *to)
-                    .and_then(|(_, _, style)| style.clone());
+                while previous.peek().is_some_and(|(end, _)| *end <= start) {
+                    previous.next();
+                }
+                let before = previous.peek().and_then(|(_, style)| *style);
                 if before
                     != run
                         .properties
                         .as_ref()
-                        .and_then(|props| props.style.clone())
+                        .and_then(|props| props.style.as_ref())
                 {
-                    changes.push((index, before));
+                    changes.push((index, before.cloned()));
                 }
             }
-            ctx.document
-                .restyle_runs_character_style(paragraph_index, &changes);
-            ctx.document
-                .sync_paragraph_run_properties(paragraph_index, &restyled);
-            if selects_mark {
-                super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                    ctx.document,
-                    paragraph_index,
-                );
-            }
-        }
+            document.sync_character_style_runs(
+                paragraph_index,
+                &changes,
+                &restyled,
+                selects_mark,
+                notes,
+            );
+            Ok(())
+        })?;
 
         *ctx.selection = Some(self.range);
         Ok(())
@@ -199,17 +198,9 @@ impl Command for SetCharacterStyleCommand {
             .previous_runs
             .take()
             .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-        restore_paragraph_runs(ctx, &backups)?;
-        for (index, properties) in self.previous_mark_properties.drain(..) {
-            ctx.document
-                .paragraph_mut(index)
-                .ok_or(CommandError::ParagraphUnavailable)?
-                .properties = properties;
-            super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                ctx.document,
-                index,
-            );
-        }
+        restore_paragraph_runs(ctx, backups)?;
+        ctx.document
+            .restore_paragraph_marks(self.previous_mark_properties.drain(..))?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

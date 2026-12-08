@@ -23,7 +23,9 @@ fn precedence_ast() {
     let parsed = parser.parse(formula, &cell_reference);
 
     match &parsed {
-        Node::OpSumKind { kind, left, right } => {
+        Node::OpSumKind {
+            kind, left, right, ..
+        } => {
             assert!(
                 matches!(kind, OpSum::Add),
                 "root should be Add, got {:?}",

@@ -18,9 +18,20 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
+        let value = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        let data = match value {
+            CalcResult::EmptyCell | CalcResult::EmptyArg => return CalcResult::Number(0.0),
+            value @ (CalcResult::Number(_)
+            | CalcResult::String(_)
+            | CalcResult::Boolean(_)
+            | CalcResult::Error { .. }) => return value,
+            value => match self.array_from_result(value, cell) {
+                Ok(data) => data,
+                Err(error) => return error,
+            },
         };
 
         if data.is_empty() {

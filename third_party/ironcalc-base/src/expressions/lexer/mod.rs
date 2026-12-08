@@ -51,7 +51,7 @@ use crate::expressions::token::{OpCompare, OpProduct, OpSum};
 use crate::language::Language;
 use crate::locale::Locale;
 
-use super::token::{Error, TokenType};
+use super::token::{DefinedNameQualifier, Error, TokenType};
 use super::types::*;
 use super::utils;
 
@@ -220,7 +220,29 @@ impl<'a> Lexer<'a> {
                     '=' => TokenType::Compare(OpCompare::Equal),
                     '{' => TokenType::LeftBrace,
                     '}' => TokenType::RightBrace,
-                    '[' => TokenType::LeftBracket,
+                    '[' => {
+                        if self.chars.get(self.position..self.position + 3)
+                            == Some(&['0', ']', '!'])
+                        {
+                            self.position += 3;
+                            let name = self.consume_identifier();
+                            if utils::is_valid_identifier(&name.to_uppercase()) {
+                                TokenType::QualifiedDefinedName {
+                                    name,
+                                    qualifier: DefinedNameQualifier::Workbook,
+                                }
+                            } else {
+                                TokenType::Illegal(
+                                    self.set_error(
+                                        "Expected a workbook defined name",
+                                        self.position,
+                                    ),
+                                )
+                            }
+                        } else {
+                            TokenType::LeftBracket
+                        }
+                    }
                     ']' => TokenType::RightBracket,
                     ':' => TokenType::Colon,
                     ';' => TokenType::Semicolon,
@@ -344,7 +366,7 @@ impl<'a> Lexer<'a> {
                             if peek_char == Some('!') {
                                 // reference
                                 self.position += 1;
-                                return self.consume_range(Some(name));
+                                return self.consume_sheet_operand(name);
                             } else if next_char_is_colon
                                 && utils::parse_reference_a1(&name.to_uppercase()).is_none()
                             {
@@ -640,6 +662,9 @@ impl<'a> Lexer<'a> {
     // Consumes an identifier from the input stream
     fn consume_identifier(&mut self) -> String {
         let mut position = self.position;
+        if self.chars.get(position) == Some(&'\\') {
+            position += 1;
+        }
         while position < self.len {
             let next_char = self.chars[position];
             if next_char.is_alphanumeric() || next_char == '_' || next_char == '.' {
@@ -651,6 +676,16 @@ impl<'a> Lexer<'a> {
         let chars = self.chars[self.position..position].iter().collect();
         self.position = position;
         chars
+    }
+
+    pub(super) fn consume_backslash_name(&mut self) -> TokenType {
+        self.position -= 1;
+        let name = self.consume_identifier();
+        if utils::is_valid_identifier(&name.to_uppercase()) {
+            TokenType::Ident(name)
+        } else {
+            TokenType::Illegal(self.set_error("Invalid defined name", self.position))
+        }
     }
 
     fn consume_string(&mut self) -> Result<String> {
@@ -803,7 +838,33 @@ impl<'a> Lexer<'a> {
         if self.next_token() != TokenType::Bang {
             return TokenType::Illegal(self.set_error("Expected '!'", self.position));
         }
-        self.consume_range(Some(sheet_name))
+        self.consume_sheet_operand(sheet_name)
+    }
+
+    fn consume_sheet_operand(&mut self, sheet: String) -> TokenType {
+        if sheet.contains([':', '[', ']']) {
+            return self.consume_range(Some(sheet));
+        }
+
+        let start = self.position;
+        let name = self.consume_identifier();
+        let end = self.position;
+        self.position = start;
+        let reference = self.consume_range(Some(sheet.clone()));
+
+        // A valid reference wins, including a full-column range such as A:A.
+        // A name such as F2Version extends past the reference parser's F2.
+        if (matches!(reference, TokenType::Illegal(_)) || self.position < end)
+            && utils::is_valid_identifier(&name.to_uppercase())
+        {
+            self.position = end;
+            TokenType::QualifiedDefinedName {
+                name,
+                qualifier: DefinedNameQualifier::Sheet(sheet),
+            }
+        } else {
+            reference
+        }
     }
 
     fn consume_range(&mut self, sheet: Option<String>) -> TokenType {

@@ -3,9 +3,37 @@ use chrono::{Datelike, NaiveDate};
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
-    formatter::dates::from_excel_date,
+    formatter::dates::{convert_to_serial_number, from_excel_date},
     model::Model,
 };
+
+// Keep serial 60 distinct from February 28 in the 1900 date system. Excel
+// counts it when measuring elapsed days and reads it as February 29 for
+// 30/360, while generated coupons use Gregorian month lengths.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AccrualDate {
+    serial: i64,
+    date: NaiveDate,
+}
+
+impl AccrualDate {
+    fn from_serial(serial: i64) -> Result<Self, String> {
+        let date = from_excel_date(serial)?;
+        Ok(Self { serial, date })
+    }
+
+    fn day(self) -> u32 {
+        if self.serial == 60 && !crate::date_system::is_1904() {
+            29
+        } else {
+            self.date.day()
+        }
+    }
+
+    fn parts(self) -> (i32, u32, u32) {
+        (self.date.year(), self.date.month(), self.day())
+    }
+}
 
 fn last_day_of_month(year: i32, month: u32) -> u32 {
     match month {
@@ -31,44 +59,28 @@ fn last_day_of_month(year: i32, month: u32) -> u32 {
 // See https://github.com/fsprojects/ExcelFinancialFunctions
 // ---------------------------------------------------------------------------
 
-fn acc_is_last_day(d: NaiveDate) -> bool {
-    d.day() == last_day_of_month(d.year(), d.month())
+fn acc_is_last_day(d: AccrualDate) -> bool {
+    let (year, month, day) = d.parts();
+    day == last_day_of_month(year, month)
 }
 
-fn acc_is_last_feb(d: NaiveDate) -> bool {
-    d.month() == 2 && acc_is_last_day(d)
+// Shift the coupon month, clamping the day to the Gregorian end of month.
+// An end-of-month anchor also snaps each generated coupon to month end.
+fn acc_change_month(d: AccrualDate, n: i32, return_last_day: bool) -> Result<AccrualDate, String> {
+    let (year, month, day) = d.parts();
+    let total = year * 12 + (month as i32 - 1) + n;
+    let year = total.div_euclid(12);
+    let month = (total.rem_euclid(12) + 1) as u32;
+    let last = last_day_of_month(year, month);
+    let day = if return_last_day { last } else { day.min(last) };
+    let date =
+        NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| "Invalid date".to_string())?;
+    let serial = i64::from(convert_to_serial_number(date));
+    Ok(AccrualDate { serial, date })
 }
 
-// .NET DateTime.AddMonths semantics: shift the month, clamping the
-// day-of-month to the last day of the target month when it overflows
-// (e.g. Jan 31 + 1 month = Feb 28).
-fn acc_add_months(d: NaiveDate, n: i32) -> Result<NaiveDate, String> {
-    let total = d.year() * 12 + (d.month() as i32 - 1) + n;
-    let y = total.div_euclid(12);
-    let m = (total.rem_euclid(12) + 1) as u32;
-    let day = d.day().min(last_day_of_month(y, m));
-    NaiveDate::from_ymd_opt(y, m, day).ok_or_else(|| "Invalid date".to_string())
-}
-
-// EFF `changeMonth`: AddMonths, then optionally snap to the last day of the
-// target month. `return_last_day` is fixed for the whole coupon schedule
-// (= whether `first_interest` is an end-of-month date).
-fn acc_change_month(d: NaiveDate, n: i32, return_last_day: bool) -> Result<NaiveDate, String> {
-    let nd = acc_add_months(d, n)?;
-    if return_last_day {
-        NaiveDate::from_ymd_opt(
-            nd.year(),
-            nd.month(),
-            last_day_of_month(nd.year(), nd.month()),
-        )
-        .ok_or_else(|| "Invalid date".to_string())
-    } else {
-        Ok(nd)
-    }
-}
-
-fn acc_days(after: NaiveDate, before: NaiveDate) -> f64 {
-    (after - before).num_days() as f64
+fn acc_days(after: AccrualDate, before: AccrualDate) -> f64 {
+    (after.serial - before.serial) as f64
 }
 
 fn acc_date_diff_360(sd: i32, sm: i32, sy: i32, ed: i32, em: i32, ey: i32) -> f64 {
@@ -77,10 +89,19 @@ fn acc_date_diff_360(sd: i32, sm: i32, sy: i32, ed: i32, em: i32, ey: i32) -> f6
 
 // US (NASD) 30/360 day count, basis 0 and the denominator convention of the
 // Actual/360 basis. `modify_both` selects Excel's `ModifyBothDates` variant.
-fn acc_date_diff_360_us(start: NaiveDate, end: NaiveDate, modify_both: bool) -> f64 {
-    let (mut sd, sm, sy) = (start.day() as i32, start.month() as i32, start.year());
-    let (mut ed, em, ey) = (end.day() as i32, end.month() as i32, end.year());
-    if acc_is_last_feb(end) && (acc_is_last_feb(start) || modify_both) {
+fn acc_date_diff_360_us(start: AccrualDate, end: AccrualDate, modify_both: bool) -> f64 {
+    acc_date_diff_360_us_parts(start.parts(), end.parts(), modify_both)
+}
+
+pub(super) fn acc_date_diff_360_us_parts(
+    (sy, sm, sd): (i32, u32, u32),
+    (ey, em, ed): (i32, u32, u32),
+    modify_both: bool,
+) -> f64 {
+    let start_last_feb = sm == 2 && sd == last_day_of_month(sy, sm);
+    let end_last_feb = em == 2 && ed == last_day_of_month(ey, em);
+    let (mut sd, mut ed) = (sd as i32, ed as i32);
+    if end_last_feb && (start_last_feb || modify_both) {
         ed = 30;
     }
     if ed == 31 && (sd >= 30 || modify_both) {
@@ -89,61 +110,34 @@ fn acc_date_diff_360_us(start: NaiveDate, end: NaiveDate, modify_both: bool) -> 
     if sd == 31 {
         sd = 30;
     }
-    if acc_is_last_feb(start) {
+    if start_last_feb {
         sd = 30;
     }
-    acc_date_diff_360(sd, sm, sy, ed, em, ey)
+    acc_date_diff_360(sd, sm as i32, sy, ed, em as i32, ey)
 }
 
 // European 30/360 day count, basis 4.
-fn acc_date_diff_360_eu(start: NaiveDate, end: NaiveDate) -> f64 {
-    let sd = if start.day() == 31 {
-        30
-    } else {
-        start.day() as i32
-    };
-    let ed = if end.day() == 31 {
-        30
-    } else {
-        end.day() as i32
-    };
+fn acc_date_diff_360_eu(start: AccrualDate, end: AccrualDate) -> f64 {
+    let (sy, sm, sd) = start.parts();
+    let (ey, em, ed) = end.parts();
     acc_date_diff_360(
-        sd,
-        start.month() as i32,
-        start.year(),
-        ed,
-        end.month() as i32,
-        end.year(),
+        sd.min(30) as i32,
+        sm as i32,
+        sy,
+        ed.min(30) as i32,
+        em as i32,
+        ey,
     )
-}
-
-// Excel's Actual/365 denominator convention (basis 3).
-fn acc_date_diff_365(start: NaiveDate, end: NaiveDate) -> Result<f64, String> {
-    let sd = if start.day() > 28 && start.month() == 2 {
-        28
-    } else {
-        start.day()
-    };
-    let ed = if end.day() > 28 && end.month() == 2 {
-        28
-    } else {
-        end.day()
-    };
-    let startd = NaiveDate::from_ymd_opt(start.year(), start.month(), sd)
-        .ok_or_else(|| "Invalid date".to_string())?;
-    let endd = NaiveDate::from_ymd_opt(end.year(), end.month(), ed)
-        .ok_or_else(|| "Invalid date".to_string())?;
-    Ok(((end.year() - start.year()) * 365) as f64 + acc_days(endd, startd))
 }
 
 // EFF `findPcdNcd`: step coupon boundaries from `start` by `num_months` until
 // `end` is reached, returning (front, trailing) at the stopping point.
 fn acc_find_pcd_ncd(
-    start: NaiveDate,
-    end: NaiveDate,
+    start: AccrualDate,
+    end: AccrualDate,
     num_months: i32,
     return_last: bool,
-) -> Result<(NaiveDate, NaiveDate), String> {
+) -> Result<(AccrualDate, AccrualDate), String> {
     let mut front = start;
     let mut trailing = end;
     loop {
@@ -157,42 +151,30 @@ fn acc_find_pcd_ncd(
         }
         trailing = front;
         front = acc_change_month(front, num_months, return_last)?;
+        // The next coupon must fit in Excel's calendar even if settlement does.
+        if front.date.year() > 9999 {
+            return Err("Coupon date exceeds Excel's supported year range".into());
+        }
     }
 }
 
-// EFF `DaysBetween` for a given basis. `numerator` selects the numerator vs
-// denominator convention used by the Actual/360 and Actual/365 bases.
-pub(super) fn acc_days_between(
-    start: NaiveDate,
-    end: NaiveDate,
-    numerator: bool,
-    basis: i32,
-) -> Result<f64, String> {
-    let days = match basis {
+// The Actual/360 and Actual/365 denominators are handled at the call site.
+fn acc_days_between(start: AccrualDate, end: AccrualDate, basis: i32) -> f64 {
+    match basis {
         0 => acc_date_diff_360_us(start, end, false),
         4 => acc_date_diff_360_eu(start, end),
-        2 => {
-            if numerator {
-                acc_days(end, start)
-            } else {
-                acc_date_diff_360_us(start, end, false)
-            }
-        }
-        3 => {
-            if numerator {
-                acc_days(end, start)
-            } else {
-                acc_date_diff_365(start, end)?
-            }
-        }
-        _ => acc_days(end, start), // Actual/Actual (basis 1)
-    };
-    Ok(days)
+        _ => acc_days(end, start),
+    }
 }
 
 // EFF `CoupDays`: the normal length of a coupon period. For Actual/Actual it
 // is the actual length of the period bracketing `settl`, anchored on `mat`.
-fn acc_coup_days(settl: NaiveDate, mat: NaiveDate, freq: i32, basis: i32) -> Result<f64, String> {
+fn acc_coup_days(
+    settl: AccrualDate,
+    mat: AccrualDate,
+    freq: i32,
+    basis: i32,
+) -> Result<f64, String> {
     let coup_days = match basis {
         0 | 2 | 4 => 360.0 / freq as f64,
         3 => 365.0 / freq as f64,
@@ -216,9 +198,9 @@ fn acc_coup_days(settl: NaiveDate, mat: NaiveDate, freq: i32, basis: i32) -> Res
 // slice.
 #[allow(clippy::too_many_arguments)]
 fn compute_accrint(
-    issue: NaiveDate,
-    first_interest: NaiveDate,
-    settlement: NaiveDate,
+    issue: AccrualDate,
+    first_interest: AccrualDate,
+    settlement: AccrualDate,
     rate: f64,
     par: f64,
     frequency: i32,
@@ -233,18 +215,28 @@ fn compute_accrint(
     // Regular coupon period [reg_pcd, first_interest]; its length is the
     // denominator used for the settlement slice.
     let reg_pcd = acc_change_month(first_interest, -num_months, end_month_bond)?;
+    let minimum_serial = i64::from(crate::date_system::minimum_serial());
+    let reg_pcd_is_valid = reg_pcd.serial >= minimum_serial;
     // Coupon date immediately before settlement. When settlement is past
     // first_interest (only meaningful for the default calc_method) walk the
     // schedule forward to find it; otherwise it is the regular coupon start.
     let pcd = if settlement > first_interest && calc_method {
         acc_find_pcd_ncd(first_interest, settlement, num_months, end_month_bond)?.1
     } else {
+        if !reg_pcd_is_valid {
+            return Err("Previous coupon date precedes Excel's calendar".into());
+        }
         reg_pcd
     };
 
     let first_date = if issue > pcd { issue } else { pcd };
-    let days0 = acc_days_between(first_date, settlement, true, basis)?;
-    let coup_days0 = acc_coup_days(reg_pcd, first_interest, frequency, basis)?;
+    let days0 = acc_days_between(first_date, settlement, basis);
+    let coup_days0 = if basis == 1 && !reg_pcd_is_valid {
+        // Excel measures this forward coupon from serial zero.
+        first_interest.serial as f64
+    } else {
+        acc_coup_days(reg_pcd, first_interest, frequency, basis)?
+    };
     let mut acc = days0 / coup_days0;
 
     // Walk coupon periods backward from `pcd` toward `issue`.
@@ -252,23 +244,23 @@ fn compute_accrint(
     while front > issue {
         let period_end = front;
         front = acc_change_month(front, -num_months, end_month_bond)?;
+        if front.serial < minimum_serial {
+            return Ok(0.0);
+        }
         let period_start = front;
         if issue <= period_start {
             // Full coupon period inside the accrual span.
             acc += calc;
         } else {
             // The issue falls inside this period (the issue stub).
-            let numerator = if basis == 0 {
-                acc_date_diff_360_us(issue, period_end, false)
-            } else {
-                acc_days_between(issue, period_end, true, basis)?
-            };
-            let denominator = if basis == 0 {
+            let numerator = acc_days_between(issue, period_end, basis);
+            // Actual/360 uses the US 30/360 convention for the full stub period.
+            let denominator = if matches!(basis, 0 | 2) {
                 acc_date_diff_360_us(period_start, period_end, true)
             } else if basis == 3 {
                 365.0 / freq
             } else {
-                acc_days_between(period_start, period_end, false, basis)?
+                acc_days_between(period_start, period_end, basis)
             };
             acc += numerator / denominator;
         }
@@ -309,45 +301,46 @@ impl<'a> Model<'a> {
         if !(6..=8).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let issue_serial = match self.get_number(&args[0], cell) {
-            Ok(c) => c.floor() as i64,
+        let issue_serial = match self.get_accrued_interest_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let first_interest_serial = match self.get_number(&args[1], cell) {
-            Ok(c) => c.floor() as i64,
+        let first_interest_serial = match self.get_accrued_interest_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let settlement_serial = match self.get_number(&args[2], cell) {
-            Ok(c) => c.floor() as i64,
+        let settlement_serial = match self.get_accrued_interest_date(&args[2], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[3], cell) {
+        let rate = match self.get_accrued_interest_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let par = match self.get_number(&args[4], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+        let par = match &args[4] {
+            Node::EmptyArgKind => 1000.0,
+            node => match self.get_accrued_interest_number(node, cell) {
+                Ok(f) => f,
+                Err(s) => return s,
+            },
         };
-        let frequency = match self.get_number(&args[5], cell) {
+        let frequency = match self.get_accrued_interest_number(&args[5], cell) {
             Ok(f) => f.floor() as i32,
             Err(s) => return s,
         };
-        let basis = if arg_count > 6 {
-            match self.get_number(&args[6], cell) {
+        let basis = match args.get(6) {
+            None | Some(Node::EmptyArgKind) => 0,
+            Some(node) => match self.get_accrued_interest_number(node, cell) {
                 Ok(f) => f.floor() as i32,
                 Err(s) => return s,
-            }
-        } else {
-            0
+            },
         };
-        let calc_method = if arg_count > 7 {
-            match self.get_boolean(&args[7], cell) {
-                Ok(b) => b,
-                Err(s) => return s,
-            }
-        } else {
-            true
+        let calc_method = match args.get(7) {
+            None | Some(Node::EmptyArgKind) => true,
+            Some(node) => match self.get_accrint_calc_method(node, cell) {
+                Ok(method) => method,
+                Err(error) => return error,
+            },
         };
         if rate <= 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "rate must be > 0".to_string());
@@ -377,15 +370,28 @@ impl<'a> Model<'a> {
             );
         }
 
-        let issue = match from_excel_date(issue_serial) {
+        // Excel applies the workbook epoch again when looking up coupon dates.
+        let calendar_offset =
+            i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let issue_serial = issue_serial + calendar_offset;
+        let first_interest_serial = first_interest_serial + calendar_offset;
+        let settlement_serial = settlement_serial + calendar_offset;
+        if [issue_serial, first_interest_serial, settlement_serial].contains(&0) {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Expected a positive coupon date".into(),
+            );
+        }
+        let issue = match AccrualDate::from_serial(issue_serial) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
-        let first_interest = match from_excel_date(first_interest_serial) {
+        let first_interest = match AccrualDate::from_serial(first_interest_serial) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
-        let settlement = match from_excel_date(settlement_serial) {
+        let settlement = match AccrualDate::from_serial(settlement_serial) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
@@ -403,5 +409,24 @@ impl<'a> Model<'a> {
             Ok(value) => CalcResult::Number(value),
             Err(e) => CalcResult::new_error(Error::NUM, cell, e),
         }
+    }
+
+    fn get_accrint_calc_method(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<bool, CalcResult> {
+        let value = match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        if matches!(value, CalcResult::String(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected numeric or logical calc_method".into(),
+            ));
+        }
+        self.cast_to_bool(value, cell)
     }
 }

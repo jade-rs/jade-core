@@ -1,182 +1,173 @@
-use crate::constants::{EXCEL_PRECISION, LAST_COLUMN, LAST_ROW};
-use crate::expressions::parser::ArrayNode;
+use crate::constants::EXCEL_PRECISION;
 use crate::expressions::types::CellReferenceIndex;
-use crate::number_format::to_excel_precision;
+use crate::functions::statistical::count_and_average::StatisticalArgumentMode;
+use crate::functions::util::{excel_sin_cos, EXCEL_TRIG_ANGLE_LIMIT};
+use crate::number_format::{round_decimal, to_excel_precision, DecimalRounding};
 use crate::single_number_fn;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
-// Parse up to 255 base-36 digits exactly, then round once to binary64.
-// This avoids imposing i64 limits or accumulating per-digit float rounding.
-fn decimal_integer(text: &str, radix: u32) -> Result<f64, Error> {
-    if !(2..=36).contains(&radix) || text.chars().count() > 255 {
+fn circular_trig(angle: f64, operation: fn((f64, f64)) -> f64) -> Result<f64, Error> {
+    if angle.abs() >= EXCEL_TRIG_ANGLE_LIMIT {
         return Err(Error::NUM);
     }
-    // Preserve the existing signed-text parsing policy pending native captures.
-    let (negative, digits) = if let Some(digits) = text.strip_prefix('-') {
-        (true, digits)
+    Ok(operation(excel_sin_cos(angle)))
+}
+
+fn flush_trig_underflow(value: f64) -> f64 {
+    if value.is_subnormal() {
+        0.0
     } else {
-        (false, text.strip_prefix('+').unwrap_or(text))
-    };
-    if digits.is_empty() {
-        return Err(Error::VALUE);
+        value
     }
-    let mut limbs = vec![0_u32];
-    for digit in digits.chars() {
-        let mut carry = u64::from(digit.to_digit(radix).ok_or(Error::VALUE)?);
-        for limb in &mut limbs {
-            let value = u64::from(*limb) * u64::from(radix) + carry;
-            *limb = value as u32;
-            carry = value >> 32;
-        }
-        if carry != 0 {
-            limbs.push(carry as u32);
-        }
-    }
-    let bits = (limbs.len() - 1) * 32 + (32 - limbs[limbs.len() - 1].leading_zeros()) as usize;
-    if bits > 1024 {
+}
+
+fn hyperbolic_exponential(value: f64, operation: fn(f64) -> f64) -> Result<f64, Error> {
+    // Excel's SINH and COSH stop at the overflow boundary of EXP(abs(value)).
+    if value.abs() > f64::MAX.ln() {
         return Err(Error::NUM);
     }
-    let bit = |index: usize| (limbs[index / 32] >> (index % 32)) & 1 != 0;
-    let discarded = bits.saturating_sub(53);
-    let mut mantissa = (discarded..bits)
-        .rev()
-        .fold(0_u64, |value, index| (value << 1) | u64::from(bit(index)));
-    if discarded > 0 && bit(discarded - 1) && ((0..discarded - 1).any(bit) || mantissa & 1 != 0) {
-        mantissa += 1;
+    Ok(flush_trig_underflow(operation(value)))
+}
+
+fn inverse_sine(value: f64) -> f64 {
+    // Excel rounds the negative branch through the complement before evaluating ASIN.
+    let value = if (-1.0..-0.5).contains(&value) {
+        1.0 - (1.0 - value)
+    } else {
+        value
+    };
+    libm::asin(value)
+}
+
+fn round_extended_sum(larger: f64, smaller: f64) -> f64 {
+    let sum = larger + smaller;
+    if !sum.is_finite() || sum.to_bits() & 1 == 0 {
+        return sum;
     }
-    let number = mantissa as f64 * 2.0_f64.powi(discarded as i32);
+    // Excel rounds to a 64-bit significand before rounding the sum to binary64.
+    // Only an odd result within half an extended ULP of the midpoint can change.
+    let residual = smaller - (sum - larger);
+    let adjacent = if residual < 0.0 {
+        sum.next_down()
+    } else {
+        sum.next_up()
+    };
+    if residual.abs() >= (adjacent - sum).abs() * (0.5 - 1.0 / 4096.0) {
+        adjacent
+    } else {
+        sum
+    }
+}
+
+fn round_formula_number(
+    value: f64,
+    decimals: f64,
+    mode: DecimalRounding,
+    cell: CellReferenceIndex,
+) -> CalcResult {
+    const DIGIT_COUNT_STEP: f64 = 2_147_483_648.0;
+    let mut decimals = decimals.trunc();
+    if value.is_finite() && decimals.is_finite() {
+        match mode {
+            DecimalRounding::Nearest if decimals >= DIGIT_COUNT_STEP - 1.0 => {
+                return CalcResult::Number(0.0);
+            }
+            // The directed functions wrap once at the signed 32-bit boundary.
+            DecimalRounding::AwayFromZero | DecimalRounding::TowardZero
+                if decimals.abs() >= DIGIT_COUNT_STEP =>
+            {
+                decimals -= DIGIT_COUNT_STEP.copysign(decimals);
+            }
+            _ => {}
+        }
+    }
+    let near_underflow = value.abs() <= f64::MIN_POSITIVE;
+    if decimals.is_finite()
+        && (crate::arithmetic::is_zero_for_sign(value)
+            || (near_underflow && !matches!(mode, DecimalRounding::Nearest)))
+    {
+        return CalcResult::Number(value);
+    }
+
+    let mode = match mode {
+        DecimalRounding::AwayFromZero if decimals >= f64::from(f64::MAX_10_EXP) => {
+            DecimalRounding::TowardZero
+        }
+        mode => mode,
+    };
+    match round_decimal(value, decimals, mode) {
+        Some(number) if number.is_subnormal() || (near_underflow && number == value) => {
+            CalcResult::Number(0.0)
+        }
+        Some(number) => CalcResult::Number(number),
+        None => CalcResult::new_error(Error::NUM, cell, "Rounding result out of range".into()),
+    }
+}
+
+// Excel starts with the least significant digit and rounds each
+// multiplication and addition in binary64.
+fn decimal_integer(text: &str, radix: u32) -> Result<f64, Error> {
+    let digits = text.trim_start_matches([' ', '\t']).trim_start_matches('0');
+    let digits = match radix {
+        2 if digits.len() > 1 => digits.strip_suffix(['b', 'B']).unwrap_or(digits),
+        16 => {
+            if let Some(digits) = digits.strip_prefix(['x', 'X']) {
+                digits.strip_suffix(['h', 'H']).unwrap_or(digits)
+            } else if digits.len() > 1 {
+                digits.strip_suffix(['h', 'H']).unwrap_or(digits)
+            } else {
+                digits
+            }
+        }
+        _ => digits,
+    };
+    // Excel limits the significant digit count to the largest complete radix
+    // power that fits within the binary64 exponent range.
+    let max_digits = (f64::from(f64::MAX_EXP) / f64::from(radix).log2()) as usize;
+    if digits.len() > max_digits {
+        return Err(Error::NUM);
+    }
+    let mut number = 0.0;
+    let mut factor = 1.0;
+    for digit in digits.chars().rev() {
+        let digit = f64::from(digit.to_digit(radix).ok_or(Error::NUM)?);
+        number += digit * factor;
+        factor *= f64::from(radix);
+    }
     if !number.is_finite() {
         return Err(Error::NUM);
     }
-    Ok(if negative && number != 0.0 {
-        -number
-    } else {
-        number
-    })
+    Ok(number)
 }
 
 impl<'a> Model<'a> {
     pub(crate) fn fn_min(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut result = f64::NAN;
-        for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(value) => result = value.min(result),
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    result = value.min(result);
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                CalcResult::Array(array) => {
-                    for row in array {
-                        for node in row {
-                            match node {
-                                ArrayNode::Number(value) => result = value.min(result),
-                                ArrayNode::Error(error) => {
-                                    return CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: String::new(),
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // We ignore booleans and strings
-                }
-            };
-        }
-        if result.is_nan() || result.is_infinite() {
-            return CalcResult::Number(0.0);
-        }
-        CalcResult::Number(result)
+        self.aggregate_extreme(args, cell, f64::min)
     }
 
     pub(crate) fn fn_max(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut result = f64::NAN;
-        for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(value) => result = value.max(result),
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    for row in left.row..(right.row + 1) {
-                        for column in left.column..(right.column + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    result = value.max(result);
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                CalcResult::Array(array) => {
-                    for row in array {
-                        for node in row {
-                            match node {
-                                ArrayNode::Number(value) => result = value.max(result),
-                                ArrayNode::Error(error) => {
-                                    return CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: String::new(),
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // We ignore booleans and strings
-                }
-            };
+        self.aggregate_extreme(args, cell, f64::max)
+    }
+
+    fn aggregate_extreme(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        choose: fn(f64, f64) -> f64,
+    ) -> CalcResult {
+        let mut result = None;
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::NumericCollections,
+            |value| result = Some(result.map_or(value, |current| choose(current, value))),
+        ) {
+            return error;
         }
-        if result.is_nan() || result.is_infinite() {
-            return CalcResult::Number(0.0);
-        }
-        CalcResult::Number(result)
+        CalcResult::from_number(result.unwrap_or(0.0), cell)
     }
 
     pub(crate) fn fn_base(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -186,16 +177,15 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 3];
             for (number, value) in numbers.iter_mut().zip(values) {
-                *number = match model.cast_to_number(value.clone(), cell) {
-                    Ok(number) => number.trunc(),
+                *number = match model.cast_to_localized_argument_number(value, cell) {
+                    Ok(number) => number,
                     Err(error) => return error,
                 };
             }
             let [number, radix, min_length] = numbers;
-            if numbers.iter().any(|number| !number.is_finite())
-                || !(0.0..9007199254740992.0).contains(&number)
-                || !(2.0..=36.0).contains(&radix)
-                || !(0.0..=255.0).contains(&min_length)
+            if !(0.0..9007199254740992.0).contains(&number)
+                || !(2.0..37.0).contains(&radix)
+                || !(0.0..256.0).contains(&min_length)
             {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid BASE parameters".into());
             }
@@ -203,7 +193,7 @@ impl<'a> Model<'a> {
             let radix = radix as u64;
             // At most 53 binary digits; padding is bounded to 255 characters.
             let mut digits = Vec::with_capacity(53);
-            loop {
+            while number != 0 {
                 let digit = (number % radix) as u8;
                 digits.push(if digit < 10 {
                     b'0' + digit
@@ -211,11 +201,11 @@ impl<'a> Model<'a> {
                     b'A' + digit - 10
                 });
                 number /= radix;
-                if number == 0 {
-                    break;
-                }
             }
-            let min_length = min_length as usize;
+            let min_length = match args.get(2) {
+                None | Some(Node::EmptyArgKind) => 1,
+                Some(_) => min_length as usize,
+            };
             let mut result = String::with_capacity(digits.len().max(min_length));
             for _ in digits.len()..min_length {
                 result.push('0');
@@ -234,7 +224,14 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            let radix = match model.cast_to_number(values[1].clone(), cell) {
+            if text.encode_utf16().take(256).count() > 255 {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "DECIMAL text is too long".into(),
+                );
+            }
+            let radix = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(radix) if radix.is_finite() && (2.0..=36.0).contains(&radix.trunc()) => {
                     radix.trunc() as u32
                 }
@@ -258,9 +255,7 @@ impl<'a> Model<'a> {
     /// Generally each argument is evaluated and the result is converted to a number. However there are some special
     /// cases:
     /// - **Args evaluating to CalcResult::Range**: The sum of all the numbers in the range is calculated. No
-    ///   conversions are performed, non-numeric values are ignored and errors are propagated.
-    /// - **Node::ReferenceKind args**: Similar to ranges, conversions are not performed on the evaulated value of the
-    ///   referenced cell and errors are propagated.
+    ///   conversions are performed, and non-numeric values are ignored.
     /// - **Args evaluating to CalcResult::Error**: Errors are propagated.
     pub(crate) fn fn_sum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
@@ -268,121 +263,22 @@ impl<'a> Model<'a> {
         }
 
         let mut result = 0.0;
-        for arg in args {
-            // Handle reference special case. Behaviour of a reference is equivalent to a range of one cell.
-            let arg = match arg {
-                Node::ReferenceKind {
-                    column,
-                    absolute_column,
-                    row,
-                    absolute_row,
-                    sheet_index,
-                    sheet_name,
-                } => &Node::RangeKind {
-                    sheet_name: sheet_name.clone(),
-                    sheet_index: *sheet_index,
-                    absolute_row1: *absolute_row,
-                    absolute_column1: *absolute_column,
-                    row1: *row,
-                    column1: *column,
-                    absolute_row2: *absolute_row,
-                    absolute_column2: *absolute_column,
-                    row2: *row,
-                    column2: *column,
-                },
-                _ => arg,
-            };
-
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    // TODO: We should do this for all functions that run through ranges
-                    // Running cargo test for the ironcalc takes around .8 seconds with this speedup
-                    // and ~ 3.5 seconds without it. Note that once properly in place sheet.dimension should be almost a noop
-                    let row1 = left.row;
-                    let mut row2 = right.row;
-                    let column1 = left.column;
-                    let mut column2 = right.column;
-                    if row1 == 1 && row2 == LAST_ROW {
-                        row2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_row,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    if column1 == 1 && column2 == LAST_COLUMN {
-                        column2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_column,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    for row in row1..row2 + 1 {
-                        for column in column1..(column2 + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    result += value;
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                CalcResult::Array(array) => {
-                    for row in array {
-                        for value in row {
-                            match value {
-                                ArrayNode::Number(value) => {
-                                    result += value;
-                                }
-                                ArrayNode::Error(error) => {
-                                    return CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: "Error in array".to_string(),
-                                    }
-                                }
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                calc_result => {
-                    let cast_result = self.cast_to_number(calc_result, cell);
-                    match cast_result {
-                        Ok(f) => result += f,
-                        Err(s) => return s,
-                    }
-                }
-            };
+        let mut last_addends = (0.0, 0.0);
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::Sum,
+            |value| {
+                last_addends = (result, value);
+                result += value;
+            },
+        ) {
+            return error;
         }
-        CalcResult::Number(result)
+        CalcResult::from_number(
+            crate::arithmetic::correct_cancellation(last_addends.0, last_addends.1, result),
+            cell,
+        )
     }
 
     pub(crate) fn fn_sumsq(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -391,287 +287,65 @@ impl<'a> Model<'a> {
         }
 
         let mut result = 0.0;
-        for arg in args {
-            match self.evaluate_node_in_context(arg, cell) {
-                CalcResult::Number(value) => result += value * value,
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    // TODO: We should do this for all functions that run through ranges
-                    // Running cargo test for the ironcalc takes around .8 seconds with this speedup
-                    // and ~ 3.5 seconds without it. Note that once properly in place sheet.dimension should be almost a noop
-                    let row1 = left.row;
-                    let mut row2 = right.row;
-                    let column1 = left.column;
-                    let mut column2 = right.column;
-                    if row1 == 1 && row2 == LAST_ROW {
-                        row2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_row,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    if column1 == 1 && column2 == LAST_COLUMN {
-                        column2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_column,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    for row in row1..row2 + 1 {
-                        for column in column1..(column2 + 1) {
-                            match self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            }) {
-                                CalcResult::Number(value) => {
-                                    result += value * value;
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                CalcResult::Array(array) => {
-                    for row in array {
-                        for value in row {
-                            match value {
-                                ArrayNode::Number(value) => {
-                                    result += value * value;
-                                }
-                                ArrayNode::Error(error) => {
-                                    return CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: "Error in array".to_string(),
-                                    }
-                                }
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // We ignore booleans and strings
-                }
-            };
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::SumOfSquares,
+            |value| result += value * value,
+        ) {
+            return error;
         }
-        CalcResult::Number(result)
+        CalcResult::from_number(result, cell)
     }
 
-    /// PRODUCT(number1, [number2], ...)
-    ///
-    /// The PRODUCT function multiplies values. You can add individual values, cell references or ranges or a mix of all
-    /// three.
-    ///
-    /// # Details
-    /// Generally each argument is evaluated and the result is converted to a number. However there are some special
-    /// cases:
-    /// - **Args evaluating to CalcResult::Range**: The product of all the numbers in the range is calculated. No
-    ///   conversions are performed, non-numeric values are ignored and errors are propagated.
-    /// - **Node::ReferenceKind args**: Similar to ranges, conversions are not performed on the evaulated value of the
-    ///   referenced cell and errors are propagated.
-    /// - **Args evaluating to CalcResult::Error**: Errors are propagated.
     pub(crate) fn fn_product(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-        let mut result = 1.0;
-        let mut seen_value = false;
 
-        for arg in args {
-            // Handle reference special case. Behaviour of a reference is equivalent to a range of one cell.
-            let arg = match arg {
-                Node::ReferenceKind {
-                    column,
-                    absolute_column,
-                    row,
-                    absolute_row,
-                    sheet_index,
-                    sheet_name,
-                } => &Node::RangeKind {
-                    sheet_name: sheet_name.clone(),
-                    sheet_index: *sheet_index,
-                    absolute_row1: *absolute_row,
-                    absolute_column1: *absolute_column,
-                    row1: *row,
-                    column1: *column,
-                    absolute_row2: *absolute_row,
-                    absolute_column2: *absolute_column,
-                    row2: *row,
-                    column2: *column,
-                },
-                _ => arg,
-            };
-            let cell_value = self.evaluate_node_in_context(arg, cell);
-
-            match cell_value {
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        );
-                    }
-                    // TODO: We should do this for all functions that run through ranges. See fn_sum for more details
-                    let row1 = left.row;
-                    let mut row2 = right.row;
-                    let column1 = left.column;
-                    let mut column2 = right.column;
-                    if row1 == 1 && row2 == LAST_ROW {
-                        row2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_row,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    if column1 == 1 && column2 == LAST_COLUMN {
-                        column2 = match self.workbook.worksheet(left.sheet) {
-                            Ok(s) => s.dimension().max_column,
-                            Err(_) => {
-                                return CalcResult::new_error(
-                                    Error::ERROR,
-                                    cell,
-                                    format!("Invalid worksheet index: '{}'", left.sheet),
-                                );
-                            }
-                        };
-                    }
-                    for row in row1..row2 + 1 {
-                        for column in column1..(column2 + 1) {
-                            let cell_value = self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            });
-
-                            match cell_value {
-                                CalcResult::Number(value) => {
-                                    seen_value = true;
-                                    result *= value;
-                                }
-                                error @ CalcResult::Error { .. } => return error,
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                calc_result => {
-                    seen_value = true;
-                    let cast_result = self.cast_to_number(calc_result, cell);
-                    match cast_result {
-                        Ok(f) => result *= f,
-                        Err(s) => return s,
-                    }
-                }
-            };
+        let mut product = None;
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::Product,
+            |value| product = Some(product.unwrap_or(1.0) * value),
+        ) {
+            return error;
         }
-        if !seen_value {
-            return CalcResult::Number(0.0);
-        }
-        CalcResult::Number(result)
-    }
-
-    /// SUMIF(criteria_range, criteria, [sum_range])
-    /// if sum_range is missing then criteria_range will be used.
-    ///
-    /// The `criteria` argument may be a single value, a range or an array; in the
-    /// latter two cases SUMIF spills one sum per criterion (see [`Model::sumif`]).
-    pub(crate) fn fn_sumif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        // When sum_range is missing, criteria_range doubles as the sum_range.
-        let (criteria_range, criteria, sum_range) = match args.len() {
-            2 => (&args[0], &args[1], &args[0]),
-            3 => (&args[0], &args[1], &args[2]),
-            _ => return CalcResult::new_args_number_error(cell),
-        };
-        self.sumif(criteria_range, criteria, sum_range, cell)
-    }
-
-    /// SUMIFS(sum_range, criteria_range1, criteria1, [criteria_range2, criteria2], ...)
-    pub(crate) fn fn_sumifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut total = 0.0;
-        let sum = |value| total += value;
-        if let Err(e) = self.apply_ifs(args, cell, sum) {
-            return e;
-        }
-        CalcResult::Number(total)
+        CalcResult::from_number(product.unwrap_or(0.0), cell)
     }
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.round_arguments(args, cell, crate::number_format::DecimalRounding::Nearest)
+        self.round_arguments(args, cell, DecimalRounding::Nearest)
     }
 
     pub(crate) fn fn_roundup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.round_arguments(
-            args,
-            cell,
-            crate::number_format::DecimalRounding::AwayFromZero,
-        )
+        self.round_arguments(args, cell, DecimalRounding::AwayFromZero)
     }
 
     pub(crate) fn fn_rounddown(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.round_arguments(
-            args,
-            cell,
-            crate::number_format::DecimalRounding::TowardZero,
-        )
+        self.round_arguments(args, cell, DecimalRounding::TowardZero)
     }
 
     fn round_arguments(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        mode: crate::number_format::DecimalRounding,
+        mode: DecimalRounding,
     ) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
+            let value = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            let decimals = match model.cast_to_number(values[1].clone(), cell) {
+            let decimals = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            match crate::number_format::round_decimal(value, decimals, mode) {
-                Some(number) => CalcResult::Number(number),
-                None => {
-                    CalcResult::new_error(Error::NUM, cell, "Rounding result out of range".into())
-                }
-            }
+            round_formula_number(value, decimals, mode, cell)
         })
     }
 
@@ -681,27 +355,34 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+            let value = match model.cast_to_localized_argument_number(&values[0], cell) {
+                Ok(number) => number,
+                Err(error) => return error,
             };
-            let divisor = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+            let divisor = match model.cast_to_localized_argument_number(&values[1], cell) {
+                Ok(number) => number,
+                Err(error) => return error,
             };
-            if divisor == 0.0 {
-                return CalcResult::Error {
-                    error: Error::DIV,
-                    origin: cell,
-                    message: "Divide by 0".to_string(),
-                };
+            if crate::arithmetic::is_zero_for_sign(divisor) {
+                return CalcResult::new_error(Error::DIV, cell, "Divide by zero".into());
             }
-            let result = value - divisor * (value / divisor).floor();
-            if value.is_finite() && divisor.is_finite() && result.is_finite() {
-                CalcResult::Number(result)
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Remainder out of range".into())
+            let quotient = value / divisor;
+            if quotient.abs() >= 1_125_900_000_000.0 {
+                return CalcResult::new_error(Error::NUM, cell, "MOD quotient out of range".into());
             }
+
+            let mut remainder = (-divisor).mul_add(quotient.floor(), value);
+            // A division rounded up to an integer can put the remainder on the wrong side of zero.
+            if remainder != 0.0 && remainder.is_sign_negative() != divisor.is_sign_negative() {
+                remainder += divisor;
+            }
+            if remainder == divisor {
+                remainder = 0.0;
+            }
+            if remainder.is_subnormal() {
+                return CalcResult::new_error(Error::NUM, cell, "Remainder out of range".into());
+            }
+            CalcResult::from_number(remainder, cell)
         })
     }
 
@@ -710,39 +391,34 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let number = |model: &mut Self, value: &CalcResult| {
-                if matches!(value, CalcResult::Boolean(_)) {
-                    Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Expecting number".into(),
-                    ))
-                } else {
-                    model.cast_to_number(value.clone(), cell)
-                }
+            let number = |model: &mut Self, value: &CalcResult| match value {
+                CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expecting number".into(),
+                )),
+                CalcResult::EmptyArg => Err(CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Missing operand".into(),
+                )),
+                value => model.cast_to_localized_argument_number(value, cell),
             };
             let value = match number(model, &values[0]) {
-                Ok(f) => f,
-                Err(s) => return s,
+                Ok(number) => number,
+                Err(error) => return error,
             };
             let divisor = match number(model, &values[1]) {
-                Ok(f) => f,
-                Err(s) => return s,
+                Ok(number) => number,
+                Err(error) => return error,
             };
             if divisor == 0.0 {
-                return CalcResult::Error {
-                    error: Error::DIV,
-                    origin: cell,
-                    message: "Divide by 0".to_string(),
-                };
+                return CalcResult::new_error(Error::DIV, cell, "Divide by zero".into());
             }
-
-            let result = value / divisor;
-            if value.is_finite() && divisor.is_finite() && result.is_finite() {
-                CalcResult::Number(result.trunc())
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Quotient out of range".into())
+            if divisor.is_subnormal() {
+                return CalcResult::new_error(Error::NUM, cell, "Divisor out of range".into());
             }
+            CalcResult::from_number((value / divisor).trunc(), cell)
         })
     }
 
@@ -764,11 +440,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
+            let value = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            let significance = match model.cast_to_number(values[1].clone(), cell) {
+            let significance = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -785,7 +461,17 @@ impl<'a> Model<'a> {
                     CalcResult::new_error(Error::DIV, cell, "Divide by 0".into())
                 };
             }
+            if significance.is_subnormal() {
+                return if ceiling && value == 0.0 {
+                    CalcResult::Number(0.0)
+                } else {
+                    CalcResult::new_error(Error::DIV, cell, "Divide by 0".into())
+                };
+            }
             let ratio = to_excel_precision(value / significance, EXCEL_PRECISION);
+            if ratio.is_subnormal() {
+                return CalcResult::Number(0.0);
+            }
             let result = if ceiling { ratio.ceil() } else { ratio.floor() } * significance;
             if result.is_finite() {
                 CalcResult::Number(result)
@@ -840,7 +526,10 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0, 1.0, 0.0];
             for (index, value) in values.iter().enumerate() {
-                numbers[index] = match model.cast_to_number(value.clone(), cell) {
+                if index == 1 && matches!(value, CalcResult::EmptyArg) {
+                    continue;
+                }
+                numbers[index] = match model.cast_to_localized_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
@@ -853,7 +542,18 @@ impl<'a> Model<'a> {
             if significance == 0.0 {
                 return CalcResult::Number(0.0);
             }
+            if significance.is_subnormal() {
+                return if !allow_mode || (ceiling && value == 0.0) {
+                    CalcResult::Number(0.0)
+                } else {
+                    CalcResult::new_error(Error::DIV, cell, "Divide by 0".into())
+                };
+            }
             let ratio = to_excel_precision(value / significance, EXCEL_PRECISION);
+            // The PRECISE functions also return zero when the quotient overflows.
+            if ratio.is_subnormal() || (!allow_mode && !ratio.is_finite()) {
+                return CalcResult::Number(0.0);
+            }
             let round_up = ceiling ^ (value < 0.0 && mode != 0.0);
             let result = if round_up {
                 ratio.ceil()
@@ -896,11 +596,11 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
             }
 
-            let value = match model.cast_to_number(value, cell) {
+            let value = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let multiple = match model.cast_to_number(multiple, cell) {
+            let multiple = match model.cast_to_localized_argument_number(&multiple, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
@@ -914,12 +614,14 @@ impl<'a> Model<'a> {
                     message: "number and multiple must have the same sign".to_string(),
                 };
             }
-            let result = (value / multiple).round() * multiple;
-            if value.is_finite() && multiple.is_finite() && result.is_finite() {
-                CalcResult::Number(result)
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Rounded multiple out of range".into())
+            if !value.is_finite() || !multiple.is_finite() || multiple.is_subnormal() {
+                return CalcResult::new_error(Error::NUM, cell, "Invalid MROUND arguments".into());
             }
+            let ratio = value / multiple;
+            // Compare only the fractional part so the tolerance does not grow
+            // with the size of the quotient.
+            let rounded = ratio.floor() + f64::from(ratio.fract() >= 0.5 - 5e-15);
+            CalcResult::from_number(rounded * multiple, cell)
         })
     }
 
@@ -928,64 +630,98 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
+            let value = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
             let digits = if values.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_localized_argument_number(&values[1], cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 }
             } else {
                 0.0
             };
-            match crate::number_format::round_decimal(
-                value,
-                digits,
-                crate::number_format::DecimalRounding::TowardZero,
-            ) {
-                Some(number) => CalcResult::Number(number),
-                None => {
-                    CalcResult::new_error(Error::NUM, cell, "Truncation result out of range".into())
-                }
-            }
+            round_formula_number(value, digits, DecimalRounding::TowardZero, cell)
         })
     }
 
-    single_number_fn!(fn_log10, |f| if f <= 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok(f64::log10(f))
-    });
-    single_number_fn!(fn_ln, |f| if f <= 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok(f64::ln(f))
-    });
-    single_number_fn!(fn_sin, |f| Ok(f64::sin(f)));
-    single_number_fn!(fn_cos, |f| Ok(f64::cos(f)));
-    single_number_fn!(fn_tan, |f| Ok(f64::tan(f)));
-    single_number_fn!(fn_sinh, |f| Ok(f64::sinh(f)));
-    single_number_fn!(fn_cosh, |f| Ok(f64::cosh(f)));
-    single_number_fn!(fn_tanh, |f| Ok(f64::tanh(f)));
-    single_number_fn!(fn_asin, |f| Ok(f64::asin(f)));
-    single_number_fn!(fn_acos, |f| Ok(f64::acos(f)));
+    pub(crate) fn fn_ln(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.logarithm_unary(args, cell, f64::ln)
+    }
+
+    pub(crate) fn fn_log10(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.logarithm_unary(args, cell, f64::log10)
+    }
+
+    fn logarithm_unary(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        logarithm: fn(f64) -> f64,
+    ) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.apply_number_unary_with_coercion(
+            &args[0],
+            cell,
+            false,
+            |model, value, cell| model.cast_to_localized_argument_number(&value, cell),
+            |value| {
+                if value <= 0.0 {
+                    Err(Error::NUM)
+                } else {
+                    Ok(logarithm(value))
+                }
+            },
+        )
+    }
+
+    single_number_fn!(fn_sin, |f| circular_trig(f, |(sine, _)| sine));
+    single_number_fn!(fn_cos, |f| circular_trig(f, |(_, cosine)| cosine));
+    single_number_fn!(fn_tan, |f| circular_trig(f, |(sine, cosine)| sine / cosine));
+    single_number_fn!(fn_sinh, |f| hyperbolic_exponential(f, f64::sinh));
+    single_number_fn!(fn_cosh, |f| hyperbolic_exponential(f, f64::cosh));
+    single_number_fn!(fn_tanh, |f| Ok(flush_trig_underflow(f64::tanh(f))));
+    single_number_fn!(fn_asin, |f| Ok(flush_trig_underflow(inverse_sine(f))));
+    single_number_fn!(fn_acos, |f| Ok(FRAC_PI_2 - inverse_sine(f)));
     single_number_fn!(fn_atan, |f| Ok(f64::atan(f)));
-    single_number_fn!(fn_asinh, |f| Ok(f64::asinh(f)));
-    single_number_fn!(fn_acosh, |f| Ok(f64::acosh(f)));
-    single_number_fn!(fn_atanh, |f| Ok(f64::atanh(f)));
+    single_number_fn!(fn_asinh, |f: f64| {
+        let magnitude = f.abs();
+        let root = (magnitude * magnitude + 1.0).sqrt();
+        Ok(round_extended_sum(root, magnitude).ln().copysign(f))
+    });
+    single_number_fn!(fn_acosh, |f: f64| {
+        if f < 1.0 {
+            return Err(Error::NUM);
+        }
+        let root = (f * f - 1.0).sqrt();
+        Ok(round_extended_sum(f, root).ln())
+    });
+    single_number_fn!(fn_atanh, |f| Ok(libm::atanh(f)));
     single_number_fn!(fn_abs, |f| Ok(f64::abs(f)));
     single_number_fn!(fn_sqrt, |f| if f < 0.0 {
         Err(Error::NUM)
     } else {
         Ok(f64::sqrt(f))
     });
-    single_number_fn!(fn_sqrtpi, |f: f64| if f < 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok((f * PI).sqrt())
-    });
+    pub(crate) fn fn_sqrtpi(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.map_scalar_arguments_with_single_cells(args, cell, |model, values| {
+            let value = values[0].clone();
+            if matches!(value, CalcResult::Boolean(_)) {
+                return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
+            }
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
+                Ok(number) => number,
+                Err(error) => return error,
+            };
+            CalcResult::from_number((number * PI).sqrt(), cell)
+        })
+    }
 
     single_number_fn!(fn_acot, |f| {
         let v = f64::atan(1.0 / f);
@@ -997,17 +733,20 @@ impl<'a> Model<'a> {
             Ok(v + PI)
         }
     });
-    single_number_fn!(fn_acoth, |f: f64| if f.abs() == 1.0 {
-        Err(Error::NUM)
-    } else {
-        Ok(0.5 * (f64::ln((f + 1.0) / (f - 1.0))))
+    single_number_fn!(fn_acoth, |f: f64| {
+        let magnitude = f.abs();
+        if magnitude <= 1.0 {
+            return Err(Error::NUM);
+        }
+        let inverse = (2.0 / (magnitude - 1.0)).ln_1p() * 0.5;
+        Ok(flush_trig_underflow(inverse.copysign(f)))
     });
-    single_number_fn!(fn_cot, |f| if f == 0.0 {
+    single_number_fn!(fn_cot, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else {
-        Ok(f64::cos(f) / f64::sin(f))
+        circular_trig(f, |(sine, cosine)| cosine / sine)
     });
-    single_number_fn!(fn_coth, |f: f64| if f == 0.0 {
+    single_number_fn!(fn_coth, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else if f.abs() > 20.0 {
         // for values > 20.0 this is exact in f64
@@ -1015,18 +754,18 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::cosh(f) / f64::sinh(f))
     });
-    single_number_fn!(fn_csc, |f| if f == 0.0 {
+    single_number_fn!(fn_csc, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else {
-        Ok(1.0 / f64::sin(f))
+        circular_trig(f, |(sine, _)| sine.recip())
     });
-    single_number_fn!(fn_csch, |f| if f == 0.0 {
+    single_number_fn!(fn_csch, |f: f64| if f.abs() < f64::MIN_POSITIVE {
         Err(Error::DIV)
     } else {
-        Ok(1.0 / f64::sinh(f))
+        Ok(flush_trig_underflow(f64::sinh(f).recip()))
     });
-    single_number_fn!(fn_sec, |f| Ok(1.0 / f64::cos(f)));
-    single_number_fn!(fn_sech, |f| Ok(1.0 / f64::cosh(f)));
+    single_number_fn!(fn_sec, |f| circular_trig(f, |(_, cosine)| cosine.recip()));
+    single_number_fn!(fn_sech, |f| Ok(flush_trig_underflow(f64::cosh(f).recip())));
     single_number_fn!(fn_exp, |f: f64| Ok(f64::exp(f)));
     pub(crate) fn fn_fact(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.factorial_argument(args, cell, false)
@@ -1046,13 +785,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_number(value, cell) {
+            if double && matches!(value, CalcResult::Boolean(_)) {
+                return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
+            }
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
             // 170! and 300!! are finite; the next respective integers overflow.
-            let maximum = if double { 300.0 } else { 170.0 };
-            if !number.is_finite() || !(0.0..=maximum).contains(&number) {
+            let bounds = if double { -1.0..=300.0 } else { 0.0..=170.0 };
+            if !bounds.contains(&number) {
                 return CalcResult::new_error(
                     Error::NUM,
                     cell,
@@ -1074,14 +816,44 @@ impl<'a> Model<'a> {
     }
 
     single_number_fn!(fn_sign, |f| {
-        if f == 0.0 {
+        if crate::arithmetic::is_zero_for_sign(f) {
             Ok(0.0)
         } else {
             Ok(f64::signum(f))
         }
     });
-    single_number_fn!(fn_degrees, |f| Ok(f * (180.0 / PI)));
-    single_number_fn!(fn_radians, |f| Ok(f * (PI / 180.0)));
+    pub(crate) fn fn_degrees(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.convert_angle_units(args, cell, 180.0 / PI)
+    }
+
+    pub(crate) fn fn_radians(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.convert_angle_units(args, cell, PI / 180.0)
+    }
+
+    fn convert_angle_units(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        factor: f64,
+    ) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.apply_number_unary_with_coercion(
+            &args[0],
+            cell,
+            false,
+            |model, value, cell| model.cast_to_localized_argument_number(&value, cell),
+            |number| {
+                let result = number * factor;
+                if result.is_finite() {
+                    Ok(flush_trig_underflow(result))
+                } else {
+                    Err(Error::NUM)
+                }
+            },
+        )
+    }
     single_number_fn!(fn_odd, |f| {
         let sign = f64::signum(f);
         Ok(sign * (f64::ceil((f64::abs(f) - 1.0) / 2.0) * 2.0 + 1.0))
@@ -1089,7 +861,16 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_even, |f| Ok(f64::signum(f)
         * f64::ceil(f64::abs(f) / 2.0)
         * 2.0));
-    single_number_fn!(fn_int, |f| Ok(f64::floor(f)));
+    single_number_fn!(fn_int, |value: f64| {
+        // Excel rounds away calculation residue near small integers but
+        // preserves digits beyond the decimal precision at larger magnitudes.
+        let value = if value.abs() < 1e15 && value.fract() != 0.0 {
+            to_excel_precision(value, EXCEL_PRECISION)
+        } else {
+            value
+        };
+        Ok(value.floor())
+    });
 
     pub(crate) fn fn_pi(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !args.is_empty() {
@@ -1103,27 +884,35 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_number(values[1].clone(), cell) {
+            let y = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
             if !x.is_finite() || !y.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid coordinates".into());
             }
-            if x == 0.0 && y == 0.0 {
-                return CalcResult::Error {
-                    error: Error::DIV,
-                    origin: cell,
-                    message: "Arguments can't be both zero".to_string(),
-                };
+            let x_is_zero = crate::arithmetic::is_zero_for_sign(x);
+            if (x_is_zero && crate::arithmetic::is_zero_for_sign(y))
+                || (!x_is_zero && x.is_subnormal())
+            {
+                return CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "Zero or subnormal coordinates".into(),
+                );
             }
-            let angle = f64::atan2(y, x);
-            // Excel's principal interval excludes -pi, including signed-zero y.
-            CalcResult::Number(if angle == -PI { PI } else { angle })
+            let angle = if x_is_zero {
+                FRAC_PI_2.copysign(y)
+            } else if x < 0.0 && y == 0.0 {
+                PI
+            } else {
+                f64::atan2(y, x)
+            };
+            CalcResult::Number(flush_trig_underflow(angle))
         })
     }
 
@@ -1133,14 +922,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
             let y = if n_args == 1 {
                 10.0
             } else {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_localized_argument_number(&values[1], cell) {
                     Ok(f) => f,
                     Err(s) => return s,
                 }
@@ -1180,55 +969,19 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let y = match model.cast_to_number(values[1].clone(), cell) {
+            let y = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            if !x.is_finite() || !y.is_finite() {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid arguments for POWER".into(),
-                );
+            match crate::arithmetic::checked_power(x, y) {
+                Ok(value) if y.fract() != 0.0 => CalcResult::Number(value),
+                Ok(value) => CalcResult::from_number(value, cell),
+                Err(error) => CalcResult::new_error(error, cell, "Invalid POWER result".into()),
             }
-            if x == 0.0 && y < 0.0 {
-                return CalcResult::new_error(
-                    Error::DIV,
-                    cell,
-                    "Zero raised to a negative power".into(),
-                );
-            }
-            if x == 0.0 && y == 0.0 {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Arguments can't be both zero".to_string(),
-                };
-            }
-            if y == 0.0 {
-                return CalcResult::Number(1.0);
-            }
-            let result = x.powf(y);
-            if result.is_infinite() {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "POWER returned infinity".to_string(),
-                };
-            }
-            if result.is_nan() {
-                // This might happen for some combinations of negative base and exponent
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid arguments for POWER".to_string(),
-                };
-            }
-            CalcResult::Number(result)
         })
     }
 
@@ -1246,11 +999,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let n = match model.cast_to_number(values[0].clone(), cell) {
+            let n = match model.cast_to_localized_argument_number(&values[0], cell) {
+                Ok(number) if repetitions => number.trunc(),
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
-            let k = match model.cast_to_number(values[1].clone(), cell) {
+            let k = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -1261,10 +1015,11 @@ impl<'a> Model<'a> {
                     "Invalid or overflowing combination".into(),
                 )
             };
-            if !n.is_finite()
-                || !k.is_finite()
-                || n < 0.0
-                || k < 0.0
+            let total = if repetitions { n + k - 1.0 } else { n };
+            let limit = f64::from(i32::MAX);
+            if !(0.0..limit).contains(&n)
+                || !(0.0..limit).contains(&k)
+                || total >= limit
                 || (!repetitions && k > n)
                 || (repetitions && n == 0.0 && k > 0.0)
             {
@@ -1276,32 +1031,21 @@ impl<'a> Model<'a> {
             if k == 1.0 {
                 return CalcResult::Number(n);
             }
-            // Keep exactly representable integer inputs in integer arithmetic.
-            // For repetitions, form n+k-1 before converting back to f64.
-            let exact_total = if n <= 9_007_199_254_740_992.0 && k <= 9_007_199_254_740_992.0 {
-                Some(if repetitions {
-                    n as u128 + k as u128 - 1
-                } else {
-                    n as u128
-                })
+            let steps = if repetitions {
+                k.min(n - 1.0)
             } else {
-                None
-            };
-            let (total, steps) = if repetitions {
-                (n + k - 1.0, k.min(n - 1.0))
-            } else {
-                (n, k.min(n - k))
+                k.min(n - k)
             };
             // Symmetry makes steps <= total/2, so C(total, steps) >= 2^steps.
             // At 1024 steps even that lower bound exceeds finite f64 range.
-            if !total.is_finite() || steps >= 1024.0 {
+            if steps >= 1024.0 {
                 return invalid();
             }
             let mut result = 1.0;
-            let mut exact_result = exact_total.map(|_| 1_u128);
+            let mut exact_result = Some(1_u128);
             for index in 0..steps as usize {
-                let next_exact = exact_total.zip(exact_result).and_then(|(total, previous)| {
-                    let mut numerator = total - index as u128;
+                let next_exact = exact_result.and_then(|previous| {
+                    let mut numerator = total as u128 - index as u128;
                     let mut denominator = index as u128 + 1;
                     let (mut a, mut b) = (numerator, denominator);
                     while b != 0 {
@@ -1372,21 +1116,12 @@ mod decimal_tests {
         assert!(matches!(result, CalcResult::Number(number) if number == 2.0_f64.powi(64)));
     }
     #[test]
-    fn decimal_integer_rounds_exactly_across_all_radices() {
-        let mut values = vec![
-            0,
-            1,
-            (1_u128 << 53) - 1,
-            (1_u128 << 53) + 1,
-            (1_u128 << 53) + 3,
-            u64::MAX as u128,
-            (1_u128 << 127) - 1,
-            u128::MAX,
-        ];
+    fn decimal_integer_is_exact_within_the_binary64_integer_range() {
+        let mut values = vec![0, 1, (1_u128 << 53) - 1, 1_u128 << 53];
         let mut state = 0x123456789abcdef_u128;
         for _ in 0..128 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            values.push(state);
+            values.push(state & ((1 << 53) - 1));
         }
         for radix in 2..=36_u32 {
             for &value in &values {
@@ -1411,7 +1146,7 @@ mod decimal_tests {
     }
 
     #[test]
-    fn decimal_integer_checks_length_overflow_and_wide_values() {
+    fn decimal_integer_checks_overflow_and_wide_values() {
         assert_eq!(
             decimal_integer(&format!("1{}", "0".repeat(64)), 16),
             Ok(2.0_f64.powi(256))
@@ -1421,9 +1156,8 @@ mod decimal_tests {
             Ok(2.0_f64.powi(1020))
         );
         assert_eq!(decimal_integer(&"Z".repeat(255), 36), Err(Error::NUM));
-        assert_eq!(decimal_integer(&"0".repeat(256), 2), Err(Error::NUM));
-        assert_eq!(decimal_integer("-FF", 16), Ok(-255.0));
-        assert_eq!(decimal_integer("G", 16), Err(Error::VALUE));
-        assert_eq!(decimal_integer("", 16), Err(Error::VALUE));
+        assert_eq!(decimal_integer("-FF", 16), Err(Error::NUM));
+        assert_eq!(decimal_integer("G", 16), Err(Error::NUM));
+        assert_eq!(decimal_integer("", 16), Ok(0.0));
     }
 }

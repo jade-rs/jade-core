@@ -34,7 +34,7 @@ pub(super) fn hash_windows_source_controls<H: Hasher>(run: &Run, start: usize, h
 pub(super) fn boolean_flags(props: &RunProperties) -> u64 {
     // Two bits preserve None, explicit false and explicit true. They must
     // remain distinct while direct formatting is resolved through styles.
-    let encoded = [
+    let flags = [
         props.bold,
         props.italic,
         props.bold_complex,
@@ -51,18 +51,16 @@ pub(super) fn boolean_flags(props: &RunProperties) -> u64 {
         props.emboss,
         props.imprint,
         props.snap_to_grid,
-    ]
-    .into_iter()
-    .enumerate()
-    .fold(0_u64, |bits, (index, flag)| {
-        bits | (flag.map_or(0, |value| 2 | u64::from(value)) << (index * 2))
-    });
-    // Pack the presence bit and value bit without a per-field three-way
-    // selection, then restore the original 0/1/2 base-four digits in parallel.
-    // None, explicit false and explicit true keep exactly the same cache keys.
-    let values = encoded & 0x5555_5555_u64;
-    let present = (encoded >> 1) & 0x5555_5555_u64;
-    (present ^ values) | (values << 1)
+    ];
+    if flags == [None; 16] {
+        return 0;
+    }
+    flags
+        .into_iter()
+        .enumerate()
+        .fold(0_u64, |bits, (index, flag)| {
+            bits | (flag.map_or(0, |value| 1 + u64::from(value)) << (index * 2))
+        })
 }
 
 pub(super) fn windows_key(properties: Option<&RunProperties>, grid: Option<f64>) -> u64 {

@@ -9,7 +9,7 @@ use super::parser::TextToken;
 type Era = ((i32, u32, u32), &'static str, &'static str, &'static str);
 
 /// The eras a date serial can reach.
-const ERAS: [Era; 5] = [
+pub(crate) const ERAS: [Era; 5] = [
     ((1868, 1, 1), "M", "明", "明治"),
     ((1912, 7, 30), "T", "大", "大正"),
     ((1926, 12, 25), "S", "昭", "昭和"),

@@ -90,9 +90,10 @@ use skia_safe::{
     path::AddPathMode, surfaces, Canvas, Color, Color4f, Font, FontMgr, Matrix, Paint, Path,
     Picture, PictureRecorder, Point, Rect, Surface,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
-use std::rc::Rc;
+use std::ops::Range;
+use std::rc::{Rc, Weak};
 
 /// Style state that `Canvas2D.save()` preserves but `SkCanvas::save` does not.
 #[derive(Clone)]
@@ -286,11 +287,84 @@ fn with_font_mgr<R>(f: impl FnOnce(&FontMgr) -> R) -> R {
 #[derive(Clone)]
 pub struct SkiaPainter {
     shared: Rc<SharedSurface>,
+    #[cfg(target_os = "windows")]
+    positioned_glyph_batch: bool,
+}
+
+/// A consumer's retained packed, premultiplied BGRA raster.
+#[derive(Default)]
+pub struct RasterBuffer {
+    pixels: Vec<u8>,
+    size: (i32, i32),
+    source: Option<(Weak<SharedSurface>, u32)>,
+}
+
+impl RasterBuffer {
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        self.size
+    }
+}
+
+/// The bytes refreshed in a retained raster buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RasterUpdate {
+    Unchanged,
+    /// A half-open interval of complete device-pixel rows.
+    Rows(Range<usize>),
+    Full,
+}
+
+#[derive(Clone, Copy)]
+struct RasterBand {
+    before: u32,
+    after: u32,
+    top: usize,
+    bottom: usize,
+}
+
+/// Observes a redraw between installing and restoring its outer Skia clip.
+pub struct RasterBandCapture {
+    painter: SkiaPainter,
+    before: u32,
+    top: usize,
+    bottom: usize,
+    save_count: usize,
+    after: Option<u32>,
+}
+
+impl RasterBandCapture {
+    /// Measure after the outer restore so its completed drawing is included.
+    pub fn end(&mut self) {
+        let mut target = self.painter.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return;
+        };
+        if surface.canvas().save_count().checked_add(1) == Some(self.save_count) {
+            self.after = Some(surface.generation_id());
+        }
+    }
+
+    /// Publish only after the renderer has accepted the clipped paint.
+    pub fn publish(self) {
+        if let Some(after) = self.after.filter(|&after| after != self.before) {
+            self.painter.shared.raster_band.set(Some(RasterBand {
+                before: self.before,
+                after,
+                top: self.top,
+                bottom: self.bottom,
+            }));
+        }
+    }
 }
 
 /// The state every clone of a [`SkiaPainter`] shares.
 struct SharedSurface {
     surface: RefCell<PaintSurface>,
+    raster_band: Cell<Option<RasterBand>>,
     style: RefCell<StyleState>,
     stack: RefCell<Vec<StyleState>>,
     path: RefCell<Path>,
@@ -320,6 +394,78 @@ enum PaintSurface {
         raster_scale: Option<f64>,
         pdf_size_points: Option<(f64, f64)>,
     },
+}
+
+fn copy_bgra_rows(
+    surface: &mut Surface,
+    stride: usize,
+    rows: Range<usize>,
+    pixels: &mut [u8],
+) -> bool {
+    let bytes = rows.start * stride..rows.end * stride;
+    let output = &mut pixels[bytes.clone()];
+    if let Some(source) = surface.peek_pixels() {
+        if source.color_type() == skia_safe::ColorType::BGRA8888 && source.row_bytes() == stride {
+            if let Some(input) = source.bytes().and_then(|input| input.get(bytes)) {
+                output.copy_from_slice(input);
+                return true;
+            }
+        }
+    }
+    let info = skia_safe::ImageInfo::new(
+        (surface.width(), rows.len() as i32),
+        skia_safe::ColorType::BGRA8888,
+        skia_safe::AlphaType::Premul,
+        None,
+    );
+    surface.read_pixels(&info, output, stride, (0, rows.start as i32))
+}
+
+/// Copies packed RGBA pixels with their red and blue channels exchanged.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn copy_rgba_as_bgra(bytes: &[u8]) -> Vec<u8> {
+    use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+
+    let mut output = Vec::with_capacity(bytes.len());
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    let order = [2_u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    // SAFETY: `order` contains 16 readable bytes.
+    let shuffle = unsafe { vld1q_u8(order.as_ptr()) };
+    for (source, target) in blocks
+        .iter()
+        .zip(output.spare_capacity_mut().chunks_exact_mut(16))
+    {
+        // SAFETY: Each input block and output slot span 16 bytes. The output is
+        // unused capacity in a separate allocation, so the ranges cannot alias.
+        unsafe {
+            let rgba = vld1q_u8(source.as_ptr());
+            vst1q_u8(target.as_mut_ptr().cast(), vqtbl1q_u8(rgba, shuffle));
+        }
+    }
+    // SAFETY: The loop initialized every complete 16-byte output block.
+    unsafe { output.set_len(blocks.len() * 16) };
+    output.extend(
+        tail.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, a]| [b, g, r, a]),
+    );
+    output
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+fn copy_rgba_as_bgra(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| {
+            // Keep green and alpha, and exchange red and blue.
+            let rgba = u32::from_le_bytes(bytes);
+            ((rgba & 0xff00_ff00) | (rgba & 0x00ff_00ff).rotate_left(16)).to_le_bytes()
+        })
+        .collect::<Vec<_>>()
+        .into_flattened()
 }
 
 impl SkiaPainter {
@@ -472,8 +618,11 @@ impl SkiaPainter {
 
     fn with_surface(surface: PaintSurface) -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            positioned_glyph_batch: false,
             shared: Rc::new(SharedSurface {
                 surface: RefCell::new(surface),
+                raster_band: Cell::new(None),
                 style: RefCell::new(StyleState::default()),
                 stack: RefCell::new(Vec::new()),
                 path: RefCell::new(Path::new()),
@@ -490,6 +639,12 @@ impl SkiaPainter {
                 pdf_color_glyphs_at_text_size: std::cell::Cell::new(false),
             }),
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn with_positioned_glyph_batch(mut self, enabled: bool) -> Self {
+        self.positioned_glyph_batch = enabled;
+        self
     }
 
     /// The recording's logical page dimensions in PDF points.
@@ -1346,6 +1501,35 @@ impl SkiaPainter {
         })
     }
 
+    /// Approximate GDI's normalized advances from the selected static Arial face.
+    /// These widths are used only for the physical Windows print model.
+    #[cfg(not(target_os = "windows"))]
+    fn nominal_arial_pdf_widths(typeface: &Typeface, text: &str) -> Option<Vec<f64>> {
+        if text.is_empty() || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            return None;
+        }
+        if typeface.font_style() != skia_safe::FontStyle::normal() {
+            return None;
+        }
+        let family = typeface.family_name();
+        if !family.eq_ignore_ascii_case("Arial") && !family.eq_ignore_ascii_case("ArialMT") {
+            return None;
+        }
+        let data = Self::shaping_data(typeface)?;
+        let face = rustybuzz::ttf_parser::Face::parse(&data.0, data.1).ok()?;
+        if face.is_variable() || face.tables().glyf.is_none() {
+            return None;
+        }
+        let scale = 1000.0 / f64::from(face.units_per_em());
+        text.bytes()
+            .map(|byte| {
+                let glyph = face.glyph_index(char::from(byte))?;
+                let units = face.glyph_hor_advance(glyph)?;
+                (units != 0).then_some((f64::from(units) * scale).round())
+            })
+            .collect()
+    }
+
     fn glyph_for_char(typeface: &Typeface, ch: char) -> u16 {
         #[cfg(target_os = "macos")]
         {
@@ -1414,13 +1598,19 @@ impl SkiaPainter {
         }
     }
 
+    fn shape_contextual_paint(&self, font: &Font, text: &str) -> Option<contextual_text::GlyphRun> {
+        contextual_text::shape_for_paint(font, text, || {
+            matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_))
+        })
+    }
+
     /// [`Painter::try_fill_shaped_text`]: shapes `text` with the descriptor's
     /// OpenType features and draws the glyphs the font substitutes, each at
     /// its cluster's x.
     fn fill_shaped(&self, text: &str, clusters: &[(usize, f64)], y: f64) -> bool {
         if text.starts_with(jade_painter::is_arabic) && !clusters.is_empty() {
             let font = self.font_covering(text);
-            let Some(shaped) = contextual_text::shape(&font, text) else {
+            let Some(shaped) = self.shape_contextual_paint(&font, text) else {
                 return false;
             };
             let origin = (0.0, self.baseline_y(&font, y));
@@ -1697,6 +1887,69 @@ impl SkiaPainter {
         }
     }
 
+    /// Start observing a raster band after its clip has been installed.
+    pub fn capture_raster_band(&self) -> Option<RasterBandCapture> {
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return None;
+        };
+        let height = surface.height();
+        let canvas = surface.canvas();
+        let clip = canvas.device_clip_bounds()?;
+        let top = clip.top.clamp(0, height) as usize;
+        let bottom = clip.bottom.clamp(0, height) as usize;
+        if top >= bottom || bottom - top == height as usize {
+            return None;
+        }
+        let save_count = canvas.save_count();
+        Some(RasterBandCapture {
+            painter: self.clone(),
+            before: surface.generation_id(),
+            top,
+            bottom,
+            save_count,
+            after: None,
+        })
+    }
+
+    /// Refresh a consumer's complete BGRA raster, reusing its storage.
+    /// A band receipt is usable only for its exact preceding raster contents.
+    pub fn refresh_bgra_premultiplied(&self, buffer: &mut RasterBuffer) -> Option<RasterUpdate> {
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return None;
+        };
+        let size = (surface.width(), surface.height());
+        let stride = usize::try_from(size.0).ok()?.checked_mul(4)?;
+        let height = usize::try_from(size.1).ok()?;
+        let len = height.checked_mul(stride)?;
+        let generation = surface.generation_id();
+        let previous = buffer.source.as_ref().and_then(|(source, generation)| {
+            (source.as_ptr() == Rc::as_ptr(&self.shared)
+                && buffer.size == size
+                && buffer.pixels.len() == len)
+                .then_some(*generation)
+        });
+        if previous == Some(generation) {
+            return Some(RasterUpdate::Unchanged);
+        }
+
+        let band = self
+            .shared
+            .raster_band
+            .get()
+            .filter(|band| previous == Some(band.before) && generation == band.after);
+        let rows = band.map_or(0..height, |band| band.top..band.bottom);
+        buffer.pixels.resize(len, 0);
+        if !copy_bgra_rows(surface, stride, rows.clone(), &mut buffer.pixels) {
+            *buffer = RasterBuffer::default();
+            return None;
+        }
+        buffer.size = size;
+        buffer.source = Some((Rc::downgrade(&self.shared), generation));
+        Some(band.map_or(RasterUpdate::Full, |_| RasterUpdate::Rows(rows)))
+    }
+
     /// The surface's pixels as BGRA with premultiplied alpha, plus its size.
     ///
     /// gpui's `RenderImage` accepts BGRA. Copy straight into that layout so
@@ -1719,20 +1972,9 @@ impl SkiaPainter {
                 skia_safe::ColorType::BGRA8888 => Some(bytes.to_vec()),
                 // Skia's compiled conversion is faster than the unoptimized
                 // Rust pixel loop in debug builds.
-                skia_safe::ColorType::RGBA8888 if !cfg!(debug_assertions) => Some(
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&bytes| {
-                            // Keep green and alpha, and exchange red and blue.
-                            let rgba = u32::from_le_bytes(bytes);
-                            ((rgba & 0xff00_ff00) | (rgba & 0x00ff_00ff).rotate_left(16))
-                                .to_le_bytes()
-                        })
-                        .collect::<Vec<_>>()
-                        .into_flattened(),
-                ),
+                skia_safe::ColorType::RGBA8888 if !cfg!(debug_assertions) => {
+                    Some(copy_rgba_as_bgra(bytes))
+                }
                 _ => None,
             };
             if let Some(pixels) = pixels {
@@ -1864,41 +2106,44 @@ impl SkiaPainter {
         if Self::glyph_for_char(&font.typeface(), first) != 0 {
             return font;
         }
+        self.fallback_font_covering(first)
+            .map_or(font, |(fallback, _)| fallback)
+    }
+
+    fn fallback_font_covering(&self, ch: char) -> Option<(Font, u16)> {
         let style = self.shared.style.borrow();
         let fonts = self.shared.fonts.borrow();
-        let covers = |index: usize| {
-            fonts
-                .get(index)
-                .is_some_and(|entry| Self::glyph_for_char(&entry.typeface, first) != 0)
+        let covering_glyph = |entry: &RegisteredTypeface| {
+            let glyph = Self::glyph_for_char(&entry.typeface, ch);
+            (glyph != 0).then_some(glyph)
         };
         // The descriptor's later families first, then whichever registered
         // face has the character, nearest the weight and style asked for.
-        let resolved = style
+        let (resolved, glyph) = style
             .font_fallbacks
             .iter()
-            .find(|resolved| covers(resolved.index))
-            .copied()
+            .find_map(|&resolved| Some((resolved, covering_glyph(fonts.get(resolved.index)?)?)))
             .or_else(|| {
-                let (index, entry) = fonts
+                let (index, entry, glyph) = fonts
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| covers(*index))
-                    .min_by_key(|(_, entry)| {
+                    .filter_map(|(index, entry)| Some((index, entry, covering_glyph(entry)?)))
+                    .min_by_key(|(_, entry, _)| {
                         (
                             entry.italic != style.requested_italic,
                             (entry.weight as i32 - style.requested_weight).abs(),
                         )
                     })?;
-                Some(ResolvedFont {
-                    index,
-                    size_px: style.font_size_px,
-                    synthetic_italic: style.requested_italic && !entry.italic,
-                    synthetic_bold: style.requested_weight >= 600 && entry.weight < 600,
-                })
-            });
-        let Some(resolved) = resolved else {
-            return font;
-        };
+                Some((
+                    ResolvedFont {
+                        index,
+                        size_px: style.font_size_px,
+                        synthetic_italic: style.requested_italic && !entry.italic,
+                        synthetic_bold: style.requested_weight >= 600 && entry.weight < 600,
+                    },
+                    glyph,
+                ))
+            })?;
         let mut fallback =
             Font::from_typeface(fonts[resolved.index].typeface.clone(), style.font_size_px);
         if resolved.synthetic_italic {
@@ -1907,7 +2152,7 @@ impl SkiaPainter {
         if resolved.synthetic_bold {
             fallback.set_embolden(true);
         }
-        fallback
+        Some((fallback, glyph))
     }
 
     /// Splits text at shaping boundaries and retains composed colour glyphs.
@@ -2019,6 +2264,25 @@ impl SkiaPainter {
     /// Draws `text` from `x`, each segment in its face, on the first
     /// segment's baseline.
     fn draw_segments(&self, text: &str, x: f64, y: f64, paint: &Paint) {
+        #[cfg(target_os = "windows")]
+        if let Some(ch) = text.chars().next().filter(|ch| {
+            ch.len_utf8() == text.len()
+                && !jade_painter::is_thai(*ch)
+                && !jade_painter::is_arabic(*ch)
+                && matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_))
+        }) {
+            let font = self.font();
+            let glyph = font.unichar_to_glyph(ch as i32);
+            let (font, glyph) = if glyph == 0 {
+                self.fallback_font_covering(ch).unwrap_or((font, glyph))
+            } else {
+                (font, glyph)
+            };
+            let baseline_y = self.baseline_y(&font, y);
+            self.draw_glyphs(text, &[glyph], &font, (x as f32, baseline_y), paint, None);
+            return;
+        }
+
         let text = jade_painter::bidi::VisualText::new(text);
         let mut segments = text.iter().flat_map(|run| self.segments(run)).peekable();
         let Some(first) = segments.peek() else {
@@ -2042,7 +2306,7 @@ impl SkiaPainter {
                     Some(glyph),
                 );
                 pen += glyph.advance(&font, paint);
-            } else if let Some(shaped) = contextual_text::shape(&font, run) {
+            } else if let Some(shaped) = self.shape_contextual_paint(&font, run) {
                 self.draw_contextual_text(&font, run, &shaped, (pen, baseline_y), paint, &[]);
                 pen += shaped.advance(&font);
             } else {
@@ -2710,6 +2974,93 @@ impl Painter for SkiaPainter {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    fn try_fill_glyph_run_batch(
+        &self,
+        text: &str,
+        x_positions: &[f64],
+        y: f64,
+    ) -> Result<bool, Self::Error> {
+        const MAX_GLYPHS: usize = 128;
+        let count = x_positions.len();
+        if !self.positioned_glyph_batch || !(4..=MAX_GLYPHS).contains(&count) || !y.is_finite() {
+            return Ok(false);
+        }
+
+        let mut points = [Point::default(); MAX_GLYPHS];
+        let points = &mut points[..count];
+        let mut chars = text.chars();
+        for (point, &x) in points.iter_mut().zip(x_positions) {
+            let x = x as f32;
+            let Some(ch) = chars.next() else {
+                return Ok(false);
+            };
+            if !x.is_finite()
+                || !matches!(
+                    ch,
+                    ' '..='~'
+                        | '\u{00a0}'..='\u{024f}'
+                        | '\u{3000}'..='\u{303f}'
+                        | '\u{3041}'..='\u{3096}'
+                        | '\u{30a1}'..='\u{30fa}'
+                        | '\u{3400}'..='\u{4dbf}'
+                        | '\u{4e00}'..='\u{9fff}'
+                )
+            {
+                return Ok(false);
+            }
+            *point = Point::new(x, 0.0);
+        }
+        if chars.next().is_some() {
+            return Ok(false);
+        }
+
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return Ok(false);
+        };
+        let style = self.shared.style.borrow();
+        if style.decorative_text
+            || style.decorative_text_path
+            || self.shared.preserve_clipped_pdf_text.get()
+        {
+            return Ok(false);
+        }
+        drop(style);
+        let paint = self.fill_paint();
+        if paint.alpha_f() != 1.0 || paint.image_filter().is_some() || paint.mask_filter().is_some()
+        {
+            return Ok(false);
+        }
+        let font = self.font();
+        let y = self.baseline_y(&font, y);
+        let mut glyphs = [0; MAX_GLYPHS];
+        let glyphs = &mut glyphs[..count];
+        if !y.is_finite() || font.str_to_glyphs(text, glyphs) != count || glyphs.contains(&0) {
+            return Ok(false);
+        }
+
+        let canvas = surface.canvas();
+        let Some([a, b, c, d, e, f]) = canvas.local_to_device_as_3x3().to_affine() else {
+            return Ok(false);
+        };
+        if !a.is_finite()
+            || a <= 0.0
+            || a != d
+            || b != 0.0
+            || c != 0.0
+            || !e.is_finite()
+            || !f.is_finite()
+        {
+            return Ok(false);
+        }
+        canvas.draw_glyphs_at(glyphs, &points[..], (0.0, y), &font, &paint);
+        self.shared
+            .fill_text_calls
+            .set(self.shared.fill_text_calls.get() + count as u64);
+        Ok(true)
+    }
+
     fn fill_upright_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {
         // Single-grapheme cells that shape to one glyph retain layout's column origin.
         if text.graphemes(true).count() != 1 {
@@ -2803,8 +3154,10 @@ impl Painter for SkiaPainter {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = text;
-            Ok(None)
+            Ok(Self::nominal_arial_pdf_widths(
+                &self.font().typeface(),
+                text,
+            ))
         }
     }
 
@@ -3213,6 +3566,87 @@ mod print_target_tests {
     use super::*;
     use jade_painter::capture::RoutedPainter;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn positioned_glyph_batch_matches_individual_raster_draws() {
+        let font = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf"
+        ))
+        .unwrap();
+        let prepare = |scale| {
+            let painter = SkiaPainter::new_scaled(100.0, 40.0, scale).unwrap();
+            painter.register_font_bytes("Fixture", 400, &font).unwrap();
+            painter.set_font("16px Fixture");
+            painter.set_text_baseline("top");
+            painter.translate(0.25, 1.25).unwrap();
+            painter.begin_path();
+            painter.rect(2.0, 2.0, 82.0, 22.0);
+            painter.clip();
+            painter
+        };
+        let text = "AV日本eéカw";
+        let positions = [1.5, 9.25, 16.0, 32.125, 48.5, 56.75, 67.0, 83.625];
+        for scale in [1.0, 1.25, 2.0] {
+            let raster = prepare(scale);
+            let batch = raster.clone().with_positioned_glyph_batch(true);
+            let scalar = prepare(scale);
+            let empty = raster.read_bgra_premultiplied().unwrap();
+            assert!(!raster
+                .try_fill_glyph_run_batch(text, &positions, 7.375)
+                .unwrap());
+            assert!(batch
+                .try_fill_glyph_run_batch(text, &positions, 7.375)
+                .unwrap());
+            for ((offset, ch), x) in text.char_indices().zip(positions) {
+                scalar
+                    .fill_text(&text[offset..offset + ch.len_utf8()], x, 7.375)
+                    .unwrap();
+            }
+            let actual = raster.read_bgra_premultiplied().unwrap();
+            assert!(actual != empty);
+            assert!(
+                actual == scalar.read_bgra_premultiplied().unwrap(),
+                "{scale}"
+            );
+        }
+
+        let painter = prepare(1.0).with_positioned_glyph_batch(true);
+        let empty = painter.read_bgra_premultiplied().unwrap();
+        assert!(!painter
+            .try_fill_glyph_run_batch(text, &positions[..7], 7.375)
+            .unwrap());
+        assert!(!painter
+            .try_fill_glyph_run_batch("AV日\u{200d}eéカw", &positions, 7.375)
+            .unwrap());
+        assert!(!painter
+            .try_fill_glyph_run_batch(text, &positions, f64::NAN)
+            .unwrap());
+        painter.set_global_alpha(0.5);
+        assert!(!painter
+            .try_fill_glyph_run_batch(text, &positions, 7.375)
+            .unwrap());
+        assert!(painter.read_bgra_premultiplied().unwrap() == empty);
+    }
+
+    #[test]
+    fn rgba_copy_preserves_alpha_for_complete_blocks_and_tails() {
+        let pixels: Vec<u8> = (0..=255).collect();
+        for len in (0..=pixels.len()).step_by(4) {
+            // Offset the slice too, so a pixel row need not start at a 16-byte boundary.
+            for offset in 0..=(pixels.len() - len).min(3) {
+                let source = &pixels[offset..offset + len];
+                let expected: Vec<_> = source
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[red, green, blue, alpha]| [blue, green, red, alpha])
+                    .collect();
+                assert_eq!(copy_rgba_as_bgra(source), expected);
+            }
+        }
+    }
+
     fn media_size(bytes: &[u8]) -> (f32, f32) {
         let pdf = lopdf::Document::load_mem(bytes).unwrap();
         let id = *pdf.get_pages().values().next().unwrap();
@@ -3435,6 +3869,52 @@ mod print_target_tests {
         let (nominal_advance, nominal_width) = render(true);
         assert_eq!(fitted_advance, nominal_advance);
         assert!(nominal_width > fitted_width);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn raster_scalar_pixels_match_legacy_glyph_mapping() {
+        const MISSING: &str = "\u{10ffff}";
+        let primary = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        let fallback = include_bytes!("../../jade-docx-layout/tests/fixtures/math-script-font.ttf");
+        let primary = SkiaPainter::load_typeface(primary, 0).unwrap();
+        let fallback = SkiaPainter::load_typeface(fallback, 0).unwrap();
+        let primary_font = Font::from_typeface(primary.clone(), 24.0);
+        let fallback_font = Font::from_typeface(fallback.clone(), 24.0);
+        assert_eq!(primary_font.str_to_glyphs_vec("s"), [0]);
+        assert_eq!(fallback_font.str_to_glyphs_vec(MISSING), [0]);
+
+        for (text, font) in [
+            ("x", &primary_font),
+            ("s", &fallback_font),
+            (MISSING, &primary_font),
+        ] {
+            let actual = SkiaPainter::new(96, 64).unwrap();
+            let expected = SkiaPainter::new(96, 64).unwrap();
+            actual.register_face("Primary", 400, primary.clone());
+            actual.register_face("Fallback", 400, fallback.clone());
+            actual.set_font("24px Primary, Fallback");
+
+            let glyphs = font.str_to_glyphs_vec(text);
+            assert_eq!(glyphs.len(), 1);
+            assert_eq!(glyphs[0] == 0, text == MISSING);
+            let paint = expected.fill_paint();
+            for (baseline, x, y) in [("alphabetic", 8.25, 30.5), ("top", 48.75, 10.25)] {
+                actual.set_text_baseline(baseline);
+                expected.set_text_baseline(baseline);
+                actual.fill_text(text, x, y).unwrap();
+                let origin = (x as f32, expected.baseline_y(font, y));
+                expected.draw_glyphs(text, &glyphs, font, origin, &paint, None);
+            }
+            let pixels = actual.read_bgra_premultiplied().unwrap();
+            if text != MISSING {
+                assert!(pixels.0.iter().any(|&channel| channel != 255));
+            }
+            assert!(
+                pixels == expected.read_bgra_premultiplied().unwrap(),
+                "{text:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

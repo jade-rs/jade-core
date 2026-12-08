@@ -1,5 +1,6 @@
 use crate::document::{
-    BorderEdge, DropCap, DropCapKind, Indent, ParagraphBorders, Shading, Spacing, TabStop,
+    BorderEdge, DropCap, DropCapKind, Indent, ParagraphBorders, RunProperties, Shading, Spacing,
+    TabStop,
 };
 use crate::docx_xml::{DocxXmlDocument, XmlAttribute, XmlElement, XmlNode, XmlNodeId};
 use crate::word_document::WordDocument;
@@ -529,26 +530,37 @@ pub(crate) fn snapshot_paragraph_properties_xml(
     word_doc: &WordDocument,
     paragraph_index: usize,
 ) -> Option<XmlElement> {
-    let properties = |raw: &DocxXmlDocument, paragraph_id: XmlNodeId| {
-        raw.element(paragraph_id)?
-            .children
-            .iter()
-            .find_map(|child| match child {
-                XmlNode::Element(element) if element.name == "w:pPr" => Some(element.clone()),
-                _ => None,
-            })
-    };
     if word_doc.is_note_paragraph_surface(paragraph_index) {
         let (_, raw, paragraph_id) = word_doc.note_paragraph_xml(paragraph_index)?;
-        return properties(&raw, paragraph_id);
+        return paragraph_properties_xml_in(&raw, paragraph_id).cloned();
     }
+    snapshot_body_or_text_box_properties(word_doc, paragraph_index)
+}
+
+pub(crate) fn paragraph_properties_xml_in(
+    raw: &DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+) -> Option<&XmlElement> {
+    raw.element(paragraph_id)?
+        .children
+        .iter()
+        .find_map(|child| match child {
+            XmlNode::Element(element) if element.name == "w:pPr" => Some(element),
+            _ => None,
+        })
+}
+
+pub(crate) fn snapshot_body_or_text_box_properties(
+    word_doc: &WordDocument,
+    paragraph_index: usize,
+) -> Option<XmlElement> {
     let paragraph_id = match word_doc.paragraph(paragraph_index)?.node_id {
         Some(paragraph_id) => paragraph_id,
         None => *word_doc
             .text_box_paragraph_element_ids(paragraph_index)
             .first()?,
     };
-    properties(word_doc.raw_document.as_ref()?, paragraph_id)
+    paragraph_properties_xml_in(word_doc.raw_document.as_ref()?, paragraph_id).cloned()
 }
 
 /// Restores a previously captured raw `<w:pPr>` subtree exactly, wherever
@@ -559,22 +571,10 @@ pub(crate) fn restore_paragraph_properties_xml(
     paragraph_index: usize,
     snapshot: Option<&XmlElement>,
 ) {
-    let restore = |raw: &mut DocxXmlDocument, paragraph_id: XmlNodeId| {
-        let Some(paragraph) = raw.element_mut(paragraph_id) else {
-            return;
-        };
-        paragraph
-            .children
-            .retain(|child| !matches!(child, XmlNode::Element(element) if element.name == "w:pPr"));
-        if let Some(properties) = snapshot {
-            paragraph
-                .children
-                .insert(0, XmlNode::Element(properties.clone()));
-        }
-        raw.rebuild_index_for_subtree(paragraph_id);
-    };
     if word_doc.is_note_paragraph_surface(paragraph_index) {
-        let _ = word_doc.update_note_paragraph_xml(paragraph_index, restore);
+        let _ = word_doc.update_note_paragraph_xml(paragraph_index, |raw, id| {
+            restore_note_paragraph_properties_in(raw, id, snapshot);
+        });
         return;
     }
     let Some(paragraph) = word_doc.paragraph(paragraph_index) else {
@@ -588,8 +588,72 @@ pub(crate) fn restore_paragraph_properties_xml(
         return;
     };
     for paragraph_id in targets {
-        restore(raw, paragraph_id);
+        replace_paragraph_properties_in(raw, paragraph_id, snapshot.cloned());
     }
+}
+
+pub(crate) fn restore_note_paragraph_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    snapshot: Option<&XmlElement>,
+) {
+    // A note snapshot can come from a different parse of the part. Give its
+    // nodes new tree IDs so they cannot overlap an unrelated run or revision.
+    let replacement = snapshot.map(|properties| {
+        raw.create_element(
+            properties.name.clone(),
+            properties.attributes.clone(),
+            properties.children.clone(),
+        )
+    });
+    replace_paragraph_properties_in(raw, paragraph_id, replacement);
+}
+
+pub(crate) fn try_restore_note_paragraph_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    snapshot: Option<&XmlElement>,
+) -> bool {
+    let Some(paragraph) = raw.element(paragraph_id) else {
+        return false;
+    };
+    if !raw
+        .root()
+        .attributes
+        .iter()
+        .any(|attr| attr.name == "xmlns:w")
+    {
+        return false;
+    }
+    let safe = |element: &XmlElement| {
+        !element.contains_revision_elements() && mark_has_only_word_properties(element)
+    };
+    if snapshot.is_some_and(|element| !safe(element))
+        || paragraph.children.iter().any(|child| {
+            matches!(child, XmlNode::Element(element) if element.name == "w:pPr" && !safe(element))
+        })
+    {
+        return false;
+    }
+    restore_note_paragraph_properties_in(raw, paragraph_id, snapshot);
+    true
+}
+
+fn replace_paragraph_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    replacement: Option<XmlElement>,
+) {
+    let Some(paragraph) = raw.element_mut(paragraph_id) else {
+        return;
+    };
+    paragraph
+        .children
+        .retain(|child| !matches!(child, XmlNode::Element(element) if element.name == "w:pPr"));
+    if let Some(properties) = replacement {
+        paragraph.children.insert(0, XmlNode::Element(properties));
+    }
+    raw.rebuild_index_for_subtree(paragraph_id);
 }
 
 fn insert_paragraph_property_child(paragraph_properties: &mut XmlElement, child: XmlElement) {
@@ -1263,29 +1327,122 @@ pub(crate) fn sync_paragraph_mark_run_properties_xml(
         .and_then(|p| p.properties.as_ref())
         .and_then(|p| p.mark_run_properties.clone());
     sync_paragraph_properties_xml(word_doc, paragraph_index, |raw, paragraph_properties| {
-        // Mark insertions/deletions are paragraph revisions, separate from
-        // RunProperties. Keep them and extension attributes while rebuilding
-        // character formatting, including when Undo removes direct properties.
-        let existing = paragraph_properties.children.iter().find_map(|node| match node {
-            XmlNode::Element(child) if child.name == "w:rPr" => {
-                let mut element = child.clone();
-                element.children.retain(|node| {
-                    matches!(node, XmlNode::Element(child) if matches!(child.name.as_str(), "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"))
-                });
-                Some(element)
-            }
-            _ => None,
-        });
-        remove_paragraph_property_child(paragraph_properties, "w:rPr");
-        if let Some(element) =
-            WordDocument::sync_run_properties_element(raw, properties.as_ref(), existing)
-        {
-            let index = paragraph_properties.children.iter().position(|node| {
-                matches!(node, XmlNode::Element(child) if matches!(child.name.as_str(), "w:sectPr" | "w:pPrChange"))
-            }).unwrap_or(paragraph_properties.children.len());
-            paragraph_properties
-                .children
-                .insert(index, XmlNode::Element(element));
-        }
+        set_paragraph_mark_properties(raw, paragraph_properties, properties.as_ref());
     });
+}
+
+pub(crate) fn sync_paragraph_mark_properties_in(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    properties: Option<&RunProperties>,
+) {
+    sync_paragraph_properties_element_xml(raw, paragraph_id, &mut |raw, paragraph_properties| {
+        set_paragraph_mark_properties(raw, paragraph_properties, properties);
+    });
+}
+
+fn set_paragraph_mark_properties(
+    raw: &mut DocxXmlDocument,
+    paragraph_properties: &mut XmlElement,
+    properties: Option<&RunProperties>,
+) {
+    let existing = paragraph_mark_revision_properties(paragraph_properties);
+    let replacement = WordDocument::sync_run_properties_element(raw, properties, existing);
+    replace_paragraph_mark_properties(paragraph_properties, replacement);
+}
+
+/// Updates the note mark in the same write as its runs when that leaves the
+/// first write's revision-ID and namespace planning unaffected.
+pub(crate) fn try_sync_note_paragraph_mark(
+    raw: &mut DocxXmlDocument,
+    paragraph_id: XmlNodeId,
+    properties: Option<&RunProperties>,
+) -> bool {
+    if !raw
+        .root()
+        .attributes
+        .iter()
+        .any(|attr| attr.name == "xmlns:w")
+    {
+        return false;
+    }
+    let Some(paragraph) = raw.element(paragraph_id) else {
+        return false;
+    };
+    let mut children = paragraph.children.iter().filter_map(|node| match node {
+        XmlNode::Element(element) => Some(element),
+        _ => None,
+    });
+    let previous = children.next().filter(|element| element.name == "w:pPr");
+    // The first write can move w:pPr or reorder its children. Let the
+    // separate mark edit see that order when the source is out of sequence.
+    if children.any(|element| element.name == "w:pPr")
+        || previous.is_some_and(|properties| {
+            !properties.children_follow_schema_order(Some("w:p"))
+                || properties.children.iter().any(|node| {
+                    matches!(node, XmlNode::Element(mark)
+                        if mark.name == "w:rPr" && !mark_has_only_word_properties(mark))
+                })
+        })
+    {
+        return false;
+    }
+    let existing = previous.and_then(paragraph_mark_revision_properties);
+    let mut replacement = WordDocument::sync_run_properties_element(raw, properties, existing);
+    if replacement
+        .as_ref()
+        .is_some_and(|mark| !mark_has_only_word_properties(mark))
+    {
+        return false;
+    }
+    sync_paragraph_properties_element_xml(raw, paragraph_id, &mut |_, paragraph_properties| {
+        replace_paragraph_mark_properties(paragraph_properties, replacement.take());
+    });
+    true
+}
+
+/// The first note write assigns revision IDs and declares namespaces for the
+/// original mark. Keep the two writes when removing or adding mark XML could
+/// affect that pass, even if the extra metadata would later be removed.
+fn mark_has_only_word_properties(element: &XmlElement) -> bool {
+    element.name.starts_with("w:")
+        && element.attributes.iter().all(|attribute| {
+            attribute.name != "w:id"
+                && attribute.name != "xmlns"
+                && (attribute.name.starts_with("w:") || !attribute.name.contains(':'))
+        })
+        && element.children.iter().all(|node| match node {
+            XmlNode::Element(child) => mark_has_only_word_properties(child),
+            _ => true,
+        })
+}
+
+fn paragraph_mark_revision_properties(paragraph_properties: &XmlElement) -> Option<XmlElement> {
+    // Mark insertions/deletions are separate from RunProperties. Keep them
+    // and extension attributes when rebuilding the direct formatting.
+    paragraph_properties.children.iter().find_map(|node| match node {
+        XmlNode::Element(child) if child.name == "w:rPr" => {
+            let mut element = child.clone();
+            element.children.retain(|node| {
+                matches!(node, XmlNode::Element(child) if matches!(child.name.as_str(), "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"))
+            });
+            Some(element)
+        }
+        _ => None,
+    })
+}
+
+fn replace_paragraph_mark_properties(
+    paragraph_properties: &mut XmlElement,
+    replacement: Option<XmlElement>,
+) {
+    remove_paragraph_property_child(paragraph_properties, "w:rPr");
+    if let Some(element) = replacement {
+        let index = paragraph_properties.children.iter().position(|node| {
+            matches!(node, XmlNode::Element(child) if matches!(child.name.as_str(), "w:sectPr" | "w:pPrChange"))
+        }).unwrap_or(paragraph_properties.children.len());
+        paragraph_properties
+            .children
+            .insert(index, XmlNode::Element(element));
+    }
 }
