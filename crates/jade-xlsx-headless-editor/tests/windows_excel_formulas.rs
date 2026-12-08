@@ -827,6 +827,13 @@ fn windows_excel_regression_cse_options() {
 }
 
 #[test]
+fn cse_output_axes_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-cse-output-axes.xlsx");
+    // Column B refers to every result, including the array followers.
+    compare_in_place_formulas(bytes, 2..=153, 32, 32);
+}
+
+#[test]
 fn windows_excel_npv_cse() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-npv-cse.xlsx");
     compare_in_place_formulas(bytes, 2..=4, 5, 3);
