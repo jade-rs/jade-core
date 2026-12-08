@@ -1964,7 +1964,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let serial = match model.cast_to_formatted_argument_number_no_bools(&values[0], cell) {
                 Ok(c) if c.is_finite() => c.floor() as i64,
                 Ok(_) => {
                     return CalcResult::new_error(
@@ -1979,7 +1979,7 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             };
             let return_type = if args.len() == 2 {
-                match model.cast_to_formatted_argument_number(&values[1], cell) {
+                match model.cast_to_formatted_argument_number_no_bools(&values[1], cell) {
                     Ok(f) if f.is_finite() => f as i32,
                     Ok(_) => {
                         return CalcResult::new_error(
