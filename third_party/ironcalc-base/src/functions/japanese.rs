@@ -337,7 +337,7 @@ pub(crate) fn to_fullwidth(text: &str) -> String {
 }
 
 /// A character's width in Shift_JIS bytes.
-fn byte_width(c: char) -> usize {
+pub(crate) fn byte_width(c: char) -> usize {
     let code = c as u32;
     if code <= 0x7F || (0xFF61..=0xFF9F).contains(&code) {
         1
@@ -364,15 +364,6 @@ fn byte_slice(text: &str, first: usize, count: usize) -> String {
         position = end;
     }
     out
-}
-
-/// The byte position (from 1) of the character at `chars` (from 1).
-fn byte_position(text: &str, chars: usize) -> usize {
-    1 + text
-        .chars()
-        .take(chars.saturating_sub(1))
-        .map(byte_width)
-        .sum::<usize>()
 }
 
 /// The eras a date serial can reach: first day, name.
@@ -617,24 +608,6 @@ impl<'a> Model<'a> {
         }
         CalcResult::String(out)
     }
-
-    /// FINDB, SEARCHB: the character position FIND or SEARCH gives, in
-    /// bytes.
-    pub(crate) fn dbcs_position(
-        &mut self,
-        found: CalcResult,
-        args: &[Node],
-        cell: CellReferenceIndex,
-    ) -> CalcResult {
-        let CalcResult::Number(position) = found else {
-            return found;
-        };
-        match args.get(1).map(|arg| self.get_string(arg, cell)) {
-            Some(Ok(text)) => CalcResult::Number(byte_position(&text, position as usize) as f64),
-            Some(Err(error)) => error,
-            None => CalcResult::new_args_number_error(cell),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -647,7 +620,6 @@ mod tests {
         assert_eq!(to_fullwidth("ABC ｶﾞﾊﾟｰ"), "ＡＢＣ　ガパー");
         assert_eq!(byte_length("aあｱ"), 4);
         assert_eq!(byte_slice("あいう", 1, 4), "あい");
-        assert_eq!(byte_position("aあいう", 3), 4);
     }
 
     #[test]

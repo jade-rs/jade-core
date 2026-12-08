@@ -3516,6 +3516,20 @@ fn text_number_reference_arguments_match_windows_excel() {
     compare_in_place_formulas(bytes, 2..=135, 5, 134);
 }
 
+#[test]
+fn windows_excel_dbcs_search_byte_start() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-search-byte-start.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_search_supplementary_positions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-search-supplementary-positions.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
