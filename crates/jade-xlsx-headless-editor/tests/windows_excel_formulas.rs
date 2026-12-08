@@ -4058,6 +4058,13 @@ fn windows_excel_student_density_large_degrees() {
     ));
 }
 
+#[test]
+fn windows_excel_trimmean_prob_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-prob-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
