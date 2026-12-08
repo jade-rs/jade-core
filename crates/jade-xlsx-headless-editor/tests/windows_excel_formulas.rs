@@ -4023,6 +4023,13 @@ fn windows_excel_vdb_subannual_life() {
 }
 
 #[test]
+fn windows_excel_vdb_terminal_switch() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-terminal-switch.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_vdb_formatted_arguments() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-vdb-formatted-arguments.xlsx"
