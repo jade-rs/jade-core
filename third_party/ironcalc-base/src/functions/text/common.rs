@@ -15,6 +15,7 @@ use crate::{
         parse_mixed_fraction_text,
     },
     functions::{
+        date_and_time::parse_timevalue_clock,
         japanese::{byte_length, byte_width},
         text::util::{match_any_delimiter, substitute},
         util::wildcard_regex_pattern,
@@ -1144,6 +1145,14 @@ impl<'a> Model<'a> {
     pub(crate) fn text_position_number(&self, text: &str) -> Option<f64> {
         parse_conversion_number_text(text, self.locale)
             .or_else(|| parse_mixed_fraction_text(text))
+            .or_else(|| {
+                let clock = text.trim_end_matches(' ');
+                if clock.ends_with([':', '：']) && !clock.starts_with(char::is_whitespace) {
+                    parse_timevalue_clock(clock)
+                } else {
+                    None
+                }
+            })
             .or_else(|| self.conversion_temporal_number(text))
             .or_else(|| {
                 let text = text.trim_end_matches(' ');

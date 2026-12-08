@@ -3593,6 +3593,13 @@ fn windows_excel_searchb_single_byte_wildcard() {
     ));
 }
 
+#[test]
+fn windows_excel_formatted_clocks_trailing_colon() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formatted-clocks-trailing-colon.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
