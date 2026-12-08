@@ -1,4 +1,4 @@
-use chrono::{Datelike, NaiveDate};
+use chrono::Datelike;
 
 use crate::{
     calc_result::CalcResult,
@@ -7,16 +7,15 @@ use crate::{
     model::Model,
 };
 
-use super::accrint::acc_days_between;
+use super::super::date_and_time::{days360_eu, excel_serial_to_ymd};
+use super::accrint::acc_date_diff_360_us_parts;
 
 struct AmorArguments {
     cost: f64,
-    date_purchased: i64,
-    first_period: i64,
+    first_fraction: f64,
     salvage: f64,
     period: f64,
     rate: f64,
-    basis: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -171,52 +170,56 @@ fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-// `daysInYear` for the AMOR* functions. Actual/Actual (basis 1) uses the
-// length of the calendar year that contains `date`; Actual/365 (basis 3)
-// uses 365; the 30/360 bases (0 and 4) use 360. Actual/360 (basis 2) is
-// rejected before reaching here.
-fn amor_days_in_year(date: NaiveDate, basis: i32) -> f64 {
-    match basis {
-        1 => {
-            if is_leap_year(date.year()) {
-                366.0
-            } else {
-                365.0
-            }
-        }
-        3 => 365.0,
-        _ => 360.0,
+fn amor_calendar_date(serial: i64) -> Option<(i32, u32, u32)> {
+    if crate::date_system::is_1904() {
+        // The AMOR calculations use calendar components one day ahead in the 1904 system.
+        let date = from_excel_date(serial).ok()?.succ_opt()?;
+        Some((date.year(), date.month(), date.day()))
+    } else {
+        excel_serial_to_ymd(serial)
     }
 }
 
-// `fix29February`: for the actual-day bases (1 and 3) a Feb 29 (or any late
-// February day) is snapped to Feb 28 so leap days don't distort the day count.
-fn amor_fix_29_february(d: NaiveDate, basis: i32) -> NaiveDate {
-    if (basis == 1 || basis == 3) && is_leap_year(d.year()) && d.month() == 2 && d.day() >= 28 {
-        // Feb 28 always exists.
-        NaiveDate::from_ymd_opt(d.year(), 2, 28).unwrap_or(d)
-    } else {
-        d
+fn amor_first_period_fraction(purchase: i64, first: i64, basis: i32) -> Option<f64> {
+    let start = amor_calendar_date(purchase)?;
+    let end = amor_calendar_date(first)?;
+    let epoch_offset = crate::date_system::base() - crate::constants::EXCEL_DATE_BASE;
+    let calculation_max = i64::from(crate::date_system::maximum_serial() - epoch_offset);
+    // Excel applies the active date bound after shifting the serial to the 1900 epoch.
+    if basis == 1 && purchase > calculation_max {
+        return None;
     }
+    if first > calculation_max {
+        return Some(0.0);
+    }
+    let fraction = match basis {
+        0 => acc_date_diff_360_us_parts(start, end, false) / 360.0,
+        4 => days360_eu(start, end) / 360.0,
+        _ => {
+            let leap_day = |(year, month, day)| is_leap_year(year) && month == 2 && day == 29;
+            // Basis 1 and 3 count serial days and treat a real February 29 as February 28.
+            let days = first - i64::from(leap_day(end)) - purchase + i64::from(leap_day(start));
+            let days_in_year = if basis == 1 && is_leap_year(start.0) {
+                366.0
+            } else {
+                365.0
+            };
+            days as f64 / days_in_year
+        }
+    };
+    Some(fraction)
 }
 
 // `firstDeprLinc`: depreciation of the (possibly partial) first period and the
 // resulting asset life. Returns `(first_depreciation, asset_life)`.
-#[allow(clippy::too_many_arguments)]
 fn amor_first_depr_linc(
     cost: f64,
-    date_purchased: NaiveDate,
-    first_period: NaiveDate,
+    first_fraction: f64,
     salvage: f64,
     rate: f64,
     ass_life: f64,
-    basis: i32,
-) -> Result<(f64, f64), String> {
-    let days_in_yr = amor_days_in_year(date_purchased, basis);
-    let date_purchased = amor_fix_29_february(date_purchased, basis);
-    let first_period = amor_fix_29_february(first_period, basis);
-    let first_len = acc_days_between(date_purchased, first_period, true, basis)?;
-    let first_depr_temp = first_len / days_in_yr * rate * cost;
+) -> (f64, f64) {
+    let first_depr_temp = first_fraction * rate * cost;
     let first_depr = if first_depr_temp == 0.0 {
         cost * rate
     } else {
@@ -229,36 +232,21 @@ fn amor_first_depr_linc(
     };
     let avail_depr = cost - salvage;
     if first_depr > avail_depr {
-        Ok((avail_depr, asset_life))
+        (avail_depr, asset_life)
     } else {
-        Ok((first_depr, asset_life))
+        (first_depr, asset_life)
     }
 }
 
-fn amor_linc(
-    cost: f64,
-    date_purchased: NaiveDate,
-    first_period: NaiveDate,
-    salvage: f64,
-    period: f64,
-    rate: f64,
-    basis: i32,
-) -> Result<f64, String> {
+fn amor_linc(cost: f64, first_fraction: f64, salvage: f64, period: f64, rate: f64) -> f64 {
     let asset_life_temp = (1.0 / rate).ceil();
     if cost == salvage || period > asset_life_temp {
-        return Ok(0.0);
+        return 0.0;
     }
-    let (first_depr, _) = amor_first_depr_linc(
-        cost,
-        date_purchased,
-        first_period,
-        salvage,
-        rate,
-        asset_life_temp,
-        basis,
-    )?;
+    let (first_depr, _) =
+        amor_first_depr_linc(cost, first_fraction, salvage, rate, asset_life_temp);
     if period == 0.0 {
-        return Ok(first_depr);
+        return first_depr;
     }
     // findDepr: clamp the constant `rate * cost` depreciation to whatever is
     // still available, period after period.
@@ -273,7 +261,7 @@ fn amor_linc(
         avail = if avail_temp < 0.0 { 0.0 } else { avail_temp };
         counted += 1.0;
     }
-    Ok(depr)
+    depr
 }
 
 // Depreciation coefficient as a function of asset life (in years).
@@ -300,33 +288,18 @@ fn amor_round(x: f64) -> f64 {
     k.round()
 }
 
-fn amor_degrc(
-    cost: f64,
-    date_purchased: NaiveDate,
-    first_period: NaiveDate,
-    salvage: f64,
-    period: f64,
-    rate: f64,
-    basis: i32,
-) -> Result<f64, String> {
+fn amor_degrc(cost: f64, first_fraction: f64, salvage: f64, period: f64, rate: f64) -> f64 {
     let ass_life = (1.0 / rate).ceil();
     if cost == salvage || period > ass_life {
-        return Ok(0.0);
+        return 0.0;
     }
     let depr_coeff = amor_depr_coeff(ass_life);
     let depr_r = rate * depr_coeff;
-    let (first_depr_linc, asset_life) = amor_first_depr_linc(
-        cost,
-        date_purchased,
-        first_period,
-        salvage,
-        depr_r,
-        ass_life,
-        basis,
-    )?;
+    let (first_depr_linc, asset_life) =
+        amor_first_depr_linc(cost, first_fraction, salvage, depr_r, ass_life);
     let first_depr = amor_round(first_depr_linc);
     if period == 0.0 {
-        return Ok(first_depr);
+        return first_depr;
     }
     let mut counted = 1.0;
     let mut depr = 0.0;
@@ -354,7 +327,7 @@ fn amor_degrc(
         };
         remain_cost -= depr;
     }
-    Ok(amor_round(depr))
+    amor_round(depr)
 }
 
 impl<'a> Model<'a> {
@@ -471,7 +444,7 @@ impl<'a> Model<'a> {
             || salvage > cost
             || period < 0.0
             || rate <= 0.0
-            || date_purchased >= first_period
+            || date_purchased > first_period
         {
             return Err(CalcResult::new_error(
                 Error::NUM,
@@ -486,14 +459,16 @@ impl<'a> Model<'a> {
                 "Invalid basis".into(),
             ));
         }
+        let first_fraction = amor_first_period_fraction(date_purchased, first_period, basis as i32)
+            .ok_or_else(|| {
+                CalcResult::new_error(Error::NUM, cell, "Invalid depreciation date".into())
+            })?;
         Ok(AmorArguments {
             cost,
-            date_purchased,
-            first_period,
+            first_fraction,
             salvage,
             period,
             rate,
-            basis: basis as i32,
         })
     }
 
@@ -506,26 +481,13 @@ impl<'a> Model<'a> {
             Ok(values) => values,
             Err(error) => return error,
         };
-        let date_purchased = match from_excel_date(values.date_purchased) {
-            Ok(d) => d,
-            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
-        };
-        let first_period = match from_excel_date(values.first_period) {
-            Ok(d) => d,
-            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
-        };
-        match amor_linc(
+        CalcResult::Number(amor_linc(
             values.cost,
-            date_purchased,
-            first_period,
+            values.first_fraction,
             values.salvage,
             values.period,
             values.rate,
-            values.basis,
-        ) {
-            Ok(f) => CalcResult::Number(f),
-            Err(s) => CalcResult::new_error(Error::NUM, cell, s),
-        }
+        ))
     }
 
     // AMORDEGRC(cost, date_purchased, first_period, salvage, period, rate, [basis])
@@ -541,25 +503,12 @@ impl<'a> Model<'a> {
         if (1.0 / values.rate).ceil() < 3.0 {
             return CalcResult::new_error(Error::NUM, cell, "Asset life is too short".into());
         }
-        let date_purchased = match from_excel_date(values.date_purchased) {
-            Ok(d) => d,
-            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
-        };
-        let first_period = match from_excel_date(values.first_period) {
-            Ok(d) => d,
-            Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
-        };
-        match amor_degrc(
+        CalcResult::Number(amor_degrc(
             values.cost,
-            date_purchased,
-            first_period,
+            values.first_fraction,
             values.salvage,
             values.period,
             values.rate,
-            values.basis,
-        ) {
-            Ok(f) => CalcResult::Number(f),
-            Err(s) => CalcResult::new_error(Error::NUM, cell, s),
-        }
+        ))
     }
 }

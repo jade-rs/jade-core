@@ -2715,6 +2715,76 @@ fn windows_excel_reference_dimensions() {
     ));
 }
 
+#[test]
+fn windows_excel_amor_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-calendar-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_date_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-date-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_early_calendar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-early-calendar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_bracket_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-bracket-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_calendar_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-calendar-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-calendar-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_offset_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-offset-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_modern_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-modern-calendar-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amordegrc_calendar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amordegrc-calendar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amorlinc_calendar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amorlinc-calendar.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -58,7 +58,7 @@ fn last_day_of_feb(year: i32) -> u32 {
 // leap-year bug") so DAYS360 matches Excel for early-1900 serials. Returns
 // `None` when the serial is outside `0..=MAXIMUM_DATE_SERIAL_NUMBER`, which Excel
 // reports as `#NUM!`.
-fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
+pub(super) fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
     if crate::date_system::is_1904() {
         let date = from_excel_date(serial).ok()?;
         return Some((date.year(), date.month(), date.day()));
@@ -117,7 +117,7 @@ fn days360_us(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
 
 // Days d1→d2 via the European 30/360 convention used by DAYS360 (method = TRUE):
 // any day-of-month equal to 31 becomes 30, with no February handling.
-fn days360_eu(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
+pub(super) fn days360_eu(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
     let (y1, m1, day1) = start;
     let (y2, m2, day2) = end;
     let day1 = (day1 as i32).min(30);
