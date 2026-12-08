@@ -119,7 +119,7 @@ where
         let mut measurer = self
             .keep_next_measurer
             .take()
-            .unwrap_or_else(|| Box::new(Self::with_preconfigured_host(None, false)));
+            .unwrap_or_else(|| Box::new(Self::with_preconfigured_host(None, false, Some(self))));
         // Direct body measurement bypasses the normal render-entry reset.
         // The previous group has returned and dropped all scratch borrows.
         measurer.render_pass_arena.borrow_mut().reset();

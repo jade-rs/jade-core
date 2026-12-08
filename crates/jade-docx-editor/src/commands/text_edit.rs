@@ -37,6 +37,10 @@ pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: u
 /// them are one stretch. Deleted one run at a time, a field with no text
 /// between two runs (PAGE) sat at the edge of each piece and stayed out.
 pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+
     let mut position = 0;
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut joins = false;

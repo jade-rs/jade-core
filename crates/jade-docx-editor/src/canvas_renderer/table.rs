@@ -3388,9 +3388,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.style.get("text-align").is_some_and(|alignment| {
                 alignment.eq_ignore_ascii_case("right") || alignment.eq_ignore_ascii_case("end")
             })
@@ -3426,9 +3425,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().any(|row| !table_row_is_hidden(row))
             && table.rows.iter().all(|row| {
                 table_row_is_hidden(row)
@@ -3472,9 +3470,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != self.current_column_width())
+                .widths()
+                .any(|width| width != self.current_column_width())
             && table
                 .rows
                 .iter()
@@ -3510,9 +3507,8 @@ where
             && self.column_layout.start_x(0) < self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().any(|row| !table_row_is_hidden(row))
             && (((preferred_width.is_none() || percentage_width)
                 && uniform_single_column_cell_percentage(table).is_some())
@@ -3558,9 +3554,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.style.get("text-align").is_some_and(|alignment| {
                 alignment.eq_ignore_ascii_case("right") || alignment.eq_ignore_ascii_case("end")
             })
@@ -3628,9 +3623,8 @@ where
             && leading_header_row_count(&table.rows) > 0
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().all(|row| {
                 row.height_rule == Some(TableRowHeightRule::Exact)
                     && row.height.is_some()
@@ -3659,11 +3653,7 @@ where
             || windows_legacy_autofit_column_table)
             && percentage_width
         {
-            self.column_layout
-                .widths
-                .iter()
-                .copied()
-                .fold(available_width, f64::min)
+            self.column_layout.widths().fold(available_width, f64::min)
         } else {
             available_width
         };
@@ -4434,9 +4424,8 @@ where
             && self.footnote_reserve_px == 0.0
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != self.current_column_width())
+                .widths()
+                .any(|width| width != self.current_column_width())
             && table.rows.iter().zip(&hidden_rows).all(|(row, &hidden)| {
                 hidden
                     || (row.height_rule == Some(TableRowHeightRule::Exact)

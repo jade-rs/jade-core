@@ -782,7 +782,7 @@ impl SelectionManager {
             Some(from) if from > 0 && from <= self.paragraphs.len() => {
                 // Keep paragraphs 0..from, clear from..
                 self.preserved_prefix_len = from;
-                self.paragraphs.truncate(from);
+                self.paragraphs.recycle_and_truncate(from);
                 self.caret_x_overrides
                     .retain(|(paragraph_index, _), _| *paragraph_index < from);
                 // Clear cells and paragraph_to_cell for affected range
@@ -796,7 +796,7 @@ impl SelectionManager {
             _ => {
                 // Full clear
                 self.preserved_prefix_len = 0;
-                self.paragraphs.clear();
+                self.paragraphs.recycle_and_truncate(0);
                 self.caret_x_overrides.clear();
                 self.cells.clear();
                 self.paragraph_to_cell.clear();
@@ -2026,14 +2026,13 @@ impl SelectionManager {
         }
 
         paragraph.invalidate_bounding_box();
-        paragraph.lines.reserve(lines.len());
 
         if offset.abs() < f64::EPSILON {
             paragraph.lines.extend_from_slice(lines);
             return;
         }
 
-        for line in lines {
+        paragraph.lines.extend(lines.iter().map(|line| {
             // Clone-then-mutate so any non-positional field (e.g. `vertical`)
             // is carried over automatically.
             let mut shifted = line.clone();
@@ -2042,8 +2041,8 @@ impl SelectionManager {
             shifted.baseline += offset;
             shifted.content_top += offset;
             shifted.absolute_content_top += offset;
-            paragraph.lines.push(shifted);
-        }
+            shifted
+        }));
     }
 
     pub fn record_empty_line(
