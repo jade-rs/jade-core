@@ -895,6 +895,9 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
     };
 
     let parts: Vec<&str> = value.split(separator).collect();
+    if parts.iter().any(|part| part.starts_with(['+', '-'])) {
+        return Err("Not a valid date".to_string());
+    }
     let mut is_iso_date = false;
     let mut day_first = true;
     let (day_str, month_str, year_str) = if parts.len() == 3 {

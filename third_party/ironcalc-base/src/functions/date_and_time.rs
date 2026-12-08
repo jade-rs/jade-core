@@ -790,7 +790,7 @@ pub(crate) fn parse_datevalue_text(
     } else {
         date_str.split(separator).map(|s| s.trim()).collect()
     };
-    if parts.len() != 3 {
+    if parts.len() != 3 || parts.iter().any(|part| part.starts_with(['+', '-'])) {
         return Err("Not a valid date".to_string());
     }
 
@@ -1150,12 +1150,6 @@ impl<'a> Model<'a> {
                 month.trim_matches(' '),
             ))
         });
-        // The ordinary date reader can interpret a signed month as a month name.
-        if partial.is_some_and(|(first, month)| {
-            first >= 13 && month.starts_with('+') && parse_month_simple(month).is_ok()
-        }) {
-            return None;
-        }
         self.conversion_temporal_number(text).or_else(|| {
             let (first, month) = partial?;
             if text.starts_with(' ')
