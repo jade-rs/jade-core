@@ -3129,6 +3129,27 @@ fn windows_excel_trig_output_underflow() {
     ));
 }
 
+#[test]
+fn windows_excel_legacy_lookup_index_epsilon_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-index-epsilon.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_index_thresholds_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-index-thresholds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_indices_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-indices.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
