@@ -697,6 +697,18 @@ fn windows_excel_coupon_arguments() {
 }
 
 #[test]
+fn coupon_selectors_match_windows_excel_in_the_1900_system() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-coupon-selectors.xlsx");
+    compare_in_place_formulas(bytes, 2..=169, 4, 0);
+}
+
+#[test]
+fn coupon_selectors_match_windows_excel_in_the_1904_system() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-coupon-selectors-1904.xlsx");
+    compare_in_place_formulas(bytes, 2..=169, 4, 0);
+}
+
+#[test]
 fn windows_excel_coupon_references() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-coupon-references.xlsx"

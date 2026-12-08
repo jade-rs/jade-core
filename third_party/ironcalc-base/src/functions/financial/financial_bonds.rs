@@ -756,15 +756,22 @@ fn parse_coupon_args(
     args: &[CalcResult],
     cell: CellReferenceIndex,
 ) -> Result<(i64, i64, u32, u32), CalcResult> {
-    let mut number = |index: usize| {
+    let mut date = |index: usize| {
         model
             .cast_to_number_no_bools(args[index].clone(), cell)
-            .map(f64::floor)
+            .map(|serial| serial.floor() as i64)
     };
-    let settlement = number(0)? as i64;
-    let maturity = number(1)? as i64;
-    let frequency = number(2)? as u32;
-    let basis = if args.len() == 4 { number(3)? } else { 0.0 };
+    let settlement = date(0)?;
+    let maturity = date(1)?;
+    let frequency = model
+        .required_formatted_financial_number(args[2].clone(), cell)?
+        .floor() as u32;
+    let basis = match args.get(3) {
+        None | Some(CalcResult::EmptyArg) => 0.0,
+        Some(value) => model
+            .required_formatted_financial_number(value.clone(), cell)?
+            .floor(),
+    };
     validate_frequency(frequency, cell)?;
     if !(0.0..=4.0).contains(&basis) {
         return Err(CalcResult::new_error(
