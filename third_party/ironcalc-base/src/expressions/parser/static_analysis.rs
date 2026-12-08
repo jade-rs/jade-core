@@ -98,33 +98,59 @@ fn accepts_scalar_argument_without_intersection(
         || (array_context
             && matches!(
                 kind,
-                Function::Value
+                Function::Abs
+                    | Function::Ceiling
                     | Function::Char
                     | Function::Clean
+                    | Function::Date
+                    | Function::Day
+                    | Function::Degrees
+                    | Function::Even
                     | Function::Exact
                     | Function::Find
                     | Function::Findb
+                    | Function::Floor
+                    | Function::Hour
+                    | Function::Int
                     | Function::Left
                     | Function::Leftb
                     | Function::Len
                     | Function::Lenb
+                    | Function::Log
                     | Function::Lower
                     | Function::Mid
                     | Function::Midb
+                    | Function::Minute
+                    | Function::Mod
+                    | Function::Month
+                    | Function::Odd
+                    | Function::Power
                     | Function::Proper
+                    | Function::Radians
                     | Function::Replace
                     | Function::Replaceb
                     | Function::Rept
                     | Function::Right
                     | Function::Rightb
+                    | Function::Round
+                    | Function::Rounddown
+                    | Function::Roundup
                     | Function::Search
                     | Function::Searchb
+                    | Function::Second
+                    | Function::Sign
+                    | Function::Sin
+                    | Function::Sqrt
                     | Function::Substitute
                     | Function::Text
+                    | Function::Time
                     | Function::Trim
+                    | Function::Trunc
                     | Function::Unichar
                     | Function::Unicode
                     | Function::Upper
+                    | Function::Value
+                    | Function::Year
             ))
 }
 
