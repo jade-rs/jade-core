@@ -3712,6 +3712,13 @@ fn windows_excel_gcd_lcm_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_formatted_clock_overflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formatted-clock-overflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
