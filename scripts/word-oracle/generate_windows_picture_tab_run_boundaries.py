@@ -15,13 +15,23 @@ def run_boundary_cases(kind, mode):
         yield name.replace(kind, f'{kind}-{mode}'), name, suffix
 
 
+def tracked_move(content, side):
+    range_id, revision_id = (541, 542) if side == 'From' else (543, 544)
+    author = 'w:author="Word Oracle" w:date="2026-01-01T00:00:00Z"'
+    return (
+        f'<w:move{side}RangeStart w:id="{range_id}" w:name="PictureTabMove" {author}/>'
+        f'<w:move{side} w:id="{revision_id}" {author}>{content}</w:move{side}>'
+        f'<w:move{side}RangeEnd w:id="{range_id}"/>'
+    )
+
+
 def generate(output, kind, mode):
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
     before_break = kind.startswith('kept-tab-after-')
     delimiter = '<w:br' if before_break else '</w:r>'
-    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break')
+    wraps_break = mode in ('link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'orig-del-break', 'move-from-break')
     if wraps_break and not before_break:
         raise ValueError(f'{kind} does not have an explicit break')
     properties = {
@@ -77,6 +87,8 @@ def generate(output, kind, mode):
                     if mode == 'orig-del-break':
                         tail = tail.replace('<w:t>', '<w:delText>').replace('</w:t>', '</w:delText>')
                     after = left + opening + tail + closing
+                    if mode == 'move-from-break':
+                        after = tracked_move(tail, 'To') + left + tracked_move(tail, 'From')
                     if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
                     data = (leading + after + remaining).encode()
@@ -86,7 +98,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
