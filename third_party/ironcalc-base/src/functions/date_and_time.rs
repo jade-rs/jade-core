@@ -336,6 +336,10 @@ fn parse_time_string(text: &str) -> Option<f64> {
         }
     }
 
+    parse_time_datetime(text)
+}
+
+fn parse_time_datetime(text: &str) -> Option<f64> {
     let patterns_dt = [
         // ISO formats
         "%Y-%m-%d %H:%M:%S",
@@ -565,6 +569,77 @@ fn parse_conversion_clock(clock: &str) -> Option<f64> {
         return None;
     }
     Some((total_seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64))
+}
+
+fn parse_timevalue_clock(text: &str) -> Option<f64> {
+    let text = super::japanese::to_halfwidth(text);
+    let text = text.trim_matches(' ');
+    if text
+        .chars()
+        .any(|character| character != ' ' && character.is_whitespace())
+    {
+        return None;
+    }
+    let (clock, meridiem) = split_clock_meridiem(text)
+        .map(|(clock, is_pm)| (clock, Some(is_pm)))
+        .unwrap_or((text, None));
+    if meridiem.is_some() && clock.ends_with([':', '.']) {
+        return None;
+    }
+    let mut fields = clock.split(':').map(|field| field.trim_matches(' '));
+    let first = fields.next()?;
+    let second = fields.next();
+    let third = fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
+
+    let has_fraction = |field: &str| {
+        field
+            .split_once('.')
+            .is_some_and(|(_, fractional)| !fractional.is_empty())
+    };
+    let elapsed_minutes =
+        matches!((second, third), (Some(field), None | Some("")) if has_fraction(field));
+    let (hours, minutes, seconds) = match (second, third) {
+        (None, None) if meridiem.is_some() => (first, "0", "0"),
+        (Some(second), _) if elapsed_minutes => ("0", first, second),
+        (Some(""), None) => (first, "0", "0"),
+        (Some(second), third) => (
+            first,
+            second,
+            third.filter(|field| !field.is_empty()).unwrap_or("0"),
+        ),
+        _ => return None,
+    };
+    if hours.contains('.') || (minutes.contains('.') && has_fraction(seconds)) {
+        return None;
+    }
+    let minutes_fraction = minutes
+        .split_once('.')
+        .map(|(_, fraction)| fraction)
+        .filter(|fraction| !fraction.is_empty() || !matches!(third, None | Some("")));
+    let mut hours = parse_conversion_clock_field(hours)?;
+    let mut minutes = parse_conversion_clock_field(minutes)?;
+    let mut seconds = parse_conversion_clock_field(seconds)?;
+    if let Some(fraction) = minutes_fraction {
+        // An explicit seconds field validates the syntax, but the minute fraction supplies the seconds.
+        let whole = fraction.parse::<f64>().ok()?;
+        seconds = whole + minutes.fract();
+        minutes = minutes.trunc();
+    }
+    if let Some(is_pm) = meridiem {
+        if hours > 12.0 || minutes >= 60.0 || seconds >= 60.0 {
+            return None;
+        }
+        hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
+    } else if (hours >= 24.0 && (minutes >= 60.0 || seconds >= 60.0))
+        || (elapsed_minutes && minutes >= 60.0 && seconds >= 60.0)
+    {
+        return None;
+    }
+    let seconds = hours * 3600.0 + minutes * 60.0 + seconds;
+    Some(((seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64)).fract())
 }
 
 fn parse_day_simple(day_str: &str) -> Result<u32, String> {
@@ -1564,9 +1639,18 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            match parse_time_string(&text).or_else(|| {
-                localized_date_time_clock(&text, model.locale).and_then(parse_time_string)
-            }) {
+            let time = parse_timevalue_clock(&text)
+                .or_else(|| parse_time_datetime(text.trim()))
+                .or_else(|| {
+                    localized_date_time_clock(&text, model.locale).and_then(parse_time_string)
+                })
+                .or_else(|| {
+                    if text.contains(':') || split_clock_meridiem(text.trim()).is_some() {
+                        return None;
+                    }
+                    model.conversion_temporal_number(&text).map(|_| 0.0)
+                });
+            match time {
                 Some(value) => CalcResult::Number(value),
                 None => CalcResult::Error {
                     error: Error::VALUE,

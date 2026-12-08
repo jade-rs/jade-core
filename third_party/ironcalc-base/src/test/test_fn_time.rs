@@ -267,8 +267,8 @@ fn test_timevalue_function_errors() {
         ("A1", "=TIMEVALUE()"),                 // Wrong arg count
         ("A2", "=TIMEVALUE(\"14:30\", \"x\")"), // Wrong arg count
         ("B1", "=TIMEVALUE(\"invalid\")"),      // Invalid format
-        ("B2", "=TIMEVALUE(\"25:00\")"),        // Invalid hour
-        ("B3", "=TIMEVALUE(\"14:70\")"),        // Invalid minute
+        ("B2", "=TIMEVALUE(\"25:60\")"),        // Minutes overflow after a full day
+        ("B3", "=TIMEVALUE(\"14:70 PM\")"),     // Out of range AM/PM clock
         ("B4", "=TIMEVALUE(\"\")"),             // Empty string
         ("B5", "=TIMEVALUE(\"2PM\")"),          // Missing space (still unsupported)
     ]);
