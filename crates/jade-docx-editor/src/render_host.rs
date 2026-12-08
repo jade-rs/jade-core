@@ -412,6 +412,15 @@ pub trait CanvasRenderHost {
     /// until a render repaints it. Default no-op.
     fn forget_page_pixels(&mut self, _page_index: usize) {}
 
+    /// Observe the raster under the installed band clip before any paint.
+    fn begin_page_raster_band(&mut self) {}
+
+    /// Take the final observation after restoring the band's outer clip.
+    fn end_page_raster_band(&mut self) {}
+
+    /// Commit the captured dirty rows on success or discard them.
+    fn finish_page_raster_band(&mut self, _valid: bool) {}
+
     /// Diagnostic counters exposed through `debugRendererStats`:
     /// `(context_rebuilds, context_rebuild_skips, canvas_inflates,
     /// pages_seek_skipped, context_creations, context_creation_deferrals)`.

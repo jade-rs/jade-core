@@ -1,6 +1,6 @@
 //! Native Word IME edit, caret and pixel-read costs (no GPUI/GPU presentation).
 //! cargo run --release --example ime_profile -- [file.docx] [samples] [paragraph] [scale] [all|changed]
-use jade_docx_native_render::{FaceSpec, NativeDocument};
+use jade_docx_native_render::{FaceSpec, NativeDocument, RasterBuffer, RasterUpdate};
 use std::{path::PathBuf, time::Instant};
 
 fn main() -> Result<(), String> {
@@ -47,8 +47,12 @@ fn main() -> Result<(), String> {
     let page = doc.page_and_offset(caret.document_y).0;
     let mut lengths = 0;
     let mut times = Vec::new();
-    let mut generations = [None; 2];
+    let mut rasters: [RasterBuffer; 2] = Default::default();
     let mut reads = 0;
+    let mut band_reads = 0;
+    let mut full_reads = 0;
+    let mut copied_rows = 0;
+    let mut copied_bytes = 0;
     eprintln!(
         "ready pid={} pages={} paragraph={paragraph} page={page}",
         std::process::id(),
@@ -61,18 +65,31 @@ fn main() -> Result<(), String> {
         let edited = start.elapsed().as_secs_f64() * 1000.0;
         doc.place_caret(paragraph, text.len());
         let placed = start.elapsed().as_secs_f64() * 1000.0;
-        // Same reads as DocumentView::refresh_caret_page_image.
-        for (index, previous) in (page..doc.page_count()).zip(&mut generations) {
-            let generation = if changed_only {
-                doc.page_raster_generation(index)
-            } else {
-                None
-            };
-            if generation.is_none() || generation != *previous {
-                std::hint::black_box(doc.page_pixels(index));
-                *previous = generation;
+        // Read the starting caret page and its successor.
+        for (index, raster) in (page..doc.page_count()).zip(&mut rasters) {
+            if !changed_only {
+                std::hint::black_box(doc.page_pixels(index).ok_or("no page pixels")?);
                 reads += 1;
+                continue;
             }
+            let rows = match doc
+                .refresh_page_pixels(index, raster)
+                .ok_or("no page pixels")?
+            {
+                RasterUpdate::Unchanged => continue,
+                RasterUpdate::Rows(rows) => {
+                    band_reads += 1;
+                    rows.len()
+                }
+                RasterUpdate::Full => {
+                    full_reads += 1;
+                    raster.size().1 as usize
+                }
+            };
+            copied_rows += rows;
+            copied_bytes += rows * raster.size().0 as usize * 4;
+            std::hint::black_box(raster.pixels());
+            reads += 1;
         }
         if i >= 10 {
             let total = start.elapsed().as_secs_f64() * 1000.0;
@@ -83,6 +100,11 @@ fn main() -> Result<(), String> {
     let (eligible, taken, fallbacks) = doc.renderer().band_redraw_stats();
     eprintln!("band eligible={eligible} taken={taken} fallbacks={fallbacks:?}");
     eprintln!("page reads={reads} (including warmup)");
+    if changed_only {
+        eprintln!(
+            "readback band_reads={band_reads} full_reads={full_reads} copied_rows={copied_rows} copied_bytes={copied_bytes}"
+        );
+    }
     println!("phase,samples,p50_ms,p95_ms");
     for (column, phase) in [
         "edit_and_raster",
