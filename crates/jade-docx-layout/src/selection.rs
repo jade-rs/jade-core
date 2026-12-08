@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod paragraph_registry;
 use paragraph_registry::ParagraphRegistry;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GlyphBox {
     pub start: usize,
     pub end: usize,
@@ -19,7 +19,7 @@ pub struct GlyphBox {
     pub width: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FragmentLayout {
     pub start: usize,
     pub end: usize,
@@ -93,14 +93,14 @@ impl FragmentLayout {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct TabLeaderLayout {
     pub start_x: f64,
     pub end_x: f64,
     pub leader: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct TabStopLayout {
     pub start_offset: usize,
     pub end_offset: usize,
@@ -108,7 +108,7 @@ pub struct TabStopLayout {
     pub end_x: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineLayout {
     /// Zero-based section column containing this line.
     pub column_index: usize,
@@ -415,6 +415,63 @@ pub struct CellRegistry {
 impl CellRegistry {
     pub fn cells(&self) -> &[CellLayout] {
         &self.cells
+    }
+
+    /// Keep the exact registry that replaying the skipped cells would produce.
+    /// A failed check leaves the original cells available for filtered replay.
+    pub fn try_retain_skipped_prefix(
+        &mut self,
+        table_limit: usize,
+        paragraph_limit: usize,
+    ) -> bool {
+        let mut prefix_len = 0;
+        let mut paragraph_count = 0;
+        for (id, cell) in self.cells.iter().enumerate() {
+            let (Some(&first), Some(&last)) = (cell.paragraphs.first(), cell.paragraphs.last())
+            else {
+                return false;
+            };
+            if cell.table_id < table_limit && last < paragraph_limit {
+                if id != prefix_len {
+                    // Keeping this cell would change its id.
+                    return false;
+                }
+                prefix_len += 1;
+            } else if cell.table_id < table_limit || first < paragraph_limit {
+                // A cell straddles the seek. Let fragment replay resolve it.
+                return false;
+            }
+            if !(cell.left <= cell.right && cell.top <= cell.bottom)
+                || cell.column_span == 0
+                || cell.paragraphs.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return false;
+            }
+            paragraph_count += cell.paragraphs.len();
+        }
+
+        // Together these checks prove there is one lookup per cell paragraph.
+        // A continued cell with multiple physical fragments needs fragment
+        // replay instead, which may assign its paragraph to a different id.
+        if prefix_len == 0
+            || paragraph_count != self.paragraph_to_cell.len()
+            || self.paragraph_to_cell.iter().any(|(paragraph, &id)| {
+                !self
+                    .cells
+                    .get(id)
+                    .is_some_and(|cell| cell.paragraphs.binary_search(paragraph).is_ok())
+            })
+        {
+            return false;
+        }
+
+        for cell in &self.cells[prefix_len..] {
+            for paragraph in &cell.paragraphs {
+                self.paragraph_to_cell.remove(paragraph);
+            }
+        }
+        self.cells.truncate(prefix_len);
+        true
     }
 }
 
@@ -6560,6 +6617,84 @@ mod tests {
             assert_eq!(actual.paragraphs, expected.paragraphs);
             assert_eq!(actual.order, expected.order);
             assert_eq!((actual.top, actual.bottom), (expected.top, expected.bottom));
+        }
+    }
+
+    #[test]
+    fn retained_cell_prefix_matches_replay_with_merged_cells_and_preserves_storage() {
+        let mut selection = SelectionManager::default();
+        for (table_id, paragraphs, row_span, column_span, top) in
+            [(0, vec![0, 1], 2, 3, 10.0), (1, vec![5], 1, 1, 30.0)]
+        {
+            selection.record_table_cell_fragment(CellLayout {
+                paragraphs,
+                table_id,
+                top,
+                bottom: top + 15.0,
+                right: 10.0,
+                row_span,
+                column_span,
+                ..CellLayout::default()
+            });
+        }
+        let mut saved = selection.take_cell_registry();
+        let allocation = saved.cells().as_ptr();
+        let mut replayed = SelectionManager::default();
+        replayed.replay_cell_prefix(&saved, 1, 4);
+
+        assert!(saved.try_retain_skipped_prefix(1, 4));
+        selection.restore_cell_registry(saved);
+        assert_eq!(selection.cell_layouts().as_ptr(), allocation);
+        assert_eq!(selection.paragraph_to_cell, replayed.paragraph_to_cell);
+        assert_eq!(
+            serde_json::to_value(selection.cell_layouts()).unwrap(),
+            serde_json::to_value(replayed.cell_layouts()).unwrap()
+        );
+        assert_eq!(selection.cell_at_point(2.0, 12.0), Some(0));
+        assert_eq!(selection.cell_id_for_paragraph(1), Some(0));
+        assert_eq!(selection.cell_id_for_paragraph(5), None);
+    }
+
+    #[test]
+    fn rejected_cell_prefix_keeps_the_original_registry_for_replay() {
+        let make_cell = |table_id, paragraphs, top| CellLayout {
+            paragraphs,
+            table_id,
+            top,
+            bottom: top + 15.0,
+            right: 10.0,
+            ..CellLayout::default()
+        };
+        let kept = make_cell(0, vec![0], 10.0);
+        let skipped = make_cell(1, vec![5], 40.0);
+        for (name, cells) in [
+            (
+                "interleaved registration",
+                vec![kept.clone(), skipped, make_cell(0, vec![1], 20.0)],
+            ),
+            (
+                "cell crosses the seek",
+                vec![kept.clone(), make_cell(0, vec![1, 5], 20.0)],
+            ),
+            (
+                "same cell fragment on another page",
+                vec![kept, make_cell(0, vec![0], 1000.0)],
+            ),
+        ] {
+            let mut source = SelectionManager::default();
+            for cell in cells {
+                source.record_table_cell_fragment(cell);
+            }
+            let mut saved = source.take_cell_registry();
+            let before = serde_json::to_value(saved.cells()).unwrap();
+            let lookup = saved.paragraph_to_cell.clone();
+            assert!(!saved.try_retain_skipped_prefix(1, 4), "{name}");
+            assert_eq!(
+                serde_json::to_value(saved.cells()).unwrap(),
+                before,
+                "{name}"
+            );
+            assert_eq!(saved.paragraph_to_cell, lookup, "{name}");
         }
     }
 

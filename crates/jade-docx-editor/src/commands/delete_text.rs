@@ -2,7 +2,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::document::{Paragraph, RevisionKind, RevisionMark, Run};
+use crate::document::{BodyElement, Paragraph, RevisionKind, RevisionMark, Run};
 use crate::docx_xml::{XmlNode, XmlNodeId};
 use crate::word_document::{
     is_note_own_number, DeferredBodyParagraphRemovals, WordDocument, WordDocumentSnapshot,
@@ -56,11 +56,8 @@ pub struct DeleteTextCommand {
     in_place: Option<ParagraphRangeUndo>,
     paragraph_index: usize,
     no_op: bool,
-    /// Whether the last `apply` only rewrote runs of `paragraph_index` (no
-    /// merge, no note removal). Recorded once per `apply` because `undo` takes
-    /// the backups the other branches keep, so they cannot be re-inspected
-    /// before a redo.
-    single_paragraph_edit: bool,
+    /// Kept after undo consumes the backups so redo can describe the same edit.
+    render_footprint: HistoryRenderFootprint,
 }
 
 impl DeleteTextCommand {
@@ -80,7 +77,7 @@ impl DeleteTextCommand {
             in_place: None,
             paragraph_index,
             no_op: false,
-            single_paragraph_edit: false,
+            render_footprint: HistoryRenderFootprint::Structural,
         }
     }
 
@@ -182,7 +179,7 @@ impl DeleteTextCommand {
                     "expected a separator in the preceding body paragraph".into(),
                 ));
             }
-            self.remove_empty_paragraph(ctx, prev_index)?;
+            self.remove_empty_paragraph(ctx, prev_index, Some(paragraph_index))?;
             return Ok(TextPosition::new(prev_index, 0));
         }
 
@@ -290,7 +287,7 @@ impl DeleteTextCommand {
         // Delete in an empty paragraph removes it, as Backspace from the
         // other side does: the next paragraph keeps its own formatting.
         if paragraph_is_removable_empty(ctx, paragraph_index) {
-            self.remove_empty_paragraph(ctx, paragraph_index)?;
+            self.remove_empty_paragraph(ctx, paragraph_index, Some(next_index))?;
             return Ok(TextPosition::new(paragraph_index, 0));
         }
         self.capture_join(ctx, paragraph_index, next_index)?;
@@ -416,7 +413,7 @@ impl DeleteTextCommand {
         let next_is_body = index + 1 < count && document.is_body_paragraph_surface(index + 1);
         match self.direction {
             DeleteDirection::Forward if table_after && !table_before => {
-                self.remove_empty_paragraph(ctx, index)?;
+                self.remove_empty_paragraph(ctx, index, None)?;
                 Ok(Some(TextPosition::new(index, 0)))
             }
             DeleteDirection::Backward if table_before && !table_after && next_is_body => {
@@ -424,7 +421,7 @@ impl DeleteTextCommand {
                     .paragraph(index - 1)
                     .map(paragraph_len)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                self.remove_empty_paragraph(ctx, index)?;
+                self.remove_empty_paragraph(ctx, index, None)?;
                 Ok(Some(TextPosition::new(index - 1, previous_len)))
             }
             _ => Ok(None),
@@ -435,6 +432,7 @@ impl DeleteTextCommand {
         &mut self,
         ctx: &mut CommandContext<'_>,
         index: usize,
+        join_with: Option<usize>,
     ) -> CommandResult<()> {
         let note = ctx.document.is_note_paragraph_surface(index);
         if note || !ctx.document.paragraphs_share_a_container(index, index + 1) {
@@ -456,6 +454,33 @@ impl DeleteTextCommand {
         // paragraph's formatting, so undo is the join's: split the survivor
         // back and restore both from these backups, and roll back the XML.
         // A snapshot of the whole document here cost ~100 ms on yokohama.
+        let trailing_join = join_with.is_some_and(|last| {
+            trailing_empty_body_join_prefix(ctx, index, last).is_some_and(|prefix| {
+                let properties = |index| {
+                    ctx.document
+                        .paragraph(index)
+                        .and_then(|paragraph| paragraph.properties.as_ref())
+                };
+                // The survivor takes the removed paragraph's place. An
+                // earlier keepNext group, border box or contextual spacing
+                // can change when its following paragraph changes.
+                !prefix
+                    .last()
+                    .and_then(BodyElement::as_paragraph)
+                    .is_some_and(|previous| {
+                        keeps_with_next(previous)
+                            || properties(index) != properties(last)
+                                && previous.properties.as_ref().is_some_and(|properties| {
+                                    properties.contextual_spacing == Some(true)
+                                        || properties.borders.is_some()
+                                        || properties
+                                            .spacing
+                                            .as_ref()
+                                            .is_some_and(|spacing| spacing.after_auto)
+                                })
+                    })
+            })
+        });
         let backups = capture_paragraph_range(ctx, index, index + 1)?;
         self.raw_xml_undo.begin(ctx);
         if let Err(error) = remove_whole_paragraphs(ctx, index, index) {
@@ -463,6 +488,9 @@ impl DeleteTextCommand {
             return Err(error);
         }
         self.previous_paragraphs = Some(backups);
+        if trailing_join {
+            self.render_footprint = HistoryRenderFootprint::TrailingParagraphJoin { index };
+        }
         self.paragraph_index = index;
         Ok(())
     }
@@ -487,6 +515,41 @@ fn paragraph_is_removable_empty(ctx: &CommandContext<'_>, index: usize) -> bool 
                     && run.endnote_reference_ids.is_empty()
             })
     })
+}
+
+fn keeps_with_next(paragraph: &Paragraph) -> bool {
+    // The layout's keepNext grouping uses this same resolved property.
+    paragraph
+        .properties
+        .as_ref()
+        .is_some_and(|props| props.keep_next == Some(true))
+}
+
+/// Both paragraphs must be the final two body blocks and the final two
+/// selection surfaces. Notes or text boxes can be listed separately from
+/// their body anchor, so checking the body blocks alone is insufficient.
+fn trailing_empty_body_join_prefix<'a>(
+    ctx: &'a CommandContext<'_>,
+    first: usize,
+    last: usize,
+) -> Option<&'a [BodyElement]> {
+    let document = &*ctx.document;
+    if last != first + 1 || last + 1 != document.paragraph_count() {
+        return None;
+    }
+    let body = document.document.as_ref()?.body.as_ref()?;
+    let [prefix @ .., first_block, last_block] = body.elements.as_slice() else {
+        return None;
+    };
+    let first_paragraph = first_block.as_paragraph()?;
+    let last_paragraph = last_block.as_paragraph()?;
+    (std::ptr::eq(first_paragraph, document.paragraph(first)?)
+        && std::ptr::eq(last_paragraph, document.paragraph(last)?)
+        // With keepNext, adding or removing the empty successor can
+        // relocate paragraphs before this pair as part of the group.
+        && !keeps_with_next(first_paragraph)
+        && paragraph_is_removable_empty(ctx, last))
+    .then_some(prefix)
 }
 
 /// Whether a paragraph can disappear whole without leaving the document
@@ -555,17 +618,7 @@ impl Command for DeleteTextCommand {
     }
 
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
-        // A delete inside one paragraph (the common Backspace) restores that
-        // paragraph's runs on undo and re-applies the same branch on redo, so
-        // it is layout-equivalent to typing and can take the incremental
-        // render path. Merges and note-mark deletions stay structural.
-        if self.single_paragraph_edit {
-            HistoryRenderFootprint::SingleParagraph {
-                index: self.paragraph_index,
-            }
-        } else {
-            HistoryRenderFootprint::Structural
-        }
+        self.render_footprint
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -585,7 +638,7 @@ impl DeleteTextCommand {
         ctx: &mut CommandContext<'_>,
         deferred: Option<&mut DeferredBodyParagraphRemovals>,
     ) -> CommandResult<()> {
-        self.single_paragraph_edit = false;
+        self.render_footprint = HistoryRenderFootprint::Structural;
         let result = self.apply_edit(ctx, deferred);
         self.raw_xml_undo.finish(ctx, result.is_ok());
         if result.is_err() {
@@ -594,13 +647,18 @@ impl DeleteTextCommand {
             }
         }
         result?;
-        self.single_paragraph_edit = self.previous_snapshot.is_none()
+        if self.previous_snapshot.is_none()
             && self.previous_paragraphs.is_none()
             && self
                 .in_place
                 .as_ref()
                 .is_none_or(|undo| undo.restores_body_paragraph_in_place(ctx.document))
-            && !self.raw_xml_undo.restores_xml();
+            && !self.raw_xml_undo.restores_xml()
+        {
+            self.render_footprint = HistoryRenderFootprint::SingleParagraph {
+                index: self.paragraph_index,
+            };
+        }
         Ok(())
     }
 
@@ -1436,7 +1494,13 @@ impl DeleteTextCommand {
             self.raw_xml_undo.discard(ctx);
             return Ok(());
         }
-        self.capture_structural_edit(ctx, first, last)
+        self.capture_structural_edit(ctx, first, last)?;
+        if self.previous_paragraphs.is_some()
+            && trailing_empty_body_join_prefix(ctx, first, last).is_some()
+        {
+            self.render_footprint = HistoryRenderFootprint::TrailingParagraphJoin { index: first };
+        }
+        Ok(())
     }
 
     fn capture_structural_edit(
@@ -1496,21 +1560,36 @@ impl DeleteTextCommand {
             let raw_xml_undo = std::mem::take(&mut self.raw_xml_undo);
             let preserve_xml_bindings = raw_xml_undo.restores_xml();
             let paragraph_index = self.paragraph_index;
+            let mut restored_tail = false;
             raw_xml_undo.undo(ctx, |ctx| {
-                restore_multi_paragraph_edit(
-                    ctx,
-                    paragraph_index,
-                    &previous_paragraphs,
-                    preserve_xml_bindings,
-                )
+                if preserve_xml_bindings
+                    && matches!(self.render_footprint, HistoryRenderFootprint::TrailingParagraphJoin { index } if index == paragraph_index)
+                {
+                    if let [first, last] = previous_paragraphs.as_slice() {
+                        restored_tail =
+                            ctx.document
+                                .restore_trailing_body_join(paragraph_index, first, last);
+                    }
+                }
+                if restored_tail {
+                    Ok(())
+                } else {
+                    restore_multi_paragraph_edit(
+                        ctx,
+                        paragraph_index,
+                        &previous_paragraphs,
+                        preserve_xml_bindings,
+                    )
+                }
             })?;
-            // Restoring paragraph properties can bring a section break back;
-            // the split used to re-create the paragraphs computed the ranges
-            // before those properties were put back.
-            if let Some(document) = ctx.document.document_mut() {
-                crate::word_document::WordDocument::rebuild_section_ranges(document);
+            if !restored_tail {
+                // Restoring paragraph properties can put a section break
+                // back after the split already computed the section ranges.
+                if let Some(document) = ctx.document.document_mut() {
+                    crate::word_document::WordDocument::rebuild_section_ranges(document);
+                }
+                ctx.document.rebuild_paragraph_surfaces();
             }
-            ctx.document.rebuild_paragraph_surfaces();
             *ctx.selection = self.previous_selection;
             return Ok(());
         }
@@ -2791,6 +2870,9 @@ impl Command for DeleteTextRunCommand {
         // redo re-runs `apply` on the same range and document state, so it
         // takes the same steps. `applied` survives undo, unlike the steps'
         // backups, which is why each step records its own classification.
+        if let [step] = self.applied.as_slice() {
+            return step.history_render_footprint();
+        }
         let mut index = None;
         for step in &self.applied {
             match step.history_render_footprint() {
@@ -2926,6 +3008,222 @@ mod tests {
                 "{step}"
             );
         }
+    }
+
+    #[test]
+    fn trailing_empty_body_join_restores_the_caret_and_page_break_on_undo() {
+        let body = r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr>
+                <w:r><w:t>Prefix</w:t></w:r></w:p>
+            <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Tail</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>
+            <w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
+        let joined_caret = Some(SelectionRange::collapsed(TextPosition::new(1, 4)));
+        let footprint = Some(HistoryRenderFootprint::TrailingParagraphJoin { index: 1 });
+        for (direction, position) in [
+            (DeleteDirection::Backward, TextPosition::new(2, 0)),
+            (DeleteDirection::Forward, TextPosition::new(1, 4)),
+        ] {
+            let mut doc = load_body(body);
+            let original_xml = exported_document_xml(&doc);
+            let original_sections = section_layout(&doc);
+            let original_ids = [1, 2].map(|index| doc.paragraph(index).unwrap().node_id.unwrap());
+            let initial_range = SelectionRange::collapsed(position);
+            let mut selection = Some(initial_range);
+            let mut executor = CommandExecutor::new();
+            let command = DeleteTextRunCommand::new(initial_range, direction, 1);
+            executor
+                .execute(
+                    Box::new(command),
+                    &mut CommandContext::new(&mut doc, &mut selection),
+                )
+                .unwrap();
+            assert_eq!(executor.next_undo_render_footprint(), footprint);
+            assert_eq!(doc.paragraph_count(), 2);
+            assert_eq!(selection, joined_caret);
+            let merged_xml = exported_document_xml(&doc);
+            assert!(merged_xml.contains("<w:b/>"));
+            assert!(merged_xml.contains(">Prefix<"));
+            assert!(merged_xml.contains(">Tail<"));
+            assert!(!merged_xml.contains("pageBreakBefore"));
+
+            let surface_rebuilds = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            assert_eq!(
+                executor
+                    .undo_with_footprint(&mut CommandContext::new(&mut doc, &mut selection))
+                    .unwrap(),
+                footprint,
+            );
+            assert_eq!(selection, Some(initial_range));
+            assert_eq!(doc.paragraph_count(), 3);
+            assert_eq!(exported_document_xml(&doc), original_xml);
+            assert_eq!(section_layout(&doc), original_sections);
+            assert_eq!(
+                [1, 2].map(|index| doc.paragraph(index).unwrap().node_id.unwrap()),
+                original_ids,
+            );
+            assert_eq!(
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()),
+                surface_rebuilds,
+            );
+
+            assert_eq!(
+                executor
+                    .redo_with_footprint(&mut CommandContext::new(&mut doc, &mut selection))
+                    .unwrap(),
+                footprint,
+            );
+            assert_eq!(selection, joined_caret);
+            assert_eq!(doc.paragraph_count(), 2);
+            assert_eq!(exported_document_xml(&doc), merged_xml);
+        }
+    }
+
+    #[test]
+    fn trailing_empty_pair_join_keeps_the_surviving_paragraph_format() {
+        let body = r#"<w:p><w:r><w:t>Prefix</w:t></w:r></w:p>
+            <w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p>
+            <w:p><w:pPr><w:pageBreakBefore/><w:jc w:val="right"/></w:pPr></w:p>"#;
+        let footprint = Some(HistoryRenderFootprint::TrailingParagraphJoin { index: 1 });
+        for (direction, paragraph) in [
+            (DeleteDirection::Backward, 2),
+            (DeleteDirection::Forward, 1),
+        ] {
+            let mut doc = load_body(body);
+            let original_xml = exported_document_xml(&doc);
+            let range = SelectionRange::collapsed(TextPosition::new(paragraph, 0));
+            let mut selection = Some(range);
+            let mut executor = CommandExecutor::new();
+            executor
+                .execute(
+                    Box::new(DeleteTextRunCommand::new(range, direction, 1)),
+                    &mut CommandContext::new(&mut doc, &mut selection),
+                )
+                .unwrap();
+            assert_eq!(executor.next_undo_render_footprint(), footprint);
+            assert_eq!(doc.paragraph_count(), 2);
+            assert_eq!(
+                selection,
+                Some(SelectionRange::collapsed(TextPosition::new(1, 0)))
+            );
+            let merged_xml = exported_document_xml(&doc);
+            assert!(merged_xml.contains(r#"<w:jc w:val="right"/>"#));
+            assert!(merged_xml.contains("pageBreakBefore"));
+            assert!(!merged_xml.contains(r#"<w:jc w:val="center"/>"#));
+
+            let surface_rebuilds = crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+            assert_eq!(
+                executor
+                    .undo_with_footprint(&mut CommandContext::new(&mut doc, &mut selection))
+                    .unwrap(),
+                footprint,
+            );
+            assert_eq!(selection, Some(range));
+            assert_eq!(doc.paragraph_count(), 3);
+            assert_eq!(exported_document_xml(&doc), original_xml);
+            assert_eq!(
+                crate::word_document::SURFACE_REBUILDS.with(|count| count.get()),
+                surface_rebuilds,
+            );
+
+            assert_eq!(
+                executor
+                    .redo_with_footprint(&mut CommandContext::new(&mut doc, &mut selection))
+                    .unwrap(),
+                footprint,
+            );
+            assert_eq!(doc.paragraph_count(), 2);
+            assert_eq!(exported_document_xml(&doc), merged_xml);
+        }
+    }
+
+    #[test]
+    fn trailing_join_undo_preserves_bookmarks_on_the_restored_paragraph() {
+        let mut doc = load_body(
+            r#"<w:p><w:r><w:t>Tail</w:t></w:r></w:p>
+                <w:p><w:bookmarkStart w:id="3" w:name="TailAnchor"/><w:bookmarkEnd w:id="3"/></w:p>"#,
+        );
+        let original_xml = exported_document_xml(&doc);
+        let anchor = TextPosition::new(1, 0);
+        assert_eq!(doc.bookmark_position("TailAnchor"), Some(anchor));
+        let mut executor = CommandExecutor::new();
+        let mut selection = run_delete(
+            &mut doc,
+            &mut executor,
+            SelectionRange::collapsed(anchor),
+            DeleteDirection::Backward,
+        );
+        assert_eq!(doc.paragraph_count(), 1);
+        assert_eq!(
+            executor.next_undo_render_footprint(),
+            Some(HistoryRenderFootprint::TrailingParagraphJoin { index: 0 }),
+        );
+        assert!(executor
+            .undo(&mut CommandContext::new(&mut doc, &mut selection))
+            .unwrap());
+        assert_eq!(doc.bookmark_position("TailAnchor"), Some(anchor));
+        assert_eq!(selection, Some(SelectionRange::collapsed(anchor)));
+        assert_eq!(exported_document_xml(&doc), original_xml);
+    }
+
+    #[test]
+    fn removing_empty_paragraph_before_nonempty_tail_keeps_structural_footprint() {
+        let mut doc = load_body(r#"<w:p/><w:p><w:r><w:t>Tail</w:t></w:r></w:p>"#);
+        let range = SelectionRange::collapsed(TextPosition::new(1, 0));
+        let mut executor = CommandExecutor::new();
+        assert_eq!(
+            run_delete(&mut doc, &mut executor, range, DeleteDirection::Backward),
+            Some(SelectionRange::collapsed(TextPosition::new(0, 0)))
+        );
+        assert_eq!(doc.paragraph_count(), 1);
+        assert_eq!(paragraph_text(doc.paragraph(0).unwrap()), "Tail");
+        assert_eq!(
+            executor.next_undo_render_footprint(),
+            Some(HistoryRenderFootprint::Structural),
+        );
+    }
+
+    #[test]
+    fn trailing_empty_pair_join_can_change_the_preceding_paragraph() {
+        for properties in ["<w:keepNext/>", "<w:contextualSpacing/>"] {
+            let body = format!(
+                r#"<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>Prefix</w:t></w:r></w:p>
+                    <w:p/>
+                    <w:p><w:pPr><w:pageBreakBefore/><w:pStyle w:val="Other"/></w:pPr></w:p>"#,
+            );
+            let mut doc = load_body(&body);
+            let range = SelectionRange::collapsed(TextPosition::new(2, 0));
+            let mut executor = CommandExecutor::new();
+            assert_eq!(
+                run_delete(&mut doc, &mut executor, range, DeleteDirection::Backward),
+                Some(SelectionRange::collapsed(TextPosition::new(1, 0)))
+            );
+            assert_eq!(doc.paragraph_count(), 2);
+            assert_eq!(
+                executor.next_undo_render_footprint(),
+                Some(HistoryRenderFootprint::Structural),
+                "{properties}",
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_join_with_keep_next_can_reflow_the_preceding_group() {
+        let mut doc = load_body(
+            r#"<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>Prefix</w:t></w:r></w:p>
+                <w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>Tail</w:t></w:r></w:p>
+                <w:p/>"#,
+        );
+        let range = SelectionRange::collapsed(TextPosition::new(2, 0));
+        let mut executor = CommandExecutor::new();
+        assert_eq!(
+            run_delete(&mut doc, &mut executor, range, DeleteDirection::Backward),
+            Some(SelectionRange::collapsed(TextPosition::new(1, 4)))
+        );
+        assert_eq!(doc.paragraph_count(), 2);
+        assert_eq!(
+            executor.next_undo_render_footprint(),
+            Some(HistoryRenderFootprint::Structural),
+        );
     }
 
     #[test]
