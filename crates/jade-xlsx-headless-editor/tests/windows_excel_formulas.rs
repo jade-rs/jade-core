@@ -2373,6 +2373,20 @@ fn windows_excel_negative_binomial_wide_mass() {
     ));
 }
 
+#[test]
+fn windows_excel_complex_grammar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-grammar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_complex_grammar_edges() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-grammar-edges.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
