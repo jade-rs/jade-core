@@ -1,5 +1,4 @@
 use crate::constants::EXCEL_PRECISION;
-use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::statistical::count_and_average::StatisticalArgumentMode;
 use crate::functions::util::{excel_sin_cos, EXCEL_TRIG_ANGLE_LIMIT};
@@ -256,7 +255,7 @@ impl<'a> Model<'a> {
     /// Generally each argument is evaluated and the result is converted to a number. However there are some special
     /// cases:
     /// - **Args evaluating to CalcResult::Range**: The sum of all the numbers in the range is calculated. No
-    ///   conversions are performed, non-numeric values are ignored and errors are propagated.
+    ///   conversions are performed, and non-numeric values are ignored.
     /// - **Args evaluating to CalcResult::Error**: Errors are propagated.
     pub(crate) fn fn_sum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
@@ -265,68 +264,16 @@ impl<'a> Model<'a> {
 
         let mut result = 0.0;
         let mut last_addends = (0.0, 0.0);
-        let mut add = |value| {
-            last_addends = (result, value);
-            result += value;
-        };
-        for arg in args {
-            // A single-cell reference uses the same conversion rules as any range.
-            let value = match arg {
-                Node::ReferenceKind { .. }
-                | Node::FunctionKind {
-                    kind: crate::functions::Function::If | crate::functions::Function::Index,
-                    ..
-                } => self.evaluate_node_with_reference(arg, cell),
-                _ => self.evaluate_node_in_context(arg, cell),
-            };
-
-            let value = match value.into_reference_areas() {
-                Ok(areas) => {
-                    if let Err(error) = self.visit_reference_values(areas, cell, |value| {
-                        match value {
-                            CalcResult::Number(value) => add(value),
-                            error @ CalcResult::Error { .. } => return Err(error),
-                            _ => {}
-                        }
-                        Ok(())
-                    }) {
-                        return error;
-                    }
-                    continue;
-                }
-                Err(value) => value,
-            };
-            match value {
-                CalcResult::Array(array) => {
-                    for row in array {
-                        for value in row {
-                            match value {
-                                ArrayNode::Number(value) => {
-                                    add(value);
-                                }
-                                ArrayNode::Error(error) => {
-                                    return CalcResult::Error {
-                                        error,
-                                        origin: cell,
-                                        message: "Error in array".to_string(),
-                                    }
-                                }
-                                _ => {
-                                    // We ignore booleans and strings
-                                }
-                            }
-                        }
-                    }
-                }
-                error @ CalcResult::Error { .. } => return error,
-                calc_result => {
-                    let cast_result = self.cast_to_number(calc_result, cell);
-                    match cast_result {
-                        Ok(f) => add(f),
-                        Err(s) => return s,
-                    }
-                }
-            };
+        if let Err(error) = self.for_each_statistical_argument_value(
+            args,
+            cell,
+            StatisticalArgumentMode::Sum,
+            |value| {
+                last_addends = (result, value);
+                result += value;
+            },
+        ) {
+            return error;
         }
         CalcResult::from_number(
             crate::arithmetic::correct_cancellation(last_addends.0, last_addends.1, result),
