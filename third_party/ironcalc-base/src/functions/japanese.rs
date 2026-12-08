@@ -465,20 +465,24 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let range = match self.get_reference(&args[0], cell) {
-            Ok(range) => range,
-            Err(_) => return CalcResult::new_error(Error::NA, cell, "Not a reference".into()),
+        let (left, right) = match self.evaluate_node_with_reference(&args[0], cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => (left, right),
+            error @ CalcResult::Error { .. } => return error,
+            CalcResult::ReferenceUnion(_) => {
+                return CalcResult::new_error(Error::NA, cell, "Expected one reference area".into())
+            }
+            _ => return CalcResult::new_error(Error::VALUE, cell, "Expected reference".into()),
         };
-        let Some(sheet) = self.workbook.worksheets.get(range.left.sheet as usize) else {
+        let Some(sheet) = self.workbook.worksheets.get(left.sheet as usize) else {
             return CalcResult::new_error(Error::REF, cell, "Invalid worksheet".into());
         };
         let mut text = String::new();
-        for row in range.left.row..=range.right.row {
-            for column in range.left.column..=range.right.column {
+        for row in left.row..=right.row {
+            for column in left.column..=right.column {
                 let Some(Cell::SharedString { si, .. }) = sheet.cell(row, column) else {
                     continue;
                 };
-                if let Some(reading) = crate::phonetic::reading(range.left.sheet, row, column) {
+                if let Some(reading) = crate::phonetic::reading(left.sheet, row, column) {
                     text.push_str(&reading);
                 } else if let Some(value) = self.workbook.shared_strings.get(*si as usize) {
                     text.push_str(value);

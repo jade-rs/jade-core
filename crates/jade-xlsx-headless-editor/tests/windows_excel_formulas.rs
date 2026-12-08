@@ -4348,6 +4348,13 @@ fn windows_excel_datestring_formatted_text_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_phonetic_reference_errors() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-phonetic-reference-errors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
