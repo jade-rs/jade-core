@@ -87,7 +87,7 @@ impl<'a> Model<'a> {
             operands.push(order.clone());
         }
         self.map_scalar_arguments(&operands, cell, |model, values| {
-            let number = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let number = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
