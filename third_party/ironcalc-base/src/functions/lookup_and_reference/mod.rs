@@ -3,6 +3,7 @@ use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::formatter::format::parse_conversion_number_text;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
     utils::ParsedReference,
@@ -143,7 +144,9 @@ fn lookup_index(
                 let lookup_value = lookup_value.clone();
                 Box::new(move |x| compare_lookup_values(x, &lookup_value) == 0)
             };
-        search_vector.iter().position(result_matches)
+        search_vector.iter().position(|key| {
+            !matches!(key, CalcResult::EmptyCell | CalcResult::EmptyArg) && result_matches(key)
+        })
     }
 }
 
@@ -452,131 +455,74 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// HLOOKUP(lookup_value, table_array, row_index, [is_sorted])
-    /// We look for `lookup_value` in the first row of table array
-    /// We return the value in row `row_index` of the same column in `table_array`
-    /// `is_sorted` is true by default and assumes that values in first row are ordered
     pub(crate) fn fn_hlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 4 || args.len() < 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let lookup_value = self.evaluate_node_in_context(&args[0], cell);
-        if lookup_value.is_error() {
-            return lookup_value;
-        }
-        let row_index = match self.get_number(&args[2], cell) {
-            Ok(v) => v.floor() as i32,
-            Err(s) => return s,
-        };
-        let is_sorted = if args.len() == 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(v) => v,
-                Err(s) => return s,
-            }
-        } else {
-            true
-        };
-        let range = self.evaluate_node_in_context(&args[1], cell);
-        let table = match range {
-            CalcResult::Range { left, right } => LookupTable::Range { left, right },
-            CalcResult::Array(array) => LookupTable::Array(array),
-            error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(_) => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
-            _ => {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
-        };
-        // `row_index` is 1-based and must point inside the table
-        if row_index < 1 || row_index > table.rows() {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
-        }
-        // We look for `lookup_value` in the first row of the table
-        let search_vector = table.first_row(self, cell);
-        match lookup_index(&lookup_value, &search_vector, is_sorted) {
-            Some(column) => table.get(self, row_index - 1, column as i32, cell),
-            None => CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Not found".to_string(),
-            },
-        }
+        self.table_lookup(args, cell, true)
     }
 
-    /// VLOOKUP(lookup_value, table_array, row_index, [is_sorted])
-    /// We look for `lookup_value` in the first column of table array
-    /// We return the value in column `column_index` of the same row in `table_array`
-    /// `is_sorted` is true by default and assumes that values in first column are ordered
     pub(crate) fn fn_vlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 4 || args.len() < 3 {
+        self.table_lookup(args, cell, false)
+    }
+
+    fn table_lookup(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        horizontal: bool,
+    ) -> CalcResult {
+        if !(3..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
         let lookup_value = self.evaluate_node_in_context(&args[0], cell);
         if lookup_value.is_error() {
             return lookup_value;
         }
-        let column_index = match self.get_number(&args[2], cell) {
-            Ok(v) => v.floor() as i32,
-            Err(s) => return s,
-        };
-        let is_sorted = if args.len() == 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(v) => v,
-                Err(s) => return s,
-            }
-        } else {
-            true
-        };
-        let range = self.evaluate_node_in_context(&args[1], cell);
-        let table = match range {
-            CalcResult::Range { left, right } => LookupTable::Range { left, right },
-            CalcResult::Array(array) => LookupTable::Array(array),
+        let table = match self.evaluate_node_with_reference(&args[1], cell) {
+            CalcResult::Range { left, right } => Some(LookupTable::Range { left, right }),
+            CalcResult::Array(array) => Some(LookupTable::Array(array)),
             error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(_) => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
+            CalcResult::String(text)
+                if parse_conversion_number_text(&text, self.locale).is_none() =>
+            {
+                return CalcResult::new_error(Error::VALUE, cell, "Range expected".into());
             }
-            _ => {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
+            _ => None,
         };
-        // `column_index` is 1-based and must point inside the table
-        if column_index < 1 || column_index > table.columns() {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
-        }
-        // We look for `lookup_value` in the first column of the table
-        let search_vector = table.first_column(self, cell);
-        match lookup_index(&lookup_value, &search_vector, is_sorted) {
-            Some(row) => table.get(self, row as i32, column_index - 1, cell),
-            None => CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Not found".to_string(),
+        let index = match self.get_number_with_finite_text(&args[2], cell) {
+            // Excel rounds up just below an integer before truncating the index.
+            Ok(value) => (value + 0.000_000_238_42).floor() as i32,
+            Err(error) => return error,
+        };
+        let approximate = match args.get(3) {
+            Some(argument) => match self.get_boolean(argument, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             },
+            None => true,
+        };
+
+        let not_found = CalcResult::new_error(Error::NA, cell, "Not found".into());
+        let Some(table) = table else {
+            return not_found;
+        };
+        let (keys, extent) = if horizontal {
+            (table.first_row(self, cell), table.rows())
+        } else {
+            (table.first_column(self, cell), table.columns())
+        };
+        let Some(position) = lookup_index(&lookup_value, &keys, approximate) else {
+            return not_found;
+        };
+
+        if index < 1 {
+            return CalcResult::new_error(Error::VALUE, cell, "Index must be positive".into());
+        }
+        if index > extent {
+            return CalcResult::new_error(Error::REF, cell, "Index outside the table".into());
+        }
+        if horizontal {
+            table.get(self, index - 1, position as i32, cell)
+        } else {
+            table.get(self, position as i32, index - 1, cell)
         }
     }
 
