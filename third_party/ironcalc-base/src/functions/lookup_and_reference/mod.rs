@@ -521,6 +521,41 @@ impl<'a> Model<'a> {
         self.table_lookup(args, cell, false)
     }
 
+    fn table_lookup_index(
+        &mut self,
+        argument: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<i32>, CalcResult> {
+        let (value, referenced) = self.evaluate_operand_with_reference_origin(argument, cell);
+        let collection = referenced || matches!(value, CalcResult::Array(_));
+        let value = match value {
+            CalcResult::Range { left, right } => {
+                implicit_intersection(&cell, &Range { left, right })
+                    .map(|at| self.evaluate_cell(at))
+            }
+            CalcResult::Array(values) => values
+                .first()
+                .and_then(|row| row.first())
+                .map(|item| array_node_to_calc_result(item, cell)),
+            value => Some(value),
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        match self.cast_to_localized_argument_number(&value, cell) {
+            // Excel rounds up just below an integer before truncating the index.
+            Ok(value) => Ok(Some((value + 0.000_000_238_42).floor() as i32)),
+            Err(
+                error @ CalcResult::Error {
+                    error: Error::CIRC, ..
+                },
+            ) => Err(error),
+            // A failed collection conversion is reported only after a key matches.
+            Err(_) if collection => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn table_lookup(
         &mut self,
         args: &[Node],
@@ -546,9 +581,8 @@ impl<'a> Model<'a> {
             }
             _ => None,
         };
-        let index = match self.get_formatted_argument_number(&args[2], cell) {
-            // Excel rounds up just below an integer before truncating the index.
-            Ok(value) => (value + 0.000_000_238_42).floor() as i32,
+        let index = match self.table_lookup_index(&args[2], cell) {
+            Ok(index) => index,
             Err(error) => return error,
         };
         let approximate = match args.get(3) {
@@ -572,6 +606,13 @@ impl<'a> Model<'a> {
             return not_found;
         };
 
+        let Some(index) = index else {
+            return CalcResult::new_error(
+                Error::REF,
+                cell,
+                "Invalid index in a reference or array".into(),
+            );
+        };
         if index < 1 {
             return CalcResult::new_error(Error::VALUE, cell, "Index must be positive".into());
         }
