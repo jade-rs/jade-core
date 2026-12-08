@@ -672,9 +672,8 @@ impl<'a> Model<'a> {
     }
 
     /// ROWS and COLUMNS of something that is not a reference (Jade): an array
-    /// constant or a dynamic array's result has its own shape, and a single
-    /// value is one row by one column. `not_a_reference` is returned when the
-    /// argument is neither.
+    /// constant or a dynamic array's result has its own shape, and a numeric
+    /// scalar is one row by one column.
     fn array_extent(
         &mut self,
         node: &Node,
@@ -687,9 +686,7 @@ impl<'a> Model<'a> {
                 let columns = rows.first().map_or(0, |row| row.len());
                 CalcResult::Number(pick(rows.len(), columns) as f64)
             }
-            CalcResult::Number(_) | CalcResult::String(_) | CalcResult::Boolean(_) => {
-                CalcResult::Number(1.0)
-            }
+            CalcResult::Number(_) => CalcResult::Number(1.0),
             error @ CalcResult::Error { .. } => error,
             _ => not_a_reference,
         }

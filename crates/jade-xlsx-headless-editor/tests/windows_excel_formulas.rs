@@ -2708,6 +2708,13 @@ fn windows_excel_paired_scalar_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_reference_dimensions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-dimensions.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
