@@ -258,19 +258,19 @@ impl<'a> Model<'a> {
         }
 
         // number_s
-        let number_s = match self.get_formatted_argument_number(&args[0], cell) {
+        let number_s = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // trials
-        let trials = match self.get_formatted_argument_number(&args[1], cell) {
+        let trials = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // probability_s
-        let p = match self.get_formatted_argument_number(&args[2], cell) {
+        let p = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -351,19 +351,19 @@ impl<'a> Model<'a> {
         }
 
         // trials
-        let trials = match self.get_formatted_argument_number(&args[0], cell) {
+        let trials = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // probability_s
-        let p = match self.get_formatted_argument_number(&args[1], cell) {
+        let p = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // number_s (lower)
-        let number_s = match self.get_formatted_argument_number(&args[2], cell) {
+        let number_s = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -371,7 +371,7 @@ impl<'a> Model<'a> {
         // number_s2 (upper, optional)
         let number_s2 = match args.get(3) {
             None | Some(Node::EmptyArgKind) => number_s,
-            Some(upper) => match self.get_formatted_argument_number(upper, cell) {
+            Some(upper) => match self.get_localized_argument_number(upper, cell) {
                 Ok(value) => value,
                 Err(error) => return error,
             },
@@ -434,19 +434,19 @@ impl<'a> Model<'a> {
         }
 
         // trials
-        let trials = match self.get_formatted_argument_number(&args[0], cell) {
+        let trials = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // probability_s
-        let p = match self.get_formatted_argument_number(&args[1], cell) {
+        let p = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // alpha
-        let alpha = match self.get_formatted_argument_number(&args[2], cell) {
+        let alpha = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -512,15 +512,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let number_f = match self.get_formatted_argument_number(&args[0], cell) {
+        let number_f = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let number_s = match self.get_formatted_argument_number(&args[1], cell) {
+        let number_s = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let probability_s = match self.get_formatted_argument_number(&args[2], cell) {
+        let probability_s = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
