@@ -152,6 +152,16 @@ fn compute_ipmt(
     )
 }
 
+fn validate_installment_period(period: f64, period_count: f64) -> Result<(), (Error, String)> {
+    if period < 1.0 || period >= period_count + 1.0 {
+        return Err((
+            Error::NUM,
+            format!("Period must be between 1 and {}", period_count + 1.0),
+        ));
+    }
+    Ok(())
+}
+
 fn compute_installment_interest(
     rate: f64,
     period: f64,
@@ -160,12 +170,7 @@ fn compute_installment_interest(
     period_start: bool,
     payment: f64,
 ) -> Result<f64, (Error, String)> {
-    if period < 1.0 || period >= period_count + 1.0 {
-        return Err((
-            Error::NUM,
-            format!("Period must be between 1 and {}", period_count + 1.0),
-        ));
-    }
+    validate_installment_period(period, period_count)?;
     if period == 1.0 && period_start {
         Ok(0.0)
     } else {
@@ -200,6 +205,10 @@ fn compute_ppmt(
     future_value: f64,
     period_start: bool,
 ) -> Result<f64, (Error, String)> {
+    let total_value = present_value + future_value;
+    if !total_value.is_finite() {
+        return Err((Error::NUM, "Invalid result".to_string()));
+    }
     let payment = compute_payment(
         rate,
         period_count,
@@ -207,15 +216,28 @@ fn compute_ppmt(
         future_value,
         period_start,
     )?;
-    let ipmt = compute_installment_interest(
-        rate,
-        period,
-        period_count,
-        present_value,
-        period_start,
-        payment,
-    )?;
-    Ok(payment - ipmt)
+    validate_installment_period(period, period_count)?;
+    if rate == 0.0 || (period_start && period == 1.0) {
+        return Ok(payment);
+    }
+
+    // Compute the principal directly so subtracting the interest does not cancel it.
+    let log_rate = rate.ln_1p();
+    let elapsed = period - if period_start { 2.0 } else { 1.0 };
+    let full_growth = period_count * log_rate;
+    let (growth, rate_factor) = if rate > 0.0 {
+        (
+            ((elapsed - period_count) * log_rate).exp(),
+            rate / (-full_growth).exp_m1(),
+        )
+    } else {
+        ((elapsed * log_rate).exp(), -rate / full_growth.exp_m1())
+    };
+    let principal = total_value * rate_factor * growth;
+    if !principal.is_finite() {
+        return Err((Error::NUM, "Invalid result".to_string()));
+    }
+    Ok(principal)
 }
 
 // These formulas revolve around compound interest and annuities.
