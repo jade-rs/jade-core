@@ -34,6 +34,26 @@ fn inverse_sine(value: f64) -> f64 {
     libm::asin(value)
 }
 
+fn round_extended_sum(larger: f64, smaller: f64) -> f64 {
+    let sum = larger + smaller;
+    if !sum.is_finite() || sum.to_bits() & 1 == 0 {
+        return sum;
+    }
+    // Excel rounds to a 64-bit significand before rounding the sum to binary64.
+    // Only an odd result within half an extended ULP of the midpoint can change.
+    let residual = smaller - (sum - larger);
+    let adjacent = if residual < 0.0 {
+        sum.next_down()
+    } else {
+        sum.next_up()
+    };
+    if residual.abs() >= (adjacent - sum).abs() * (0.5 - 1.0 / 4096.0) {
+        adjacent
+    } else {
+        sum
+    }
+}
+
 fn round_formula_number(
     value: f64,
     decimals: f64,
@@ -729,9 +749,19 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_asin, |f| Ok(inverse_sine(f)));
     single_number_fn!(fn_acos, |f| Ok(FRAC_PI_2 - inverse_sine(f)));
     single_number_fn!(fn_atan, |f| Ok(f64::atan(f)));
-    single_number_fn!(fn_asinh, |f| Ok(f64::asinh(f)));
-    single_number_fn!(fn_acosh, |f| Ok(f64::acosh(f)));
-    single_number_fn!(fn_atanh, |f| Ok(f64::atanh(f)));
+    single_number_fn!(fn_asinh, |f: f64| {
+        let magnitude = f.abs();
+        let root = (magnitude * magnitude + 1.0).sqrt();
+        Ok(round_extended_sum(root, magnitude).ln().copysign(f))
+    });
+    single_number_fn!(fn_acosh, |f: f64| {
+        if f < 1.0 {
+            return Err(Error::NUM);
+        }
+        let root = (f * f - 1.0).sqrt();
+        Ok(round_extended_sum(f, root).ln())
+    });
+    single_number_fn!(fn_atanh, |f| Ok(libm::atanh(f)));
     single_number_fn!(fn_abs, |f| Ok(f64::abs(f)));
     single_number_fn!(fn_sqrt, |f| if f < 0.0 {
         Err(Error::NUM)

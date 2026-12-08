@@ -2589,6 +2589,20 @@ fn windows_excel_inverse_circular_holdout() {
     ));
 }
 
+#[test]
+fn windows_excel_inverse_hyperbolic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-inverse-hyperbolic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_asinh_midpoints() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-asinh-midpoints.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
