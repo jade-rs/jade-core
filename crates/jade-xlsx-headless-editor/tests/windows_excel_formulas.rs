@@ -4162,6 +4162,13 @@ fn windows_excel_t_test_formatted_operands() {
     ));
 }
 
+#[test]
+fn windows_excel_bahttext_formatted_rounding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bahttext-formatted-rounding.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
