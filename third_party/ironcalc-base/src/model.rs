@@ -1145,7 +1145,7 @@ impl<'a> Model<'a> {
                 right,
             } => self.map_scalar_values_with_singleton_references(right, cell, |_, value| value),
             UnaryKind { kind, right } => self.map_scalar_values(right, cell, |model, value| {
-                let number = match model.cast_to_number(value, cell) {
+                let number = match model.cast_to_localized_argument_number(&value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
