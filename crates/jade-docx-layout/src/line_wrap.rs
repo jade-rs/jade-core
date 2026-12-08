@@ -7724,6 +7724,10 @@ pub struct TabStopSegment {
     pub end_offset: usize,
     pub start_x: f64,
     pub end_x: f64,
+    /// Use the measured stop rather than the fitting gap when positioning the next glyph.
+    pub reanchor_after_picture_field: bool,
+    /// This picture field changes the line placement of its keepNext group.
+    pub wraps_authored_picture_field: bool,
     /// Width the tab gave up to a final comma or full stop that would end
     /// past the edge (`shrink_tab_for_final_mark`).
     pub closed_for_final_mark: f64,
@@ -9810,6 +9814,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
     let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
     let mut picture_tab_end_spaces = None;
+    let mut blank_picture_line: Option<usize> = None;
+    let mut keep_picture_tab_spaces_on_wrap = false;
+    let mut split_right_picture_tab_field = false;
+    let mut signed_picture_field_before_tab = false;
+    let mut split_picture_field_before_left_position = false;
     let mut pending_leading_width = 0.0;
     let mut arabic_span = ArabicWrapSpan::default();
     let mut snap_to_chars_cell_width_cache: FxHashMap<SnapToCharsCacheKey, f64> =
@@ -9827,6 +9836,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .positional_tabs
         .as_deref()
         .map(|stops| (stops, stops.is_sorted_by_key(|stop| stop.ordinal)));
+    let positional_tab_at = |ordinal| {
+        let (stops, sorted) = positional_tab_stops?;
+        if sorted {
+            let index = stops.partition_point(|stop| stop.ordinal < ordinal);
+            stops.get(index).filter(|stop| stop.ordinal == ordinal)
+        } else {
+            stops.iter().find(|stop| stop.ordinal == ordinal)
+        }
+    };
     let windows_tabs = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && matches!(
@@ -10119,7 +10137,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let cursor_x = line_origin + current_width;
                 // An absolute position tab goes to its own position, whatever
                 // the tab stops say.
-                let positional = positional_tab_stops.and_then(|(stops, sorted)| {
+                let positional = positional_tab_stops.and_then(|_| {
                     let local = grapheme_start_abs.saturating_sub(base_offset);
                     if local < tab_offset {
                         (tab_offset, tab_ordinal) = (0, 0);
@@ -10129,13 +10147,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .filter(|&&byte| byte == b'\t')
                         .count();
                     tab_offset = local;
-                    if sorted {
-                        let index = stops.partition_point(|stop| stop.ordinal < tab_ordinal);
-                        stops.get(index).filter(|stop| stop.ordinal == tab_ordinal)
-                    } else {
-                        stops.iter().find(|stop| stop.ordinal == tab_ordinal)
-                    }
-                    .copied()
+                    positional_tab_at(tab_ordinal).copied()
                 });
                 let mirror_tab = paragraph_style.bidi
                     && paragraph_style.word_platform
@@ -10175,6 +10187,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             &paragraph_style.tab_stops,
                         ),
                     };
+                // A right picture field can leave a word with nonbreaking
+                // spaces on the next line. Its fitted and painted widths may
+                // differ, so position the default tab from the measured stop.
+                let picture_field_successor =
+                    signed_picture_field_before_tab && positional.is_none();
+                let reanchor_after_picture_field = split_right_picture_tab_field
+                    && positional.is_none()
+                    && paragraph_style.tab_stops.is_empty()
+                    && current_line_tab_stops.is_empty()
+                    && current_line_clusters.last().is_some_and(|cluster| {
+                        matches!(cluster.text.as_str(), "\u{a0}" | "\u{2007}" | "\u{202f}")
+                    });
+                let follows_split_picture_field = split_picture_field_before_left_position
+                    && positional.is_some_and(|stop| stop.alignment == TabAlignment::Left);
+                let following_position =
+                    positional.and_then(|stop| positional_tab_at(stop.ordinal + 1));
                 let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
                 let normal_windows_tabs = windows_tabs
@@ -10238,6 +10266,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         width: Some(0.0),
                         previous_width: None,
                         ends_at_tab: false,
+                        ends_at_picture_break: false,
+                        retained_space_before_hard_break: false,
+                        ideographic_space_before_hard_break: false,
                         paragraph_end_space_start: None,
                         with_space: 0.0,
                         glyph_width: 0.0,
@@ -10293,22 +10324,39 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         if !fits_visible_field {
                             return prefix.width;
                         }
-                        // The last word can move with an ordinary tab at a
-                        // right indent while the rest of the picture field
-                        // stays aligned on this line.
+                        // Word can move the last word off the aligned picture
+                        // line before resolving the following tab.
                         if signed_picture_field
                             && paragraph_style.right_indent > f64::EPSILON
                             && prefix.ends_at_tab
-                            && paragraph_style.tab_stops.is_empty()
-                            && positional_tab_stops.is_some_and(|(stops, _)| stops.len() == 1)
-                            && find_next_tab_stop(
-                                paragraph_style,
-                                frame_base_x,
-                                target_x,
-                                &paragraph_style.tab_stops,
-                            )
-                            .0 > line_origin + current_available + WRAP_FIT_TOLERANCE_PX
                         {
+                            let (stops, _) = positional_tab_stops?;
+                            let moves_last_word = if stops.len() == 1 {
+                                let (next_stop, _, _) = find_next_tab_stop(
+                                    paragraph_style,
+                                    frame_base_x,
+                                    target_x,
+                                    &paragraph_style.tab_stops,
+                                );
+                                next_stop > line_origin + current_available + WRAP_FIT_TOLERANCE_PX
+                            } else {
+                                following_position.is_some_and(|stop| {
+                                    matches!(
+                                        stop.alignment,
+                                        TabAlignment::Left | TabAlignment::Center
+                                    ) && positional_tab_target(
+                                        stop,
+                                        paragraph_style,
+                                        frame_base_x,
+                                        frame_right_edge,
+                                        windows_tabs,
+                                    )
+                                    .0 < target_x
+                                })
+                            };
+                            if !moves_last_word {
+                                return None;
+                            }
                             return prefix.width.and_then(|width| {
                                 if width + WRAP_FIT_TOLERANCE_PX >= visible_segment_width {
                                     prefix.previous_width
@@ -10322,6 +10370,28 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     });
                 let complete_picture_field =
                     signed_picture_field && fits_visible_field && fitting_width.is_none();
+                let picture_field_has_break = fitting_prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.ends_at_picture_break);
+                signed_picture_field_before_tab = signed_picture_field
+                    && (picture_field_has_break
+                        || fitting_prefix
+                            .as_ref()
+                            .is_some_and(|prefix| prefix.ends_at_tab))
+                    && positional_tab_stops.is_some_and(|(stops, _)| stops.len() == 1);
+                split_picture_field_before_left_position = signed_picture_field
+                    && paragraph_style.right_indent > f64::EPSILON
+                    && fitting_width.is_some()
+                    && fitting_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.ends_at_tab)
+                    && following_position.is_some_and(|stop| stop.alignment == TabAlignment::Left);
+                split_right_picture_tab_field = signed_picture_field
+                    && negative_right_indent
+                    && fitting_width.is_some_and(|width| width > 0.0)
+                    && fitting_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.ends_at_tab);
                 // Before an authored break, Word aligns the moved picture field through
                 // its last visible advance for center and indented right stops.
                 let next_line_field_width = segment_width
@@ -10351,6 +10421,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 {
                     target_x = frame_right_edge;
                 }
+                let retain_picture_spaces_on_wrap = (split_picture_field_before_left_position
+                    && !fits_visible_field)
+                    || signed_picture_field_before_tab
+                        && fitting_width.is_some()
+                        && (picture_field_has_break
+                            || negative_right_indent && !paragraph_style.tab_stops.is_empty() && {
+                                let (stop, alignment, _) = find_next_tab_stop(
+                                    paragraph_style,
+                                    frame_base_x,
+                                    target_x,
+                                    &paragraph_style.tab_stops,
+                                );
+                                alignment == TabAlignment::Left
+                                    && stop >= line_origin + current_available
+                                    && paragraph_style.is_authored_tab_target(frame_base_x, stop)
+                            });
                 let aligned_width = fitting_width
                     .map(|width| {
                         // With no preceding text, Word aligns the emergency
@@ -10439,6 +10525,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         (start, (field_end > origin + available).then_some(field_end))
                     };
                 let mut previous_width = current_width;
+                let mut wraps_authored_picture_field = false;
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
@@ -10458,6 +10545,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     || paragraph_style.line_base_width(frame_available, lines.len())
                         < frame_available - f64::EPSILON;
                 let beyond_frame = target_x > line_origin + effective_available;
+                // The ordinary authored tab following a right picture field
+                // can retain its text outside the paragraph's right edge.
+                if picture_field_successor
+                    && authored_stop
+                    && alignment == TabAlignment::Left
+                    && target_x >= line_origin + current_available
+                {
+                    authored_field_end_x = Some(line_origin + desired_width + segment_width);
+                }
                 // Legacy Word retains text at a stop beyond the frame. Beside
                 // a float, the first tab can still move with its preceding text.
                 let continues_past_frame = legacy_tabs
@@ -10545,14 +10641,28 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             paragraph_style.line_base_x(frame_base_x, next_line_index),
                             next_target_x,
                         );
+                    let retry_authored_picture_successor = picture_field_successor
+                        && windows_authored_tabs
+                        && next_alignment == TabAlignment::Left
+                        && paragraph_style.is_authored_tab_target(
+                            paragraph_style.line_base_x(frame_base_x, next_line_index),
+                            next_target_x,
+                        );
                     if move_tab_and_field
                         || move_left_position_tab
                         || retry_aligned_stop
+                        || retry_authored_picture_successor
                         || next_desired_width + visible_segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
                         || at_float_edge
                         || move_tab_to_own_line
                     {
+                        wraps_authored_picture_field = follows_split_picture_field
+                            && move_left_position_tab
+                            || retry_authored_picture_successor
+                                && next_desired_width + visible_segment_width
+                                    > next_effective_available + WRAP_FIT_TOLERANCE_PX
+                                && next_target_x < next_line_origin + next_available;
                         lines.push(WrappedLine {
                             segments: std::mem::take(&mut current_line),
                             break_kind: LineBreakKind::Soft,
@@ -10616,6 +10726,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         desired_width = field_start - line_origin;
                     }
                 }
+                if let Some(index) = blank_picture_line.take().filter(|&index| {
+                    picture_field_successor
+                        && alignment != TabAlignment::Bar
+                        && lines.len() == index + 2
+                        && matches!(lines[index + 1].break_kind, LineBreakKind::Hard(_))
+                        && gap_end + visible_segment_width
+                            <= line_origin + current_available + WRAP_FIT_TOLERANCE_PX
+                }) {
+                    if let Some(tab) = lines[index].tab_stops.last_mut() {
+                        tab.wraps_authored_picture_field = true;
+                    }
+                }
                 let gap_width = (desired_width - previous_width).max(0.0);
                 if let Some(leader) = measure_tab_leader(
                     ctx,
@@ -10634,18 +10756,37 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // following text and pictures keep the measured origins.
                 picture_tab_space_advances.clear();
                 picture_tab_end_spaces = None;
-                if let Some(prefix) = fitting_prefix.as_ref().filter(|_| complete_picture_field) {
+                keep_picture_tab_spaces_on_wrap = retain_picture_spaces_on_wrap;
+                if let Some(prefix) = fitting_prefix
+                    .as_ref()
+                    .filter(|_| complete_picture_field || retain_picture_spaces_on_wrap)
+                {
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
-                    picture_tab_end_spaces = prefix
-                        .paragraph_end_space_start
-                        .map(|start| (start, target_x));
+                    if complete_picture_field {
+                        picture_tab_end_spaces =
+                            prefix
+                                .paragraph_end_space_start
+                                .map(|start| PictureTabEndSpaces {
+                                    start,
+                                    right: target_x,
+                                    before_break: picture_field_has_break,
+                                    contains_ideographic_space: prefix
+                                        .ideographic_space_before_hard_break,
+                                });
+                    } else if prefix.retained_space_before_hard_break
+                        && fitting_width.is_some_and(|width| width > 0.0)
+                    {
+                        blank_picture_line = Some(lines.len());
+                    }
                 }
                 current_line_tab_stops.push(TabStopSegment {
                     start_offset: grapheme_start_abs,
                     end_offset: grapheme_end_abs,
                     start_x: gap_start,
                     end_x: gap_start + gap_width,
+                    reanchor_after_picture_field,
+                    wraps_authored_picture_field,
                     closed_for_final_mark: 0.0,
                     legacy_metrics: (legacy_tabs && !paragraph_style.tab_stops.is_empty()).then(
                         || {
@@ -10803,16 +10944,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 } else {
                     None
                 };
-                let picture_tab_space_advance = if current_line_tab_stops.is_empty() {
-                    0.0
-                } else {
-                    picture_tab_space_advances
-                        .iter()
-                        .find_map(|&(offset, advance)| {
-                            (offset == grapheme_start_abs).then_some(advance)
-                        })
-                        .unwrap_or(0.0)
-                };
+                let picture_tab_space_advance =
+                    if current_line_tab_stops.is_empty() && !keep_picture_tab_spaces_on_wrap {
+                        0.0
+                    } else {
+                        picture_tab_space_advances
+                            .iter()
+                            .find_map(|&(offset, advance)| {
+                                (offset == grapheme_start_abs).then_some(advance)
+                            })
+                            .unwrap_or(0.0)
+                    };
                 let isolated_width = marker_gap
                     + computed.advance.total_advance
                     + picture_tab_space_advance
@@ -11125,17 +11267,18 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         .last()
                         .is_some_and(|cluster| is_arabic_letter_cluster(&cluster.text))
                     && next_grapheme.is_some_and(is_arabic_letter_cluster);
-                // A terminal thin space can start a blank continuation
-                // after the visible right-aligned picture field.
-                let wraps_picture_tab_thin_space = grapheme == "\u{2009}"
-                    && !current_line_tab_stops.is_empty()
-                    && picture_tab_end_spaces.is_some_and(|(start, right)| {
-                        grapheme_start_abs >= start
+                // A thin space can wrap after the visible right-aligned picture field.
+                let wraps_picture_tab_space = !current_line_tab_stops.is_empty()
+                    && picture_tab_end_spaces.is_some_and(|spaces| {
+                        (grapheme == "\u{2009}"
+                            || (spaces.contains_ideographic_space
+                                && wraps_in_ideographic_picture_suffix(grapheme)))
+                            && grapheme_start_abs >= spaces.start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
                                 + current_line_indent
                                 + current_width
                                 + candidate_fit_width
-                                > right + WRAP_FIT_TOLERANCE_PX
+                                > spaces.right + WRAP_FIT_TOLERANCE_PX
                     });
                 let fits_with_windows_float_mark = candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && current_line_tab_stops.is_empty()
@@ -11157,7 +11300,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     };
                 // Word for Mac can place an invisible break opportunity on
                 // its own line between overwide glyphs.
-                if (candidate_overflow > WRAP_FIT_TOLERANCE_PX || wraps_picture_tab_thin_space)
+                if (candidate_overflow > WRAP_FIT_TOLERANCE_PX || wraps_picture_tab_space)
                     && (current_width > 0.0
                         || empty_float_segment
                         || (current_line_clusters.last().is_some_and(|cluster| {
@@ -11176,7 +11319,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && (!is_whitespace
                         || wraps_arabic_space
                         || wraps_arabic_nbsp
-                        || wraps_picture_tab_thin_space)
+                        || wraps_picture_tab_space)
                     && !shaped_arabic.is_some_and(|(_, continuation)| continuation)
                     && (!zero_width_oracle_glyph
                         || (mac_overflow && is_word_mac_join_control(grapheme)))
@@ -11185,6 +11328,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !keeps_line_start_forbidden_character
                     && !fits_with_windows_float_mark
                 {
+                    if let Some(tab) = current_line_tab_stops.last_mut().filter(|_| {
+                        wraps_picture_tab_space
+                            && picture_tab_end_spaces.is_some_and(|spaces| spaces.before_break)
+                    }) {
+                        if paragraph_style.right_indent > f64::EPSILON {
+                            tab.wraps_authored_picture_field = true;
+                        } else {
+                            blank_picture_line = Some(lines.len());
+                        }
+                    }
                     if !buffer.is_empty() {
                         let segment_text = std::mem::take(&mut buffer);
                         push_text_segment(
@@ -11406,6 +11559,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 pending_leading_width,
             );
             pending_leading_width = 0.0;
+        }
+    }
+
+    if let Some(index) = blank_picture_line.filter(|&index| {
+        lines.len() == index + 2
+            && matches!(lines[index + 1].break_kind, LineBreakKind::Hard(_))
+            && current_width <= current_available + WRAP_FIT_TOLERANCE_PX
+    }) {
+        if let Some(tab) = lines[index].tab_stops.last_mut() {
+            tab.wraps_authored_picture_field = true;
         }
     }
 
@@ -12848,6 +13011,29 @@ fn find_next_tab_stop(
     (position, TabAlignment::Left, TabLeader::None)
 }
 
+#[derive(Clone, Copy)]
+struct PictureTabEndSpaces {
+    start: usize,
+    right: f64,
+    before_break: bool,
+    contains_ideographic_space: bool,
+}
+
+fn wraps_in_ideographic_picture_suffix(grapheme: &str) -> bool {
+    match grapheme {
+        "\u{00a0}" => false,
+        "\u{2006}" | "\u{2008}" | "\u{205f}" => true,
+        _ => retains_picture_space_before_hard_break(grapheme),
+    }
+}
+
+fn retains_picture_space_before_hard_break(grapheme: &str) -> bool {
+    matches!(
+        grapheme,
+        "\u{00a0}" | "\u{2000}" | "\u{2001}" | "\u{2004}" | "\u{2007}" | "\u{200a}" | "\u{202f}"
+    )
+}
+
 struct TabFieldPrefix {
     capacity: f64,
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
@@ -12855,6 +13041,9 @@ struct TabFieldPrefix {
     width: Option<f64>,
     previous_width: Option<f64>,
     ends_at_tab: bool,
+    ends_at_picture_break: bool,
+    retained_space_before_hard_break: bool,
+    ideographic_space_before_hard_break: bool,
     paragraph_end_space_start: Option<usize>,
     with_space: f64,
     glyph_width: f64,
@@ -13000,6 +13189,11 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut numeric_prefix_ended = false;
     let mut trailing_space = 0.0;
     let mut paragraph_end_space = 0.0;
+    let mut flow_break_space = 0.0;
+    let mut picture_suffix_space = 0.0;
+    let mut picture_suffix_space_start = None;
+    let mut picture_suffix_has_ideographic_space = false;
+    let mut picture_tail_has_retained_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
     let mut run_index = start_run_index;
@@ -13050,6 +13244,11 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
             }
             trailing_space = 0.0;
+            flow_break_space = 0.0;
+            picture_suffix_space = 0.0;
+            picture_suffix_space_start = None;
+            picture_suffix_has_ideographic_space = false;
+            picture_tail_has_retained_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
             state = TextAdvanceState {
@@ -13147,12 +13346,56 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let total = width + character_border_extent_px(previous_border);
                 if let Some(prefix) = fitting_prefix.as_deref_mut() {
                     prefix.ends_at_tab = grapheme == "\t";
+                    let after_break = run_start_aligned + rel_offset + grapheme.len();
+                    prefix.ends_at_picture_break = measured_object
+                        && prefix.trims_space_at_paragraph_end
+                        && !prefix.ends_at_tab
+                        && paragraph_style
+                            .positional_tabs
+                            .as_ref()
+                            .is_some_and(|stops| stops.len() == 1)
+                        && text
+                            .get(after_break..)
+                            .and_then(|tail| {
+                                tail.split([
+                                    '\n',
+                                    jade_docx_reader::PAGE_BREAK_CHAR,
+                                    jade_docx_reader::COLUMN_BREAK_CHAR,
+                                ])
+                                .next()
+                            })
+                            .is_some_and(|tail| {
+                                tail.contains('\t')
+                                    || !tail.trim_start().starts_with(INLINE_OBJECT_TEXT)
+                            });
                     // A break after a picture field can leave its final
                     // blanks outside the width used for tab alignment.
                     if measured_object && grapheme != "\t" {
                         prefix.picture_break_trailing_space = trailing_space;
                     }
-                    if grapheme == "\t"
+                    if prefix.ends_at_picture_break {
+                        if grapheme == "\n" {
+                            prefix.retained_space_before_hard_break =
+                                picture_tail_has_retained_space;
+                            prefix.ideographic_space_before_hard_break =
+                                picture_suffix_has_ideographic_space;
+                            prefix.paragraph_end_space_start =
+                                if picture_suffix_has_ideographic_space {
+                                    picture_suffix_space_start
+                                } else {
+                                    paragraph_end_space_start
+                                };
+                        }
+                        let break_space = if picture_suffix_has_ideographic_space {
+                            picture_suffix_space
+                        } else if grapheme == "\n" {
+                            paragraph_end_space
+                        } else {
+                            flow_break_space
+                        };
+                        prefix.picture_break_trailing_space = break_space;
+                        prefix.trailing_space_before_tab = break_space;
+                    } else if grapheme == "\t"
                         || measured_object
                             && ((prefix.trims_space_at_line_break && grapheme == "\n")
                                 || (prefix.trims_space_at_flow_break
@@ -13293,7 +13536,33 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     trailing_space = 0.0;
                 }
-                if trailing_blank || (measured_object && grapheme == "\u{2009}") {
+                let paragraph_end_blank = trailing_blank
+                    || (measured_object && matches!(grapheme, "\u{2005}" | "\u{2009}"));
+                // Leading figure and narrow no-break spaces stay attached to the preceding text.
+                let extends_picture_suffix =
+                    measured_object && picture_suffix_space_start.is_some();
+                let flow_break_blank = paragraph_end_blank
+                    || measured_object && grapheme == "\u{3000}"
+                    || extends_picture_suffix && grapheme == "\u{2007}";
+                if flow_break_blank {
+                    flow_break_space += space_width;
+                } else {
+                    flow_break_space = 0.0;
+                }
+                if flow_break_blank
+                    || extends_picture_suffix && grapheme == "\u{202f}"
+                    || picture_suffix_has_ideographic_space
+                        && wraps_in_ideographic_picture_suffix(grapheme)
+                {
+                    picture_suffix_space += space_width;
+                    picture_suffix_space_start.get_or_insert(grapheme_start_abs);
+                    picture_suffix_has_ideographic_space |= grapheme == "\u{3000}";
+                } else {
+                    picture_suffix_space = 0.0;
+                    picture_suffix_space_start = None;
+                    picture_suffix_has_ideographic_space = false;
+                }
+                if paragraph_end_blank {
                     paragraph_end_space += space_width;
                     paragraph_end_space_start.get_or_insert(grapheme_start_abs);
                 } else {
@@ -13311,6 +13580,9 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let right_picture_blank = prefix.right_position_tab
                     && measured_object
                     && grapheme.chars().all(char::is_whitespace);
+                picture_tail_has_retained_space = right_picture_blank
+                    && (picture_tail_has_retained_space
+                        || retains_picture_space_before_hard_break(grapheme));
                 if !right_picture_blank
                     && !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte))
                 {

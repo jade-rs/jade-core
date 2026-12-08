@@ -33,8 +33,20 @@ pub struct RevisionView {
 
 impl RevisionView {
     /// Whether the view changes nothing about how markup is drawn.
+    #[inline]
     pub fn is_plain(&self) -> bool {
-        *self == Self::default()
+        let Self {
+            change_bar,
+            author_colors,
+            hidden_authors,
+            hide_insertions_deletions,
+            hide_formatting,
+        } = self;
+        change_bar.is_none()
+            && author_colors.is_empty()
+            && hidden_authors.is_empty()
+            && !hide_insertions_deletions
+            && !hide_formatting
     }
 
     /// Whether `mark` is marked up when markup is shown at all: its kind and

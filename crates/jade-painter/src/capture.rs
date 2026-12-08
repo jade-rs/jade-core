@@ -686,6 +686,11 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         }
     }
 
+    #[inline]
+    fn min_glyph_run_batch_len(&self) -> usize {
+        self.inner.min_glyph_run_batch_len()
+    }
+
     /// A capture declines the batch so the caller draws glyph by glyph; the
     /// pixels are the same and every glyph is recorded.
     fn try_fill_glyph_run_batch(

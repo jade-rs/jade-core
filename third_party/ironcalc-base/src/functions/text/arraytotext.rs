@@ -86,6 +86,7 @@ impl<'a> Model<'a> {
                 );
             }
             error @ CalcResult::Error { .. } => return error,
+            CalcResult::ReferenceUnion(_) => return CalcResult::reference_union_value_error(cell),
             CalcResult::Lambda(_) => {
                 return CalcResult::new_error(
                     Error::VALUE,

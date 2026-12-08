@@ -97,7 +97,7 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         self.map_scalar_values(&args[1], cell, |model, value| {
-            let mut k = match model.cast_to_number(value, cell) {
+            let mut k = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -191,13 +191,13 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         self.map_scalar_arguments(operands, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
             let significance = match values.get(1) {
                 None | Some(CalcResult::EmptyArg) => 3.0,
-                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                Some(value) => match model.cast_to_localized_argument_number(value, cell) {
                     Ok(number) => number.trunc(),
                     Err(error) => return error,
                 },

@@ -57,6 +57,7 @@ use jade_docx_layout::note_area::{
     fitting_note_prefix_height, fitting_note_prefix_height_strict, note_area_top,
     note_line_overflows, reserve_note_area, NoteAreaReserve, MIN_NOTE_LINE_PT,
 };
+use jade_docx_layout::section_columns::{resolve_section_columns, SectionColumnFrame};
 use jade_docx_layout::section_transition::{
     parity_page_advances, resolve_page_margins, resolve_section_transition,
     word_section_text_direction, SectionBreakType, SectionTransition, DEFAULT_MARGIN_PT,
@@ -672,6 +673,7 @@ const BAND_ABOVE_SLACK: f64 = 80.0;
 /// Paragraphs on each side of the edited one whose ink a band may reach and
 /// repaint under its clip; reaching more falls back to the dirty-page render.
 const BAND_MAX_REPAINTED_NEIGHBORS: usize = 2;
+const BAND_PARAGRAPH_WINDOW_RADIUS: usize = BAND_MAX_REPAINTED_NEIGHBORS + 1;
 
 /// Page-local vertical bounds `(top, bottom)` for a band redraw of a single
 /// paragraph, given its page-local start Y, advance-end Y, and last-line
@@ -3165,9 +3167,30 @@ impl ParagraphWrapCacheStats {
 }
 
 #[derive(Debug, Clone)]
+enum ColumnFrames {
+    Single(SectionColumnFrame),
+    Multiple(Vec<SectionColumnFrame>),
+}
+
+impl ColumnFrames {
+    fn as_slice(&self) -> &[SectionColumnFrame] {
+        match self {
+            Self::Single(frame) => std::slice::from_ref(frame),
+            Self::Multiple(frames) => frames,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [SectionColumnFrame] {
+        match self {
+            Self::Single(frame) => std::slice::from_mut(frame),
+            Self::Multiple(frames) => frames,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ColumnLayout {
-    widths: Vec<f64>,
-    offsets: Vec<f64>,
+    frames: ColumnFrames,
     /// Top and bottom coordinates for each band in a right-to-left vertical section.
     vertical_bands: Vec<(f64, f64)>,
     /// Top of a continuous section on the page where it begins.
@@ -3182,42 +3205,32 @@ struct ColumnLayout {
 
 impl ColumnLayout {
     fn single(total_width: f64, margin_left: f64) -> Self {
-        Self::from_widths(vec![total_width.max(1.0)], margin_left, &[])
-    }
-
-    fn from_section(columns: &SectionColumns, total_body_width: f64, margin_left: f64) -> Self {
-        let (offsets, widths): (Vec<_>, Vec<_>) =
-            jade_docx_layout::section_columns::resolve_section_columns(
-                columns,
-                margin_left,
-                total_body_width,
-            )
-            .map(|frame| (frame.left, frame.width))
-            .unzip();
         Self {
-            separator: widths.len() > 1 && columns.separator.unwrap_or(false),
-            widths,
-            offsets,
-            vertical_bands: Vec::new(),
-            section_top: None,
-            flow_bottom: None,
-        }
-    }
-
-    fn from_widths(widths: Vec<f64>, margin_left: f64, gaps: &[f64]) -> Self {
-        let mut offsets = Vec::with_capacity(widths.len());
-        let mut cursor = margin_left;
-        for (idx, width) in widths.iter().enumerate() {
-            offsets.push(cursor);
-            cursor += *width + gaps.get(idx).copied().unwrap_or(0.0);
-        }
-        Self {
-            widths,
-            offsets,
+            frames: ColumnFrames::Single(SectionColumnFrame {
+                left: margin_left,
+                width: total_width.max(1.0),
+            }),
             vertical_bands: Vec::new(),
             section_top: None,
             flow_bottom: None,
             separator: false,
+        }
+    }
+
+    fn from_section(columns: &SectionColumns, total_body_width: f64, margin_left: f64) -> Self {
+        let mut frames = resolve_section_columns(columns, margin_left, total_body_width);
+        let separator = frames.len() > 1 && columns.separator.unwrap_or(false);
+        let frames = if frames.len() == 1 {
+            ColumnFrames::Single(frames.next().unwrap())
+        } else {
+            ColumnFrames::Multiple(frames.collect())
+        };
+        Self {
+            frames,
+            vertical_bands: Vec::new(),
+            section_top: None,
+            flow_bottom: None,
+            separator,
         }
     }
 
@@ -3229,10 +3242,9 @@ impl ColumnLayout {
         height: f64,
     ) -> Self {
         let mut layout = Self::single(width, left);
-        layout.vertical_bands =
-            jade_docx_layout::section_columns::resolve_section_columns(columns, top, height)
-                .map(|frame| (frame.left, frame.right()))
-                .collect();
+        layout.vertical_bands = resolve_section_columns(columns, top, height)
+            .map(|frame| (frame.left, frame.right()))
+            .collect();
         layout.separator = columns.separator.unwrap_or(false);
         layout
     }
@@ -3243,8 +3255,8 @@ impl ColumnLayout {
 
     fn mirror_offsets(&mut self, left: f64, width: f64) {
         let right = left + width;
-        for (offset, column_width) in self.offsets.iter_mut().zip(&self.widths) {
-            *offset = right - (*offset - left) - column_width;
+        for frame in self.frames.as_mut_slice() {
+            frame.left = right - (frame.left - left) - frame.width;
         }
     }
 
@@ -3257,49 +3269,52 @@ impl ColumnLayout {
                 .map(|bands| (bands[0].1 + bands[1].0) / 2.0)
                 .collect();
         }
-        if !self.separator || self.widths.len() < 2 {
+        let frames = self.frames.as_slice();
+        if !self.separator || frames.len() < 2 {
             return Vec::new();
         }
-        let mut positions = Vec::with_capacity(self.widths.len() - 1);
-        for idx in 0..self.widths.len() - 1 {
-            let first_left = self.offsets[idx];
-            let second_left = self.offsets[idx + 1];
-            let gutter_left =
-                (first_left + self.widths[idx]).min(second_left + self.widths[idx + 1]);
-            let gutter_right = first_left.max(second_left);
-            positions.push((gutter_left + gutter_right) / 2.0);
-        }
-        positions
+        frames
+            .windows(2)
+            .map(|pair| {
+                let first = pair[0];
+                let second = pair[1];
+                let gutter_left = (first.left + first.width).min(second.left + second.width);
+                let gutter_right = first.left.max(second.left);
+                (gutter_left + gutter_right) / 2.0
+            })
+            .collect()
+    }
+
+    fn positions_match(&self, other: &Self) -> bool {
+        let position = |frame: &SectionColumnFrame| (frame.left, frame.width);
+        let positions = self.frames.as_slice().iter().map(position);
+        self.vertical_bands == other.vertical_bands
+            && positions.eq(other.frames.as_slice().iter().map(position))
     }
 
     fn count(&self) -> usize {
         if self.has_vertical_bands() {
             self.vertical_bands.len()
         } else {
-            self.widths.len().max(1)
+            self.frames.as_slice().len().max(1)
         }
+    }
+
+    fn frame(&self, index: usize) -> Option<&SectionColumnFrame> {
+        let frames = self.frames.as_slice();
+        frames.get(index).or_else(|| frames.last())
     }
 
     fn start_x(&self, index: usize) -> f64 {
-        if self.widths.is_empty() {
-            return 0.0;
-        }
-        let idx = index.min(self.widths.len() - 1);
-        self.offsets
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| *self.offsets.last().unwrap_or(&0.0))
+        self.frame(index).map_or(0.0, |frame| frame.left)
     }
 
     fn width(&self, index: usize) -> f64 {
-        if self.widths.is_empty() {
-            return 1.0;
-        }
-        let idx = index.min(self.widths.len() - 1);
-        self.widths
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| *self.widths.last().unwrap_or(&1.0))
+        self.frame(index).map_or(1.0, |frame| frame.width)
+    }
+
+    fn widths(&self) -> impl Iterator<Item = f64> + Clone + '_ {
+        self.frames.as_slice().iter().map(|frame| frame.width)
     }
 }
 
@@ -3627,7 +3642,9 @@ impl ResolvedParagraphBorders {
     }
 
     fn closing_edge_extent(&self) -> Option<f64> {
-        self.bottom.as_ref().map(|edge| edge.space_px + edge.width_px)
+        self.bottom
+            .as_ref()
+            .map(|edge| edge.space_px + edge.width_px)
     }
 
     fn incoming_in_flow(
@@ -4223,11 +4240,122 @@ pub struct LocalTextEditCache {
     /// The footnote surface maps belong to the pre-edit snapshot and the edited
     /// body paragraph at this index hosted no note reference or text box.
     footnote_surface_layout: Option<usize>,
-    auxiliary_story_base: Option<(usize, AuxiliaryStoryBaseSnapshot)>,
+    auxiliary_story_base: Option<AuxiliaryStoryBaseEdit>,
     unanchored_footnote_body_count: Option<usize>,
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum AuxiliaryStoryBaseEdit {
+    SingleParagraph {
+        index: usize,
+        snapshot: AuxiliaryStoryBaseSnapshot,
+    },
+    TrailingBody {
+        first: usize,
+        paragraph_count: usize,
+        snapshot: AuxiliaryStoryBaseSnapshot,
+    },
+}
+
+fn trailing_body_edit_paragraphs(
+    model: &WordDocument,
+    first: usize,
+) -> Option<(&Paragraph, Option<&Paragraph>)> {
+    let end = model.paragraph_count();
+    let count = end.checked_sub(first)?;
+    if !matches!(count, 1 | 2)
+        || !(first..end).all(|index| model.is_top_level_body_paragraph_surface(index))
+    {
+        return None;
+    }
+    Some((
+        model.paragraph(first)?,
+        if count == 2 {
+            Some(model.paragraph(first + 1)?)
+        } else {
+            None
+        },
+    ))
+}
+
+fn paragraph_hosts_no_text_boxes(paragraph: &Paragraph) -> bool {
+    paragraph.runs.iter().all(|run| run.text_box.is_none())
+}
+
+fn paragraph_has_band_revision_marks(paragraph: &Paragraph) -> bool {
+    paragraph.properties.as_ref().is_some_and(|props| {
+        props.mark_revision.is_some()
+            || props.has_format_change
+            || props
+                .mark_run_properties
+                .as_ref()
+                .is_some_and(|run| run.change.is_some())
+    }) || paragraph.runs.iter().any(|run| {
+        run.revision.is_some()
+            || run
+                .properties
+                .as_ref()
+                .is_some_and(|props| props.change.is_some())
+    })
+}
+
+fn paragraph_is_plain_for_trailing_band(paragraph: &Paragraph) -> bool {
+    paragraph.comment_ranges.is_empty()
+        && paragraph.comment_markers.is_empty()
+        && !paragraph_has_band_revision_marks(paragraph)
+        && paragraph.properties.as_ref().is_none_or(|props| {
+            props.numbering.is_none()
+                && props.shading.is_none()
+                && props.borders.is_none()
+                && props.frame.is_none()
+                && props.drop_cap.is_none()
+                && props.section.is_none()
+                && props.outline_level.is_none_or(|level| level > 8)
+        })
+        && paragraph.runs.iter().all(|run| {
+            run.text_controls.is_none()
+                && run.field.is_none()
+                && run.image.is_none()
+                && run.text_box.is_none()
+                && run.math.is_none()
+                && run.note_separator.is_none()
+                && !run.has_footnote_ref
+                && !run.has_endnote_ref
+                && run.footnote_reference_ids.is_empty()
+                && run.endnote_reference_ids.is_empty()
+                && run.properties.as_ref().is_none_or(|props| {
+                    props.highlight.is_none() && props.shading.is_none() && props.border.is_none()
+                })
+        })
+}
+
+fn paragraph_is_empty_for_trailing_band(paragraph: &Paragraph) -> bool {
+    paragraph.runs.iter().all(|run| run.text.is_empty())
+        && paragraph_is_plain_for_trailing_band(paragraph)
+}
+
+fn paragraph_is_retainable_terminal_line(paragraph: &Paragraph) -> bool {
+    paragraph_is_plain_for_trailing_band(paragraph)
+        && paragraph.runs.iter().any(|run| !run.text.is_empty())
+        && paragraph.runs.iter().all(|run| {
+            run.hyperlink.is_none()
+                && run.comment_reference_ids.is_empty()
+                && run.properties.as_ref().is_none_or(|props| {
+                    props.underline != Some(true)
+                        && props.strike != Some(true)
+                        && props.double_strike != Some(true)
+                        && props.shadow != Some(true)
+                        && props.outline != Some(true)
+                        && props.emboss != Some(true)
+                        && props.imprint != Some(true)
+                        && props.emphasis.is_none()
+                        && props.effect.is_none()
+                        && props.fit_text.is_none()
+                })
+        })
 }
 
 /// Measured header and footer content heights per physical page.
@@ -4288,7 +4416,8 @@ struct AuxiliaryStoryBaseCache {
 }
 
 /// An already counted value without an Rc/Weak that could force a document
-/// allocation during editing. Only surface-preserving edits may carry it over.
+/// allocation during editing. A change in surface counts requires adjustment
+/// or recomputation.
 #[derive(Clone, Copy)]
 pub(crate) struct AuxiliaryStoryBaseSnapshot(usize);
 
@@ -4631,6 +4760,24 @@ struct LineNumberState {
 }
 
 #[derive(Clone, Debug)]
+struct CachedDrawCommands {
+    unfiltered: Rc<[DrawCommand]>,
+    contains_selection_highlights: bool,
+}
+
+impl From<Vec<DrawCommand>> for CachedDrawCommands {
+    fn from(commands: Vec<DrawCommand>) -> Self {
+        let contains_selection_highlights = commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. }));
+        Self {
+            unfiltered: commands.into(),
+            contains_selection_highlights,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct CachedParagraphRender {
     windows_shading_continuation: bool,
     render_hash: ContentHash,
@@ -4652,7 +4799,7 @@ struct CachedParagraphRender {
     /// This avoids scanning paragraph runs/properties in prefix replay paths.
     numbering_increment: Option<CachedNumberingIncrement>,
     start_numbering_state: Option<NumberingCounterState>,
-    commands: Rc<[DrawCommand]>,
+    commands: CachedDrawCommands,
     selection_text: String,
     selection_lines: Vec<SelectionLineLayout>,
     hyperlink_regions: Vec<CachedHyperlinkRegion>,
@@ -4680,7 +4827,9 @@ impl CachedParagraphRender {
     ) {
         out.reserve(self.hyperlink_regions.len());
         for region in &self.hyperlink_regions {
-            retained.register(out, region.to_public_with_y_offset(offset));
+            if !retained.holds(region.paragraph) {
+                out.push(region.to_public_with_y_offset(offset));
+            }
         }
     }
 
@@ -4701,7 +4850,7 @@ impl CachedParagraphRender {
 
 #[derive(Clone, Debug)]
 struct DeferredCachedDrawEntry {
-    command_sets: Vec<Rc<[DrawCommand]>>,
+    command_sets: Vec<CachedDrawCommands>,
     y_offset: f64,
 }
 
@@ -5287,6 +5436,7 @@ where
     /// only when it can split at all) and clears the flag.
     keep_next_tail_pending: Option<bool>,
     keep_next_tail_bottom: Option<f64>,
+    keep_next_wraps_authored_picture_field: bool,
     /// Measure the rows attached to the preceding paragraph group.
     keep_next_table_prefix: bool,
     /// `w:keepNext` of the body paragraph whose lines `render_text_line` is
@@ -5535,10 +5685,12 @@ where
     /// Falls back to `disable_seek_replay_once` behavior when no valid page-start
     /// snapshot is available for the visible window.
     prefer_visible_window_seek_once: bool,
+    prefer_dirty_page_seek_once: bool,
     /// A band escalation may repaint the whole window from the same unchanged
     /// prefix as its first pass. Consumed at entry and revalidated; never freezes
     /// pagination or permits an ordinary full-layout render to skip the prefix.
     band_retry_seek_once: Option<PageStartSeekSnapshot>,
+    band_retry_keep_next_once: Option<(Rc<Document>, keep_next::BandMeasurements)>,
     margin_bottom: f64,
     /// Distance from the top/bottom page edge to the corresponding auxiliary
     /// story. Defaults to Word's 0.5 inch when `w:pgMar` omits the attribute.
@@ -5632,6 +5784,8 @@ where
     /// layout path for editing. Keys are (physical page, is_header); auxiliary
     /// paragraph indices are rebased to the story's own paragraph indices.
     hf_story_layouts: HashMap<(usize, bool), RefCell<SelectionManager>>,
+    /// Witness from the last whole paint of plain stories on the terminal page.
+    terminal_chrome: Option<TerminalChrome>,
     /// The page-local vertical span of the header (`[0]`) and footer (`[1]`)
     /// story painted on each page (0-based) since that page was last cleared
     /// whole: what its retained pixels hold. A band clear over either would
@@ -6334,6 +6488,9 @@ where
     /// restrict its caret-page clear + paint to `plan.local_top..local_bottom`
     /// on `plan.page` (1-indexed). Cleared at the end of every render pass.
     band_redraw_plan: Option<BandRedrawPlan>,
+    /// The removed empty line's old page-local bounds, captured before the
+    /// join invalidates that paragraph's layout and selection geometry.
+    trailing_join_band_once: Option<TrailingJoinBandCandidate>,
     /// True while a band-redraw clip is set on the canvas context and must be
     /// balanced by a `context.restore()` at render end (or before escalation).
     band_redraw_clip_active: bool,
@@ -6376,6 +6533,7 @@ where
     /// escalation the outer render returns early having reset it; the recursive
     /// full-repaint re-render then sets it as `Full`.
     last_edit_full_page_valid: Option<(usize, EditRenderKind)>,
+    edit_render_painted_pages: Vec<usize>,
     /// The edited paragraph captured at render entry for the edit-pixel-reuse
     /// signal. `forced_dirty_from` is cleared mid-render when a seek is active
     /// (line ~7852), so it cannot be read at the completion point; this snapshot
@@ -6412,6 +6570,10 @@ where
     edit_render_this_pass: bool,
     /// Dirty visible pages a lazy band edit left unpainted (session lifetime).
     band_redraw_skipped_pages: Cell<u64>,
+    /// Skipped table cell fragments kept in place across terminal band seeks.
+    band_redraw_retained_seek_cells: u64,
+    /// Completed clipped page renders that reused both header and footer.
+    band_redraw_retained_chrome_pages: u64,
     band_redraw_fallback_page_not_dirty: Cell<u64>,
     band_redraw_fallback_no_layout: Cell<u64>,
     band_redraw_fallback_unstable: Cell<u64>,
@@ -6494,6 +6656,9 @@ impl EditRenderKind {
 struct BandRedrawPlan {
     /// 1-indexed page number carrying the edited paragraph's band.
     page: usize,
+    retains_edited_line: bool,
+    retain_chrome: bool,
+    chrome_retained: bool,
     /// Page-local top Y of the band (padded), clamped to `>= 0`.
     local_top: f64,
     /// Page-local bottom Y of the band (padded).
@@ -6504,6 +6669,83 @@ struct BandRedrawPlan {
     /// single-spaced line leaves no leading between it and the next line.
     /// Equals `local_bottom` when the clip reaches no following line.
     paint_bottom: f64,
+    first_repainted_paragraph: usize,
+    last_repainted_paragraph: usize,
+}
+
+struct TerminalChrome {
+    page: usize,
+    header: Rc<Body>,
+    footer: Rc<Body>,
+    geometry: [f64; 9],
+    heights: (Option<f64>, Option<f64>),
+    marks: crate::FormattingMarkKinds,
+    dark_mode: bool,
+    ignore_fonts: bool,
+    platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+    font_environment: u64,
+    decorations: u64,
+}
+
+impl BandRedrawPlan {
+    fn paint_ends_above(self, y: f64) -> bool {
+        y >= self.local_bottom && y > self.paint_bottom + BAND_PAINT_EPS
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TrailingJoinBandCandidate {
+    change: TrailingBandChange,
+    edited: usize,
+    page: usize,
+    local_top: f64,
+    local_bottom: f64,
+    window_anchor: Option<TrailingJoinBandWindowAnchor>,
+    retained_line: Option<RetainedTerminalLine>,
+    mid_page_seek: Option<TerminalBandSeek>,
+}
+
+#[derive(Debug, Clone)]
+struct TerminalBandSeek {
+    snapshot: PageStartSeekSnapshot,
+    survivor_properties: Option<ParagraphProperties>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrailingBandChange {
+    Remove,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrailingJoinBandWindowAnchor {
+    edited: usize,
+    body_element_index: usize,
+    paragraph_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RetainedTerminalLine {
+    properties: Option<ParagraphProperties>,
+    runs: Vec<(String, Option<RunProperties>)>,
+    line: SelectionLineLayout,
+    mark_fonts: Option<Rc<[ControlMarkFont]>>,
+}
+
+impl RetainedTerminalLine {
+    fn matches_paragraph(&self, paragraph: &Paragraph) -> bool {
+        paragraph_is_retainable_terminal_line(paragraph)
+            && self.properties == paragraph.properties
+            && self
+                .runs
+                .iter()
+                .map(|(text, props)| (text, props))
+                .eq(paragraph
+                    .runs
+                    .iter()
+                    .filter(|run| !run.text.is_empty())
+                    .map(|run| (&run.text, &run.properties)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -7706,6 +7948,39 @@ where
             }
             count_miss();
             return None;
+        }
+
+        if self.prefer_dirty_page_seek_once
+            && !self.horizontal_float_wrap_cache.seek_guard
+            && !self.has_any_line_numbering()
+        {
+            let first_dirty_page = self
+                .render_dirty_pages
+                .as_ref()
+                .and_then(|pages| pages.first().copied());
+            if let Some(page) = first_dirty_page.filter(|page| {
+                *page > start_page && visible.contains(page) && self.can_skip_pages_before(*page)
+            }) {
+                let snapshot = self
+                    .page_start_seek_cache_by_page
+                    .borrow()
+                    .get(&page)
+                    .filter(|snapshot| !snapshot.spanning)
+                    .cloned();
+                if let Some(snapshot) = snapshot.filter(|snapshot| {
+                    // An unchanged paragraph must already start on this page.
+                    // A tail paragraph at the page boundary can move to the
+                    // preceding page when its layout changes.
+                    self.forced_dirty_from.is_some_and(|index| {
+                        snapshot.paragraph_index < index
+                            && !self.paragraph_text_shows_elsewhere(index)
+                    }) && self.window_seek_snapshot_is_valid(snapshot, page, options)
+                }) {
+                    self.window_seek_exact_hits
+                        .set(self.window_seek_exact_hits.get() + 1);
+                    return Some(snapshot);
+                }
+            }
         }
 
         // Prefer an exact snapshot recorded for the top of the first visible page.
@@ -9056,6 +9331,11 @@ where
         self.prefix_replay_until = None;
     }
 
+    pub(crate) fn prefer_dirty_page_seek_once(&mut self) {
+        self.prefer_visible_window_seek_once();
+        self.prefer_dirty_page_seek_once = true;
+    }
+
     fn clear_fast_replay(&mut self) {
         self.fast_replay_trigger = None;
         self.fast_replay_from = None;
@@ -9851,7 +10131,9 @@ where
             && self.current_text_direction == Some(TextDirection::TbRl)
             && order_ids.iter().skip(start_index).all(|id| {
                 document.footnotes.get(id).is_some_and(|note| {
-                    note.body.iter().all(|element| matches!(element, BodyElement::Paragraph(_)))
+                    note.body
+                        .iter()
+                        .all(|element| matches!(element, BodyElement::Paragraph(_)))
                 })
             });
         if measure_vertical_width {
@@ -11998,12 +12280,17 @@ where
         let margin = points_to_px(DEFAULT_MARGIN_PT);
 
         host.configure_base_canvas(page_width, page_height, pageless_mode, margin)?;
-        Ok(Self::with_preconfigured_host(Some(host), pageless_mode))
+        Ok(Self::with_preconfigured_host(
+            Some(host),
+            pageless_mode,
+            None,
+        ))
     }
 
     fn with_preconfigured_host(
         host: Option<BoxedRenderHost<HostPainter>>,
         pageless_mode: bool,
+        measurement_parent: Option<&Self>,
     ) -> Self {
         let page_width = points_to_px(DEFAULT_PAGE_WIDTH_PT);
         let page_height = points_to_px(DEFAULT_PAGE_HEIGHT_PT);
@@ -12021,6 +12308,7 @@ where
             column_balance_page: None,
             keep_next_tail_pending: None,
             keep_next_tail_bottom: None,
+            keep_next_wraps_authored_picture_field: false,
             keep_next_table_prefix: false,
             current_paragraph_keep_next: false,
             active_keep_next_group_end: None,
@@ -12110,7 +12398,9 @@ where
             forced_seek_snapshot: None,
             disable_seek_replay_once: false,
             prefer_visible_window_seek_once: false,
+            prefer_dirty_page_seek_once: false,
             band_retry_seek_once: None,
+            band_retry_keep_next_once: None,
             current_y: margin,
             header_distance: points_to_px(36.0),
             footer_distance: points_to_px(36.0),
@@ -12146,6 +12436,7 @@ where
             footer_content_heights: Vec::new(),
             header_footer_height_baseline: None,
             hf_story_layouts: HashMap::new(),
+            terminal_chrome: None,
             painted_story_spans: Vec::new(),
             rendering_header_footer_story: false,
             auxiliary_story_capture_mode: AuxiliaryStoryCaptureMode::Disabled,
@@ -12355,7 +12646,12 @@ where
             current_fill_color: RefCell::new(None),
             text_batch_scratch: RefCell::new(TextBatchScratch::default()),
             render_pass_arena: Rc::new(RefCell::new(Bump::new())),
-            text_measure_cache: RefCell::new(TextMeasureCache::default()),
+            text_measure_cache: RefCell::new(if measurement_parent.is_some() {
+                // The measurer swaps in the parent's cache before using it.
+                TextMeasureCache::new(0)
+            } else {
+                TextMeasureCache::default()
+            }),
             font_vertical_metrics_cache: RefCell::new(FxHashMap::default()),
             band_control_mark_fonts: RefCell::new(Vec::new()),
             band_note_control_marks: Cell::new(false),
@@ -12363,12 +12659,24 @@ where
             band_control_mark_escaped: Cell::new(false),
             trailing_overhang_cache: RefCell::new(FxHashMap::default()),
             vertical_font_sample_cache: RefCell::new(FxHashMap::default()),
-            paragraph_wrap_cache: Rc::new(RefCell::new(ParagraphWrapCache::default())),
+            paragraph_wrap_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(ParagraphWrapCache::default())),
+                |parent| Rc::clone(&parent.paragraph_wrap_cache),
+            ),
             line_height_plan_cache: RefCell::default(),
-            table_autofit_cache: Rc::new(RefCell::new(table::TableAutofitCache::default())),
+            table_autofit_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(table::TableAutofitCache::default())),
+                |parent| Rc::clone(&parent.table_autofit_cache),
+            ),
             table_autofit_cache_enabled: true,
-            table_text_measure_cache: Rc::new(RefCell::new(TextMeasureCache::default())),
-            table_trailing_overhang_cache: Rc::new(RefCell::new(FxHashMap::default())),
+            table_text_measure_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(TextMeasureCache::default())),
+                |parent| Rc::clone(&parent.table_text_measure_cache),
+            ),
+            table_trailing_overhang_cache: measurement_parent.map_or_else(
+                || Rc::new(RefCell::new(FxHashMap::default())),
+                |parent| Rc::clone(&parent.table_trailing_overhang_cache),
+            ),
             wrap_cache_sized_doc: None,
             last_render_body_element_count: 0,
             last_render_prefix_skips: 0,
@@ -12417,12 +12725,14 @@ where
             glyph_batch_fallback_glyphs: Cell::new(0),
             band_redraw_enabled: false,
             band_redraw_plan: None,
+            trailing_join_band_once: None,
             band_redraw_clip_active: false,
             band_redraw_escalate: false,
             force_full_repaint_once: false,
             band_redraw_edited_paragraph: None,
             band_redraw_in_edited_paragraph: false,
             last_edit_full_page_valid: None,
+            edit_render_painted_pages: Vec::new(),
             edit_render_dirty_from: None,
             band_redraw_eligible: Cell::new(0),
             band_redraw_taken: Cell::new(0),
@@ -12443,6 +12753,8 @@ where
             edit_render_pending: false,
             edit_render_this_pass: false,
             band_redraw_skipped_pages: Cell::new(0),
+            band_redraw_retained_seek_cells: 0,
+            band_redraw_retained_chrome_pages: 0,
             band_redraw_fallback_page_not_dirty: Cell::new(0),
             band_redraw_fallback_no_layout: Cell::new(0),
             band_redraw_fallback_unstable: Cell::new(0),
@@ -12551,21 +12863,41 @@ where
     /// the re-render already produced a signal; without a cached layout for
     /// the paragraph there is no page to name.
     pub(crate) fn record_escalated_edit_render(&mut self, edited_paragraph: Option<usize>) {
-        if self.last_edit_full_page_valid.is_some() {
-            return;
+        if self.last_edit_full_page_valid.is_none() {
+            self.record_edit_render_page(edited_paragraph, None);
         }
-        let Some(edited_paragraph) = edited_paragraph else {
+    }
+
+    fn record_edit_render_page(
+        &mut self,
+        edited_paragraph: Option<usize>,
+        band_page: Option<usize>,
+    ) {
+        let Some(page) = edited_paragraph.and_then(|index| self.cached_paragraph_start_page(index))
+        else {
             return;
         };
-        if let Some(page_1based) = self.cached_paragraph_start_page(edited_paragraph) {
-            self.last_edit_full_page_valid =
-                Some((page_1based.saturating_sub(1), EditRenderKind::Full));
+        if self.edit_render_painted_pages.contains(&page) {
+            let kind = if band_page == Some(page) {
+                EditRenderKind::Band
+            } else {
+                EditRenderKind::Full
+            };
+            self.last_edit_full_page_valid = Some((page.saturating_sub(1), kind));
         }
     }
 
     /// Dirty visible pages lazy band edits left unpainted (session lifetime).
     pub fn band_redraw_skipped_pages(&self) -> u64 {
         self.band_redraw_skipped_pages.get()
+    }
+
+    pub fn band_redraw_retained_seek_cells(&self) -> u64 {
+        self.band_redraw_retained_seek_cells
+    }
+
+    pub fn band_redraw_retained_chrome_pages(&self) -> u64 {
+        self.band_redraw_retained_chrome_pages
     }
 
     /// Makes band renders paint only the band page. Set for lazy sessions,
@@ -13187,6 +13519,7 @@ where
     /// Clears the text measurement cache.
     #[allow(dead_code)]
     pub fn clear_text_measure_cache(&mut self) {
+        self.terminal_chrome = None;
         // Wrapped table lines also retain measured advances and font ascents.
         self.clear_paragraph_wrap_cache();
         self.paragraph_font_cache.borrow_mut().clear();
@@ -13412,6 +13745,7 @@ where
     /// Clears the paragraph layout cache.
     #[allow(dead_code)]
     pub fn clear_paragraph_layout_cache(&mut self) {
+        self.terminal_chrome = None;
         self.paragraph_layout_cache.borrow_mut().clear();
         // Seek snapshots are validated against the layout cache; without it
         // they cannot be checked.
@@ -13881,9 +14215,7 @@ where
                 && !self.band_redraw_in_edited_paragraph
                 && self.current_page_number == plan.page
             {
-                if self.current_y >= plan.local_bottom
-                    && self.current_y > plan.paint_bottom + BAND_PAINT_EPS
-                {
+                if plan.paint_ends_above(self.current_y) {
                     return false;
                 }
                 if self.current_y + BAND_ABOVE_SLACK <= plan.local_top {
@@ -13939,7 +14271,7 @@ where
     #[inline]
     fn defer_cached_draw_commands(
         deferred: &mut Vec<DeferredCachedDrawEntry>,
-        commands: Rc<[DrawCommand]>,
+        commands: CachedDrawCommands,
         y_offset: f64,
     ) {
         if let Some(last) = deferred.last_mut() {
@@ -13970,7 +14302,7 @@ where
     /// replay, for the overlay path that paints them separately.
     fn execute_cached_draw_commands_with_font_state<P: Painter>(
         context: &P,
-        commands: &[DrawCommand],
+        commands: &CachedDrawCommands,
         y_offset: f64,
         font_state: &mut FontStateTracker,
         skip_selection_highlights: bool,
@@ -13992,19 +14324,16 @@ where
     }
 
     fn cached_commands_for_replay(
-        commands: &[DrawCommand],
+        commands: &CachedDrawCommands,
         skip_selection_highlights: bool,
     ) -> Cow<'_, [DrawCommand]> {
-        if !skip_selection_highlights
-            || !commands
-                .iter()
-                .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. }))
-        {
-            return Cow::Borrowed(commands);
+        if !skip_selection_highlights || !commands.contains_selection_highlights {
+            return Cow::Borrowed(&commands.unfiltered);
         }
 
         Cow::Owned(
             commands
+                .unfiltered
                 .iter()
                 .filter(|command| !matches!(command, DrawCommand::SelectionHighlight { .. }))
                 .cloned()
@@ -14047,7 +14376,7 @@ where
                 for commands in &entry.command_sets {
                     Self::execute_cached_draw_commands_with_font_state(
                         context,
-                        commands.as_ref(),
+                        commands,
                         0.0,
                         font_state,
                         skip_selection_highlights,
@@ -14060,7 +14389,7 @@ where
                 for commands in &entry.command_sets {
                     result = Self::execute_cached_draw_commands_with_font_state(
                         context,
-                        commands.as_ref(),
+                        commands,
                         0.0,
                         font_state,
                         skip_selection_highlights,
@@ -14111,7 +14440,7 @@ where
     fn replay_cached_draw_commands<P: Painter>(
         context: &P,
         deferred: &mut Vec<DeferredCachedDrawEntry>,
-        commands: &[DrawCommand],
+        commands: &CachedDrawCommands,
         y_offset: f64,
         skip_selection_highlights: bool,
     ) -> Result<(), P::Error> {
@@ -14408,6 +14737,9 @@ where
         if !self.should_draw_page_for_current_render(page) {
             return Ok(());
         }
+        if self.edit_render_dirty_from.is_some() {
+            self.edit_render_painted_pages.push(page);
+        }
         self.current_page_border_frame = self.page_border_frame_for_page(page);
         // Band redraw: on the caret page, clear ONLY the edited paragraph's band
         // rect and install a page-wide clip to the band, then return. The rest of
@@ -14419,6 +14751,14 @@ where
         // Page borders cross the band, whose full-width clear erases their
         // slice, so they are redrawn under the clip: the back layer here, the
         // front one when the page is finished.
+        // Backing activation can reallocate a page after the plan's initial
+        // pixel-validity check. Recover with a whole-page paint in that case.
+        if self.band_redraw_plan.is_some_and(|plan| plan.page == page)
+            && !self.host.page_has_rendered_pixels(page.saturating_sub(1))
+        {
+            self.band_redraw_plan = None;
+            self.band_redraw_escalate = true;
+        }
         if let Some(plan) = self.band_redraw_plan {
             if page == plan.page {
                 self.host.mark_page_rendered(page.saturating_sub(1));
@@ -14433,6 +14773,7 @@ where
                 context.begin_path();
                 context.rect(0.0, clip_top, self.page_width, clip_height);
                 context.clip();
+                self.host.begin_page_raster_band();
                 // Clear the band (respecting the clip) so the edited paragraph's
                 // old pixels are erased before it repaints. Refill the band with
                 // the page background color when present (same policy as a full
@@ -14459,6 +14800,13 @@ where
         // 1-based page number; the host uses 0-based indices (0 == base canvas).
         self.host.mark_page_rendered(page.saturating_sub(1));
         self.current_page_cleared_whole = true;
+        if self
+            .terminal_chrome
+            .as_ref()
+            .is_some_and(|chrome| chrome.page == page)
+        {
+            self.terminal_chrome = None;
+        }
         if let Some(spans) = self.painted_story_spans.get_mut(page.saturating_sub(1)) {
             *spans = [None, None];
         }
@@ -15078,8 +15426,23 @@ where
             let numbering = props.numbering.as_ref();
 
             props.alignment.as_deref().hash(&mut hasher);
-            props.bidi.hash(&mut hasher);
-            props.contextual_spacing.hash(&mut hasher);
+            let flags = [
+                props.bidi,
+                props.contextual_spacing,
+                props.mirror_indents,
+                props.suppress_auto_hyphens,
+                props.keep_lines,
+                props.keep_next,
+                props.page_break_before,
+                props.widow_control,
+            ]
+            .into_iter()
+            .enumerate()
+            .fold(0_u16, |bits, (index, flag)| {
+                let value = flag.map_or(0, |value| 2 | u16::from(value));
+                bits | (value << (index * 2))
+            });
+            flags.hash(&mut hasher);
             // `w:textAlignment` shifts glyphs vertically within the line box, so a
             // toggle must invalidate the cached draw commands.
             props.text_alignment.as_deref().hash(&mut hasher);
@@ -15099,13 +15462,7 @@ where
                 .hash(&mut hasher);
             indent.and_then(|i| i.first_line_chars).hash(&mut hasher);
             indent.and_then(|i| i.hanging_chars).hash(&mut hasher);
-            props.mirror_indents.hash(&mut hasher);
-            props.suppress_auto_hyphens.hash(&mut hasher);
-            props.keep_lines.hash(&mut hasher);
-            props.keep_next.hash(&mut hasher);
-            props.page_break_before.hash(&mut hasher);
-            props.widow_control.hash(&mut hasher);
-            props.shading.hash(&mut hasher);
+            paragraph_hash::hash_shading(props.shading.as_ref(), &mut hasher);
             props.borders.hash(&mut hasher);
             props.drop_cap.hash(&mut hasher);
             props.positional_tabs.hash(&mut hasher);
@@ -15373,7 +15730,7 @@ where
                 props.keep_next.hash(&mut hasher);
                 props.page_break_before.hash(&mut hasher);
                 props.widow_control.hash(&mut hasher);
-                props.shading.hash(&mut hasher);
+                paragraph_hash::hash_shading(props.shading.as_ref(), &mut hasher);
                 props.borders.hash(&mut hasher);
                 props.drop_cap.hash(&mut hasher);
                 props.positional_tabs.hash(&mut hasher);
@@ -15397,17 +15754,32 @@ where
             }
 
             if let Some(props) = run.properties.as_ref() {
-                run_style_key::boolean_flags(props).hash(&mut hasher);
-                props.underline_kind.hash(&mut hasher);
-                props.underline_color.hash(&mut hasher);
-                props.east_asian_layout.hash(&mut hasher);
-                props
-                    .text_effects
-                    .as_ref()
-                    .map(|effects| format!("{effects:?}"))
-                    .hash(&mut hasher);
-                props.emphasis.hash(&mut hasher);
+                // Record the optional fields that contributed payloads with one hash write.
+                let mut style_presence = 0_u32;
+                macro_rules! hash_optional {
+                    ($bit:expr, $value:expr) => {
+                        if let Some(value) = $value {
+                            style_presence |= 1 << $bit;
+                            value.hash(&mut hasher);
+                        }
+                    };
+                }
+                // Mark Some before its payload. None writes a single zero below.
+                let style_flags = run_style_key::boolean_flags(props) | (1_u64 << 32);
+                style_flags.hash(&mut hasher);
+                hash_optional!(0, props.underline_kind.as_ref());
+                hash_optional!(1, props.underline_color.as_ref());
+                hash_optional!(2, props.east_asian_layout.as_ref());
+                hash_optional!(
+                    3,
+                    props
+                        .text_effects
+                        .as_ref()
+                        .map(|effects| format!("{effects:?}"))
+                );
+                hash_optional!(4, props.emphasis.as_ref());
                 if let Some(ruby) = props.ruby.as_ref() {
+                    style_presence |= 1 << 5;
                     ruby.text.hash(&mut hasher);
                     ruby.size_pt.map(f32::to_bits).hash(&mut hasher);
                     ruby.align.hash(&mut hasher);
@@ -15417,65 +15789,47 @@ where
                     ruby.continuation.hash(&mut hasher);
                 }
                 if let Some(border) = props.border.as_ref() {
-                    border.val.hash(&mut hasher);
-                    border.size_eighths.hash(&mut hasher);
-                    border.color.hash(&mut hasher);
+                    style_presence |= 1 << 6;
+                    hash_optional!(7, border.val.as_ref());
+                    hash_optional!(8, border.size_eighths);
+                    hash_optional!(9, border.color.as_ref());
                 }
-                props.baseline.as_deref().hash(&mut hasher);
-                // Encode the Option tags once in a presence mask; keep field
-                // order and all float bits, including signed zero and NaN
-                // payloads. Unset fields then cost a branch, not a hash write.
-                let mut metric_presence = 0_u8;
-                macro_rules! hash_metric {
-                    ($field:ident, $bit:expr) => {
-                        if let Some(value) = props.$field {
-                            metric_presence |= 1 << $bit;
-                            value.to_bits().hash(&mut hasher);
-                        }
-                    };
-                }
-                hash_metric!(text_position, 0);
-                hash_metric!(char_spacing, 1);
-                hash_metric!(kerning, 2);
-                hash_metric!(text_scale, 3);
-                hash_metric!(font_size, 4);
-                hash_metric!(font_size_complex, 5);
-                // The character style and fit-text width change the resolved
-                // style and glyph positions as much as direct formatting does.
-                if let Some(style) = props.style.as_deref() {
-                    metric_presence |= 1 << 6;
-                    style.hash(&mut hasher);
-                }
-                if let Some(fit) = props.fit_text.as_ref() {
-                    metric_presence |= 1 << 7;
-                    (fit.val, fit.id).hash(&mut hasher);
-                }
-                metric_presence.hash(&mut hasher);
-                props.font_family.as_deref().hash(&mut hasher);
+                hash_optional!(10, props.baseline.as_deref());
+                hash_optional!(11, props.text_position.map(f32::to_bits));
+                hash_optional!(12, props.char_spacing.map(f32::to_bits));
+                hash_optional!(13, props.kerning.map(f32::to_bits));
+                hash_optional!(14, props.text_scale.map(f32::to_bits));
+                hash_optional!(15, props.font_size.map(f32::to_bits));
+                hash_optional!(16, props.font_size_complex.map(f32::to_bits));
+                hash_optional!(17, props.style.as_deref());
+                hash_optional!(18, props.fit_text.as_ref().map(|fit| (fit.val, fit.id)));
+                hash_optional!(19, props.font_family.as_deref());
                 if props.language.is_some() || props.east_asia_language.is_some() {
                     hasher = run_style_key::hash_languages(props, hasher);
                 }
                 if let Some(fonts) = props.fonts.as_ref() {
-                    fonts.ascii.as_deref().hash(&mut hasher);
-                    fonts.h_ansi.as_deref().hash(&mut hasher);
-                    fonts.east_asia.as_deref().hash(&mut hasher);
-                    fonts.complex.as_deref().hash(&mut hasher);
+                    style_presence |= 1 << 20;
+                    hash_optional!(21, fonts.ascii.as_deref());
+                    hash_optional!(22, fonts.h_ansi.as_deref());
+                    hash_optional!(23, fonts.east_asia.as_deref());
+                    hash_optional!(24, fonts.complex.as_deref());
                     let hint_tag: u8 = match fonts.hint.as_ref().unwrap_or(&FontHint::Default) {
                         FontHint::Default => 0,
                         FontHint::EastAsia => 1,
                         FontHint::Complex => 2,
                     };
                     hint_tag.hash(&mut hasher);
-                } else {
-                    0_u8.hash(&mut hasher);
                 }
-                props.color.as_deref().hash(&mut hasher);
-                props.highlight.as_deref().hash(&mut hasher);
-                props
-                    .shading
-                    .as_ref()
-                    .and_then(|sh| sh.resolved_background_color())
-                    .hash(&mut hasher);
+                hash_optional!(25, props.color.as_deref());
+                hash_optional!(26, props.highlight.as_deref());
+                hash_optional!(
+                    27,
+                    props
+                        .shading
+                        .as_ref()
+                        .and_then(|sh| sh.resolved_background_color())
+                );
+                style_presence.hash(&mut hasher);
             } else {
                 0_u8.hash(&mut hasher);
             }
@@ -15964,6 +16318,7 @@ where
     /// body area moved (see `settle_header_footer_edit`). The first call
     /// since the last render wins.
     pub fn begin_header_footer_edit(&mut self) {
+        self.terminal_chrome = None;
         if self.header_footer_height_baseline.is_none() {
             self.header_footer_height_baseline = Some((
                 self.header_content_heights.clone(),
@@ -16192,18 +16547,10 @@ where
         // refers to the new empty paragraph at edited_index + 1.
         {
             let mut cache = self.page_start_seek_cache.borrow_mut();
-            let old = std::mem::take(&mut *cache);
-            for (idx, mut snap) in old {
-                match idx.cmp(&edited_index) {
-                    std::cmp::Ordering::Less => {
-                        cache.insert(idx, snap);
-                    }
-                    std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => {
-                        snap.paragraph_index = snap.paragraph_index.saturating_add(1);
-                        snap.body_element_index = snap.body_element_index.saturating_add(1);
-                        cache.insert(idx.saturating_add(1), snap);
-                    }
-                }
+            for (idx, mut snap) in cache.split_off(&edited_index) {
+                snap.paragraph_index = snap.paragraph_index.saturating_add(1);
+                snap.body_element_index = snap.body_element_index.saturating_add(1);
+                cache.insert(idx.saturating_add(1), snap);
             }
         }
         {
@@ -16226,15 +16573,10 @@ where
         }
         {
             let mut cache = self.paragraph_seek_cache.borrow_mut();
-            let old = std::mem::take(&mut *cache);
-            for (idx, mut snap) in old {
-                if idx < edited_index {
-                    cache.insert(idx, snap);
-                } else {
-                    snap.paragraph_index = snap.paragraph_index.saturating_add(1);
-                    snap.body_element_index = snap.body_element_index.saturating_add(1);
-                    cache.insert(idx.saturating_add(1), snap);
-                }
+            for (idx, mut snap) in cache.split_off(&edited_index) {
+                snap.paragraph_index = snap.paragraph_index.saturating_add(1);
+                snap.body_element_index = snap.body_element_index.saturating_add(1);
+                cache.insert(idx.saturating_add(1), snap);
             }
         }
 
@@ -16269,6 +16611,531 @@ where
 
     // ==================================================================    // Band redraw (opt-in `band_redraw=1`)
     // ==================================================================
+    /// Captures the old geometry of a same-page join that removes a plain
+    /// empty body paragraph. The command must still prove it joined the final
+    /// pair before this candidate is passed back to the renderer.
+    pub(crate) fn trailing_join_band_candidate(
+        &self,
+        model: &WordDocument,
+        edited: usize,
+    ) -> Option<TrailingJoinBandCandidate> {
+        self.trailing_band_candidate(model, edited, TrailingBandChange::Remove)
+    }
+
+    pub(crate) fn trailing_restore_band_candidate(
+        &self,
+        model: &WordDocument,
+        edited: usize,
+    ) -> Option<TrailingJoinBandCandidate> {
+        self.trailing_band_candidate(model, edited, TrailingBandChange::Restore)
+    }
+
+    fn trailing_band_candidate(
+        &self,
+        model: &WordDocument,
+        edited: usize,
+        change: TrailingBandChange,
+    ) -> Option<TrailingJoinBandCandidate> {
+        let options = self.last_options.as_ref()?;
+        let dpr = self.host.device_pixel_ratio();
+        // Neighbor checks use a one-pixel guard at a minimum DPR of 1.
+        // Below that scale the actual canvas clip can reach farther.
+        if !self.band_redraw_enabled
+            || !dpr.is_finite()
+            || dpr < 1.0
+            || self.pageless_mode
+            || !self.last_layout_complete
+            || !self.use_selection_overlay
+            || self.document_has_notes
+            || self.any_section_valign_enabled()
+            || self.has_any_line_numbering()
+            || !self.style_ref_style_ids.borrow().is_empty()
+            || self.horizontal_float_wrap_cache.last_render_wrapped
+        {
+            return None;
+        }
+        let document = model.document.as_ref()?;
+        let (first, last) = trailing_body_edit_paragraphs(model, edited)?;
+        if last.is_some() != (change == TrailingBandChange::Remove) {
+            return None;
+        }
+        if options.render_changes {
+            // All Markup can depend on deleted list items in the prefix. Use
+            // the same negative witness as a page-top seek, for this exact
+            // snapshot, and exclude recording a new revision during the join.
+            let unchanged_revision_prefix = self.last_document_deleted_runs == Some(false)
+                && self
+                    .last_document
+                    .as_ref()
+                    .is_some_and(|last| Rc::ptr_eq(last, document))
+                && !options.record_changes
+                && model.revision_session().is_none();
+            // A change bar paints across a whole line box, including where
+            // glyph-ink checks would allow a clip. Exclude reviewed paragraphs
+            // in the bounded preceding band check. Both joined paragraphs
+            // are checked below, regardless of the review display mode.
+            let first_checked = edited.saturating_sub(BAND_MAX_REPAINTED_NEIGHBORS + 1);
+            if !unchanged_revision_prefix
+                || (first_checked..edited).any(|index| {
+                    model
+                        .paragraph(index)
+                        .is_none_or(paragraph_has_band_revision_marks)
+                })
+            {
+                return None;
+            }
+        }
+        // Continuous section transitions and multi-column layout can move
+        // content above the removed line when the final column rebalances.
+        if document.sections.len() > 1
+            || document
+                .default_section
+                .iter()
+                .chain(
+                    document
+                        .sections
+                        .iter()
+                        .filter_map(|section| section.properties.as_ref()),
+                )
+                .any(|section| {
+                    section.columns.as_ref().is_some_and(|columns| {
+                        columns.count.unwrap_or(1) > 1 || columns.columns.len() > 1
+                    })
+                })
+        {
+            return None;
+        }
+        if self
+            .header_footer_story_bodies()
+            .any(|body| !hf_story_is_page_independent(&body.elements))
+        {
+            return None;
+        }
+        // Some imported documents render legacy header/footer runs rather
+        // than rich story bodies. Refuse field placeholders in either form.
+        if [
+            model.header_lines.as_deref(),
+            model.footer_lines.as_deref(),
+            model.header_lines_first.as_deref(),
+            model.footer_lines_first.as_deref(),
+            model.header_lines_even.as_deref(),
+            model.footer_lines_even.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|line| {
+            [&line.left, &line.center, &line.right]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .chain(
+                    line.left_runs
+                        .iter()
+                        .chain(&line.center_runs)
+                        .chain(&line.right_runs)
+                        .map(|run| run.text.as_str()),
+                )
+                .any(|text| {
+                    [
+                        PAGE_FIELD_PLACEHOLDER,
+                        PAGE_COUNT_FIELD_PLACEHOLDER,
+                        SECTION_NUMBER_FIELD_PLACEHOLDER,
+                        SECTION_PAGE_COUNT_FIELD_PLACEHOLDER,
+                    ]
+                    .iter()
+                    .any(|placeholder| text.contains(placeholder))
+                })
+        }) {
+            return None;
+        }
+        if !paragraph_is_plain_for_trailing_band(first)
+            || last.is_some_and(|last| !paragraph_is_empty_for_trailing_band(last))
+        {
+            return None;
+        }
+        let survivor = first;
+        let first_runs = &survivor.runs;
+        let layouts = self.paragraph_layout_cache.borrow();
+        let first = layouts.get_entry(edited)?;
+        let page = first.start_page;
+        let layout_is_same_page = |layout: &ParagraphLayoutResult| {
+            layout.start_page == page
+                && layout.end_page == page
+                && layout.start_column == 0
+                && layout.end_column == 0
+                && !layout.ink_below_lines
+                && layout.overflow_erasure.is_none()
+        };
+        if !layout_is_same_page(first)
+            || page + 1 != self.host.page_count()
+            || !self.host.page_has_rendered_pixels(page)
+        {
+            return None;
+        }
+        let selection = self.selection.paragraphs();
+        let [first_line] = selection.get(edited)?.lines.as_slice() else {
+            return None;
+        };
+        let line_matches_layout = |line: &SelectionLineLayout, layout: &ParagraphLayoutResult| {
+            !line.vertical
+                && band_layout_matches_selection_baseline(
+                    layout.end_last_line_baseline,
+                    line.baseline + line.absolute_top - line.top,
+                )
+        };
+        if first_runs
+            .iter()
+            .any(|run| run.text.contains(char::is_control))
+            || !line_matches_layout(first_line, first)
+        {
+            return None;
+        }
+        let show_marks = options.shown_formatting_marks().paragraph_marks;
+        if show_marks
+            && self
+                .band_control_mark_ink(edited)
+                .is_none_or(|(top, bottom)| !top.is_finite() || !bottom.is_finite())
+        {
+            return None;
+        }
+        let (mut local_top, local_bottom) = match change {
+            TrailingBandChange::Remove => {
+                let tail = layouts.get_entry(edited + 1)?;
+                let [tail_line] = selection.get(edited + 1)?.lines.as_slice() else {
+                    return None;
+                };
+                if !layout_is_same_page(tail) || !line_matches_layout(tail_line, tail) {
+                    return None;
+                }
+                self.trailing_band_line_bounds(edited + 1, tail_line, tail, show_marks)?
+            }
+            TrailingBandChange::Restore => {
+                // The retained page has no body content below the survivor.
+                // Reserve the rest of that body area for the restored line.
+                // The planner checks header/footer ink against the clip, and
+                // the completed pass verifies the new line fit inside it.
+                if self.current_page_number != page + 1 {
+                    return None;
+                }
+                let offset = first.start_page_offset_y;
+                (
+                    first_line.absolute_top.min(first_line.absolute_content_top) - offset,
+                    self.effective_body_bottom(),
+                )
+            }
+        };
+        let tail_block_count = if change == TrailingBandChange::Remove {
+            2
+        } else {
+            1
+        };
+        let ends_after_table = document.body.as_ref().is_some_and(|body| {
+            body.elements
+                .len()
+                .checked_sub(tail_block_count + 1)
+                .is_some_and(|index| matches!(body.elements[index], BodyElement::Table(_)))
+        });
+        let retained_line = if ends_after_table {
+            // A full-survivor band would reach into the preceding table.
+            // Leave the old survivor's pixels intact and prove that its new
+            // model and layout still describe exactly the same painted line.
+            if !paragraph_is_retainable_terminal_line(survivor)
+                || !first_line.tab_leaders.is_empty()
+                || !first_line.tab_stops.is_empty()
+            {
+                return None;
+            }
+            let (_, survivor_bottom) =
+                self.trailing_band_line_bounds(edited, first_line, first, show_marks)?;
+            if change == TrailingBandChange::Restore {
+                local_top = survivor_bottom + 2.0 / dpr;
+            }
+            if band_clip_overlaps_neighbor_ink(
+                local_top,
+                local_top,
+                dpr,
+                Some(survivor_bottom),
+                None,
+            ) {
+                return None;
+            }
+            Some(RetainedTerminalLine {
+                properties: survivor.properties.clone(),
+                runs: first_runs
+                    .iter()
+                    .filter(|run| !run.text.is_empty())
+                    .map(|run| (run.text.clone(), run.properties.clone()))
+                    .collect(),
+                line: first_line.clone(),
+                mark_fonts: first.control_mark_fonts.clone(),
+            })
+        } else {
+            None
+        };
+        if !(local_top.is_finite()
+            && local_bottom.is_finite()
+            && local_top >= 0.0
+            && local_bottom <= self.page_height_for_page(page)
+            && local_top < local_bottom)
+        {
+            return None;
+        }
+        let window_anchor = self.trailing_join_band_window_anchor(model, edited, page + 1, options);
+        let mid_page_seek = window_anchor.and_then(|anchor| {
+            self.capture_terminal_band_seek(document, survivor, anchor, page + 1, options)
+        });
+        Some(TrailingJoinBandCandidate {
+            change,
+            edited,
+            page: page + 1,
+            local_top,
+            local_bottom,
+            window_anchor,
+            retained_line,
+            mid_page_seek,
+        })
+    }
+
+    /// The ordinary dirty-paragraph checkpoint was recorded after adding
+    /// before-spacing and applying a page/column break. Resume at the top-level
+    /// block only when neither operation can run twice.
+    fn capture_terminal_band_seek(
+        &self,
+        document: &Document,
+        survivor: &Paragraph,
+        anchor: TrailingJoinBandWindowAnchor,
+        page: usize,
+        options: &Options,
+    ) -> Option<TerminalBandSeek> {
+        if options.debug
+            || self.auxiliary_story_capture_mode.enabled()
+            || !self.word_oracle_paragraph_advances.borrow().is_empty()
+            || (options.render_comments && self.last_document_comment_anchors != Some(false))
+            || !options.collapsed_blocks().is_empty()
+            || self.outline_indents.is_some()
+            || self.layout_group_owner(anchor.edited) != anchor.edited
+            || survivor.properties.as_ref().is_some_and(|props| {
+                props.page_break_before == Some(true)
+                    || props.keep_next == Some(true)
+                    || props.spacing.as_ref().is_some_and(|spacing| {
+                        spacing.before.is_some() || spacing.before_lines.is_some()
+                    })
+            })
+        {
+            return None;
+        }
+        let cache = self.paragraph_seek_cache.borrow();
+        let snapshot = cache.get(&anchor.edited)?;
+        if snapshot.paragraph_index != anchor.edited
+            || snapshot.current_y - snapshot.margin_top <= 0.5
+            || !self.window_seek_snapshot_is_valid(snapshot, page, options)
+        {
+            return None;
+        }
+
+        // Selection and table registries carry forward across the seek. Other
+        // per-pass regions are rebuilt, so constrain the skipped part of this
+        // page to ordinary paragraphs and unpositioned tables of plain cells.
+        let body = document.body.as_ref()?;
+        let block = body
+            .elements
+            .get(snapshot.body_element_index)?
+            .as_paragraph()?;
+        if !std::ptr::eq(block, survivor) {
+            return None;
+        }
+        let prefix = body
+            .elements
+            .get(anchor.body_element_index..snapshot.body_element_index)?;
+        let plain = |paragraph: &Paragraph| {
+            paragraph_is_plain_for_trailing_band(paragraph)
+                && paragraph.runs.iter().all(|run| {
+                    run.hyperlink.is_none()
+                        && run.comment_reference_ids.is_empty()
+                        && !run.text.contains(char::is_control)
+                })
+        };
+        if prefix.is_empty()
+            || !prefix.iter().all(|element| match element {
+                BodyElement::Paragraph(paragraph) => plain(paragraph),
+                BodyElement::Table(table) => {
+                    !table.style.contains_key("table-position")
+                        && table.rows.iter().all(|row| {
+                            !row.is_header
+                                && row.cells.iter().all(|cell| {
+                                    cell.vertical_merge.is_none()
+                                        && cell
+                                            .blocks
+                                            .iter()
+                                            .all(|block| block.as_paragraph().is_some_and(plain))
+                                })
+                        })
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        Some(TerminalBandSeek {
+            snapshot: snapshot.clone(),
+            survivor_properties: survivor.properties.clone(),
+        })
+    }
+
+    fn validated_terminal_band_seek<'a>(
+        &self,
+        candidate: &'a TrailingJoinBandCandidate,
+        page_top: &PageStartSeekSnapshot,
+        document: &Document,
+        options: &Options,
+    ) -> Option<&'a PageStartSeekSnapshot> {
+        let plan = self.band_redraw_plan?;
+        let seek = candidate.mid_page_seek.as_ref()?;
+        let snapshot = &seek.snapshot;
+        if plan.first_repainted_paragraph != candidate.edited
+            || page_top.spanning
+            || page_top.page_number != plan.page
+            || page_top.body_element_index >= snapshot.body_element_index
+            || self.forced_dirty_from != Some(candidate.edited)
+            || !self.window_seek_snapshot_is_valid(snapshot, plan.page, options)
+        {
+            return None;
+        }
+        let body = document.body.as_ref()?;
+        let remaining = body.elements.get(snapshot.body_element_index..)?;
+        let survivor = match (candidate.change, remaining) {
+            (TrailingBandChange::Remove, [BodyElement::Paragraph(survivor)])
+            | (
+                TrailingBandChange::Restore,
+                [BodyElement::Paragraph(survivor), BodyElement::Paragraph(_)],
+            ) => survivor,
+            _ => return None,
+        };
+        (survivor.properties == seek.survivor_properties).then_some(snapshot)
+    }
+
+    fn trailing_band_line_bounds(
+        &self,
+        index: usize,
+        line: &SelectionLineLayout,
+        layout: &ParagraphLayoutResult,
+        show_marks: bool,
+    ) -> Option<(f64, f64)> {
+        let offset = layout.start_page_offset_y;
+        let mut top = line.absolute_top.min(line.absolute_content_top) - offset;
+        let mut bottom = (line.absolute_top + line.height)
+            .max(line.absolute_content_top + line.content_height)
+            - offset;
+        if show_marks {
+            let mark = self.band_control_mark_ink(index)?;
+            let (mark_top, mark_bottom) = band_line_mark_ink(line, offset, mark);
+            if !mark_top.is_finite() || !mark_bottom.is_finite() {
+                return None;
+            }
+            top = top.min(mark_top);
+            bottom = bottom.max(mark_bottom);
+        }
+        (top.is_finite() && bottom.is_finite() && top < bottom).then_some((top, bottom))
+    }
+
+    fn restored_terminal_line_matches_band(
+        &self,
+        edited: usize,
+        plan: BandRedrawPlan,
+        options: &Options,
+    ) -> bool {
+        let restored = edited + 1;
+        let cache = self.paragraph_layout_cache.borrow();
+        let Some(layout) = cache.get_entry(restored) else {
+            return false;
+        };
+        let Some([line]) = self
+            .selection
+            .paragraphs()
+            .get(restored)
+            .map(|paragraph| paragraph.lines.as_slice())
+        else {
+            return false;
+        };
+        if layout.start_page + 1 != plan.page
+            || layout.end_page + 1 != plan.page
+            || layout.start_column != 0
+            || layout.end_column != 0
+            || layout.ink_below_lines
+            || layout.overflow_erasure.is_some()
+            || line.vertical
+        {
+            return false;
+        }
+        let Some((top, bottom)) = self.trailing_band_line_bounds(
+            restored,
+            line,
+            layout,
+            options.shown_formatting_marks().paragraph_marks,
+        ) else {
+            return false;
+        };
+        let (clip_top, clip_height) = Self::device_aligned_vertical_clip_rect_for_dpr(
+            plan.local_top,
+            plan.local_bottom,
+            self.host.device_pixel_ratio(),
+        );
+        clip_top <= top && bottom <= clip_top + clip_height
+    }
+
+    fn trailing_join_band_window_anchor(
+        &self,
+        model: &WordDocument,
+        edited: usize,
+        page: usize,
+        options: &Options,
+    ) -> Option<TrailingJoinBandWindowAnchor> {
+        let document = model.document.as_ref()?;
+        // With only body surfaces, the model and the paragraph window both
+        // count the same depth-first sequence through body blocks and cells.
+        if model.body_paragraph_count() != model.paragraph_count()
+            || !self
+                .last_document
+                .as_ref()
+                .is_some_and(|last| Rc::ptr_eq(last, document))
+        {
+            return None;
+        }
+        let cache = self.page_start_seek_cache_by_page.borrow();
+        let snapshot = cache.get(&page)?;
+        let first = edited.saturating_sub(BAND_PARAGRAPH_WINDOW_RADIUS);
+        if snapshot.spanning
+            || snapshot.paragraph_index > first
+            || snapshot.paragraph_index >= edited
+            || !self.window_seek_snapshot_is_valid(snapshot, page, options)
+        {
+            return None;
+        }
+        let paragraph = document
+            .body
+            .as_ref()?
+            .elements
+            .get(snapshot.body_element_index)?
+            .as_paragraph()?;
+        // Match the physical block to the model's index before the join.
+        // The certified terminal edit preserves this entire prefix.
+        std::ptr::eq(paragraph, model.paragraph(snapshot.paragraph_index)?).then_some(
+            TrailingJoinBandWindowAnchor {
+                edited,
+                body_element_index: snapshot.body_element_index,
+                paragraph_index: snapshot.paragraph_index,
+            },
+        )
+    }
+
+    pub(crate) fn prefer_trailing_join_band_once(
+        &mut self,
+        band: Option<TrailingJoinBandCandidate>,
+    ) {
+        self.trailing_join_band_once = band;
+    }
+
     /// Computes the band-redraw plan for the current render pass, or records a
     /// fallback reason and returns `None`.
     ///
@@ -16282,7 +17149,11 @@ where
     /// for a geometry-stable edit, equals the post-edit geometry). If the edit
     /// turns out to be unstable, the post-draw stability check flags
     /// `band_redraw_escalate` and the pass re-renders in full-repaint mode.
-    fn compute_band_redraw_plan(&self, document: &Document) -> Option<BandRedrawPlan> {
+    fn compute_band_redraw_plan(
+        &self,
+        document: &Document,
+        trailing_join: Option<&TrailingJoinBandCandidate>,
+    ) -> Option<BandRedrawPlan> {
         // Gate 1a: feature flag off.
         if !self.band_redraw_enabled {
             self.band_redraw_fallback_disabled
@@ -16303,7 +17174,7 @@ where
         // geometry — so the stability check below would pass — while shifting
         // every line under it, which the retained pixels outside the band cannot
         // follow.
-        if self.band_redraw_suppressed_structural {
+        if self.band_redraw_suppressed_structural && trailing_join.is_none() {
             self.band_redraw_fallback_structural
                 .set(self.band_redraw_fallback_structural.get() + 1);
             return None;
@@ -16358,9 +17229,49 @@ where
                 .set(self.band_redraw_fallback_not_plain_paragraph.get() + 1);
             return None;
         };
-        const RADIUS: usize = BAND_MAX_REPAINTED_NEIGHBORS + 1;
+        let terminal_target = if let Some(candidate) = trailing_join {
+            if candidate.edited != edited {
+                return None;
+            }
+            let [prefix @ .., last] = body.elements.as_slice() else {
+                return None;
+            };
+            let last = last.as_paragraph()?;
+            Some(match candidate.change {
+                TrailingBandChange::Remove => last,
+                TrailingBandChange::Restore => {
+                    if !paragraph_is_empty_for_trailing_band(last) {
+                        return None;
+                    }
+                    let restored_survivor = prefix.last()?.as_paragraph()?;
+                    if !paragraph_is_plain_for_trailing_band(restored_survivor) {
+                        return None;
+                    }
+                    restored_survivor
+                }
+            })
+        } else {
+            None
+        };
+        let is_terminal_target = |paragraph: &Paragraph| {
+            terminal_target.is_none_or(|target| std::ptr::eq(target, paragraph))
+        };
+        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
         let first = edited.saturating_sub(RADIUS);
-        let window = top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(&body.elements, first);
+        let window = trailing_join
+            .and_then(|candidate| candidate.window_anchor)
+            .filter(|anchor| anchor.edited == edited)
+            .and_then(|anchor| {
+                let relative_first = first.checked_sub(anchor.paragraph_index)?;
+                let elements = body.elements.get(anchor.body_element_index..)?;
+                let window =
+                    top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(elements, relative_first);
+                let paragraph = window.paragraphs[edited - first]?;
+                is_terminal_target(paragraph).then_some(window)
+            })
+            .unwrap_or_else(|| {
+                top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(&body.elements, first)
+            });
         let paragraph_at = |index: usize| {
             index
                 .checked_sub(first)
@@ -16371,6 +17282,18 @@ where
                 .set(self.band_redraw_fallback_not_plain_paragraph.get() + 1);
             return None;
         };
+        if !is_terminal_target(paragraph)
+            || trailing_join.is_some_and(|candidate| {
+                candidate
+                    .retained_line
+                    .as_ref()
+                    .is_some_and(|line| !line.matches_paragraph(paragraph))
+            })
+        {
+            return None;
+        }
+        let retains_edited_line =
+            trailing_join.is_some_and(|candidate| candidate.retained_line.is_some());
         // A neighboring table's borders can extend beyond its cell text. A
         // paragraph band can clear those pixels without replaying the table.
         // Selection metadata only covers rendered pages. Use document-order
@@ -16382,7 +17305,9 @@ where
                 .copied()
                 .unwrap_or(false)
         };
-        if edited.checked_sub(1).is_some_and(is_table_paragraph) || is_table_paragraph(edited + 1) {
+        if (!retains_edited_line && edited.checked_sub(1).is_some_and(is_table_paragraph))
+            || is_table_paragraph(edited + 1)
+        {
             self.band_redraw_fallback_neighbor_ink
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
@@ -16592,6 +17517,18 @@ where
             return None;
         };
 
+        let (local_top, local_bottom) = match trailing_join {
+            Some(candidate) if retains_edited_line && candidate.page == page => {
+                (candidate.local_top, candidate.local_bottom)
+            }
+            Some(removed) if removed.page == page => (
+                local_top.min(removed.local_top),
+                local_bottom.max(removed.local_bottom),
+            ),
+            Some(_) => return None,
+            None => (local_top, local_bottom),
+        };
+
         // An empty paragraph has a placeholder line, not measured text ink.
         // Its height can stay unchanged when the first glyph is inserted while
         // its baseline and ink bounds change. A band that does not cover the
@@ -16623,8 +17560,10 @@ where
         // baseline, so on an exact-height line it rises above the line's
         // ink.
         let next_mark_ink = self.band_control_mark_ink(edited.saturating_add(1));
-        let next_line_ink_top = paragraphs
-            .get(edited.saturating_add(1))
+        let next_line_ink_top = trailing_join
+            .is_none()
+            .then(|| paragraphs.get(edited.saturating_add(1)))
+            .flatten()
             .and_then(|paragraph| {
                 paragraph
                     .lines
@@ -16659,36 +17598,38 @@ where
             .chain(next_fill_top)
             .reduce(f64::min);
         let dpr = self.host.device_pixel_ratio();
-        if !self.band_preceding_lines_repaint(
+        let Some(first_repainted_paragraph) = self.band_preceding_repaint_start(
             paragraph_at,
             is_table_paragraph,
             edited,
             &layout,
             local_top,
             dpr,
-        ) {
+        ) else {
             self.band_redraw_fallback_neighbor_ink
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
-        }
-        let mut paint_bottom = local_bottom;
-        if band_clip_overlaps_neighbor_ink(local_top, local_bottom, dpr, None, next_ink_top) {
-            match self.band_following_repaint_bottom(
-                paragraph_at,
-                is_table_paragraph,
-                edited,
-                &layout,
-                local_bottom,
-                dpr,
-            ) {
-                Some(bottom) => paint_bottom = bottom,
-                None => {
-                    self.band_redraw_fallback_neighbor_ink
-                        .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
-                    return None;
+        };
+        let (paint_bottom, last_repainted_paragraph) =
+            if band_clip_overlaps_neighbor_ink(local_top, local_bottom, dpr, None, next_ink_top) {
+                match self.band_following_repaint_end(
+                    paragraph_at,
+                    is_table_paragraph,
+                    edited,
+                    &layout,
+                    local_bottom,
+                    dpr,
+                ) {
+                    Some(end) => end,
+                    None => {
+                        self.band_redraw_fallback_neighbor_ink
+                            .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
+                        return None;
+                    }
                 }
-            }
-        }
+            } else {
+                (local_bottom, edited)
+            };
         // Gate 4b: an object of another paragraph reaching into the band. The
         // band is cleared and only the edited paragraph repainted, so the
         // object would be erased there; and the page's layer order (objects
@@ -16767,9 +17708,14 @@ where
         }
         Some(BandRedrawPlan {
             page,
+            retains_edited_line,
+            retain_chrome: false,
+            chrome_retained: false,
             local_top,
             local_bottom,
             paint_bottom,
+            first_repainted_paragraph,
+            last_repainted_paragraph,
         })
     }
 
@@ -16814,7 +17760,7 @@ where
                 entry.start_page == page + 1
                     && (own.start_y - own.start_page_offset_y - entry.start_y).abs() < EPS
             })
-            .map(|entry| Rc::clone(&entry.commands))
+            .map(|entry| Rc::clone(&entry.commands.unfiltered))
     }
 
     /// Page-local vertical extent on the band's page of the fills paragraph
@@ -17334,12 +18280,9 @@ where
             .then_some((top, bottom))
     }
 
-    /// Page-local bottom of the last line after `edited` whose ink the band's
-    /// device-aligned clip reaches, or `None` when such a line cannot be
-    /// repainted under the clip. Band mode culls a line below the band by its
-    /// bottom (`current_y` after the advance), so the returned bottom keeps
-    /// every reached line drawing.
-    fn band_following_repaint_bottom<'a>(
+    /// Returns the paint bottom and last paragraph reached by the clip, or
+    /// `None` if a reached line cannot be repainted under it.
+    fn band_following_repaint_end<'a>(
         &self,
         paragraph_at: impl Fn(usize) -> Option<&'a Paragraph>,
         is_table_paragraph: impl Fn(usize) -> bool,
@@ -17347,8 +18290,9 @@ where
         layout: &ParagraphLayoutResult,
         local_bottom: f64,
         device_pixel_ratio: f64,
-    ) -> Option<f64> {
+    ) -> Option<(f64, usize)> {
         let mut paint_bottom = local_bottom;
+        let mut last_paragraph = edited;
         for index in edited + 1..=edited + BAND_MAX_REPAINTED_NEIGHBORS + 1 {
             // The walk reached every paragraph between the band and this
             // table, so the table may lie within the clip's reach. Its rows
@@ -17363,7 +18307,7 @@ where
                     None,
                     Some(top - BAND_TABLE_EDGE_REACH_PX),
                 );
-                return (!reached).then_some(paint_bottom);
+                return (!reached).then_some((paint_bottom, last_paragraph));
             }
             let paragraph = paragraph_at(index);
             let reached =
@@ -17377,7 +18321,7 @@ where
                     )
                 })?;
             if reached.is_empty() {
-                return Some(paint_bottom);
+                return Some((paint_bottom, last_paragraph));
             }
             if index > edited + BAND_MAX_REPAINTED_NEIGHBORS
                 || !Self::band_neighbor_paints_in_line_pass(paragraph)
@@ -17388,6 +18332,7 @@ where
                 let (_, bottom) = self.band_neighbor_line_bounds(line, layout)?;
                 paint_bottom = paint_bottom.max(bottom);
             }
+            last_paragraph = index;
         }
         None
     }
@@ -17396,7 +18341,7 @@ where
     /// clip reaches is repainted under the clip. Band mode culls a line above
     /// the band only when its bottom is more than `BAND_ABOVE_SLACK` above the
     /// band top, so each reached line must lie within that slack.
-    fn band_preceding_lines_repaint<'a>(
+    fn band_preceding_repaint_start<'a>(
         &self,
         paragraph_at: impl Fn(usize) -> Option<&'a Paragraph>,
         is_table_paragraph: impl Fn(usize) -> bool,
@@ -17404,27 +18349,26 @@ where
         layout: &ParagraphLayoutResult,
         local_top: f64,
         device_pixel_ratio: f64,
-    ) -> bool {
+    ) -> Option<usize> {
+        let mut first = edited;
         for (step, index) in (0..edited).rev().enumerate() {
             // A table's rows are culled by their top: a row taller than
             // `BAND_ABOVE_SLACK` is not repainted although its shading and
             // borders reach the band. Its cells' lines stop above its bottom
             // edge, so they cannot tell whether the clip reaches the table.
             if is_table_paragraph(index) {
-                return self
-                    .band_table_edge(index + 1, layout, true)
-                    .is_some_and(|bottom| {
-                        !band_clip_overlaps_neighbor_ink(
-                            local_top,
-                            local_top,
-                            device_pixel_ratio,
-                            Some(bottom + BAND_TABLE_EDGE_REACH_PX),
-                            None,
-                        )
-                    });
+                let bottom = self.band_table_edge(index + 1, layout, true)?;
+                return (!band_clip_overlaps_neighbor_ink(
+                    local_top,
+                    local_top,
+                    device_pixel_ratio,
+                    Some(bottom + BAND_TABLE_EDGE_REACH_PX),
+                    None,
+                ))
+                .then_some(first);
             }
             let paragraph = paragraph_at(index);
-            let Some(reached) =
+            let reached =
                 self.band_neighbor_reached_lines(paragraph, index, layout, false, |_, bottom| {
                     band_clip_overlaps_neighbor_ink(
                         local_top,
@@ -17433,26 +18377,24 @@ where
                         Some(bottom),
                         None,
                     )
-                })
-            else {
-                return false;
-            };
+                })?;
             if reached.is_empty() {
-                return true;
+                return Some(first);
             }
             if step >= BAND_MAX_REPAINTED_NEIGHBORS
                 || !Self::band_neighbor_paints_in_line_pass(paragraph)
             {
-                return false;
+                return None;
             }
             for line in reached {
                 match self.band_neighbor_line_bounds(line, layout) {
                     Some((_, bottom)) if bottom + BAND_ABOVE_SLACK > local_top => {}
-                    _ => return false,
+                    _ => return None,
                 }
             }
+            first = index;
         }
-        true
+        Some(first)
     }
 
     /// Invalidates paragraph render cache entries for selected paragraph indexes.
@@ -17588,11 +18530,11 @@ where
             .and_then(|document| self.cached_auxiliary_story_base(document))
             .filter(|_| {
                 model.is_body_paragraph_surface(index)
-                    && model.paragraph(index).is_some_and(|paragraph| {
-                        paragraph.runs.iter().all(|run| run.text_box.is_none())
-                    })
+                    && model
+                        .paragraph(index)
+                        .is_some_and(paragraph_hosts_no_text_boxes)
             })
-            .map(|snapshot| (index, snapshot));
+            .map(|snapshot| AuxiliaryStoryBaseEdit::SingleParagraph { index, snapshot });
         cache.footnote_surface_layout = model
             .document
             .as_ref()
@@ -17605,6 +18547,32 @@ where
                         .is_some_and(paragraph_hosts_no_note_surfaces)
             })
             .map(|_| index);
+        cache
+    }
+
+    /// Capture feature facts and the existing auxiliary count before a
+    /// certified tail edit, while the old document's surfaces are available.
+    pub(crate) fn local_text_edit_cache_for_trailing_body_edit(
+        &self,
+        model: &WordDocument,
+        first: usize,
+    ) -> LocalTextEditCache {
+        let mut cache = self.local_text_edit_cache();
+        if let Some((paragraph, last)) = trailing_body_edit_paragraphs(model, first) {
+            cache.auxiliary_story_base = model
+                .document
+                .as_ref()
+                .and_then(|document| self.cached_auxiliary_story_base(document))
+                .filter(|_| {
+                    paragraph_hosts_no_text_boxes(paragraph)
+                        && last.is_none_or(paragraph_hosts_no_text_boxes)
+                })
+                .map(|snapshot| AuxiliaryStoryBaseEdit::TrailingBody {
+                    first,
+                    paragraph_count: 1 + usize::from(last.is_some()),
+                    snapshot,
+                });
+        }
         cache
     }
 
@@ -17624,10 +18592,12 @@ where
         else {
             return;
         };
-        if let Some((index, snapshot)) = cache.auxiliary_story_base {
+        if let Some(AuxiliaryStoryBaseEdit::SingleParagraph { index, snapshot }) =
+            cache.auxiliary_story_base
+        {
             if index == paragraph_index
                 && model.is_body_paragraph_surface(index)
-                && paragraph.runs.iter().all(|run| run.text_box.is_none())
+                && paragraph_hosts_no_text_boxes(paragraph)
             {
                 self.restore_auxiliary_story_base(document, snapshot);
             }
@@ -17643,9 +18613,6 @@ where
         }) {
             self.unanchored_footnote_body_count = Some((Rc::downgrade(document), count));
         }
-        if cache.no_behind_text_objects {
-            self.restore_no_behind_text_objects(document, paragraph);
-        }
         // The other body paragraphs and every note body are unchanged, so the
         // surface enumeration only moves if the edited paragraph gained a note
         // reference or a text box.
@@ -17655,20 +18622,79 @@ where
         {
             self.footnote_surface_layout_document = Rc::downgrade(document);
         }
+        self.restore_edit_feature_cache(cache, document, &[paragraph]);
+    }
+
+    /// Reuse feature scans when the command proved that only the last one or
+    /// two top-level body paragraphs changed, with every other story unchanged.
+    /// The caller takes the cache before the edit and supplies the first changed
+    /// surface after it. The auxiliary base counts all body, footnote, and
+    /// endnote surfaces. When the changed paragraphs host no text boxes, this
+    /// count moves by one with the body paragraph. The note surface maps still
+    /// need to be rebuilt after an insertion or deletion.
+    pub(crate) fn restore_trailing_body_edit_cache(
+        &mut self,
+        cache: LocalTextEditCache,
+        model: &WordDocument,
+        first: usize,
+    ) {
+        let (Some(document), Some((paragraph, last))) = (
+            model.document.as_ref(),
+            trailing_body_edit_paragraphs(model, first),
+        ) else {
+            return;
+        };
+        if let Some(AuxiliaryStoryBaseEdit::TrailingBody {
+            first: before_first,
+            paragraph_count: before_count,
+            snapshot,
+        }) = cache.auxiliary_story_base
+        {
+            if before_first == first
+                && paragraph_hosts_no_text_boxes(paragraph)
+                && last.is_none_or(paragraph_hosts_no_text_boxes)
+            {
+                let count = match (before_count, last) {
+                    (1, Some(_)) => snapshot.0.checked_add(1),
+                    (2, None) => snapshot.0.checked_sub(1),
+                    _ => None,
+                };
+                if let Some(count) = count {
+                    self.restore_auxiliary_story_base(document, AuxiliaryStoryBaseSnapshot(count));
+                }
+            }
+        }
+        if let Some(last) = last {
+            self.restore_edit_feature_cache(cache, document, &[paragraph, last]);
+        } else {
+            self.restore_edit_feature_cache(cache, document, &[paragraph]);
+        }
+    }
+
+    fn restore_edit_feature_cache(
+        &mut self,
+        cache: LocalTextEditCache,
+        document: &Rc<Document>,
+        paragraphs: &[&Paragraph],
+    ) {
+        if cache.no_behind_text_objects {
+            self.restore_no_behind_text_objects(document, paragraphs);
+        }
         let same_header_footers = cache.header_footer_epoch == self.header_footer_epoch;
         let no_comment_anchors = same_header_footers
             && cache.no_comment_anchors
-            && !Self::paragraph_contains_comment_anchors(paragraph);
-        // Only the edited paragraph changed: a negative answer survives if it
-        // has no deleted run now. A positive one survives if its witness story
-        // still holds one in the edited stories.
+            && !paragraphs
+                .iter()
+                .any(|paragraph| Self::paragraph_contains_comment_anchors(paragraph));
         let deleted_runs_witness = cache
             .deleted_runs_witness
             .filter(|witness| self.deleted_runs_witness_holds(document, witness));
         let no_deleted_runs = deleted_runs_witness.is_none()
             && same_header_footers
             && cache.no_deleted_runs
-            && !Self::paragraph_contains_deleted_runs(paragraph);
+            && !paragraphs
+                .iter()
+                .any(|paragraph| Self::paragraph_contains_deleted_runs(paragraph));
         if no_comment_anchors || no_deleted_runs || deleted_runs_witness.is_some() {
             self.last_document_comment_anchors = no_comment_anchors.then_some(false);
             self.last_document_deleted_runs = (no_deleted_runs || deleted_runs_witness.is_some())
@@ -17684,7 +18710,10 @@ where
                 .is_some_and(body_element_has_horizontal_float_wrap)
         });
         if witness.is_some()
-            || (cache.no_horizontal_float_wrap && !paragraph_has_horizontal_float_wrap(paragraph))
+            || (cache.no_horizontal_float_wrap
+                && !paragraphs
+                    .iter()
+                    .any(|paragraph| paragraph_has_horizontal_float_wrap(paragraph)))
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
@@ -18959,6 +19988,8 @@ where
             self.settle_header_footer_edit();
         }
         if result.is_err() {
+            self.terminal_chrome = None;
+            self.host.finish_page_raster_band(false);
             // The failed pass may have replaced last_options without rebuilding
             // every cached paragraph. Require hash checks on the next render.
             self.last_options = None;
@@ -18982,7 +20013,15 @@ where
         comments: Option<&HashMap<String, DocumentComment>>,
     ) -> Result<(), JsValue> {
         self.active_keep_next_group_end = None;
+        let trailing_join_band = self.trailing_join_band_once.take();
+        let band_redraw_taken_before = self.band_redraw_taken.get();
         let band_retry_seek = self.band_retry_seek_once.take();
+        let mut band_retry_keep_next = self
+            .band_retry_keep_next_once
+            .take()
+            .filter(|(measured_doc, _)| Rc::ptr_eq(measured_doc, &document_rc))
+            .map(|(_, measurements)| measurements);
+        let mut rejected_band_keep_next = None;
         let render_entry_layout_page_limit = self.layout_page_limit;
         self.render_pass_arena.borrow_mut().reset();
         // A bitmap-only repaint runs with a temporary visible range/layout
@@ -19069,6 +20108,7 @@ where
         // snapshot the edited paragraph now — `forced_dirty_from` is cleared
         // mid-render when a seek is active, so it cannot be read at completion.
         self.last_edit_full_page_valid = None;
+        self.edit_render_painted_pages.clear();
         self.edit_render_dirty_from = self.forced_dirty_from;
         self.edit_render_this_pass = std::mem::take(&mut self.edit_render_pending);
         if !self
@@ -19139,7 +20179,8 @@ where
             self.band_redraw_edited_paragraph = self
                 .forced_dirty_from
                 .or_else(|| self.fast_replay_trigger.map(|(index, _)| index));
-            self.band_redraw_plan = self.compute_band_redraw_plan(document);
+            self.band_redraw_plan =
+                self.compute_band_redraw_plan(document, trailing_join_band.as_ref());
             if self.band_redraw_plan.is_some() {
                 self.band_redraw_eligible
                     .set(self.band_redraw_eligible.get() + 1);
@@ -19205,14 +20246,21 @@ where
                 .filter(|_| !stable_keeps_tail)
                 .map(|paragraph| {
                     let from = paragraph.saturating_add(1);
-                    (
-                        from,
-                        self.selection.cell_registry_snapshot(),
+                    let hyperlinks = if incremental_dirty_from.is_none_or(|dirty| dirty <= from) {
+                        self.hyperlink_regions
+                            .extract_if(.., |region| region.paragraph >= from)
+                            .collect()
+                    } else {
                         self.hyperlink_regions
                             .iter()
                             .filter(|region| region.paragraph >= from)
                             .cloned()
-                            .collect::<Vec<_>>(),
+                            .collect()
+                    };
+                    (
+                        from,
+                        self.selection.cell_registry_snapshot(),
+                        hyperlinks,
                         self.object_debug_regions
                             .borrow()
                             .iter()
@@ -19224,11 +20272,17 @@ where
                 });
         let mut stable_cells =
             preserve_stable_edit_pagination.then(|| self.selection.take_cell_registry());
-        let mut previous_cells = if preserve_pixel_pagination || stable_cells.is_some() {
-            Vec::new()
-        } else {
-            self.selection.take_cell_layouts()
-        };
+        let mut terminal_cells = (!preserve_pixel_pagination
+            && stable_cells.is_none()
+            && trailing_join_band.is_some()
+            && self.band_redraw_plan.is_some())
+        .then(|| self.selection.take_cell_registry());
+        let mut previous_cells =
+            if preserve_pixel_pagination || stable_cells.is_some() || terminal_cells.is_some() {
+                Vec::new()
+            } else {
+                self.selection.take_cell_layouts()
+            };
         // No parked tail outlives the pass that parked it (a handed-over one
         // is detached into `EditDownstream`). One left by a bug would make
         // every later park take its tail instead, copying it per keystroke.
@@ -19360,12 +20414,6 @@ where
         self.line_overflow_debug_regions.borrow_mut().clear();
         self.word_oracle_report_x_offsets.borrow_mut().clear();
         self.auxiliary_story_debug_lines.clear();
-        // Bitmap fetches repaint an unchanged page window. Keep the geometry
-        // of other pages, as with the frozen main-story selection above, so a
-        // neighboring page's bitmap cannot invalidate active story editing.
-        if !preserve_pixel_pagination {
-            self.hf_story_layouts.clear();
-        }
         self.pending_image_promises.borrow_mut().clear();
         self.footnote_counter = 0;
         self.footnote_numbering_scope = NoteNumberingScope::default();
@@ -19557,6 +20605,41 @@ where
         } else {
             None
         };
+        let terminal_mid_page_seek = if snapshot_authoritative_pagination || float_seek_guard {
+            None
+        } else {
+            trailing_join_band.as_ref().and_then(|candidate| {
+                self.validated_terminal_band_seek(
+                    candidate,
+                    window_seek_snapshot.as_ref()?,
+                    document,
+                    options,
+                )
+                .cloned()
+            })
+        };
+        let (window_seek_snapshot, terminal_mid_page_retry) = match terminal_mid_page_seek {
+            Some(snapshot) => (Some(snapshot), window_seek_snapshot),
+            None => (window_seek_snapshot, None),
+        };
+        // Keep geometry for pixel-only walks, and keep a candidate terminal
+        // page's story geometry until its backing and chrome are checked.
+        if !preserve_pixel_pagination {
+            if let Some((plan, chrome)) = self
+                .band_redraw_plan
+                .as_mut()
+                .zip(self.terminal_chrome.as_ref())
+                .filter(|(plan, chrome)| {
+                    terminal_mid_page_retry.is_some() && plan.page == chrome.page
+                })
+            {
+                plan.retain_chrome = true;
+                self.hf_story_layouts
+                    .retain(|(page, _), _| *page == chrome.page - 1);
+            } else {
+                self.hf_story_layouts.clear();
+            }
+        }
         let window_seek_active = window_seek_snapshot.is_some();
         let disable_seek_replay =
             explicit_disable || (self.prefer_visible_window_seek_once && !window_seek_active);
@@ -19693,6 +20776,16 @@ where
             self.table_handles = handles;
             self.table_row_handles = row_handles;
             self.table_counter = keep;
+            if let Some(mut cells) = terminal_cells.take() {
+                let retained = cells.try_retain_skipped_prefix(keep, seek.paragraph_index);
+                self.selection.restore_cell_registry(cells);
+                if retained {
+                    self.band_redraw_retained_seek_cells +=
+                        self.selection.cell_layouts().len() as u64;
+                } else {
+                    previous_cells = self.selection.take_cell_layouts();
+                }
+            }
             let is_skipped_prefix_cell = |cell: &CellLayout| {
                 cell.table_id < keep
                     && cell
@@ -19994,8 +21087,11 @@ where
 
             // Strategy (B): if we start from a mid-page seek snapshot on a page we will draw,
             // reconstruct the prefix pixels from cached paragraph draw commands before rendering
-            // the dirty paragraph and following content.
-            if let Some(seek) = seek_snapshot.as_ref() {
+            // the dirty paragraph and following content. The terminal band keeps those pixels.
+            if let Some(seek) = seek_snapshot
+                .as_ref()
+                .filter(|_| terminal_mid_page_retry.is_none())
+            {
                 self.reconstruct_prefix_for_mid_page_seek(seek)?;
             }
 
@@ -20004,6 +21100,54 @@ where
             let mut section_mark_top = None;
             let mut pending_continuous_floats = None;
             self.deferred_section_page_break = false;
+            let mut band_with_retained_tail = self.band_redraw_plan.filter(|_| {
+                // A trailing merge or restore verifies the completed walk.
+                trailing_join_band.is_none()
+                    && preserve_stable_edit_pagination
+                    && authoritative_layout_complete
+                    && sections.len() == 1
+                    && self.column_layout.count() == 1
+                    && !crate::word_document::manuscript::manuscript_is_vertical(
+                        self.current_text_direction,
+                    )
+                    && !self.any_section_valign_enabled()
+                    && !horizontal_float_wrap
+                    && !self.auxiliary_story_capture_mode.enabled()
+                    && !self.structure.borrow().enabled
+                    && self.style_ref_style_ids.borrow().is_empty()
+            });
+            let band_keep_next_flow = cfg!(target_os = "windows")
+                && (self.band_redraw_clip_active || band_retry_keep_next.is_some())
+                && render_entry_layout_page_limit == Some(1)
+                && seek_snapshot.is_none()
+                && self.current_page_number == 1
+                && sections.len() == 1
+                && self.column_layout.count() == 1
+                && !self.pageless_mode
+                && !self.render_skip_draw
+                && !preserve_pixel_pagination
+                && !crate::word_document::manuscript::manuscript_is_vertical(
+                    self.current_text_direction,
+                )
+                && !self.any_section_valign_enabled()
+                && !horizontal_float_wrap
+                && !self.document_has_notes
+                && !self.document_has_comments
+                && !self.auxiliary_story_capture_mode.enabled()
+                && !self.structure.borrow().enabled
+                && self.style_ref_style_ids.borrow().is_empty()
+                && !self.has_any_line_numbering()
+                && !self.word_oracle_active.get();
+            let mut band_keep_next_measurements = (band_keep_next_flow
+                && walks_from_start
+                && self.band_redraw_clip_active
+                && self.edit_render_this_pass
+                && trailing_join_band.is_none()
+                && authoritative_page_count > 1)
+                .then(keep_next::BandMeasurements::default);
+            if !band_keep_next_flow || !force_full_repaint {
+                band_retry_keep_next = None;
+            }
             'sections: for (index, section) in sections.iter().enumerate().skip(start_section_index)
             {
                 let start = section.start.min(body.elements.len());
@@ -20112,22 +21256,58 @@ where
                         if let Some(last) =
                             keep_next::group_end(&body.elements, body_element_index, end)
                         {
+                            let body_top = self.effective_body_top();
                             let at_top = self.current_y
-                                <= self.effective_body_top()
+                                <= body_top
                                     + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
                             // At flow top the shared placement decision is false
                             // for every height. Retain group ownership below,
                             // but avoid measuring a group that cannot advance.
                             if !at_top {
-                                let height = self.measure_keep_next_group(
-                                    &body.elements[body_element_index..=last],
-                                    options,
-                                    numbering_part,
-                                    &numbering_counter,
-                                    &deleted_numbering_offsets,
-                                    body_element_index,
-                                    index,
-                                )?;
+                                let placement = ((band_keep_next_measurements.is_some()
+                                    || band_retry_keep_next.is_some())
+                                    && self.current_page_number == 1
+                                    && self.column_index == 0
+                                    && self.paragraph_join_last.is_none()
+                                    && self.paragraph_join_surfaces.is_empty())
+                                .then(|| {
+                                    self.band_keep_next_placement(
+                                        body_element_index,
+                                        last,
+                                        index,
+                                        body_top,
+                                    )
+                                });
+                                let reused = placement.as_ref().and_then(|placement| {
+                                    band_retry_keep_next.as_mut()?.take_height(
+                                        placement,
+                                        &numbering_counter,
+                                        &deleted_numbering_offsets,
+                                    )
+                                });
+                                let height = if let Some(height) = reused {
+                                    height
+                                } else {
+                                    self.measure_keep_next_group(
+                                        &body.elements[body_element_index..=last],
+                                        options,
+                                        numbering_part,
+                                        &numbering_counter,
+                                        &deleted_numbering_offsets,
+                                        body_element_index,
+                                        index,
+                                    )?
+                                };
+                                if let (Some(measurements), Some(placement)) =
+                                    (&mut band_keep_next_measurements, placement)
+                                {
+                                    measurements.record(
+                                        placement,
+                                        &numbering_counter,
+                                        &deleted_numbering_offsets,
+                                        height,
+                                    );
+                                }
                                 let remaining = self.effective_body_bottom() - self.current_y;
                                 if jade_docx_layout::paragraph_pagination::keep_next_group_needs_advance(
                                     height, remaining, at_top,
@@ -20291,16 +21471,97 @@ where
                     {
                         self.float_lookahead_pin = None;
                     }
-                    // If we overflowed onto the next page while rendering this element, stop ASAP.
-                    if self.layout_limit_reached() {
+                    let stop_rejected_band = cfg!(target_os = "windows")
+                        && self.band_redraw_escalate
+                        && self.band_redraw_clip_active
+                        && self.band_redraw_edited_paragraph.is_some_and(|edited| {
+                            self.paragraph_counter.checked_sub(1) == Some(edited)
+                        })
+                        && self.host.requires_full_page_repaint_without_band()
+                        && self.edit_render_this_pass
+                        && !self.render_skip_draw
+                        && !preserve_pixel_pagination
+                        && !self.last_fast_replay_stable
+                        && trailing_join_band.is_none()
+                        && self.paragraph_join_last.is_none()
+                        && self.paragraph_join_surfaces.is_empty()
+                        && render_entry_layout_page_limit == Some(1)
+                        && authoritative_page_count > 1
+                        && self.current_page_number == 1
+                        && seek_snapshot.is_none()
+                        && sections.len() == 1
+                        && self.column_layout.count() == 1
+                        && !crate::word_document::manuscript::manuscript_is_vertical(
+                            self.current_text_direction,
+                        )
+                        && !self.any_section_valign_enabled()
+                        && !horizontal_float_wrap
+                        && !self.document_has_notes
+                        && !self.document_has_comments
+                        && !self.auxiliary_story_capture_mode.enabled()
+                        && !self.structure.borrow().enabled
+                        && self.style_ref_style_ids.borrow().is_empty()
+                        && self.active_header_lines().is_none_or(<[_]>::is_empty)
+                        && self.active_footer_lines().is_none_or(<[_]>::is_empty)
+                        && self
+                            .active_header_body()
+                            .is_none_or(|body| body.elements.is_empty())
+                        && self
+                            .active_footer_body()
+                            .is_none_or(|body| body.elements.is_empty())
+                        && document.alt_chunks.is_empty()
+                        && body_element_index + 1 < end
+                        && body.elements.iter().all(|element| {
+                            element.as_paragraph().is_some_and(|paragraph| {
+                                paragraph.properties.as_ref().is_none_or(|props| {
+                                    props.frame.is_none() && props.drop_cap.is_none()
+                                }) && !paragraph_has_floating_or_math(paragraph)
+                                    && paragraph.runs.iter().all(|run| run.field.is_none())
+                            })
+                        });
+                    if stop_rejected_band {
+                        rejected_band_keep_next = band_keep_next_measurements
+                            .take()
+                            .and_then(|measurements| measurements.for_text_groups(&body.elements))
+                            .map(|measurements| (Rc::clone(&document_rc), measurements));
+                    }
+                    if self.layout_limit_reached() || stop_rejected_band {
                         truncated = true;
                         break 'sections;
                     }
-                    // Early exit when fast_replay is activated (no layout shift).
-                    // At this point, fast_replay_from is set and layout_page_limit is also set,
-                    // so the next iteration will hit layout_limit_reached() and exit.
-                    // This additional check ensures we exit immediately after the triggering paragraph.
-                    if self.fast_replay_from.is_some() {
+                    // The completed layout and its registrations already cover the rest
+                    // of the page. Keep the footer's draw cull past the band's paint.
+                    if self.fast_replay_from.is_some()
+                        || band_with_retained_tail
+                            .take_if(|plan| {
+                                self.last_fast_replay_stable
+                                    && self.band_redraw_clip_active
+                                    && !self.band_redraw_escalate
+                                    && self.current_page_number == plan.page
+                                    && self.paragraph_counter > plan.last_repainted_paragraph
+                                    && self.paragraph_join_last.is_none()
+                                    && plan.paint_ends_above(self.current_y)
+                            })
+                            .is_some_and(|_| {
+                                // A positioned frame can paint back into the band.
+                                let next_element = body_element_index + 1;
+                                !body.elements[next_element..end].iter().enumerate().any(
+                                    |(offset, element)| {
+                                        let index = next_element + offset;
+                                        element
+                                            .as_paragraph()
+                                            .and_then(|paragraph| {
+                                                self.body_paragraph_frame(paragraph, index)
+                                            })
+                                            .is_some()
+                                            && options
+                                                .collapsed_blocks()
+                                                .binary_search(&index)
+                                                .is_err()
+                                    },
+                                )
+                            })
+                    {
                         truncated = true;
                         break 'sections;
                     }
@@ -20701,18 +21962,40 @@ where
         // (only genuinely reflowing edits) and re-uses `rerender_with_cached_state`
         // for a clean full paint; band flags are cleared first to prevent
         // recursion.
-        if self.band_redraw_clip_active {
-            self.host.painter().restore();
-            self.invalidate_context_state_tracking();
-            self.band_redraw_clip_active = false;
+        self.restore_band_clip_if_active();
+        if let (Some(candidate), Some(plan)) = (trailing_join_band.as_ref(), self.band_redraw_plan)
+        {
+            if self.host.page_count() != authoritative_page_count
+                || !self.last_layout_complete
+                || self.band_redraw_taken.get() == band_redraw_taken_before
+                || (candidate.change == TrailingBandChange::Restore
+                    && !self.restored_terminal_line_matches_band(candidate.edited, plan, options))
+                || candidate.retained_line.as_ref().is_some_and(|retained| {
+                    let cache = self.paragraph_layout_cache.borrow();
+                    let marks_match = cache
+                        .get_entry(candidate.edited)
+                        .is_some_and(|layout| layout.control_mark_fonts == retained.mark_fonts);
+                    let line_matches = self
+                        .selection
+                        .paragraphs()
+                        .get(candidate.edited)
+                        .is_some_and(|paragraph| match paragraph.lines.as_slice() {
+                            [line] => retained.line == *line,
+                            _ => false,
+                        });
+                    !marks_match || !line_matches
+                })
+            {
+                self.band_redraw_escalate = true;
+            }
         }
         let escalate = self.band_redraw_escalate;
         let completed_band_plan = self.band_redraw_plan;
-        let band_was_planned = completed_band_plan.is_some();
         self.band_redraw_plan = None;
         self.band_redraw_escalate = false;
         self.band_redraw_edited_paragraph = None;
         if escalate {
+            self.host.finish_page_raster_band(false);
             // Repaint all visible pages (clear + paint), reproducing the flag-OFF
             // result. `force_full_repaint_once` forces the re-render's
             // `render_full_repaint` WITHOUT clearing the dirty-region tracker, so
@@ -20726,9 +22009,13 @@ where
             self.force_full_repaint_once = true;
             let edited = self.edit_render_dirty_from;
             if window_seek_active {
-                self.band_retry_seek_once = seek_snapshot.clone().filter(|snapshot| {
-                    edited.is_some_and(|dirty| snapshot.paragraph_index <= dirty)
-                });
+                // A band keeps previously painted pixels above a mid-page
+                // checkpoint; a whole-page retry has to paint them again.
+                self.band_retry_seek_once = terminal_mid_page_retry
+                    .or_else(|| seek_snapshot.clone())
+                    .filter(|snapshot| {
+                        edited.is_some_and(|dirty| snapshot.paragraph_index <= dirty)
+                    });
             }
             self.forced_dirty_from = edited;
             // The first pass may have proved the edited paragraph stable and
@@ -20736,7 +22023,11 @@ where
             // entire visible window, including its unchanged paragraph tail.
             self.clear_fast_replay();
             self.layout_page_limit = render_entry_layout_page_limit;
+            self.band_retry_keep_next_once = rejected_band_keep_next;
+            let was_painting_band_retry = self.host.set_band_retry_painting(true);
             let result = self.rerender_with_cached_state();
+            self.band_retry_keep_next_once = None;
+            self.host.set_band_retry_painting(was_painting_band_retry);
             self.record_escalated_edit_render(edited);
             return result;
         }
@@ -20748,6 +22039,9 @@ where
         // pixel-identical canvases without another presentation. Unstable bands
         // return through the escalation above and keep all wide dirty regions.
         if let Some(plan) = completed_band_plan {
+            if plan.chrome_retained {
+                self.band_redraw_retained_chrome_pages += 1;
+            }
             if self.band_redraw_paints_band_page_only && self.edit_render_this_pass {
                 // Pages this pass would have repainted but skipped keep pixels
                 // from an earlier layout generation.
@@ -20795,16 +22089,10 @@ where
         // page (the edited paragraph's page) and how it was painted. `Band` when a
         // band plan drove this pass, else `Full` (band ineligible, or the recursive
         // re-render following a band escalation). Non-edit renders leave it `None`.
-        if let Some(edited_paragraph) = self.edit_render_dirty_from {
-            if let Some(page_1based) = self.cached_paragraph_start_page(edited_paragraph) {
-                let kind = if band_was_planned {
-                    EditRenderKind::Band
-                } else {
-                    EditRenderKind::Full
-                };
-                self.last_edit_full_page_valid = Some((page_1based.saturating_sub(1), kind));
-            }
-        }
+        self.record_edit_render_page(
+            self.edit_render_dirty_from,
+            completed_band_plan.map(|plan| plan.page),
+        );
 
         if let Some(regions) = preserved_object_regions {
             *self.object_debug_regions.borrow_mut() = regions;
@@ -20851,6 +22139,7 @@ where
         self.forced_seek_snapshot = None;
         self.disable_seek_replay_once = false;
         self.prefer_visible_window_seek_once = false;
+        self.prefer_dirty_page_seek_once = false;
         self.skip_change_detection = false;
         self.skip_layout_cache_update = false;
         self.preserve_pagination_for_pixel_rerender = false;
@@ -20859,6 +22148,8 @@ where
         self.paragraph_break_pending = false;
         self.band_redraw_suppressed_structural = false;
         self.selection.unfreeze();
+        self.host
+            .finish_page_raster_band(completed_band_plan.is_some());
 
         Ok(())
     }
@@ -22175,6 +23466,10 @@ where
                 || ((!self.render_full_repaint
                     || self.preserve_completed_pagination_on_stable_edit)
                     && !layout_changed));
+        if !reuse_pages && self.band_redraw_plan.is_some() {
+            self.band_redraw_plan = None;
+            self.band_redraw_escalate = true;
+        }
         self.switch_host_page(|host| host.begin_render(reuse_pages))?;
         if !reuse_pages {
             self.host.configure_base_canvas(
@@ -22473,10 +23768,7 @@ where
                     .map(|(_, y)| y);
                 self.apply_columns(section_props, document);
                 if let Some((top, previous)) = section_mark_top.zip(previous_layout) {
-                    if previous.widths != self.column_layout.widths
-                        || previous.offsets != self.column_layout.offsets
-                        || previous.vertical_bands != self.column_layout.vertical_bands
-                    {
+                    if !previous.positions_match(&self.column_layout) {
                         self.current_y = top;
                     }
                 }
@@ -23113,7 +24405,8 @@ where
         self.band_control_mark_fonts.borrow_mut().clear();
         self.band_note_control_marks.set(false);
         self.band_guard_control_marks.set(
-            self.band_redraw_plan.is_some()
+            self.band_redraw_plan
+                .is_some_and(|plan| !plan.retains_edited_line)
                 && !self.rendering_header_footer_story
                 && self.band_redraw_edited_paragraph == Some(paragraph_index),
         );
@@ -23125,100 +24418,23 @@ where
             page: self.line_number_page,
             section: self.line_number_section,
         });
-        let cache_numbering_state = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.numbering.as_ref())
-            .and_then(|numbering| numbering.id.as_deref())
-            .and_then(|num_id| {
-                numbering_part?
-                    .abstract_num_id(num_id)
-                    .map(|abstract_id| numbering_counter.state_for(num_id, abstract_id))
-            });
         let cache_start_page = self.current_page_number;
         let cache_start_page_offset_y = self.page_offset_y;
         let cache_start_column = self.column_index;
-        let cached_layout_before =
-            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
-                self.paragraph_layout_cache
-                    .borrow()
-                    .get_entry(paragraph_index)
-                    .cloned()
-            } else {
-                None
-            };
         let should_draw_cached_replay =
             self.pageless_mode || self.should_draw_page_for_current_render(cache_start_page);
         let mut column_x = self.current_column_x();
         let mut column_width = self.current_column_width();
         let mut column_right = column_x + column_width;
         let mut x = column_x;
-        let mut paragraph_style = ParagraphStyle {
-            text_alignment: paragraph
-                .properties
-                .as_ref()
-                .and_then(|props| props.text_alignment.clone()),
-            automatic_note_separator_offset: self.automatic_note_separator_offset,
-            oracle_advance_px_by_text_offset: self
-                .word_oracle_paragraph_advances
-                .borrow()
-                .get(&paragraph_index)
-                .cloned(),
-            ..ParagraphStyle::default()
-        };
-        if self.column_layout.count() > 1
-            && paragraph_style.oracle_advance_px_by_text_offset.is_some()
-        {
-            // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
-            // records post-layout character positions for justified two-column
-            // text. Those positions are the oracle used by browser comparison,
-            // but the normal wrap safety margin can otherwise reject the final
-            // Word-fit word and then the Latin word-boundary repair moves too
-            // much text to the next line. Match the Rust oracle path's
-            // multi-column availability adjustment only while explicit COM
-            // advances are installed; normal browser/editor layout keeps using
-            // its ordinary Canvas measurements and wrap width.
-            paragraph_style.first_line_available_adjustment -=
-                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
-            paragraph_style.continuation_available_adjustment +=
-                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
-        }
-        paragraph_style.east_asian_rules =
-            self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
-        paragraph_style.enable_line_break_rules =
-            paragraph_style.east_asian_rules.use_east_asian_layout;
-        paragraph_style.word_east_asian_font_line_box = matches!(
-            paragraph_style.text_alignment.as_deref(),
-            Some("top" | "center" | "bottom")
-        )
-            || jade_docx_layout::line_metrics::word_east_asian_font_metrics_apply_on_grid(
-                paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.spacing.as_ref()),
-                self.document_east_asian_rules.use_east_asian_layout,
-                word_grid_line_centres_text(
-                    self.resolve_paragraph_snap_to_grid(paragraph),
-                    self.current_doc_grid.as_ref(),
-                ),
-            );
-        if jade_docx_layout::line_wrap::compresses_punctuation(
-            paragraph_style
-                .east_asian_rules
-                .character_spacing_control
-                .as_deref(),
-        ) && !doc_grid_has_active_line_grid(self.current_doc_grid.as_ref())
-            && !doc_grid_has_active_char_grid(self.current_doc_grid.as_ref())
-        {
-            paragraph_style.east_asian_advance_scale =
-                jade_docx_layout::line_metrics::word_compressed_punctuation_east_asian_advance_scale();
-        }
+        let word_platform = jade_docx_layout::line_metrics::word_layout_platform();
+        let windows_word =
+            word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let paragraph_offset = 0usize;
         let current_direction = self.current_text_direction;
         // Word shades the whole grid pitch after a matching adjacent shaded
         // paragraph. The initial paragraph alone leaves its leading unpainted.
-        let windows_shading_continuation = if paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        let windows_shading_continuation = if windows_word
             && paragraph
                 .properties
                 .as_ref()
@@ -23250,18 +24466,24 @@ where
         };
 
         let previous_body_element = body_element_index.checked_sub(1);
-        let border_box_continues_from_previous = previous_body_element
-            .is_some_and(|previous| self.paragraph_border_box_continues_after(previous));
-        let border_box_continues = self.paragraph_border_box_continues_after(body_element_index);
         let paragraph_box_borders = paragraph
             .properties
             .as_ref()
             .and_then(|props| props.borders.as_ref());
+        let (border_box_continues_from_previous, border_box_continues) = if paragraph_box_borders
+            .is_some()
+        {
+            (
+                previous_body_element
+                    .is_some_and(|previous| self.paragraph_border_box_continues_after(previous)),
+                self.paragraph_border_box_continues_after(body_element_index),
+            )
+        } else {
+            (false, false)
+        };
         let vector_pattern = |kind| {
             kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
         };
-        let windows_word = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && windows_word
             && paragraph_box_borders.is_some_and(|borders| {
@@ -23733,41 +24955,36 @@ where
                         | TextDirection::TbLrV
                 )
             )
-            && (options.revision_view().is_plain()
-                || !paragraph
-                    .properties
-                    .as_ref()
-                    .is_some_and(|properties| properties.has_format_change))
-            && paragraph.runs.iter().all(|run| {
-                ((!options.render_changes && options.revision_view().is_plain())
-                    || (run.revision.is_none()
-                        && run
-                            .properties
-                            .as_ref()
-                            .is_none_or(|properties| properties.change.is_none())))
-                    && run.image.is_none()
-                    && run.text_box.is_none()
-                    && run.math.is_none()
-                    && !run.text.contains(PAGE_BREAK_CHAR)
-                    // Note references update the per-render footnote/endnote order while
-                    // building layout text. Replaying a cached paragraph would draw the
-                    // superscript marker but skip that side effect, so the note body would
-                    // be omitted from on-demand page bitmap rerenders.
-                    && (!options.render_footnotes || run.footnote_reference_ids.is_empty())
-                    && (!options.render_endnotes || run.endnote_reference_ids.is_empty())
-            });
-        let layout_content_hash =
-            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
-                // A joined paragraph is cached under its first member's hash,
-                // which `find_first_changed_paragraph` compares.
-                Some(match self.joined_render.as_ref() {
-                    Some(joined) => joined.head_hash,
-                    None => self.paragraph_content_hash_cached(paragraph),
+            && {
+                let plain_revision_view = options.revision_view().is_plain();
+                (plain_revision_view
+                    || !paragraph
+                        .properties
+                        .as_ref()
+                        .is_some_and(|properties| properties.has_format_change))
+                && paragraph.runs.iter().all(|run| {
+                    const PAGE_BREAK_BYTE: u8 = {
+                        assert!(PAGE_BREAK_CHAR.is_ascii());
+                        PAGE_BREAK_CHAR as u8
+                    };
+                    ((!options.render_changes && plain_revision_view)
+                        || (run.revision.is_none()
+                            && run
+                                .properties
+                                .as_ref()
+                                .is_none_or(|properties| properties.change.is_none())))
+                        && run.image.is_none()
+                        && run.text_box.is_none()
+                        && run.math.is_none()
+                        && memchr::memchr(PAGE_BREAK_BYTE, run.text.as_bytes()).is_none()
+                        // Note references update the per-render footnote/endnote order while
+                        // building layout text. Replaying a cached paragraph would draw the
+                        // superscript marker but skip that side effect, so the note body would
+                        // be omitted from on-demand page bitmap rerenders.
+                        && (!options.render_footnotes || run.footnote_reference_ids.is_empty())
+                        && (!options.render_endnotes || run.endnote_reference_ids.is_empty())
                 })
-            } else {
-                None
             };
-
         // Fast replay path: when enabled (layout shift not expected), replay cached render results
         // WITHOUT computing render hashes.
         //
@@ -23886,6 +25103,18 @@ where
                 }
             }
         }
+
+        let layout_content_hash =
+            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
+                // A joined paragraph is cached under its first member's hash,
+                // which `find_first_changed_paragraph` compares.
+                Some(match self.joined_render.as_ref() {
+                    Some(joined) => joined.head_hash,
+                    None => self.paragraph_content_hash_cached(paragraph),
+                })
+            } else {
+                None
+            };
 
         // Inline-style commands can change drawing-only properties while leaving paragraph
         // content hashes unchanged. Once a paragraph is marked dirty for this render pass,
@@ -24423,6 +25652,92 @@ where
             }
         }
 
+        // Capture the pre-layout counters only when a new cache entry is possible.
+        let cache_numbering_state = cache_render_hash.and_then(|_| {
+            paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.numbering.as_ref())
+                .and_then(|numbering| numbering.id.as_deref())
+                .and_then(|num_id| {
+                    numbering_part?
+                        .abstract_num_id(num_id)
+                        .map(|abstract_id| numbering_counter.state_for(num_id, abstract_id))
+                })
+        });
+
+        let mut paragraph_style = ParagraphStyle {
+            word_platform,
+            text_alignment: paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.text_alignment.clone()),
+            automatic_note_separator_offset: self.automatic_note_separator_offset,
+            oracle_advance_px_by_text_offset: self
+                .word_oracle_paragraph_advances
+                .borrow()
+                .get(&paragraph_index)
+                .cloned(),
+            ..ParagraphStyle::default()
+        };
+        if self.column_layout.count() > 1
+            && paragraph_style.oracle_advance_px_by_text_offset.is_some()
+        {
+            // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
+            // records post-layout character positions for justified two-column
+            // text. Those positions are the oracle used by browser comparison,
+            // but the normal wrap safety margin can otherwise reject the final
+            // Word-fit word and then the Latin word-boundary repair moves too
+            // much text to the next line. Match the Rust oracle path's
+            // multi-column availability adjustment only while explicit COM
+            // advances are installed; normal browser/editor layout keeps using
+            // its ordinary Canvas measurements and wrap width.
+            paragraph_style.first_line_available_adjustment -=
+                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
+            paragraph_style.continuation_available_adjustment +=
+                jade_docx_layout::text_extract::ORACLE_MULTI_COLUMN_WRAP_BONUS_PX;
+        }
+        paragraph_style.east_asian_rules =
+            self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
+        paragraph_style.enable_line_break_rules =
+            paragraph_style.east_asian_rules.use_east_asian_layout;
+        paragraph_style.word_east_asian_font_line_box = matches!(
+            paragraph_style.text_alignment.as_deref(),
+            Some("top" | "center" | "bottom")
+        )
+            || jade_docx_layout::line_metrics::word_east_asian_font_metrics_apply_on_grid(
+                paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.spacing.as_ref()),
+                self.document_east_asian_rules.use_east_asian_layout,
+                word_grid_line_centres_text(
+                    self.resolve_paragraph_snap_to_grid(paragraph),
+                    self.current_doc_grid.as_ref(),
+                ),
+            );
+        if jade_docx_layout::line_wrap::compresses_punctuation(
+            paragraph_style
+                .east_asian_rules
+                .character_spacing_control
+                .as_deref(),
+        ) && !doc_grid_has_active_line_grid(self.current_doc_grid.as_ref())
+            && !doc_grid_has_active_char_grid(self.current_doc_grid.as_ref())
+        {
+            paragraph_style.east_asian_advance_scale =
+                jade_docx_layout::line_metrics::word_compressed_punctuation_east_asian_advance_scale();
+        }
+
+        let cached_layout_before =
+            if self.incremental_layout_enabled && !self.skip_layout_cache_update {
+                self.paragraph_layout_cache
+                    .borrow()
+                    .get_entry(paragraph_index)
+                    .cloned()
+            } else {
+                None
+            };
+
         if !self.pageless_mode {
             // Cache miss means we'll actually draw this page; make sure it's captured later.
             self.promote_page_to_dirty_for_current_render(self.current_page_number)?;
@@ -24615,8 +25930,25 @@ where
         // An exact line clips its ink to its box, so its formatting marks,
         // drawn past that clip, can reach past its ink. (So can an empty
         // paragraph's mark, which its paint notes.)
+        // A terminal join repaints the survivor's pilcrow even when the
+        // visible text had a different font. Retain the actual mark font from
+        // the body paint, including a mark styled by trailing whitespace.
+        let terminal_band_marks = self.band_redraw_enabled
+            && options.shown_formatting_marks().paragraph_marks
+            && self
+                .last_document
+                .as_ref()
+                .and_then(|doc| doc.body.as_ref())
+                .and_then(|body| body.elements.get(body_element_index..))
+                .is_some_and(|tail| match tail {
+                    [BodyElement::Paragraph(current)]
+                    | [BodyElement::Paragraph(current), BodyElement::Paragraph(_)] => {
+                        std::ptr::eq(current.as_ref(), paragraph)
+                    }
+                    _ => false,
+                });
         self.band_note_control_marks
-            .set(paragraph_style.exact_line_spacing);
+            .set(paragraph_style.exact_line_spacing || terminal_band_marks);
         let snap_to_grid = self.resolve_paragraph_snap_to_grid(paragraph);
         // The line-height prepass also measures the implicit line box, which
         // synchronizes the renderer's tracked font/fill with the canvas before
@@ -27369,12 +28701,10 @@ where
                     && paragraph_style.word_platform
                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && self.column_layout.count() > 1
-                    && layout_text[..resume_from]
-                        .chars()
-                        .all(|ch| {
-                            ch == jade_docx_reader::COLUMN_BREAK_CHAR
-                                || mixed_picture_breaks && ch == jade_docx_reader::PAGE_BREAK_CHAR
-                        });
+                    && layout_text[..resume_from].chars().all(|ch| {
+                        ch == jade_docx_reader::COLUMN_BREAK_CHAR
+                            || mixed_picture_breaks && ch == jade_docx_reader::PAGE_BREAK_CHAR
+                    });
                 let after_leading_breaks = after_leading_picture_break
                     || (facing_indent.is_some() || replan_fixed_breaks)
                         && resuming
@@ -27830,7 +29160,8 @@ where
                                 border_box_continues_from_previous,
                                 border_box_continues,
                                 windows_grouped_border,
-                                incoming_border.filter(|_| !resuming || after_leading_picture_break),
+                                incoming_border
+                                    .filter(|_| !resuming || after_leading_picture_break),
                                 outgoing_border,
                             )
                         })
@@ -28080,7 +29411,8 @@ where
                 // the paragraph's line height, which a small paragraph mark
                 // or tight spacing makes shorter than that font: note it.
                 self.band_note_control_marks.set(true);
-                let mark_width = self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                let mark_width =
+                    self.measure_text_cached(symbol, style.control_mark_descriptor())?;
                 self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
                     cache_commands.push(DrawCommand::ControlMark {
@@ -28530,9 +29862,8 @@ where
                         // page kept the pixels of the paragraphs that follow.
                         // A page this pass cleared whole is drawn to its end;
                         // the page cap below still ends the walk there.
-                        // A band can clear neighbouring lines too. Walk the
-                        // rest of the page under its clip before stopping so
-                        // those lines are repainted as promised by the plan.
+                        // A band can clear neighbouring lines too. Keep walking
+                        // under its clip until those lines have been repainted.
                         if self.current_page_cleared_whole || self.band_redraw_plan.is_some() {
                             self.fast_replay_draw_through_page = Some(self.current_page_number);
                         } else {
@@ -30892,7 +32223,8 @@ where
             font_size = Some(style.font_size_pt);
             let mut previous_slot = None;
             for cluster in clusters {
-                let Some(layout) = cluster.layout.as_ref().filter(|_| !cluster.is_whitespace) else {
+                let Some(layout) = cluster.layout.as_ref().filter(|_| !cluster.is_whitespace)
+                else {
                     continue;
                 };
                 let slot = layout.font_slot;
@@ -30960,7 +32292,8 @@ where
             let style = self.resolve_applied_run_style_cached_rc(segment.properties.as_ref());
             let mut previous_font_slot = None;
             for cluster in clusters {
-                let Some(layout) = cluster.layout.as_ref().filter(|_| !cluster.is_whitespace) else {
+                let Some(layout) = cluster.layout.as_ref().filter(|_| !cluster.is_whitespace)
+                else {
                     continue;
                 };
                 if previous_font_slot == Some(layout.font_slot) {
@@ -30983,7 +32316,9 @@ where
         }
         let content_height = above + below;
         let leading = if font_pitch > 0.0 {
-            minimum.map_or(0.0, |spacing| spacing.minimum_extra_above_px(content_height))
+            minimum.map_or(0.0, |spacing| {
+                spacing.minimum_extra_above_px(content_height)
+            })
         } else {
             if picture_height <= 0.0 {
                 return None;
@@ -31232,9 +32567,7 @@ where
                 pitch,
                 jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX,
                 self.column_layout
-                    .widths
-                    .iter()
-                    .copied()
+                    .widths()
                     .cycle()
                     .skip(self.column_index)
                     .take(self.column_layout.count()),
@@ -31252,9 +32585,10 @@ where
             && (has_tabs
                 || self
                     .column_layout
-                    .widths
+                    .frames
+                    .as_slice()
                     .windows(2)
-                    .any(|pair| (pair[0] - pair[1]).abs() > 1e-6))
+                    .any(|pair| (pair[0].width - pair[1].width).abs() > 1e-6))
             && line_height.is_finite()
             && line_height > 0.0
             && text.len() > 512
@@ -31409,7 +32743,9 @@ where
         // fit before that break, just as a manual column break does.
         let fixed_picture_page_break = auto_line_multiple.is_none()
             && !inline_images.is_empty()
-            && text.trim_start_matches(PAGE_BREAK_CHAR).contains(PAGE_BREAK_CHAR);
+            && text
+                .trim_start_matches(PAGE_BREAK_CHAR)
+                .contains(PAGE_BREAK_CHAR);
         let is_picture_break = |kind| {
             kind == LineBreakKind::Column
                 || (mixed_picture_breaks || fixed_picture_page_break) && kind == LineBreakKind::Page
@@ -31419,7 +32755,8 @@ where
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_borders.is_some()
-            && (fixed_picture_page_break || text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+            && (fixed_picture_page_break
+                || text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.contains(jade_docx_reader::PAGE_BREAK_CHAR));
         let authored_picture_break = authored_bordered_break && !inline_images.is_empty();
         // The space above the closing rule participates in a mixed break's
@@ -31437,7 +32774,8 @@ where
             paragraph_borders
                 .as_ref()
                 .and_then(|borders| {
-                    borders.outgoing
+                    borders
+                        .outgoing
                         .and_then(ParagraphBorderAfter::divider_fit_extent)
                         .or_else(|| borders.closing_edge_extent())
                 })
@@ -31446,14 +32784,16 @@ where
         let leading_picture_break = authored_picture_break
             && (text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR)
                 || mixed_picture_breaks && text.starts_with(jade_docx_reader::PAGE_BREAK_CHAR));
-        let placed_leading_column_break = (keeps_column || keep_fixed_leading_columns
-            || leading_picture_break)
-            && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
+        let placed_leading_column_break =
+            (keeps_column || keep_fixed_leading_columns || leading_picture_break)
+                && text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR);
         let opening_split = self.continuous_anchor_advance
             == Some(ContinuousAnchorAdvance::KeepOpeningColumnBreak)
             && text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
-        let before_content =
-            section_break_without_content || placed_leading_column_break || leading_picture_break || opening_split;
+        let before_content = section_break_without_content
+            || placed_leading_column_break
+            || leading_picture_break
+            || opening_split;
         let keep_lines_enabled = keep_lines_enabled && !before_content;
         let manual_line_picture_borders = paragraph_borders.as_ref().filter(|_| {
             auto_line_multiple.is_none()
@@ -31471,10 +32811,14 @@ where
                 && self.paragraph_frame_column.is_none()
                 && paragraph_style.float_line_segments.is_empty()
                 && inline_images.len() > 1
-                && lines.iter().any(|line| matches!(line.break_kind, LineBreakKind::Hard(_)))
+                && lines
+                    .iter()
+                    .any(|line| matches!(line.break_kind, LineBreakKind::Hard(_)))
         });
         let oversized_picture_break = manual_line_picture_borders
-            .filter(|_| widow_control_enabled && !first_line_positioned && first_border_flow.is_none())
+            .filter(|_| {
+                widow_control_enabled && !first_line_positioned && first_border_flow.is_none()
+            })
             .filter(|borders| {
                 let closing = borders
                     .outgoing
@@ -31482,14 +32826,18 @@ where
                     .or_else(|| borders.closing_edge_extent())
                     .unwrap_or(0.0);
                 let minimum = line_height * 2.0 + borders.incoming_divider_extent() + closing;
-                minimum > self.effective_body_bottom() - self.effective_body_top()
-                    + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+                minimum
+                    > self.effective_body_bottom() - self.effective_body_top()
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
             });
         if let Some(borders) = oversized_picture_break {
             let opening = borders.incoming_divider_extent();
             let at_page_start = self.column_index == 0
-                && self.current_y <= self.current_column_top() + opening + spacing_before
-                    + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+                && self.current_y
+                    <= self.current_column_top()
+                        + opening
+                        + spacing_before
+                        + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
             // No column can hold both fixed bands and their borders. Word
             // starts the paragraph on a fresh page before splitting it.
             if !at_page_start {
@@ -31512,16 +32860,19 @@ where
                     && !text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR));
         let keep_next_stopped_by_break = fixed_bordered_break
             || mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
-        let keep_next_enabled = keep_next_enabled && !before_content && !keep_next_stopped_by_break
+        let keep_next_enabled = keep_next_enabled
+            && !before_content
+            && !keep_next_stopped_by_break
             && oversized_picture_break.is_none();
-        let widow_control_enabled = widow_control_enabled && !before_content
-            && oversized_picture_break.is_none();
+        let widow_control_enabled =
+            widow_control_enabled && !before_content && oversized_picture_break.is_none();
         let keep_lines_enabled = keep_lines_enabled && oversized_picture_break.is_none();
         let same_column_width = self
             .column_layout
-            .widths
+            .frames
+            .as_slice()
             .windows(2)
-            .all(|pair| (pair[0] - pair[1]).abs() <= COLUMN_EPS);
+            .all(|pair| (pair[0].width - pair[1].width).abs() <= COLUMN_EPS);
         let manual_picture_fit = manual_line_picture_borders.is_some();
         let fit_picture_borders = fixed_bordered_break || manual_picture_fit;
         // At a manual line break, Word tries the remaining column widths
@@ -31599,9 +32950,14 @@ where
         let proportional = multiple.is_some_and(|value| value != 1.0);
         let measure_flexible_word_line = |renderer: &Self, line: &WrappedLine| {
             if !proportional
-                && !line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                && !line
+                    .clusters
+                    .iter()
+                    .any(|cluster| cluster.inline_object.is_some())
                 && !line.segments.iter().any(|segment| {
-                    segment.properties.as_deref()
+                    segment
+                        .properties
+                        .as_deref()
                         .and_then(|props| props.text_position)
                         .is_some_and(|position| position > 0.0)
                 })
@@ -31611,9 +32967,11 @@ where
             let alignment = alignment_share.or_else(|| {
                 // A picture-only single line uses the bottom of the
                 // paragraph mark's line box as its default baseline.
-                (single_spacing && line.segments.iter().all(|segment| {
-                    segment_text_is_whitespace(&segment.text)
-                }))
+                (single_spacing
+                    && line
+                        .segments
+                        .iter()
+                        .all(|segment| segment_text_is_whitespace(&segment.text)))
                 .then_some(1.0)
             });
             if !proportional && alignment.is_none() {
@@ -31638,12 +32996,21 @@ where
             && paragraph_style.word_grid_line_sizing.is_none()
             && line_height_neutral_ranges.is_empty()
             && pending_numbering.is_none()
-            && ((proportional && (alignment_share.is_some() || !inline_images.is_empty()
-                || multiple.is_some_and(|value| value < 1.0)))
+            && ((proportional
+                && (alignment_share.is_some()
+                    || !inline_images.is_empty()
+                    || multiple.is_some_and(|value| value < 1.0)))
                 || (!inline_images.is_empty()
-                    && (single_spacing || (alignment_share.is_some() && minimum_spacing.is_some())))
-                || (alignment_share == Some(0.0) && (single_spacing || minimum_spacing.is_some()))))
-        .then(|| lines.iter().map(|line| measure_flexible_word_line(self, line)).collect::<Vec<_>>());
+                    && (single_spacing
+                        || (alignment_share.is_some() && minimum_spacing.is_some())))
+                || (alignment_share == Some(0.0)
+                    && (single_spacing || minimum_spacing.is_some()))))
+        .then(|| {
+            lines
+                .iter()
+                .map(|line| measure_flexible_word_line(self, line))
+                .collect::<Vec<_>>()
+        });
         let line_heights = if let Some(aligned) = flexible_word_lines
             .as_ref()
             .filter(|lines| lines.iter().any(Option::is_some))
@@ -31654,7 +33021,11 @@ where
                     .enumerate()
                     .map(|(index, bounds)| {
                         bounds.map_or_else(
-                            || line_heights.as_ref().map_or(line_height, |heights| heights[index]),
+                            || {
+                                line_heights
+                                    .as_ref()
+                                    .map_or(line_height, |heights| heights[index])
+                            },
                             |bounds| bounds.height,
                         )
                     })
@@ -31670,23 +33041,29 @@ where
                 heights[start..end].iter().copied().fold(0.0, f64::max)
             })
         };
-        let widow_band_count = if split_widow_at_authored_breaks || authored_picture_break || fixed_bordered_break {
-            lines
-                .iter()
-                .position(|line| matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column))
-                .map_or(band_count, |line| {
-                    band_starts.partition_point(|&start| start <= line)
-                })
-        } else {
-            band_count
-        };
+        let widow_band_count =
+            if split_widow_at_authored_breaks || authored_picture_break || fixed_bordered_break {
+                lines
+                    .iter()
+                    .position(|line| {
+                        matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column)
+                    })
+                    .map_or(band_count, |line| {
+                        band_starts.partition_point(|&start| start <= line)
+                    })
+            } else {
+                band_count
+            };
         // Keep the bands up to the first authored boundary together.
         let kept_band_count = if mixed_picture_breaks && authored_picture_break {
             widow_band_count
         } else {
             band_count
         };
-        let kept_line_end = band_starts.get(kept_band_count).copied().unwrap_or(lines.len());
+        let kept_line_end = band_starts
+            .get(kept_band_count)
+            .copied()
+            .unwrap_or(lines.len());
         let paragraph_height = if line_heights.is_some() {
             (0..band_count).map(band_height).sum::<f64>()
         } else {
@@ -31751,10 +33128,16 @@ where
                     && !self.rendering_header_footer_story
                     && !self.rendering_note_story
                     && auto_line_multiple.is_some_and(|multiple| multiple > 1.0)
-                    && lines[..kept_line_end].iter().zip(planned.iter()).any(|(line, bounds)| {
-                        bounds.is_some()
-                            && line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
-                    })
+                    && lines[..kept_line_end]
+                        .iter()
+                        .zip(planned.iter())
+                        .any(|(line, bounds)| {
+                            bounds.is_some()
+                                && line
+                                    .clusters
+                                    .iter()
+                                    .any(|cluster| cluster.inline_object.is_some())
+                        })
             })
             .map(|planned| {
                 let last_band = kept_band_count - 1;
@@ -31810,7 +33193,8 @@ where
             if keep_lines_requires_page_advance(total_height, remaining, full_body_height) {
                 let flow = (self.current_page_number, self.column_index);
                 self.ensure_space(total_height)?;
-                if (kept_raster_height.is_some() || manual_picture_fit && first_border_flow.is_none())
+                if (kept_raster_height.is_some()
+                    || manual_picture_fit && first_border_flow.is_none())
                     && flow != (self.current_page_number, self.column_index)
                 {
                     if let Some(borders) = paragraph_borders
@@ -31849,6 +33233,12 @@ where
             }
         }
 
+        let wraps_authored_picture_field = paragraph_style.positional_tabs.is_some()
+            && lines.iter().any(|line| {
+                line.tab_stops
+                    .iter()
+                    .any(|tab| tab.wraps_authored_picture_field)
+            });
         // Word-like widow/orphan control:
         // split is allowed only when both pages keep at least 2 lines.
         let mut force_break_before_line: Option<usize> = None;
@@ -31862,6 +33252,9 @@ where
         let keep_next_property =
             self.current_paragraph_keep_next && !before_content && !keep_next_stopped_by_break;
         if keep_next_property
+            // A measured group already accounts for the actual following line.
+            // Reserving another full picture line would advance the group again.
+            && !(wraps_authored_picture_field && self.active_keep_next_group_end.is_some())
             && !keep_lines_handled
             && !keep_next_handled
             && !self.pageless_mode
@@ -31899,14 +33292,18 @@ where
             && self.column_layout.count() > 1
             && rewrap_after_column_move
             && (!keep_lines_enabled || keeps_fixed_picture_bands)
-            && (!self.current_paragraph_keep_next || keep_next_stopped_by_break || manual_picture_fit)
+            && (!self.current_paragraph_keep_next
+                || keep_next_stopped_by_break
+                || manual_picture_fit)
             && !first_line_positioned
             && !reapply_facing_indent
             && (fit_picture_borders || !text.contains('\t'));
         let picture_bands_fit =
             |wrapped: &[WrappedLine], planned: &[Option<text_alignment::FlexibleWordLine>]| {
                 let prefix = if authored_picture_break {
-                    wrapped.iter().position(|line| is_picture_break(line.break_kind))
+                    wrapped
+                        .iter()
+                        .position(|line| is_picture_break(line.break_kind))
                 } else {
                     None
                 };
@@ -31914,12 +33311,17 @@ where
                 let wrapped = &wrapped[..limit];
                 let (last_line, preceding) = wrapped.split_last()?;
                 let has_picture = |line: &WrappedLine| {
-                    line.clusters.iter().any(|cluster| cluster.inline_object.is_some())
+                    line.clusters
+                        .iter()
+                        .any(|cluster| cluster.inline_object.is_some())
                 };
                 if preceding.len() > 1
                     || preceding.is_empty() && !can_probe_unequal_columns
-                    || prefix.is_none() && !matches!(last_line.break_kind, LineBreakKind::ParagraphEnd)
-                    || preceding.iter().any(|line| !matches!(line.break_kind, LineBreakKind::Soft))
+                    || prefix.is_none()
+                        && !matches!(last_line.break_kind, LineBreakKind::ParagraphEnd)
+                    || preceding
+                        .iter()
+                        .any(|line| !matches!(line.break_kind, LineBreakKind::Soft))
                     || if prefix.is_some() {
                         !wrapped.iter().any(has_picture)
                     } else {
@@ -31930,16 +33332,19 @@ where
                 }
                 let (last, earlier) = planned[..limit].split_last()?;
                 let last = (*last)?;
-                let earlier = earlier.iter().try_fold(0.0, |sum, band| Some(sum + (*band)?.height))?;
-                Some((earlier + last.height - last.trailing_leading, prefix.is_some()))
+                let earlier = earlier
+                    .iter()
+                    .try_fold(0.0, |sum, band| Some(sum + (*band)?.height))?;
+                Some((
+                    earlier + last.height - last.trailing_leading,
+                    prefix.is_some(),
+                ))
             };
         let picture_widow_fit = flexible_word_lines
             .as_ref()
             .filter(|_| {
                 (needs_widow_control
-                    || can_probe_unequal_columns
-                        && widow_control_enabled
-                        && lines.len() == 1)
+                    || can_probe_unequal_columns && widow_control_enabled && lines.len() == 1)
                     && !fixed_bordered_break
                     && !self.measuring_keep_next
                     && !self.rendering_note_story
@@ -31963,7 +33368,11 @@ where
             });
         let picture_widow_move = if let Some((fit, edge, borders)) = picture_widow_fit {
             let opening = borders.incoming_divider_extent();
-            let current_opening = if borders.incoming.is_none() { opening } else { 0.0 };
+            let current_opening = if borders.incoming.is_none() {
+                opening
+            } else {
+                0.0
+            };
             let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
             let at_top = self.current_y <= self.current_column_top() + current_opening + epsilon;
             // A leading break can leave the first visible band at the top of
@@ -31973,12 +33382,13 @@ where
                 && self.column_index > 0
                 && !(mixed_picture_breaks && authored_picture_break);
             let can_split_here = at_top && !try_successor;
-            let will_move = !can_split_here && self.current_y + fit > self.effective_body_bottom() + epsilon;
+            let will_move =
+                !can_split_here && self.current_y + fit > self.effective_body_bottom() + epsilon;
             let measure_destinations = || -> Result<Option<Vec<f64>>, JsValue> {
                 let mut fits = Vec::new();
                 if will_move && can_probe_unequal_columns {
                     let room = self.effective_body_bottom() - self.current_column_top() + epsilon;
-                    for &width in self.column_layout.widths.iter().skip(self.column_index + 1) {
+                    for width in self.column_layout.widths().skip(self.column_index + 1) {
                         let required = if (width - entry_column_width).abs() <= COLUMN_EPS {
                             fit
                         } else {
@@ -32050,7 +33460,11 @@ where
                 0.0
             };
             let band_break_padding = |band| {
-                if band + 1 == widow_band_count { prefix_padding } else { 0.0 }
+                if band + 1 == widow_band_count {
+                    prefix_padding
+                } else {
+                    0.0
+                }
             };
             // Count what the placement below keeps on this page: a line whose
             // padding alone crosses the foot stays. Otherwise a paragraph that
@@ -32164,7 +33578,9 @@ where
                         if !first_bordered_band_starts_fresh_page {
                             self.ensure_space(required)?;
                         }
-                        if fit_picture_borders && flow != (self.current_page_number, self.column_index) {
+                        if fit_picture_borders
+                            && flow != (self.current_page_number, self.column_index)
+                        {
                             // Rewrap the kept picture bands at the successor's
                             // width before committing the move.
                             // A new page can split a prefix taller than a column.
@@ -32192,11 +33608,16 @@ where
                                         .iter()
                                         .enumerate()
                                         .map(|(index, line)| {
-                                            let aligned = flexible_word_lines
-                                                .as_ref()
-                                                .and_then(|_| measure_flexible_word_line(self, line));
+                                            let aligned =
+                                                flexible_word_lines.as_ref().and_then(|_| {
+                                                    measure_flexible_word_line(self, line)
+                                                });
                                             aligned.map_or_else(
-                                                || heights.as_ref().map_or(line_height, |h| h[index]),
+                                                || {
+                                                    heights
+                                                        .as_ref()
+                                                        .map_or(line_height, |h| h[index])
+                                                },
                                                 |bounds| bounds.height,
                                             )
                                         })
@@ -32844,6 +34265,12 @@ where
                 // the group continues past it.
                 (required > 0 && (is_tail || required < band_count)).then_some(required)
             });
+        if self.measuring_keep_next && self.keep_next_tail_pending == Some(false) {
+            self.keep_next_wraps_authored_picture_field |= wraps_authored_picture_field;
+        }
+        let fits_keep_next_tail_ink = self.measuring_keep_next
+            && self.keep_next_tail_pending == Some(true)
+            && self.keep_next_wraps_authored_picture_field;
         let mut placed_end = base_offset;
         // `(page, column, top, bottom)` of the previous line's band, for lines
         // that continue it on the far side of a `bothSides` float.
@@ -33032,9 +34459,6 @@ where
             let mut build_state = TextAdvanceState::default();
             let mut cluster_cursor = 0usize;
             for (seg_idx, segment) in non_empty_segments.iter().enumerate() {
-                let next_grapheme_after_segment = non_empty_segments
-                    .get(seg_idx + 1)
-                    .and_then(|next| Self::first_grapheme(next.text.as_str()));
                 // Planning consumes the resolved descriptors directly and
                 // activates a font only when it must measure missing metrics.
                 // Avoid pre-activating the Latin font for every segment here;
@@ -33068,29 +34492,34 @@ where
                 };
                 let planned = if let Some(planned) = cluster_plan {
                     planned
-                } else if extent_only {
-                    self.build_fragment_layout_with_ink_bounds_and_visuals::<false>(
-                        &render_pass_arena,
-                        segment,
-                        &style,
-                        Some(paragraph_style),
-                        build_state.prev_prev_grapheme.as_deref(),
-                        build_state.prev_grapheme.as_deref(),
-                        build_state.prev_adjusted_glyph_width,
-                        next_grapheme_after_segment,
-                        FragmentInkBounds::Measure,
-                    )?
                 } else {
-                    self.build_fragment_layout(
-                        &render_pass_arena,
-                        segment,
-                        &style,
-                        Some(paragraph_style),
-                        build_state.prev_prev_grapheme.as_deref(),
-                        build_state.prev_grapheme.as_deref(),
-                        build_state.prev_adjusted_glyph_width,
-                        next_grapheme_after_segment,
-                    )?
+                    let next_grapheme_after_segment = non_empty_segments
+                        .get(seg_idx + 1)
+                        .and_then(|next| Self::first_grapheme(next.text.as_str()));
+                    if extent_only {
+                        self.build_fragment_layout_with_ink_bounds_and_visuals::<false>(
+                            &render_pass_arena,
+                            segment,
+                            &style,
+                            Some(paragraph_style),
+                            build_state.prev_prev_grapheme.as_deref(),
+                            build_state.prev_grapheme.as_deref(),
+                            build_state.prev_adjusted_glyph_width,
+                            next_grapheme_after_segment,
+                            FragmentInkBounds::Measure,
+                        )?
+                    } else {
+                        self.build_fragment_layout(
+                            &render_pass_arena,
+                            segment,
+                            &style,
+                            Some(paragraph_style),
+                            build_state.prev_prev_grapheme.as_deref(),
+                            build_state.prev_grapheme.as_deref(),
+                            build_state.prev_adjusted_glyph_width,
+                            next_grapheme_after_segment,
+                        )?
+                    }
                 };
                 segment_line_width += segment.leading_width + planned.width;
                 prepared_segments.push(PreparedSegment {
@@ -33322,7 +34751,10 @@ where
                 let bottom = prepared.bottom_offset - prepared.style.baseline_shift_px;
                 let shift = if let Some(latin_shift) = mixed_monospace_shift {
                     if prepared.glyph_steps.first().is_some_and(|glyph| {
-                        matches!(glyph.font_slot, ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi)
+                        matches!(
+                            glyph.font_slot,
+                            ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi
+                        )
                     }) {
                         latin_shift
                     } else {
@@ -33331,7 +34763,13 @@ where
                 } else if let Some(share) = alignment_share.filter(|_| uses_word_alignment_anchor) {
                     let descriptor = prepared.glyph_steps.first().map_or_else(
                         || prepared.style.descriptor_for(ScriptCategory::Latin),
-                        |glyph| prepared.style.resolved.descriptor_for_slot(glyph.font_slot).as_ref(),
+                        |glyph| {
+                            prepared
+                                .style
+                                .resolved
+                                .descriptor_for_slot(glyph.font_slot)
+                                .as_ref()
+                        },
                     );
                     let (ascent, descent) =
                         jade_docx_layout::line_metrics::word_windows_exact_alignment_font_box_px(
@@ -33401,11 +34839,12 @@ where
             let top_leading = match (flexible_word_line, exact_line_baseline_share) {
                 (Some(bounds), _) => bounds.anchor + min_top_offset,
                 (_, Some(share)) => line_height * share + min_top_offset,
-                (_, None) if paragraph_style.exact_line_spacing
-                    && matches!(
-                        paragraph_style.text_alignment.as_deref(),
-                        None | Some("auto" | "baseline")
-                    ) =>
+                (_, None)
+                    if paragraph_style.exact_line_spacing
+                        && matches!(
+                            paragraph_style.text_alignment.as_deref(),
+                            None | Some("auto" | "baseline")
+                        ) =>
                 {
                     let spare = line_height - content_height;
                     if spare < 0.0 {
@@ -33559,9 +34998,8 @@ where
                     && line_index + 1 == lines_len
                     && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
             });
-            let authored_column_fit = flexible_word_line.filter(|_| {
-                authored_picture_break && is_picture_break(break_kind)
-            });
+            let authored_column_fit = flexible_word_line
+                .filter(|_| authored_picture_break && is_picture_break(break_kind));
             let flexible_fit_line = flexible_raster_line
                 .or(kept_raster_final_line)
                 .or(authored_column_fit);
@@ -33590,6 +35028,7 @@ where
                 && !opening_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             let mut closing_fit_height = None;
+            let mut keep_next_tail_fit_height = None;
             if !already_positioned && needs_vertical_space {
                 let single_spaced_fit = || {
                     auto_line_multiple
@@ -33641,7 +35080,8 @@ where
                                 borders
                                     .closing_edge_extent()
                                     .filter(|_| {
-                                        borders.incoming.is_some() || flexible_fit_line.is_some()
+                                        borders.incoming.is_some()
+                                            || flexible_fit_line.is_some()
                                             || manual_line_picture_borders.is_some()
                                     })
                                     .map(|extent| {
@@ -33676,6 +35116,9 @@ where
                     0.0
                 };
                 let fit_height = fit_height + outgoing_extent + break_padding;
+                if fits_keep_next_tail_ink {
+                    keep_next_tail_fit_height = Some(fit_height);
+                }
                 if keep_next_tail_bands.is_some()
                     && outgoing_extent > 0.0
                     && paragraph_borders.as_ref().is_some_and(|borders| {
@@ -33798,9 +35241,14 @@ where
                     self.keep_next_tail_pending = None;
                     // Measure the closing edge that the placement pass needs
                     // with this line before deciding if the group fits.
-                    self.keep_next_tail_bottom = Some(closing_fit_height.map_or(
-                        self.current_y,
-                        |height| self.current_y.max(top + height),
+                    // When an edge tab splits its text, use the tail's
+                    // placement height rather than its full trailing advance.
+                    self.keep_next_tail_bottom = Some(keep_next_tail_fit_height.map_or_else(
+                        || {
+                            closing_fit_height
+                                .map_or(self.current_y, |height| self.current_y.max(top + height))
+                        },
+                        |height| top + height,
                     ));
                 }
             }
@@ -33827,11 +35275,10 @@ where
                     let shift = alignment_shift(top, bottom);
                     Some((top + shift, bottom + shift))
                 });
-                text_bounds
-                    .chain(object_bounds)
-                    .fold((min_top_offset, max_bottom_offset), |(top, bottom), bounds| {
-                        (top.min(bounds.0), bottom.max(bounds.1))
-                    })
+                text_bounds.chain(object_bounds).fold(
+                    (min_top_offset, max_bottom_offset),
+                    |(top, bottom), bounds| (top.min(bounds.0), bottom.max(bounds.1)),
+                )
             } else {
                 (min_top_offset, max_bottom_offset)
             };
@@ -33871,7 +35318,8 @@ where
             // geometry-unstable escalation.
             if !self.band_redraw_escalate {
                 if let Some(plan) = self.band_redraw_plan {
-                    if self.band_redraw_edited_paragraph == Some(paragraph_index)
+                    if !plan.retains_edited_line
+                        && self.band_redraw_edited_paragraph == Some(paragraph_index)
                         && self.current_page_number == plan.page
                         && band_ink_escapes_band(
                             plan.local_top,
@@ -34066,15 +35514,15 @@ where
                 && is_picture_break(break_kind)
                 && prepared_segments.is_empty()
                 && !has_inline_object;
-            let border_spans_empty_column =
-                (bare_picture_break && after_leading_picture_break)
-                    || (empty_picture_break && first_border_flow.is_some());
+            let border_spans_empty_column = (bare_picture_break && after_leading_picture_break)
+                || (empty_picture_break && first_border_flow.is_some());
             if let Some(borders) = paragraph_borders.as_deref().filter(|borders| {
                 !bare_picture_break
                     || border_spans_empty_column
-                    || borders.top.is_some() && borders.incoming.is_some_and(|join| {
-                        join.flow == (self.current_page_number, self.column_index)
-                    })
+                    || borders.top.is_some()
+                        && borders.incoming.is_some_and(|join| {
+                            join.flow == (self.current_page_number, self.column_index)
+                        })
             }) {
                 let horizontal_only = borders.left.is_none() && borders.right.is_none();
                 let windows_box_edge = |edge: &ResolvedBorderEdge| {
@@ -34151,9 +35599,12 @@ where
                 } else if bare_picture_break {
                     // End the old column at its between rule. The visible
                     // paragraph band and its opening rule go in the next one.
-                    (incoming.zip(borders.top.as_ref()).map_or(top, |(join, edge)| {
-                        join.separator_text_top - edge.space_px
-                    }), 0.0)
+                    (
+                        incoming
+                            .zip(borders.top.as_ref())
+                            .map_or(top, |(join, edge)| join.separator_text_top - edge.space_px),
+                        0.0,
+                    )
                 } else {
                     (top + border_top_inset, line_box_height - border_top_inset)
                 };
@@ -34355,11 +35806,12 @@ where
                     }
                     self.band_redraw_in_edited_paragraph = saved_band_in_edited;
                     return Ok(Some(ColumnWrapRestart {
-                        offset: base_offset + if break_kind == LineBreakKind::Page {
-                            jade_docx_reader::PAGE_BREAK_CHAR.len_utf8()
-                        } else {
-                            jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8()
-                        },
+                        offset: base_offset
+                            + if break_kind == LineBreakKind::Page {
+                                jade_docx_reader::PAGE_BREAK_CHAR.len_utf8()
+                            } else {
+                                jade_docx_reader::COLUMN_BREAK_CHAR.len_utf8()
+                            },
                         first_line_positioned: false,
                     }));
                 }
@@ -34682,8 +36134,18 @@ where
                     0.0
                 };
 
+                let picture_field_tab = wrapped_line
+                    .tab_stops
+                    .iter()
+                    .find(|tab| tab.reanchor_after_picture_field);
                 for (idx, prepared) in prepared_segments.iter_mut().enumerate() {
-                    cursor_x += prepared.segment.leading_width;
+                    if let Some(tab) =
+                        picture_field_tab.filter(|tab| tab.end_offset == prepared.segment.start)
+                    {
+                        cursor_x = cursor_x.max(tab.end_x);
+                    } else {
+                        cursor_x += prepared.segment.leading_width;
+                    }
                     prepared.fragment.x = cursor_x;
                     fragments.push(std::mem::take(&mut prepared.fragment));
                     positions.push(cursor_x);
@@ -34934,7 +36396,9 @@ where
                 .flatten();
             let first_print_picture_end = if self.page_export_mode && !inline_images.is_empty() {
                 wrapped_line.clusters.iter().find_map(|cluster| {
-                    inline_images.contains_key(&cluster.start).then_some(cluster.end)
+                    inline_images
+                        .contains_key(&cluster.start)
+                        .then_some(cluster.end)
                 })
             } else {
                 None
@@ -42485,7 +43949,7 @@ where
                 );
                 &adjusted_styles
             };
-            let paragraph_layout = match direction {
+            let mut paragraph_layout = match direction {
                 TextDirection::TbRl
                 | TextDirection::TbRlV
                 | TextDirection::BtLr
@@ -42526,7 +43990,7 @@ where
             if self.measuring_keep_next {
                 return Ok(());
             }
-            let pitch_for = |column| {
+            let pitch_for = |paragraph_layout: &table::CellParagraph, column| {
                 if exact_pitch {
                     line_height.max(1.0)
                 } else {
@@ -42541,9 +44005,11 @@ where
             let mut drawn = 0;
             while drawn < total {
                 // Batch consecutive lines at the same pitch until the current band fills.
-                let pitch = pitch_for(drawn);
+                let pitch = pitch_for(&paragraph_layout, drawn);
                 let same_pitch_count = (drawn + 1..total)
-                    .take_while(|&column| (pitch_for(column) - pitch).abs() < 1e-6)
+                    .take_while(|&column| {
+                        (pitch_for(&paragraph_layout, column) - pitch).abs() < 1e-6
+                    })
                     .count()
                     + 1;
                 let previous_band = (self.current_page_number, self.column_index);
@@ -42575,13 +44041,17 @@ where
                         commands_out,
                     )?;
                 }
-                let part = paragraph_layout.with_vertical_columns(
-                    drawn..drawn + count,
-                    pitch,
-                    exact_pitch,
-                );
+                let mut remaining;
+                let part = if drawn + count == total {
+                    // The last batch can reuse the layout's storage.
+                    &mut paragraph_layout
+                } else {
+                    remaining = paragraph_layout.clone();
+                    &mut remaining
+                };
+                part.select_vertical_columns(drawn..drawn + count, pitch, exact_pitch);
                 self.render_vertical_paragraph(
-                    &part,
+                    part,
                     paragraph_index,
                     direction,
                     align,
@@ -42863,18 +44333,17 @@ where
     fn group_arabic_visual_segments(segments: &[TextSegment]) -> Cow<'_, [TextSegment]> {
         use unicode_script::{Script, UnicodeScript};
 
+        let starts_with_arabic = |segment: &TextSegment| {
+            segment
+                .text
+                .chars()
+                .next()
+                .is_some_and(|ch| ch >= '\u{0600}' && ch.script() == Script::Arabic)
+        };
         let joins = |left: &TextSegment, right: &TextSegment| {
             left.start == right.end
-                && left
-                    .text
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.script() == Script::Arabic)
-                && right
-                    .text
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.script() == Script::Arabic)
+                && starts_with_arabic(left)
+                && starts_with_arabic(right)
                 && left.properties == right.properties
                 && left.revision == right.revision
                 && left.hyperlink == right.hyperlink
@@ -44777,6 +46246,12 @@ where
     ) -> Result<(), P::Error> {
         let (segment_text, resolved_style, has_soft_hyphen) = segment;
         if !self.should_draw_current_page_for_render() || glyph_steps.is_empty() {
+            return Ok(());
+        }
+        if self.band_redraw_escalate
+            && self.band_redraw_clip_active
+            && self.host.requires_full_page_repaint_without_band()
+        {
             return Ok(());
         }
         if text_style.outline
@@ -47260,6 +48735,7 @@ where
     fn restore_band_clip_if_active(&mut self) {
         if self.band_redraw_clip_active {
             self.host.painter().restore();
+            self.host.end_page_raster_band();
             self.invalidate_context_state_tracking();
             self.band_redraw_clip_active = false;
         }
@@ -47368,8 +48844,8 @@ where
         self.margin_right = points_to_px(margins.right);
         let delta = self.margin_left - previous_left;
         if delta.abs() > f64::EPSILON {
-            for offset in &mut self.column_layout.offsets {
-                *offset += delta;
+            for frame in self.column_layout.frames.as_mut_slice() {
+                frame.left += delta;
             }
         }
     }
@@ -48506,6 +49982,7 @@ where
     /// result kept so far, so the next pass asks about every paragraph again
     /// — after a word is ignored or learnt, say.
     pub fn configure_spelling(&mut self, enabled: bool, generation: u32) {
+        self.terminal_chrome = None;
         self.spelling_cache
             .borrow_mut()
             .configure(enabled, generation);
@@ -48539,6 +50016,7 @@ where
             .apply_issues(generation, key, issues)
             .is_some();
         if changed {
+            self.terminal_chrome = None;
             self.clear_paragraph_render_cache();
         }
         changed
@@ -51824,6 +53302,73 @@ where
         self.reserve_carried_footnote_on_new_page()
     }
 
+    fn terminal_chrome_geometry(&self) -> [f64; 9] {
+        [
+            self.page_width,
+            self.page_height,
+            self.margin_left,
+            self.margin_right,
+            self.margin_top,
+            self.margin_bottom,
+            self.header_edit_content_top(),
+            self.footer_edit_content_bottom(),
+            self.host.device_pixel_ratio(),
+        ]
+    }
+
+    fn capture_terminal_chrome(&self) -> Option<TerminalChrome> {
+        let page = self.current_page_number;
+        let index = page.checked_sub(1)?;
+        let options = self.last_options.as_ref()?;
+        let header = self.active_header_body()?;
+        let footer = self.active_footer_body()?;
+        let plain = |body: &Body| {
+            !body.elements.is_empty()
+                && body.elements.iter().all(|element| {
+                    element.as_paragraph().is_some_and(|paragraph| {
+                        paragraph_is_retainable_terminal_line(paragraph)
+                            && paragraph
+                                .runs
+                                .iter()
+                                .all(|run| !run.text.contains(char::is_control))
+                    })
+                })
+        };
+        if self.editing_mode != crate::canvas_view::EditingMode::Body
+            || self.auxiliary_story_capture_mode.enabled()
+            || !plain(header)
+            || !plain(footer)
+            || !self.hf_story_layouts.contains_key(&(index, true))
+            || !self.hf_story_layouts.contains_key(&(index, false))
+            || !matches!(
+                self.painted_story_spans.get(index),
+                Some([Some(_), Some(_)])
+            )
+        {
+            return None;
+        }
+        Some(TerminalChrome {
+            page,
+            header: Rc::clone(header),
+            footer: Rc::clone(footer),
+            geometry: self.terminal_chrome_geometry(),
+            heights: self.header_footer_extent_for_page(index),
+            marks: options.shown_formatting_marks(),
+            dark_mode: options.dark_mode(),
+            ignore_fonts: options.ignore_fonts,
+            platform: jade_docx_layout::line_metrics::word_layout_platform(),
+            font_environment: jade_docx_layout::font_resolver::font_environment_version(),
+            decorations: self.decoration_cache.borrow().paint_version(),
+        })
+    }
+
+    fn retain_chrome_in_active_band(&self) -> bool {
+        self.band_redraw_clip_active
+            && self
+                .band_redraw_plan
+                .is_some_and(|plan| plan.retain_chrome && plan.page == self.current_page_number)
+    }
+
     fn render_page_header(&mut self) -> Result<(), JsValue> {
         if self.pageless_mode {
             return Ok(());
@@ -51835,6 +53380,47 @@ where
         }
         if self.header_drawn {
             return Ok(());
+        }
+        if self.retain_chrome_in_active_band()
+            && self.terminal_chrome.as_ref().is_some_and(|chrome| {
+                chrome.geometry == self.terminal_chrome_geometry()
+                    && chrome.heights == self.header_footer_extent_for_page(chrome.page - 1)
+                    && self.hf_story_layouts.contains_key(&(chrome.page - 1, true))
+                    && self
+                        .hf_story_layouts
+                        .contains_key(&(chrome.page - 1, false))
+                    && self
+                        .active_header_body()
+                        .is_some_and(|body| Rc::ptr_eq(body, &chrome.header))
+                    && self
+                        .active_footer_body()
+                        .is_some_and(|body| Rc::ptr_eq(body, &chrome.footer))
+                    && self.last_options.as_ref().is_some_and(|options| {
+                        chrome.marks == options.shown_formatting_marks()
+                            && chrome.dark_mode == options.dark_mode()
+                            && chrome.ignore_fonts == options.ignore_fonts
+                    })
+                    && self.editing_mode == crate::canvas_view::EditingMode::Body
+                    && chrome.platform == jade_docx_layout::line_metrics::word_layout_platform()
+                    && chrome.decorations == self.decoration_cache.borrow().paint_version()
+                    && chrome.font_environment
+                        == jade_docx_layout::font_resolver::font_environment_version()
+            })
+        {
+            self.header_drawn = true;
+            return Ok(());
+        }
+        if self.band_redraw_clip_active {
+            if let Some(plan) = &mut self.band_redraw_plan {
+                plan.retain_chrome = false;
+            }
+            if self
+                .terminal_chrome
+                .as_ref()
+                .is_some_and(|chrome| chrome.page == self.current_page_number)
+            {
+                self.terminal_chrome = None;
+            }
         }
         self.measure_page_footer()?;
         let draw_enabled = self.should_draw_current_page_for_render();
@@ -51972,7 +53558,15 @@ where
         if finishing_page {
             self.draw_front_page_borders();
         }
-        footer.and(layers)
+        let result = footer.and(layers);
+        if result.is_ok()
+            && finishing_page
+            && self.current_page_cleared_whole
+            && self.current_page_number == self.host.page_count()
+        {
+            self.terminal_chrome = self.capture_terminal_chrome();
+        }
+        result
     }
 
     /// Paints the finished page's `w:zOrder="front"` page borders over its
@@ -52003,6 +53597,14 @@ where
         self.render_pending_footnotes_for_current_page()?;
         // The footer belongs under the body's floating objects.
         self.end_page_body_layer();
+
+        if self.retain_chrome_in_active_band() {
+            if let Some(plan) = &mut self.band_redraw_plan {
+                plan.chrome_retained = true;
+            }
+            self.footer_drawn = true;
+            return Ok(());
+        }
 
         if self.hides_page_chrome() || self.parity_filler_pages.contains(&self.current_page_number)
         {
@@ -55701,7 +57303,7 @@ mod tests {
         renderer.set_incremental_dirty_from(0);
 
         renderer.set_band_redraw_suppressed_for_structural_edit(true);
-        assert!(renderer.compute_band_redraw_plan(&document).is_none());
+        assert!(renderer.compute_band_redraw_plan(&document, None).is_none());
         let structural_count = |renderer: &CanvasRenderer| {
             renderer
                 .band_redraw_stats()
@@ -55716,8 +57318,789 @@ mod tests {
         // A non-structural render is rejected by a later gate instead, so the
         // counter attributes only the structural case.
         renderer.set_band_redraw_suppressed_for_structural_edit(false);
-        assert!(renderer.compute_band_redraw_plan(&document).is_none());
+        assert!(renderer.compute_band_redraw_plan(&document, None).is_none());
         assert_eq!(structural_count(&renderer), 1);
+    }
+
+    #[test]
+    fn final_empty_join_band_reuses_page_ink_and_matches_full_layout() {
+        assert_final_join_band_matches_full_layout("", 1.0);
+    }
+
+    #[test]
+    fn final_text_join_band_reuses_page_ink_and_matches_full_layout() {
+        assert_final_join_band_matches_full_layout("Retained text", 1.0);
+    }
+
+    #[test]
+    fn final_join_band_falls_back_to_full_paint_below_one_dpr() {
+        assert_final_join_band_matches_full_layout("Retained text", 0.75);
+    }
+
+    #[test]
+    fn final_text_join_band_requires_recorded_visible_paragraph_marks() {
+        let model = WordDocument::from_document(doc_with_paragraph_texts(&["Retained text", ""]));
+        let document = model.document.as_ref().unwrap();
+        let options = Options {
+            render_changes: true,
+            ..Options::default()
+        };
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render_with_numbering_rc(Rc::clone(document), &options, None, None, None, None)
+            .unwrap();
+        assert!(renderer.trailing_join_band_candidate(&model, 0).is_some());
+        {
+            let mut cache = renderer.paragraph_layout_cache.borrow_mut();
+            let mut layout = cache.get_entry(0).unwrap().clone();
+            layout.control_mark_fonts = None;
+            cache.insert(0, layout);
+        }
+        assert!(renderer.trailing_join_band_candidate(&model, 0).is_none());
+    }
+
+    #[test]
+    fn final_join_and_restore_preserve_the_line_below_a_table() {
+        assert_final_line_band_below_table(false);
+    }
+
+    #[test]
+    fn final_enter_band_preserves_the_line_below_a_table() {
+        assert_final_line_band_below_table(true);
+    }
+
+    fn assert_final_line_band_below_table(restore_with_enter: bool) {
+        let mut document = doc_with_paragraph_texts(&["Before table", "Retained text", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(survivor) = &mut elements[1] else {
+            panic!("expected the paragraph after the table");
+        };
+        survivor.properties = Some(ParagraphProperties {
+            spacing: Some(jade_docx_reader::document::Spacing {
+                after: Some(6.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        elements.insert(1, band_table_with_cell_paragraphs(2));
+        if restore_with_enter {
+            // The real split re-derives section ranges. Start with the same
+            // section representation a loaded document already has.
+            elements.pop();
+            WordDocument::rebuild_section_ranges(&mut document);
+        }
+        let mut model = WordDocument::from_document(document);
+        let options = Options::default();
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer.set_visible_page_range(Some(1..=1));
+        let render_model = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        render_model(&mut renderer, &model);
+        let edited = 3;
+        let original = renderer
+            .selection
+            .paragraphs()
+            .get(edited)
+            .unwrap()
+            .lines
+            .clone();
+        let blank = model
+            .document
+            .as_ref()
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()
+            .elements
+            .get(3)
+            .cloned();
+        let changes: &[_] = if restore_with_enter {
+            &[TrailingBandChange::Restore]
+        } else {
+            &[TrailingBandChange::Remove, TrailingBandChange::Restore]
+        };
+        for &change in changes {
+            let band = renderer
+                .trailing_band_candidate(&model, edited, change)
+                .unwrap();
+            assert!(band.retained_line.is_some());
+            if change == TrailingBandChange::Restore && restore_with_enter {
+                use crate::commands::insert_paragraph_break::InsertParagraphBreakCommand;
+                use crate::commands::{Command, CommandContext};
+                let range =
+                    SelectionRange::collapsed(TextPosition::new(edited, "Retained text".len()));
+                let mut selection = Some(range);
+                InsertParagraphBreakCommand::new(range)
+                    .apply(&mut CommandContext::new(&mut model, &mut selection))
+                    .unwrap();
+                assert_eq!(
+                    selection,
+                    Some(SelectionRange::collapsed(TextPosition::new(edited + 1, 0)))
+                );
+            } else {
+                let elements = &mut model
+                    .document_mut()
+                    .unwrap()
+                    .body
+                    .as_mut()
+                    .unwrap()
+                    .elements;
+                match change {
+                    TrailingBandChange::Remove => {
+                        elements.pop();
+                    }
+                    TrailingBandChange::Restore => elements.push(blank.as_ref().unwrap().clone()),
+                }
+                model.rebuild_paragraph_surfaces();
+            }
+            assert!(band
+                .retained_line
+                .as_ref()
+                .unwrap()
+                .matches_paragraph(model.paragraph(edited).unwrap()));
+            if change == TrailingBandChange::Restore {
+                assert!(paragraph_is_empty_for_trailing_band(
+                    model.paragraph(edited + 1).unwrap()
+                ));
+            }
+
+            renderer.clear_dirty_regions();
+            renderer.set_incremental_dirty_from(edited);
+            renderer.invalidate_layout_from(edited);
+            renderer.invalidate_paragraph_wrap_cache_from(edited);
+            renderer.prefer_dirty_page_seek_once();
+            renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 1);
+            let focus = edited + usize::from(change == TrailingBandChange::Restore);
+            let caret = Some(SelectionRange::collapsed(TextPosition::new(focus, 0)));
+            renderer.set_selection_range_for_render(caret);
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            renderer.prefer_trailing_join_band_once(Some(band));
+            render_model(&mut renderer, &model);
+
+            assert_eq!(
+                renderer.last_edit_full_page_valid(),
+                Some((0, EditRenderKind::Band)),
+                "band stats: {:?}",
+                renderer.band_redraw_stats(),
+            );
+            assert_eq!(renderer.selection_range(), caret);
+            assert_eq!(
+                renderer.selection.paragraphs().get(edited).unwrap().lines,
+                original
+            );
+            assert_eq!(
+                renderer.paragraph_debug_texts().len(),
+                model.paragraph_count()
+            );
+        }
+    }
+
+    fn assert_final_join_band_matches_full_layout(survivor: &str, dpr: f64) {
+        use jade_painter::recording::Op;
+        let mut paragraphs = vec!["Unchanged text"; 12];
+        paragraphs.extend([survivor, ""]);
+        let mut model = WordDocument::from_document(doc_with_paragraph_texts(&paragraphs));
+        let edited = paragraphs.len() - 2;
+        let options = Options::default();
+        let (mut host, pages) = PerPageRecordingHost::new(1);
+        host.device_pixel_ratio = dpr;
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer.set_visible_page_range(Some(1..=1));
+        renderer
+            .render(model.document.as_deref().unwrap(), &options)
+            .unwrap();
+        renderer.clear_dirty_regions();
+        pages[0].clear();
+
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited - 1)
+            .is_none());
+        let band = renderer.trailing_join_band_candidate(&model, edited);
+        assert_eq!(band.is_some(), dpr >= 1.0);
+        let original_lines = renderer
+            .selection
+            .paragraphs()
+            .get(edited)
+            .unwrap()
+            .lines
+            .clone();
+
+        model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .pop();
+        let document = model.document.as_deref().unwrap();
+        let caret = Some(SelectionRange::collapsed(TextPosition::new(edited, 0)));
+        renderer.set_incremental_dirty_from(edited);
+        renderer.invalidate_layout_from(edited);
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.prefer_dirty_page_seek_once();
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 1);
+        renderer.set_selection_range_for_render(caret);
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        renderer.prefer_trailing_join_band_once(band.clone());
+        renderer.render(document, &options).unwrap();
+
+        let expected_kind = if dpr >= 1.0 {
+            EditRenderKind::Band
+        } else {
+            EditRenderKind::Full
+        };
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((0, expected_kind))
+        );
+        assert_eq!(renderer.band_redraw_stats().1, u64::from(dpr >= 1.0));
+        assert_eq!(renderer.selection_range(), caret);
+        let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
+        let band_draws = pages[0].count(draws_text);
+        if let Some(band) = &band {
+            assert!(pages[0].count(|op| matches!(op, Op::Clip)) >= 1);
+            assert!(pages[0]
+                .ops()
+                .iter()
+                .any(|op| matches!(op, Op::ClearRect(_, top, _, height)
+                    if *top <= band.local_top && top + height >= band.local_bottom)));
+        }
+        assert_eq!(unbalanced_saves(&pages[0]), 0);
+
+        let (mut host, full_page) = PerPageRecordingHost::new(1);
+        host.device_pixel_ratio = dpr;
+        let mut full = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        full.set_visible_page_range(Some(1..=1));
+        full.set_selection_range_for_render(caret);
+        full.render(document, &options).unwrap();
+        if band.is_some() {
+            assert!(band_draws < full_page[0].count(draws_text));
+        }
+        assert_eq!(
+            renderer.paragraph_debug_texts(),
+            full.paragraph_debug_texts()
+        );
+        let bounds = |line: &SelectionLineLayout| (line.start_x, line.absolute_top, line.height);
+        let band_line = &renderer.selection.paragraphs().get(edited).unwrap().lines[0];
+        let full_line = &full.selection.paragraphs().get(edited).unwrap().lines[0];
+        assert_eq!(bounds(band_line), bounds(full_line));
+        assert_eq!(bounds(band_line), bounds(&original_lines[0]));
+    }
+
+    #[test]
+    fn final_empty_join_band_refuses_cross_page_and_dynamic_footer() {
+        let options = Options::default();
+        let mut document = doc_with_paragraph_texts(&["Unchanged", "", ""]);
+        let footer = HeaderLine {
+            center: Some(PAGE_COUNT_FIELD_PLACEHOLDER.to_owned()),
+            ..HeaderLine::default()
+        };
+        let mut model = WordDocument::from_document(document.clone());
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render(model.document.as_deref().unwrap(), &options)
+            .unwrap();
+        assert!(renderer.trailing_join_band_candidate(&model, 1).is_some());
+        model.footer_lines = Some(vec![footer]);
+        assert!(renderer.trailing_join_band_candidate(&model, 1).is_none());
+
+        let last = document.body.as_mut().unwrap().elements.last_mut().unwrap();
+        let BodyElement::Paragraph(last) = last else {
+            unreachable!()
+        };
+        last.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        let model = WordDocument::from_document(document);
+        let (host, _) = PerPageRecordingHost::new(2);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render(model.document.as_deref().unwrap(), &options)
+            .unwrap();
+        assert_ne!(
+            renderer.cached_paragraph_start_page(1),
+            renderer.cached_paragraph_start_page(2)
+        );
+        assert!(renderer.trailing_join_band_candidate(&model, 1).is_none());
+    }
+
+    #[test]
+    fn final_empty_join_band_window_matches_full_walk_across_table_cells() {
+        let mut document =
+            doc_with_paragraph_texts(&["Page one", "Page two", "Before tail", "", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            panic!("expected a page-start paragraph");
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        elements.insert(1, band_table_with_cell_paragraphs(2));
+        elements.insert(3, band_table_with_cell_paragraphs(2));
+
+        let mut model = WordDocument::from_document(document);
+        let options = Options::default();
+        let (host, _) = PerPageRecordingHost::new(2);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(model.document.as_ref().unwrap()),
+                &options,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let edited = 7;
+        let anchor = renderer
+            .trailing_join_band_candidate(&model, edited)
+            .and_then(|band| band.window_anchor)
+            .expect("the page-start checkpoint precedes the tail window");
+        assert_eq!((anchor.paragraph_index, anchor.body_element_index), (3, 2));
+        renderer
+            .page_start_seek_cache_by_page
+            .borrow_mut()
+            .get_mut(&2)
+            .unwrap()
+            .spanning = true;
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .expect("the band can still use the full paragraph walk")
+            .window_anchor
+            .is_none());
+
+        let elements = &mut model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements;
+        elements.pop();
+        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
+        let first = edited - RADIUS;
+        let full = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(elements, first);
+        let anchored = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(
+            &elements[anchor.body_element_index..],
+            first - anchor.paragraph_index,
+        );
+        assert_eq!(anchored.in_table, full.in_table);
+        assert_eq!(anchored.in_table[..2], [true, true]);
+        assert_eq!(
+            anchored.paragraphs.map(|slot| slot.map(std::ptr::from_ref)),
+            full.paragraphs.map(|slot| slot.map(std::ptr::from_ref))
+        );
+    }
+
+    #[test]
+    fn final_empty_join_band_keeps_cell_hits_and_resize_metadata_across_page_seek() {
+        let mut document =
+            doc_with_paragraph_texts(&["Page one", "Page two", "Before tail", "", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            unreachable!()
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        let table = table_measure_document().body.unwrap().elements.remove(0);
+        elements.insert(1, table.clone());
+        elements.insert(3, table);
+
+        let mut model = WordDocument::from_document(document);
+        let edited = model.paragraph_count() - 2;
+        let options = Options::default();
+        let make_renderer = || {
+            let (host, _) = PerPageRecordingHost::new(2);
+            CanvasRenderer::with_host(Box::new(host), false).unwrap()
+        };
+        let render_model = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        let mut renderer = make_renderer();
+        renderer.set_band_redraw_enabled(true);
+        render_model(&mut renderer, &model);
+        assert_eq!(renderer.selection.cell_layouts().len(), 8);
+        renderer.set_visible_page_range(Some(2..=2));
+        let band = renderer
+            .trailing_join_band_candidate(&model, edited)
+            .unwrap();
+        model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .pop();
+        model.rebuild_paragraph_surfaces();
+
+        renderer.clear_dirty_regions();
+        renderer.set_incremental_dirty_from(edited);
+        renderer.invalidate_layout_from(edited);
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.prefer_dirty_page_seek_once();
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        renderer.set_selection_range_for_render(Some(SelectionRange::collapsed(
+            TextPosition::new(edited, 0),
+        )));
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        renderer.prefer_trailing_join_band_once(Some(band));
+        render_model(&mut renderer, &model);
+
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((1, EditRenderKind::Band))
+        );
+        assert!(renderer.band_redraw_retained_seek_cells() >= 4);
+        let mut full = make_renderer();
+        render_model(&mut full, &model);
+        assert_eq!(
+            serde_json::to_value(renderer.selection.cell_layouts()).unwrap(),
+            serde_json::to_value(full.selection.cell_layouts()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(renderer.table_resize_metadata()).unwrap(),
+            serde_json::to_value(full.table_resize_metadata()).unwrap()
+        );
+        let cells = full.selection.cell_layouts().to_vec();
+        for (id, cell) in cells.iter().enumerate() {
+            let x = (cell.left + cell.right) * 0.5;
+            let y = (cell.top + cell.bottom) * 0.5;
+            assert_eq!(full.selection.cell_at_point(x, y), Some(id));
+            assert_eq!(renderer.selection.cell_at_point(x, y), Some(id));
+            for &paragraph in &cell.paragraphs {
+                assert_eq!(
+                    renderer.selection.cell_id_for_paragraph(paragraph),
+                    Some(id)
+                );
+            }
+            let range = Some(SelectionRange::collapsed(TextPosition::new(
+                cell.paragraphs[0],
+                0,
+            )));
+            renderer.selection.set_cell_selection(id, id);
+            full.selection.set_cell_selection(id, id);
+            assert_eq!(
+                renderer
+                    .selection
+                    .navigate(range, CaretMovement::Right, true, None),
+                full.selection
+                    .navigate(range, CaretMovement::Right, true, None),
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_band_retry_repaints_the_visible_page_prefix() {
+        use jade_painter::recording::Op;
+
+        let mut document = doc_with_paragraph_texts(&["Page one", "Page two", "Q", ""]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+            unreachable!();
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        let BodyElement::Paragraph(prefix) = &mut elements[2] else {
+            unreachable!();
+        };
+        prefix.properties = Some(ParagraphProperties {
+            spacing: Some(jade_docx_reader::document::Spacing {
+                after: Some(12.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        elements.insert(2, table_measure_document().body.unwrap().elements.remove(0));
+        let blank = elements.last().unwrap().clone();
+        let mut model = WordDocument::from_document(document);
+        let edited = model.paragraph_count() - 1;
+        let options = Options::default();
+        let (host, pages) = PerPageRecordingHost::new(2);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        renderer.set_band_redraw_enabled(true);
+        render(&mut renderer, &model);
+        renderer.set_visible_page_range(Some(2..=2));
+        let mut band = renderer
+            .trailing_restore_band_candidate(&model, edited)
+            .unwrap();
+        assert!(band.mid_page_seek.is_some());
+        let line = &renderer.selection.paragraphs()[edited].lines[0];
+        // Leave room for the old line but clip the restored line below it.
+        band.local_bottom = line.absolute_top + line.height - renderer.page_top_y(1) + 2.0;
+        model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(blank);
+        model.rebuild_paragraph_surfaces();
+
+        pages[1].clear();
+        renderer.clear_dirty_regions();
+        renderer.set_incremental_dirty_from(edited);
+        renderer.invalidate_layout_from(edited);
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.prefer_dirty_page_seek_once();
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        let caret = Some(SelectionRange::collapsed(TextPosition::new(edited + 1, 0)));
+        renderer.set_selection_range_for_render(caret);
+        renderer.set_band_redraw_suppressed_for_structural_edit(true);
+        renderer.prefer_trailing_join_band_once(Some(band));
+        render(&mut renderer, &model);
+
+        let ops = pages[1].ops();
+        assert!(ops.iter().any(|op| matches!(op, Op::Clip)));
+        assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
+        assert_eq!(
+            renderer.last_edit_full_page_valid(),
+            Some((1, EditRenderKind::Full))
+        );
+        assert_eq!(renderer.selection_range(), caret);
+        assert!(
+            ops.iter().any(|op| {
+                matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "Q")
+            }),
+            "the full repaint must restore text above the band"
+        );
+    }
+
+    #[test]
+    fn terminal_join_retains_painted_header_footer_until_font_cache_is_cleared() {
+        use jade_painter::recording::Op;
+
+        let mut document = doc_with_paragraph_texts(&[
+            "Page one",
+            "Page two",
+            "Before tail",
+            "Before tail",
+            "Before tail",
+            "Q",
+            "",
+        ]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let [_, BodyElement::Paragraph(second_page), .., BodyElement::Paragraph(prefix), _, _] =
+            elements.as_mut_slice()
+        else {
+            unreachable!();
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        prefix.properties = Some(ParagraphProperties {
+            spacing: Some(Spacing {
+                after: Some(12.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let options = Options::default();
+        let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        for clear_font_cache in [false, true] {
+            let mut model = WordDocument::from_document(document.clone());
+            let (host, pages) = PerPageRecordingHost::new(2);
+            let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+            renderer.set_band_redraw_enabled(true);
+            renderer.set_header_footer_bodies(
+                doc_with_paragraph_texts(&["H"]).body.map(Rc::new),
+                doc_with_paragraph_texts(&["F"]).body.map(Rc::new),
+                None,
+                None,
+                None,
+                None,
+            );
+            render(&mut renderer, &model);
+            let paints_text = |text: &str| {
+                pages[1].ops().iter().any(|op| match op {
+                    Op::FillText(value, ..) | Op::FillShapedText(value, ..) => value == text,
+                    _ => false,
+                })
+            };
+            let story_lines = |renderer: &CanvasRenderer<_>| {
+                [true, false].map(|is_header| {
+                    renderer.hf_story_layouts[&(1, is_header)]
+                        .borrow()
+                        .paragraphs()[0]
+                        .lines
+                        .clone()
+                })
+            };
+            assert!(paints_text("H") && paints_text("F"));
+            let original = story_lines(&renderer);
+
+            renderer.set_visible_page_range(Some(2..=2));
+            let edited = model.paragraph_count() - 2;
+            let band = renderer
+                .trailing_join_band_candidate(&model, edited)
+                .unwrap();
+            model
+                .document_mut()
+                .unwrap()
+                .body
+                .as_mut()
+                .unwrap()
+                .elements
+                .pop();
+            model.rebuild_paragraph_surfaces();
+
+            pages[1].clear();
+            renderer.hf_story_layout_count = 0;
+            if clear_font_cache {
+                renderer.clear_text_measure_cache();
+            }
+            renderer.clear_dirty_regions();
+            renderer.set_incremental_dirty_from(edited);
+            renderer.invalidate_layout_from(edited);
+            renderer.invalidate_paragraph_wrap_cache_from(edited);
+            renderer.prefer_dirty_page_seek_once();
+            renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+            renderer.set_selection_range_for_render(Some(SelectionRange::collapsed(
+                TextPosition::new(edited, 0),
+            )));
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            renderer.prefer_trailing_join_band_once(Some(band));
+            render(&mut renderer, &model);
+
+            assert_eq!(
+                renderer.last_edit_full_page_valid(),
+                Some((1, EditRenderKind::Band)),
+                "band stats: {:?}",
+                renderer.band_redraw_stats(),
+            );
+            assert_eq!(
+                renderer.band_redraw_retained_chrome_pages(),
+                u64::from(!clear_font_cache)
+            );
+            if clear_font_cache {
+                // The band stays clipped, but its header and footer must be laid out again.
+                assert!(renderer.hf_story_layout_count >= 2);
+            } else {
+                assert_eq!(renderer.hf_story_layout_count, 0);
+                assert!(!paints_text("H") && !paints_text("F"));
+            }
+            assert_eq!(story_lines(&renderer), original);
+        }
+    }
+
+    #[test]
+    fn final_empty_join_band_checks_markup_snapshot_and_nearby_revisions() {
+        let options = Options {
+            render_changes: true,
+            ..Options::default()
+        };
+        let edited = 4;
+        let paragraphs = ["Earlier", "Untouched", "Untouched", "Preceding", "", ""];
+        let mut document = doc_with_paragraph_texts(&paragraphs);
+        let mut insertion = build_revision_run(RevisionKind::Inserted);
+        insertion.revision.as_mut().unwrap().id = Some("1".into());
+        let earlier = &mut document.body.as_mut().unwrap().elements[0];
+        let BodyElement::Paragraph(earlier) = earlier else {
+            panic!("expected an earlier paragraph");
+        };
+        earlier.runs.push(insertion.clone());
+        let mut model = WordDocument::from_document(document);
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        let render_model = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        render_model(&mut renderer, &model);
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .is_some());
+
+        let preceding = &mut model
+            .document_mut()
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[edited - 1];
+        let BodyElement::Paragraph(preceding) = preceding else {
+            panic!("expected the preceding paragraph");
+        };
+        insertion.revision.as_mut().unwrap().id = Some("0".into());
+        preceding.runs.push(insertion);
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .is_none());
+        render_model(&mut renderer, &model);
+        assert!(renderer
+            .trailing_join_band_candidate(&model, edited)
+            .is_none());
     }
 
     #[test]
@@ -55763,7 +58146,7 @@ mod tests {
                     290.0,
                 ),
             );
-            assert!(renderer.compute_band_redraw_plan(&document).is_none());
+            assert!(renderer.compute_band_redraw_plan(&document, None).is_none());
             assert_eq!(
                 multi_column_count(&renderer),
                 1,
@@ -55778,6 +58161,7 @@ mod tests {
     struct PerPageRecordingHost {
         cursor: usize,
         pages: Vec<jade_painter::recording::RecordingPainter>,
+        device_pixel_ratio: f64,
     }
 
     impl PerPageRecordingHost {
@@ -55789,6 +58173,7 @@ mod tests {
                 Self {
                     cursor: 0,
                     pages: pages.clone(),
+                    device_pixel_ratio: 1.0,
                 },
                 pages,
             )
@@ -55802,7 +58187,7 @@ mod tests {
             self.pages[self.cursor].clone()
         }
         fn device_pixel_ratio(&self) -> f64 {
-            1.0
+            self.device_pixel_ratio
         }
         fn update_device_pixel_ratio(&mut self) -> Result<bool, JsValue> {
             Ok(false)
@@ -56147,10 +58532,15 @@ mod tests {
         renderer.visible_page_range = Some(1..=2);
         renderer.current_page_number = 1;
         renderer.band_redraw_plan = Some(BandRedrawPlan {
+            retains_edited_line: false,
+            retain_chrome: false,
+            chrome_retained: false,
             page: 1,
             local_top: 100.0,
             local_bottom: 140.0,
             paint_bottom: 140.0,
+            first_repainted_paragraph: 0,
+            last_repainted_paragraph: 0,
         });
         renderer
             .clear_current_page_for_render(1, None)
@@ -56200,10 +58590,15 @@ mod tests {
             renderer.visible_page_range = Some(1..=1);
             renderer.current_page_number = 1;
             renderer.band_redraw_plan = Some(BandRedrawPlan {
+                retains_edited_line: false,
+                retain_chrome: false,
+                chrome_retained: false,
                 page: 1,
                 local_top: 100.0,
                 local_bottom: 140.0,
                 paint_bottom: 140.0,
+                first_repainted_paragraph: 0,
+                last_repainted_paragraph: 0,
             });
             renderer
                 .clear_current_page_for_render(1, None)
@@ -56364,10 +58759,15 @@ mod tests {
         // paragraph drawing while still culling surrounding (non-edited) content.
         let mut renderer = test_renderer();
         renderer.band_redraw_plan = Some(BandRedrawPlan {
+            retains_edited_line: false,
+            retain_chrome: false,
+            chrome_retained: false,
             page: 2,
             local_top: 571.93,
             local_bottom: 588.81,
             paint_bottom: 588.81,
+            first_repainted_paragraph: 0,
+            last_repainted_paragraph: 0,
         });
         renderer.band_redraw_escalate = false;
         renderer.current_page_number = 2;
@@ -56800,6 +59200,67 @@ mod tests {
             assert_eq!(
                 renderer.auxiliary_story_paragraph_base(),
                 17 + 2 * usize::from(after_has_box)
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_body_edits_adjust_auxiliary_count_only_for_a_plain_suffix() {
+        let mut document = doc_with_paragraph_texts(&["prefix", "tail"]);
+        document.body.as_mut().unwrap().elements[0] = auxiliary_count_test_block(1);
+        let original = WordDocument::from_document(document.clone());
+        let first = original.paragraph_count() - 1;
+
+        document
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(auxiliary_count_test_block(0));
+        let with_break = WordDocument::from_document(document.clone());
+        document
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .last_mut()
+            .unwrap()
+            .as_paragraph_mut()
+            .unwrap()
+            .runs[0]
+            .text_box = Some(RunTextBox {
+            shape: TextBoxShape::Line,
+            ..Default::default()
+        });
+        let with_text_box = WordDocument::from_document(document);
+        assert_eq!(
+            with_text_box.paragraph_count(),
+            with_break.paragraph_count()
+        );
+
+        let (mut renderer, _) = recording_renderer();
+        renderer.restore_document_cache(Rc::clone(original.document.as_ref().unwrap()));
+        assert_eq!(renderer.auxiliary_story_paragraph_base(), 20);
+        for (before, after, expected_base, reuse) in [
+            (&original, &with_break, 21, true),
+            (&with_break, &original, 20, true),
+            (&original, &with_text_box, 21, false),
+            (&with_text_box, &original, 20, false),
+        ] {
+            let pre_edit_scans = renderer.auxiliary_story_surface_scans();
+            let cache = renderer.local_text_edit_cache_for_trailing_body_edit(before, first);
+            renderer.drop_document_cache();
+            renderer.restore_trailing_body_edit_cache(cache, after, first);
+            let edited = after.document.as_ref().unwrap();
+            assert_eq!(
+                renderer.cached_auxiliary_story_base(edited).is_some(),
+                reuse
+            );
+            renderer.restore_document_cache(Rc::clone(edited));
+            assert_eq!(renderer.auxiliary_story_paragraph_base(), expected_base);
+            assert_eq!(
+                renderer.auxiliary_story_surface_scans(),
+                pre_edit_scans + u64::from(!reuse)
             );
         }
     }
@@ -57331,6 +59792,86 @@ mod tests {
             .unwrap();
         assert_eq!(renderer.comment_anchor_document_scans.get(), scans);
         assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+    }
+
+    #[test]
+    fn trailing_body_edit_cache_reuses_prefix_facts_and_checks_the_new_last_paragraph() {
+        let options = Options {
+            render_comments: true,
+            render_changes: true,
+            ..Options::default()
+        };
+        for has_comment in [false, true] {
+            let (mut renderer, _) = recording_renderer();
+            let mut document = doc_with_paragraph_texts(&["prefix", "tail"]);
+            document.body.as_mut().unwrap().elements[0]
+                .as_paragraph_mut()
+                .unwrap()
+                .runs[0]
+                .revision = Some(RevisionMark {
+                kind: RevisionKind::Deleted,
+                id: None,
+                author: None,
+                date: None,
+                date_utc: None,
+                insertion: None,
+            });
+            let before = WordDocument::from_document(document.clone());
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(before.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(renderer.last_document_comment_anchors, Some(false));
+            assert_eq!(renderer.comment_anchor_document_scans.get(), 1);
+            let cache = renderer.local_text_edit_cache();
+            renderer.drop_document_cache();
+
+            let mut last = note_test_paragraph("", None);
+            if has_comment {
+                last.comment_markers.push(CommentMarker {
+                    id: "1".into(),
+                    position: 0,
+                });
+            }
+            document
+                .body
+                .as_mut()
+                .unwrap()
+                .elements
+                .push(BodyElement::from_paragraph(last));
+            let after = WordDocument::from_document(document);
+            renderer.restore_trailing_body_edit_cache(cache, &after, 1);
+            assert_eq!(
+                renderer.last_document_deleted_runs_witness,
+                Some(DeletedRunsWitness::Body(0))
+            );
+            assert_eq!(
+                renderer.last_document_comment_anchors,
+                (!has_comment).then_some(false)
+            );
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(after.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(renderer.document_has_comments, has_comment);
+            assert_eq!(
+                renderer.comment_anchor_document_scans.get(),
+                1 + usize::from(has_comment)
+            );
+            assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+        }
     }
 
     #[test]
@@ -57924,7 +60465,8 @@ mod tests {
                 y: 3.0,
                 style: CmdTextStyle::default(),
             },
-        ];
+        ]
+        .into();
 
         let filtered = <CanvasRenderer>::cached_commands_for_replay(&commands, true);
         assert_eq!(filtered.len(), 2);
@@ -57933,7 +60475,12 @@ mod tests {
             .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. })));
 
         let unfiltered = <CanvasRenderer>::cached_commands_for_replay(&commands, false);
-        assert_eq!(unfiltered.len(), commands.len());
+        assert_eq!(unfiltered.len(), 3);
+
+        let without_highlights = filtered.into_owned().into();
+        let replay = <CanvasRenderer>::cached_commands_for_replay(&without_highlights, true);
+        assert!(matches!(replay, Cow::Borrowed(_)));
+        assert_eq!(replay.len(), 2);
     }
 
     #[test]
@@ -60146,6 +62693,7 @@ mod tests {
                             Some(DrawCommand::FillRect { .. })
                         ));
                     }
+                    let commands = commands.into();
                     for replay in [false, true] {
                         if replay {
                             painter.clear();
@@ -60297,6 +62845,7 @@ mod tests {
                     Some(DrawCommand::FillRect { .. })
                 ));
             }
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -60409,6 +62958,7 @@ mod tests {
                 .iter()
                 .map(|(x, y, radius, _, _)| (*x, *y, *radius))
                 .collect();
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -60499,6 +63049,7 @@ mod tests {
                         )
                         .unwrap();
                     assert!((measured - painted).abs() < 1e-9);
+                    let commands = commands.into();
                     for replay in [false, true] {
                         if replay {
                             painter.clear();
@@ -60639,6 +63190,7 @@ mod tests {
                 )
                 .unwrap();
             assert!((measured - painted).abs() < 1e-9);
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -60747,6 +63299,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!((painted_width - width).abs() < 1e-9);
+                let commands = commands.into();
                 for replay in [false, true] {
                     if replay {
                         painter.clear();
@@ -60919,6 +63472,7 @@ mod tests {
                     })
                     .collect::<String>();
                 assert_eq!(captured, lines[0].line.text);
+                let commands = commands.into();
                 for replay in [false, true] {
                     if replay {
                         painter.clear();
@@ -61362,6 +63916,7 @@ mod tests {
                 )
                 .unwrap();
             assert!((painted_width - width).abs() < 1e-9);
+            let commands = commands.into();
             for replay in [false, true] {
                 if replay {
                     painter.clear();
@@ -61491,7 +64046,7 @@ mod tests {
             <CanvasRenderer>::replay_cached_draw_commands(
                 &painter,
                 &mut Vec::new(),
-                &commands,
+                &commands.into(),
                 0.0,
                 false,
             )
@@ -64274,7 +66829,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for command in cached.commands.iter() {
+        for command in cached.commands.unfiltered.iter() {
             if let DrawCommand::ClipRect {
                 x,
                 y,
@@ -67223,10 +69778,15 @@ mod tests {
         renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1, 2, 3]));
         renderer.visible_page_range = Some(1..=3);
         renderer.band_redraw_plan = Some(BandRedrawPlan {
+            retains_edited_line: false,
+            retain_chrome: false,
+            chrome_retained: false,
             page: 2,
             local_top: 100.0,
             local_bottom: 140.0,
             paint_bottom: 140.0,
+            first_repainted_paragraph: 0,
+            last_repainted_paragraph: 0,
         });
         let drawn = |renderer: &CanvasRenderer| {
             (1..=3)
@@ -67359,21 +69919,18 @@ mod tests {
     fn a_deferred_group_shares_one_transform_and_one_font_state() {
         use jade_painter::recording::{Op, RecordingPainter};
         let painter = RecordingPainter::new();
-        let paragraph: Rc<[DrawCommand]> = Rc::from(
-            [
-                DrawCommand::SetFont {
-                    font: Rc::from("12pt serif"),
-                },
-                DrawCommand::FillRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                    color: Rc::from("#000000"),
-                },
-            ]
-            .as_slice(),
-        );
+        let paragraph = CachedDrawCommands::from(vec![
+            DrawCommand::SetFont {
+                font: Rc::from("12pt serif"),
+            },
+            DrawCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: Rc::from("#000000"),
+            },
+        ]);
         let mut deferred = vec![DeferredCachedDrawEntry {
             command_sets: vec![paragraph.clone(), paragraph.clone(), paragraph],
             y_offset: 12.0,
@@ -67401,17 +69958,14 @@ mod tests {
     fn a_replay_paints_queued_paragraphs_before_its_own() {
         use jade_painter::recording::{Op, RecordingPainter};
         let painter = RecordingPainter::new();
-        let queued = |color: &str| -> Rc<[DrawCommand]> {
-            Rc::from(
-                [DrawCommand::FillRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                    color: Rc::from(color),
-                }]
-                .as_slice(),
-            )
+        let queued = |color: &str| {
+            CachedDrawCommands::from(vec![DrawCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: Rc::from(color),
+            }])
         };
         let mut deferred = vec![DeferredCachedDrawEntry {
             command_sets: vec![queued("#111111")],
@@ -67421,13 +69975,7 @@ mod tests {
         <CanvasRenderer>::replay_cached_draw_commands(
             &painter,
             &mut deferred,
-            &[DrawCommand::FillRect {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-                color: Rc::from("#222222"),
-            }],
+            &queued("#222222"),
             0.0,
             false,
         )
@@ -67457,16 +70005,17 @@ mod tests {
 
         <CanvasRenderer>::execute_cached_draw_commands_with_font_state(
             &painter,
-            &[DrawCommand::FillRect {
+            &vec![DrawCommand::FillRect {
                 x: 1.0,
                 y: 2.0,
                 width: 3.0,
                 height: 4.0,
                 color: Rc::from("#ff0000"),
-            }],
+            }]
+            .into(),
             0.0,
             &mut font_state,
-            false,
+            true,
         )
         .expect("recording backend is infallible");
 
@@ -67485,13 +70034,14 @@ mod tests {
 
         <CanvasRenderer>::execute_cached_draw_commands_with_font_state(
             &painter,
-            &[DrawCommand::FillRect {
+            &vec![DrawCommand::FillRect {
                 x: 1.0,
                 y: 2.0,
                 width: 3.0,
                 height: 4.0,
                 color: Rc::from("#ff0000"),
-            }],
+            }]
+            .into(),
             40.0,
             &mut font_state,
             false,
@@ -67510,7 +70060,7 @@ mod tests {
     #[test]
     fn selection_highlights_can_be_left_out_of_a_replay() {
         use jade_painter::recording::RecordingPainter;
-        let commands = [
+        let commands = vec![
             DrawCommand::SelectionHighlight {
                 x: 0.0,
                 y: 0.0,
@@ -67524,7 +70074,8 @@ mod tests {
                 height: 4.0,
                 color: Rc::from("#ff0000"),
             },
-        ];
+        ]
+        .into();
 
         let painted = |skip| {
             let painter = RecordingPainter::new();
@@ -67542,6 +70093,7 @@ mod tests {
 
         // The overlay path paints selection separately, so replay must be able
         // to drop it while still painting everything else.
+        assert_eq!(painted(true), 1);
         assert_eq!(painted(false), 2);
         assert_eq!(painted(true), 1);
     }
@@ -71593,8 +74145,7 @@ mod tests {
         use jade_painter::recording::Op;
         let _platform = RestoreWordPlatform(word_layout_platform());
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        let (ascent, descent) =
-            word_windows_exact_alignment_font_box_px("18.00pt Arial").unwrap();
+        let (ascent, descent) = word_windows_exact_alignment_font_box_px("18.00pt Arial").unwrap();
         for (alignment, share, text_offset) in [
             ("top", 0.0, ascent),
             ("center", 0.5, (ascent - descent) / 2.0),
@@ -72122,8 +74673,9 @@ mod tests {
                         }
                     };
                     assert!(
-                        (anchor(large_y, large_a, large_d, 18) - anchor(small_y, small_a, small_d, 9))
-                            .abs()
+                        (anchor(large_y, large_a, large_d, 18)
+                            - anchor(small_y, small_a, small_d, 9))
+                        .abs()
                             < 1e-6,
                         "{alignment}, pass {pass}: {large_y}, {small_y}"
                     );
@@ -76695,7 +79247,7 @@ mod tests {
     #[test]
     #[ignore]
     fn benchmark_deferred_cached_draw_queue_hot_path() {
-        fn sample_commands() -> Rc<[DrawCommand]> {
+        fn sample_commands() -> CachedDrawCommands {
             vec![
                 DrawCommand::Text {
                     text: Rc::from("sample"),
@@ -76717,7 +79269,7 @@ mod tests {
 
         fn legacy_defer(
             deferred: &mut Vec<DeferredCachedDrawEntry>,
-            commands: Rc<[DrawCommand]>,
+            commands: CachedDrawCommands,
             y_offset: f64,
         ) {
             deferred.push(DeferredCachedDrawEntry {
@@ -76727,7 +79279,7 @@ mod tests {
         }
 
         const ITERS: usize = 100_000;
-        let command_sets: Vec<Rc<[DrawCommand]>> = (0..32).map(|_| sample_commands()).collect();
+        let command_sets: Vec<_> = (0..32).map(|_| sample_commands()).collect();
 
         let legacy_start = Instant::now();
         for _ in 0..ITERS {
@@ -78626,6 +81178,57 @@ mod tests {
         assert_eq!(seek.page_number, 5);
         assert_eq!(seek.column_index, 0);
         assert_eq!(seek.paragraph_index, 40);
+
+        renderer.page_start_seek_cache_by_page.borrow_mut().insert(
+            6,
+            PageStartSeekSnapshot {
+                page_number: 6,
+                paragraph_index: 50,
+                body_element_index: 500,
+                ..seek
+            },
+        );
+        renderer.prefer_dirty_page_seek_once();
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([6]));
+        renderer.forced_dirty_from = Some(51);
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            6
+        );
+        renderer.section_line_numbering = vec![Some(resolve_line_numbering(
+            &jade_docx_reader::document::LineNumbering {
+                restart: Some("continuous".into()),
+                ..Default::default()
+            },
+        ))];
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            5
+        );
+        renderer.section_line_numbering.clear();
+        renderer.forced_dirty_from = Some(50);
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            5
+        );
+        renderer.forced_dirty_from = Some(51);
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([5, 6]));
+        assert_eq!(
+            renderer
+                .try_prepare_visible_window_page_seek(&options)
+                .unwrap()
+                .page_number,
+            5
+        );
     }
 
     #[test]
@@ -81237,8 +83840,14 @@ mod tests {
         let (mut renderer, _) = recording_renderer();
         renderer.render(&document, &Options::default()).unwrap();
         let paragraphs = renderer.selection.paragraphs();
-        let first = paragraphs.iter().find(|layout| layout.text == "AB").unwrap();
-        let last = paragraphs.iter().find(|layout| layout.text == "天地").unwrap();
+        let first = paragraphs
+            .iter()
+            .find(|layout| layout.text == "AB")
+            .unwrap();
+        let last = paragraphs
+            .iter()
+            .find(|layout| layout.text == "天地")
+            .unwrap();
         assert_eq!(first.lines.len(), 1);
         assert!(!first.lines[0].vertical);
         assert_eq!(last.lines.len(), 2);
@@ -81265,7 +83874,10 @@ mod tests {
         let painted = painted_at(&painter.ops(), &["甲"]);
         assert_eq!(painted.len(), 1);
         let right_margin = renderer.page_width - renderer.margin_right;
-        assert!(painted[0].1 > right_margin - points_to_px(24.0), "{painted:?}");
+        assert!(
+            painted[0].1 > right_margin - points_to_px(24.0),
+            "{painted:?}"
+        );
         assert_eq!(renderer.column_layout.count(), 2);
     }
 
@@ -81362,7 +83974,9 @@ mod tests {
             .unwrap();
         let (mut renderer, painter) = recording_renderer();
         renderer.pageless_mode = false;
-        renderer.render(&document, &options_for_seek_tests()).unwrap();
+        renderer
+            .render(&document, &options_for_seek_tests())
+            .unwrap();
 
         let painted = painted_at(&painter.ops(), &["甲"]);
         assert_eq!(painted.len(), 1);
@@ -87713,12 +90327,36 @@ mod tests {
 
     #[test]
     fn right_to_left_columns_keep_logical_widths_and_gutters() {
-        let mut layout = ColumnLayout::from_widths(vec![70.0, 100.0, 140.0], 40.0, &[10.0, 20.0]);
-        layout.separator = true;
+        let mut layout = ColumnLayout {
+            frames: ColumnFrames::Multiple(vec![
+                SectionColumnFrame {
+                    left: 40.0,
+                    width: 70.0,
+                },
+                SectionColumnFrame {
+                    left: 120.0,
+                    width: 100.0,
+                },
+                SectionColumnFrame {
+                    left: 240.0,
+                    width: 140.0,
+                },
+            ]),
+            vertical_bands: Vec::new(),
+            section_top: None,
+            flow_bottom: None,
+            separator: true,
+        };
         layout.mirror_offsets(40.0, 340.0);
 
-        assert_eq!(layout.widths, [70.0, 100.0, 140.0]);
-        assert_eq!(layout.offsets, [310.0, 200.0, 40.0]);
+        assert_eq!(
+            [0, 1, 2].map(|index| layout.width(index)),
+            [70.0, 100.0, 140.0]
+        );
+        assert_eq!(
+            [0, 1, 2].map(|index| layout.start_x(index)),
+            [310.0, 200.0, 40.0]
+        );
         assert_eq!(layout.separator_positions(), [305.0, 190.0]);
     }
 
@@ -90352,6 +92990,10 @@ mod tests {
             .insert(7, entry);
 
         renderer.record_escalated_edit_render(Some(7));
+        assert_eq!(renderer.last_edit_full_page_valid(), None);
+
+        renderer.edit_render_painted_pages.push(4);
+        renderer.record_escalated_edit_render(Some(7));
         assert_eq!(
             renderer.last_edit_full_page_valid(),
             Some((3, EditRenderKind::Full)),
@@ -92568,6 +95210,7 @@ mod tests {
                 let entry = cache.entries[0].as_ref().unwrap();
                 let clips = entry
                     .commands
+                    .unfiltered
                     .iter()
                     .filter_map(|cmd| match cmd {
                         DrawCommand::ClipRect {

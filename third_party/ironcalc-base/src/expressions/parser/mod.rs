@@ -42,9 +42,9 @@ use crate::types::Table;
 
 use super::lexer;
 use super::token;
-use super::token::OpUnary;
 use super::token::TableReference;
 use super::token::TokenType;
+use super::token::{DefinedNameQualifier, OpUnary};
 use super::types::*;
 use super::utils::number_to_column;
 
@@ -183,6 +183,7 @@ pub enum Node {
         row2: i32,
         column2: i32,
     },
+    ReferenceUnion(Vec<Node>),
     OpRangeKind {
         left: Box<Node>,
         right: Box<Node>,
@@ -237,7 +238,7 @@ pub enum Node {
         args: Vec<Node>,
     },
     ArrayKind(Vec<Vec<ArrayNode>>),
-    DefinedNameKind(DefinedNameS),
+    DefinedNameKind(DefinedNameS, Option<DefinedNameQualifier>),
     TableNameKind(String),
     NamedVariableKind {
         name: String,
@@ -431,13 +432,16 @@ impl<'a> Parser<'a> {
     }
 
     fn get_sheet_index_by_name(&self, name: &str) -> Option<u32> {
-        let worksheets = &self.worksheets;
-        for (i, sheet) in worksheets.iter().enumerate() {
-            if sheet == name {
-                return Some(i as u32);
-            }
-        }
-        None
+        self.worksheets
+            .iter()
+            .position(|sheet| sheet == name)
+            .or_else(|| {
+                let name = name.to_uppercase();
+                self.worksheets
+                    .iter()
+                    .position(|sheet| sheet.to_uppercase() == name)
+            })
+            .map(|index| index as u32)
     }
 
     // Returns:
@@ -445,17 +449,20 @@ impl<'a> Parser<'a> {
     //  * Some((Some(index), formula)): If there is a defined name local to that sheet
     //  * Some(None): If there is a global defined name
     fn get_defined_name(&self, name: &str, sheet: u32) -> Option<(Option<u32>, String)> {
-        for (df_name, df_scope, df_formula) in &self.defined_names {
-            if name.to_lowercase() == df_name.to_lowercase() && df_scope == &Some(sheet) {
-                return Some((*df_scope, df_formula.to_owned()));
-            }
-        }
-        for (df_name, df_scope, df_formula) in &self.defined_names {
-            if name.to_lowercase() == df_name.to_lowercase() && df_scope.is_none() {
-                return Some((None, df_formula.to_owned()));
-            }
-        }
-        None
+        let name = name.to_lowercase();
+        [Some(sheet), None].into_iter().find_map(|scope| {
+            self.defined_name_in_scope(&name, scope)
+                .map(|formula| (scope, formula.to_owned()))
+        })
+    }
+
+    fn defined_name_in_scope(&self, lower_name: &str, scope: Option<u32>) -> Option<&str> {
+        self.defined_names
+            .iter()
+            .find_map(|(defined, owner, formula)| {
+                (*owner == scope && defined.to_lowercase() == lower_name)
+                    .then_some(formula.as_str())
+            })
     }
 
     fn parse_expr(&mut self) -> Node {
@@ -569,7 +576,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_power(&mut self) -> Node {
-        let at_formula_start = self.lexer.get_position() == 0;
         let mut next_token = self.lexer.peek_token();
         let starts_with_plus = next_token == TokenType::Addition(token::OpSum::Add);
         let mut minus_count = 0;
@@ -593,12 +599,13 @@ impl<'a> Parser<'a> {
                 right: Box::new(t),
             }
         }
-        next_token = self.lexer.peek_token();
-        if at_formula_start && starts_with_plus && next_token == TokenType::EOF {
-            if let Node::OpSumKind { parenthesized, .. } = &mut t {
-                *parenthesized = true;
-            }
+        if starts_with_plus && minus_count == 0 {
+            t = Node::UnaryKind {
+                kind: token::OpUnary::Plus,
+                right: Box::new(t),
+            };
         }
+        next_token = self.lexer.peek_token();
         while next_token == TokenType::Percent {
             self.lexer.advance_token();
             t = Node::UnaryKind {
@@ -734,12 +741,31 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self) -> Node {
         let at_formula_start = self.lexer.get_position() == 0;
-        let next_token = self.lexer.next_token();
+        let next_token = match self.lexer.next_token() {
+            // In an operand, a leading backslash begins a defined name.
+            // Array separators are consumed by the array parser.
+            TokenType::Backslash => self.lexer.consume_backslash_name(),
+            token => token,
+        };
         match next_token {
             TokenType::LeftParenthesis => {
                 let mut t = self.parse_expr();
                 if let Node::ParseErrorKind { .. } = t {
                     return t;
+                }
+
+                let separator = self.get_argument_separator_token();
+                if self.lexer.peek_token() == separator {
+                    let mut areas = vec![t];
+                    while self.lexer.peek_token() == separator {
+                        self.lexer.advance_token();
+                        let area = self.parse_expr();
+                        if let Node::ParseErrorKind { .. } = area {
+                            return area;
+                        }
+                        areas.push(area);
+                    }
+                    t = Node::ReferenceUnion(areas);
                 }
 
                 if let Err(err) = self.lexer.expect(TokenType::RightParenthesis) {
@@ -915,6 +941,31 @@ impl<'a> Parser<'a> {
                 };
                 self.three_d(node, three_d)
             }
+            TokenType::QualifiedDefinedName { name, qualifier } => {
+                let (scope, formula) = match &qualifier {
+                    DefinedNameQualifier::Sheet(sheet) => {
+                        let Some(sheet) = self.get_sheet_index_by_name(sheet) else {
+                            return Node::ErrorKind(token::Error::REF);
+                        };
+                        self.get_defined_name(&name, sheet)
+                            .unwrap_or_else(|| (Some(sheet), String::new()))
+                    }
+                    DefinedNameQualifier::Workbook => {
+                        let formula = self
+                            .defined_name_in_scope(&name.to_lowercase(), None)
+                            .unwrap_or_default()
+                            .to_owned();
+                        (None, formula)
+                    }
+                };
+                let qualifier = match scope {
+                    Some(sheet) => {
+                        DefinedNameQualifier::Sheet(self.worksheets[sheet as usize].clone())
+                    }
+                    None => DefinedNameQualifier::Workbook,
+                };
+                Node::DefinedNameKind((name, scope, formula), Some(qualifier))
+            }
             TokenType::Ident(name) => {
                 let next_token = self.lexer.peek_token();
                 // If this identifier is the last token before the cursor (its
@@ -1040,7 +1091,7 @@ impl<'a> Parser<'a> {
 
                 // Could be a defined name or a table
                 if let Some((scope, formula)) = self.get_defined_name(&name, context_sheet_index) {
-                    return Node::DefinedNameKind((name, scope, formula));
+                    return Node::DefinedNameKind((name, scope, formula), None);
                 }
                 let name_lower = name.to_lowercase();
                 for table_name in self.tables.keys() {

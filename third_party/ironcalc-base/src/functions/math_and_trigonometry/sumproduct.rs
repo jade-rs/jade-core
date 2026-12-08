@@ -9,78 +9,77 @@ use crate::{
 };
 
 impl<'a> Model<'a> {
-    // ── SUMPRODUCT ────────────────────────────────────────────────────────────
-
-    /// `=SUMPRODUCT(array1, [array2], ...)`
-    ///
-    /// Multiplies corresponding elements across all arrays and returns the sum.
-    /// Non-numeric values (text, booleans, empty) are treated as 0.
-    /// All arrays must have the same dimensions; a mismatch yields `#VALUE!`.
+    /// Multiplies corresponding elements and sums their products.
     pub(crate) fn fn_sumproduct(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
 
-        // Evaluate all arrays up front.
-        let mut arrays: Vec<Vec<Vec<f64>>> = Vec::with_capacity(args.len());
-        let mut ref_rows: Option<usize> = None;
-        let mut ref_cols: Option<usize> = None;
-
+        let mut arrays = Vec::with_capacity(args.len());
         for arg in args {
-            let arr = match self.eval_to_array(arg, cell) {
-                Ok(a) => a,
-                Err(e) => return e,
+            let operand = self.with_formula_query_array_caller(Some(cell), |model| {
+                model.evaluate_node_in_context(arg, cell)
+            });
+            let value = match operand {
+                CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+                value => value,
             };
-            let rows = arr.len();
-            let cols = if rows == 0 { 0 } else { arr[0].len() };
-
-            if let Some(r) = ref_rows {
-                if rows != r || cols != ref_cols.unwrap_or(0) {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "SUMPRODUCT: arrays must have the same dimensions".to_string(),
-                    );
-                }
-            } else {
-                ref_rows = Some(rows);
-                ref_cols = Some(cols);
+            if matches!(
+                value,
+                CalcResult::Boolean(_)
+                    | CalcResult::String(_)
+                    | CalcResult::EmptyCell
+                    | CalcResult::EmptyArg
+            ) {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "SUMPRODUCT requires a number or an array".into(),
+                );
             }
-
-            // Coerce to f64: non-numeric → 0.0, errors propagate.
-            let mut num_arr: Vec<Vec<f64>> = Vec::with_capacity(rows);
-            for row in &arr {
-                let mut num_row: Vec<f64> = Vec::with_capacity(row.len());
-                for node in row {
-                    let v = match node {
-                        ArrayNode::Number(v) => *v,
-                        ArrayNode::Boolean(_) | ArrayNode::String(_) | ArrayNode::Empty => 0.0,
-                        ArrayNode::Error(e) => {
-                            return CalcResult::Error {
-                                error: e.clone(),
-                                origin: cell,
-                                message: String::new(),
-                            }
-                        }
-                    };
-                    num_row.push(v);
-                }
-                num_arr.push(num_row);
+            match self.array_from_result(value, cell) {
+                Ok(array) => arrays.push(array),
+                Err(error) => return error,
             }
-            arrays.push(num_arr);
         }
 
-        let rows = ref_rows.unwrap_or(0);
-        let cols = ref_cols.unwrap_or(0);
-        let mut total = 0.0f64;
+        for value in arrays.iter().flatten().flatten() {
+            if let ArrayNode::Error(error) = value {
+                return CalcResult::new_error(error.clone(), cell, String::new());
+            }
+        }
 
-        for i in 0..rows {
-            for j in 0..cols {
-                let product = arrays.iter().map(|a| a[i][j]).product::<f64>();
+        let first = &arrays[0];
+        let rows = first.len();
+        let columns = first.first().map_or(0, Vec::len);
+        if arrays
+            .iter()
+            .any(|array| array.len() != rows || array.first().map_or(0, Vec::len) != columns)
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "SUMPRODUCT requires arrays of the same dimensions".into(),
+            );
+        }
+
+        let mut total = 0.0;
+        for (row_index, row) in first.iter().enumerate() {
+            for (column, _) in row.iter().enumerate() {
+                let mut product: f64 = 1.0;
+                for array in &arrays {
+                    let value = match array[row_index][column] {
+                        ArrayNode::Number(value) => value,
+                        _ => 0.0,
+                    };
+                    product *= value;
+                    if product.is_subnormal() {
+                        product = 0.0;
+                    }
+                }
                 total += product;
             }
         }
-
-        CalcResult::Number(total)
+        CalcResult::from_number(total, cell)
     }
 }

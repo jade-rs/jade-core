@@ -1,4 +1,5 @@
 use statrs::distribution::{Continuous, ContinuousCDF, LogNormal};
+use statrs::function::gamma::gamma_ur;
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
@@ -15,15 +16,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let mean = match self.get_number(&args[1], cell) {
+        let mean = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let std_dev = match self.get_number(&args[2], cell) {
+        let std_dev = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -52,7 +53,33 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if cumulative {
+            let standardized = (x.ln() - mean) / std_dev;
+            let gamma_argument = 0.5 * standardized * standardized;
+            if gamma_argument <= statrs::prec::DEFAULT_F64_ACC || !gamma_argument.is_finite() {
+                dist.cdf(x)
+            } else {
+                let magnitude = standardized.abs();
+                let tail = if magnitude >= 8.0 {
+                    // The normal tail is its density times the Mills ratio.
+                    // Laplace's fraction is stable here (DLMF 7.9.1).
+                    let denominator = (1..=20)
+                        .rev()
+                        .fold(magnitude, |tail, term| magnitude + f64::from(term) / tail);
+                    (-gamma_argument).exp() / (std::f64::consts::TAU.sqrt() * denominator)
+                } else {
+                    // The normal tail equals half the upper regularized gamma at shape 1/2.
+                    0.5 * gamma_ur(0.5, gamma_argument)
+                };
+                if standardized < 0.0 {
+                    tail
+                } else {
+                    1.0 - tail
+                }
+            }
+        } else {
+            dist.pdf(x)
+        };
 
         if !result.is_finite() {
             return CalcResult::Error {
@@ -76,21 +103,21 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let mean = match self.get_number(&args[1], cell) {
+        let mean = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let std_dev = match self.get_number(&args[2], cell) {
+        let std_dev = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // Excel domain checks
-        if p <= 0.0 || p >= 1.0 || std_dev <= 0.0 {
+        if !(p > 0.0 && p < 1.0) || std_dev <= 0.0 {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,

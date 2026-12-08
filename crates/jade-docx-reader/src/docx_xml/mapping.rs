@@ -923,8 +923,8 @@ mod tests {
     use super::*;
     use crate::document::Body;
     use crate::parser::DocumentParser;
-use std::borrow::Cow;
-use std::iter::Peekable;
+    use std::borrow::Cow;
+    use std::iter::Peekable;
 
     #[test]
     fn complex_result_fragments_share_only_their_own_field_identity() {
@@ -1122,7 +1122,14 @@ use std::iter::Peekable;
             .collect();
         assert_eq!(
             texts,
-            ["Before", "First cell", "Math tail", "Last cell", "Nested", "After"]
+            [
+                "Before",
+                "First cell",
+                "Math tail",
+                "Last cell",
+                "Nested",
+                "After"
+            ]
         );
 
         let mut missing = body.elements;

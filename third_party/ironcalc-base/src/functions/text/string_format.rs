@@ -66,17 +66,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut operands = Vec::with_capacity(3);
-        for arg in args {
-            match self.text_arg(arg, cell) {
-                Ok(value) => operands.push(value),
-                Err(error) => return error,
-            }
-        }
-        if operands.len() == 1 {
-            operands.push(TextArg::Scalar(ArrayNode::Number(2.0)));
-        }
-        if operands.len() == 2 {
-            operands.push(TextArg::Scalar(ArrayNode::Boolean(false)));
+        for index in 0..3 {
+            let value = match args.get(index) {
+                Some(arg) if index != 1 || !matches!(arg, Node::EmptyArgKind) => {
+                    match self.text_arg(arg, cell) {
+                        Ok(value) => value,
+                        Err(error) => return error,
+                    }
+                }
+                _ if index == 1 => TextArg::Scalar(ArrayNode::Number(2.0)),
+                _ => TextArg::Scalar(ArrayNode::Boolean(false)),
+            };
+            operands.push(value);
         }
         let refs: Vec<_> = operands.iter().collect();
         broadcast_text(cell, &refs, |i, j| {
@@ -87,7 +88,7 @@ impl<'a> Model<'a> {
                     ArrayNode::Number(n) => Ok(*n),
                     ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
                     ArrayNode::Empty => Ok(0.0),
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE),
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE),
                     ArrayNode::Error(error) => Err(error.clone()),
                 }
             };
@@ -112,7 +113,7 @@ impl<'a> Model<'a> {
                 } else {
                     format!("${text}")
                 }
-            } else if value < 0.0 {
+            } else if value < 0.0 && text.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
                 format!("-{text}")
             } else {
                 text
@@ -182,16 +183,16 @@ impl<'a> Model<'a> {
                     ArrayNode::Number(n) => Ok(*n),
                     ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
                     ArrayNode::Empty => Ok(0.0),
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE),
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE),
                     ArrayNode::Error(error) => Err(error.clone()),
                 }
             };
             let start = number(values[1])?.floor();
             let count = number(values[2])?.floor();
-            if !start.is_finite() || !count.is_finite() || start < 1.0 || count < 0.0 {
+            let new = array_node_to_string(values[3])?;
+            if !(1.0..=32767.0).contains(&start) || !(0.0..=32767.0).contains(&count) {
                 return Err(Error::VALUE);
             }
-            let new = array_node_to_string(values[3])?;
             let offset = start as usize - 1;
             let count = count as usize;
             let result = if self.calculation.utf16_text_indices {

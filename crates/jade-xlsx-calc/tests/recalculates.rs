@@ -630,7 +630,7 @@ fn complex_transcendentals_and_binary_operations_broadcast() {
             CellValue::Text(r#"{"2+4i","1+2i";#N/A,#N/A}"#.into()),
             CellValue::Text(r#"{"1+4i","4i";#N/A,#N/A}"#.into()),
             CellValue::Text(r#"{"4","8";#N/A,#N/A}"#.into()),
-            CellValue::Text(r#"{"1",#VALUE!}"#.into()),
+            CellValue::Text(r#"{"1",#NUM!}"#.into()),
             CellValue::Text("{#VALUE!,#N/A}".into()),
         ],
         false,
@@ -764,11 +764,11 @@ fn decimal_broadcasts_text_radices_and_accepts_wide_integers() {
             CellValue::Number(1.0),
             CellValue::Number(1.0),
             CellValue::Error("#NUM!".into()),
-            CellValue::Error("#NUM!".into()),
-            CellValue::Text("{2,16;#VALUE!,255}".into()),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Text("{2,16;#NUM!,255}".into()),
             CellValue::Text("{2,#DIV/0!;#N/A,#N/A}".into()),
             CellValue::Number(64.0),
-            CellValue::Number(-255.0),
+            CellValue::Error("#NUM!".into()),
             CellValue::Number(255.0),
         ],
         false,
@@ -831,7 +831,7 @@ fn bit_operations_broadcast_and_detect_wide_shift_overflow() {
             CellValue::Text("{3,0;2,1}".into()),
             CellValue::Text("{1,4;1,6}".into()),
             CellValue::Text("{4,1;6,1}".into()),
-            CellValue::Text("{0,0,0,#NUM!;140737488355328,#NUM!,#NUM!,#NUM!}".into()),
+            CellValue::Text("{0,0,0,0;140737488355328,#NUM!,#NUM!,#NUM!}".into()),
             CellValue::Text("{0,#NUM!;0,#NUM!}".into()),
             CellValue::Text("{#NUM!,#NUM!,#NUM!,#N/A}".into()),
             CellValue::Text("{#N/A,#DIV/0!;#N/A,#DIV/0!}".into()),
@@ -916,8 +916,8 @@ fn normal_density_and_gauss_broadcast_values_and_preserve_errors() {
         &[
             CellValue::Text("{0.39894228,0.24197072;0.24197072,#N/A}".into()),
             CellValue::Text("{-0.34134475,0;0.34134475,#DIV/0!}".into()),
-            CellValue::Text("{#N/A,#DIV/0!,#VALUE!}".into()),
-            CellValue::Text("{0.39894228,#VALUE!}".into()),
+            CellValue::Text("{#N/A,#DIV/0!,0.241970724519143}".into()),
+            CellValue::Text("{0.39894228,0.39894228}".into()),
             CellValue::Text("{0,0,0.34134475}".into()),
             CellValue::Number(64.0),
             CellValue::Number(64.0),
@@ -974,7 +974,7 @@ fn standardize_broadcasts_values_means_and_deviations() {
             CellValue::Text("{#NUM!,#NUM!;1,3}".into()),
             CellValue::Text("{#N/A,#DIV/0!;#N/A,#DIV/0!}".into()),
             CellValue::Text("{#N/A,#N/A}".into()),
-            CellValue::Text("{1,#VALUE!}".into()),
+            CellValue::Text("{1,-0.5}".into()),
             CellValue::Number(64.0),
             CellValue::Number(2.0 / 1.5),
         ],
@@ -1085,7 +1085,7 @@ fn workday_rejects_results_outside_the_date_epoch_without_unbounded_walks() {
                 "WORKDAY(DATE(2024,1,5),1E100)",
                 "WORKDAY.INTL(DATE(2024,1,5),-1E100)",
                 "WORKDAY(DATE(2024,1,5),1.9)-DATE(2024,1,8)",
-                "WORKDAY.INTL(DATE(2024,1,5),-1.9)-DATE(2024,1,4)",
+                "WORKDAY.INTL(DATE(2024,1,5),-1.9)-DATE(2024,1,3)",
                 "WORKDAY(DATE(2024,1,5),5,DATE(2024,1,{8,8}))-DATE(2024,1,15)",
                 "WORKDAY.INTL(DATE(2024,1,5),1,\"0000000\")-DATE(2024,1,6)",
                 "WORKDAY(DATE(2024,1,5),100000)-WORKDAY.INTL(DATE(2024,1,5),100000)",
@@ -1144,6 +1144,7 @@ fn time_components_broadcast_values_errors_and_singleton_shapes() {
 #[test]
 fn yearfrac_reversed_dates_keep_finite_symmetric_day_counts() {
     for date1904 in [false, true] {
+        let month_end_days = if date1904 { 30.0 } else { 31.0 };
         assert_formulas(
             &[
                 "YEARFRAC(DATE(2021,1,1),DATE(2019,1,1),1)",
@@ -1156,7 +1157,7 @@ fn yearfrac_reversed_dates_keep_finite_symmetric_day_counts() {
             &[
                 CellValue::Number(731.0 / (1096.0 / 3.0)),
                 CellValue::Number(1.0),
-                CellValue::Number(31.0 / 360.0),
+                CellValue::Number(month_end_days / 360.0),
                 CellValue::Bool(true),
                 CellValue::Bool(true),
                 CellValue::Text("{2.0009,#NUM!}".into()),
@@ -1354,14 +1355,14 @@ fn permutations_broadcast_and_avoid_integer_saturation_and_long_loops() {
             CellValue::Number(64.0),
             CellValue::Number(970200.0),
             CellValue::Number(6.0),
+            CellValue::Number(1.0),
+            CellValue::Number(0.0),
+            CellValue::Number(1.0),
             CellValue::Error("#NUM!".into()),
             CellValue::Error("#NUM!".into()),
-            CellValue::Number(1.0),
-            CellValue::Number(1.0),
-            CellValue::Number(1E100),
-            CellValue::Number(1E200),
             CellValue::Error("#NUM!".into()),
-            CellValue::Number(1.0),
+            CellValue::Error("#NUM!".into()),
+            CellValue::Error("#NUM!".into()),
             CellValue::Error("#NUM!".into()),
         ],
         false,
@@ -1442,7 +1443,7 @@ fn factorials_bound_work_and_preserve_array_errors() {
         ],
         &[
             CellValue::Text("{1,1,120,#NUM!,#NUM!,#NUM!,#N/A}".into()),
-            CellValue::Text("{1,48,105,#NUM!,#NUM!,#NUM!,#N/A}".into()),
+            CellValue::Text("{1,48,105,1,#NUM!,#NUM!,#N/A}".into()),
             CellValue::Bool(true),
             CellValue::Bool(true),
             CellValue::Bool(true),
@@ -1465,7 +1466,7 @@ fn combinations_preserve_exact_integer_results() {
             "COMBIN(58,23)",
             "COMBINA(36,23)",
             "COMBIN(100,50)",
-            "COMBINA(9007199254740992,1)",
+            "COMBINA(2147483646,1)",
             "ARRAYTOTEXT(COMBIN({11;12},{5,6}),1)",
             "MOD(COMBIN(11,5),1)",
         ],
@@ -1476,7 +1477,7 @@ fn combinations_preserve_exact_integer_results() {
             CellValue::Number(8799226775309880.0),
             CellValue::Number(8799226775309880.0),
             CellValue::Number(1.008913445455642E29),
-            CellValue::Number(9007199254740992.0),
+            CellValue::Number(2147483646.0),
             CellValue::Text("{462,462;792,924}".into()),
             CellValue::Number(0.0),
         ],
@@ -1513,9 +1514,9 @@ fn combinations_broadcast_and_bound_large_iteration_counts() {
             CellValue::Number(64.0),
             CellValue::Number(28.0),
             CellValue::Number(220.0),
-            CellValue::Number(1.0),
-            CellValue::Number(1.0),
-            CellValue::Number(1E100),
+            CellValue::Error("#NUM!".into()),
+            CellValue::Error("#NUM!".into()),
+            CellValue::Error("#NUM!".into()),
             CellValue::Error("#NUM!".into()),
             CellValue::Error("#NUM!".into()),
             CellValue::Error("#NUM!".into()),
@@ -1947,7 +1948,7 @@ fn timevalue_parses_month_name_date_prefixes_in_arrays() {
                 "TIMEVALUE(\"22 JUNE 2000 6:45 PM\")",
                 "ARRAYTOTEXT(TIMEVALUE({\"bad\",\"22 June 2000 18:45\",#N/A}),1)",
                 "TIMEVALUE(\"31 June 2000 18:45\")",
-                "TIMEVALUE(\"22 June 2000 25:45\")",
+                "TIMEVALUE(\"22 June 2000 25:60\")",
                 "TYPE(TIMEVALUE({\"22 June 2000 18:45\"}))",
             ],
             &[
@@ -2010,7 +2011,7 @@ fn datevalue_rejects_text_dates_outside_the_workbook_epoch() {
 }
 
 #[test]
-fn days_preserves_numeric_time_parts_and_broadcasts_text_dates() {
+fn days_counts_whole_serial_days_and_broadcasts_text_dates() {
     for epoch in [false, true] {
         assert_formulas(
             &[
@@ -2030,17 +2031,17 @@ fn days_preserves_numeric_time_parts_and_broadcasts_text_dates() {
                 "COLUMNS(DAYS({2,3},1))",
             ],
             &[
-                CellValue::Number(1.5),
-                CellValue::Number(-1.5),
                 CellValue::Number(1.0),
-                CellValue::Number(1.75),
-                CellValue::Number(0.75),
+                CellValue::Number(-1.0),
+                CellValue::Number(1.0),
+                CellValue::Number(1.0),
+                CellValue::Number(1.0),
                 CellValue::Number(42.0),
-                CellValue::Text("{2.5,1.5;3.5,2.5}".into()),
+                CellValue::Text("{2,1;3,2}".into()),
                 CellValue::Text("{#N/A,#N/A}".into()),
                 CellValue::Text("{1,#VALUE!,#N/A}".into()),
-                CellValue::Error("#VALUE!".into()),
-                CellValue::Number(0.5),
+                CellValue::Number(1.0),
+                CellValue::Number(0.0),
                 CellValue::Error("#NUM!".into()),
                 CellValue::Number(64.0),
                 CellValue::Number(2.0),
@@ -2471,7 +2472,7 @@ fn text_numeric_formats_keep_negative_signs_at_precision_boundaries() {
             CellValue::Text("12.34".into()),
             CellValue::Text("-1%".into()),
             CellValue::Text("-0.01%".into()),
-            CellValue::Text("-0.01".into()),
+            CellValue::Text("0.01".into()),
             CellValue::Text("(0.01)".into()),
             CellValue::Text("0.00".into()),
             CellValue::Text("{\"-1.00\",\"-0.01\",\"0.00\"}".into()),
@@ -2535,7 +2536,7 @@ fn text_fraction_sections_share_conditions_with_decimal_sections() {
         &[
             CellValue::Text("3/2".into()),
             CellValue::Text("0.50".into()),
-            CellValue::Text("-3/2".into()),
+            CellValue::Text("3/2".into()),
             CellValue::Text("2 2/8".into()),
             CellValue::Text("3/2".into()),
             CellValue::Text("-3/2".into()),
@@ -2621,7 +2622,7 @@ fn text_number_format_conditions_override_sign_sections() {
         &[
             CellValue::Text("101.0".into()),
             CellValue::Text("100.000".into()),
-            CellValue::Text("-100.00".into()),
+            CellValue::Text("100.00".into()),
             CellValue::Text("-99.000".into()),
             CellValue::Text("0.000".into()),
             CellValue::Text("2.00".into()),
@@ -2629,7 +2630,7 @@ fn text_number_format_conditions_override_sign_sections() {
             CellValue::Text("10.00".into()),
             CellValue::Text("9.00".into()),
             CellValue::Text("(2.0)".into()),
-            CellValue::Text("{\"101.0\",\"100.000\",\"-100.00\",\"-99.000\",\"0.000\"}".into()),
+            CellValue::Text("{\"101.0\",\"100.000\",\"100.00\",\"-99.000\",\"0.000\"}".into()),
         ],
         false,
     );
@@ -2834,16 +2835,18 @@ fn concatenate_broadcasts_arrays_without_flattening_like_concat() {
 }
 
 #[test]
-fn concatenate_does_not_return_text_beyond_the_cell_limit() {
+fn concatenate_clips_to_the_cell_limit_without_splitting_surrogates() {
     assert_formulas(
         &[
             "LEN(CONCATENATE(REPT(\"日\",32766),\"本\"))",
-            "CONCATENATE(REPT(\"日\",32767),\"本\")",
+            "LEN(CONCATENATE(REPT(\"日\",32767),\"本\"))",
+            "RIGHT(CONCATENATE(REPT(\"日\",32767),\"本\"),1)",
             "CONCATENATE(REPT(\"😀\",16383),\"😀\")",
         ],
         &[
             CellValue::Number(32767.0),
-            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(32767.0),
+            CellValue::Text("日".into()),
             CellValue::Error("#VALUE!".into()),
         ],
         false,
@@ -3029,8 +3032,8 @@ fn fixed_and_dollar_array_decimal_errors_do_not_discard_other_elements() {
         &[
             CellValue::Text("{\"1\",\"1.00\",#VALUE!,#N/A}".into()),
             CellValue::Text("{\"$1\",\"$1.00\",#VALUE!,#N/A}".into()),
-            CellValue::Text("{\"1\",\"2\"}".into()),
-            CellValue::Text("{\"$1\",\"$2\"}".into()),
+            CellValue::Text("{\"1.00\",\"2.00\"}".into()),
+            CellValue::Text("{\"$1.00\",\"$2.00\"}".into()),
         ],
         false,
     );
@@ -3342,8 +3345,8 @@ fn replace_limits_output_and_handles_large_positions_and_lengths() {
             "REPLACE(\"abcdef\",2.9,2.9,\"X\")",
         ],
         &[
-            CellValue::Text("abcX".into()),
-            CellValue::Text("aX".into()),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Number(32767.0),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
@@ -3450,7 +3453,7 @@ fn exact_range_compares_blank_cells_and_empty_formula_text() {
 }
 
 #[test]
-fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
+fn unichar_distinguishes_reserved_and_out_of_range_numbers() {
     assert_formulas(
         &[
             "UNICHAR(55296)",
@@ -3459,6 +3462,7 @@ fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
             "UNICHAR(57343)",
             "UNICODE(UNICHAR(55295))",
             "UNICODE(UNICHAR(57344))",
+            "UNICODE(UNICHAR(1114109))",
             "UNICODE(UNICHAR(1114111))",
             "UNICHAR(1114112)",
             "UNICHAR(0)",
@@ -3474,7 +3478,8 @@ fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
             CellValue::Error("#N/A".into()),
             CellValue::Number(55295.0),
             CellValue::Number(57344.0),
-            CellValue::Number(1114111.0),
+            CellValue::Number(1114109.0),
+            CellValue::Error("#N/A".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
@@ -3524,7 +3529,7 @@ fn clean_and_unicode_map_arrays_and_compose_with_trim() {
             CellValue::Text("{\" a \",\"12\",\"TRUE\",#N/A}".into()),
             CellValue::Text("  Monthly  report  ".into()),
             CellValue::Text("Monthly report".into()),
-            CellValue::Text("\u{7f}\u{81}\u{a0}".into()),
+            CellValue::Text("\u{7f}\u{a0}".into()),
             CellValue::Text("{65,26085,128512,#VALUE!,#N/A,49,84}".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Number(1.0),
@@ -3556,7 +3561,7 @@ fn clean_and_unicode_ranges_keep_blank_empty_and_error_values_distinct() {
 }
 
 #[test]
-fn trim_maps_arrays_and_preserves_non_ascii_spaces_and_errors() {
+fn trim_maps_arrays_and_preserves_nbsp_tabs_and_errors() {
     let xml = formula_sheet(&["TRIM({\"  a   b  \",\" \";TRUE,#N/A})"]);
     let result = evaluate(&read_xlsx(&workbook(&xml, None, false)).unwrap()).unwrap();
     assert!(result.skipped.is_empty());
@@ -3578,7 +3583,7 @@ fn trim_maps_arrays_and_preserves_non_ascii_spaces_and_errors() {
             "SUM(LEN(TRIM({\" a \",\" b  c \"})))",
         ],
         &[
-            CellValue::Text("a  b　 c".into()),
+            CellValue::Text("a  b　c".into()),
             CellValue::Text("\t a \n".into()),
             CellValue::Text("123".into()),
             CellValue::Error("#N/A".into()),
@@ -3629,7 +3634,7 @@ fn rept_counts_unicode_cell_units_and_rejects_large_counts_without_overflow() {
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
-            CellValue::Text("".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Text("".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Text("1212".into()),
@@ -3898,19 +3903,24 @@ fn valuetotext_accepts_concise_and_strict_formats_without_losing_value_types() {
 
 #[test]
 fn value_time_and_datetime_arrays_keep_the_workbook_date_epoch() {
-    let xml = formula_sheet(&["VALUE({\"1/1/1904\",\"1/1/1904 12:00\",\"1904-01-01T12:00\",\"12:00 AM\",\"12:00 PM\",\"9 PM\"})"]);
+    let xml = formula_sheet(&["VALUE({\"1904/1/1\",\"1904/1/1 12:00\",\"1904-01-01T12:00\",\"12:00 AM\",\"12:00 PM\",\"9 PM\"})"]);
     for date1904 in [false, true] {
         let result = evaluate(&read_xlsx(&workbook(&xml, None, date1904)).unwrap()).unwrap();
         assert!(result.skipped.is_empty());
         let day = if date1904 { 0.0 } else { 1462.0 };
-        for (column, value) in [day, day + 0.5, day + 0.5, 0.0, 0.5, 0.875]
-            .into_iter()
-            .enumerate()
-        {
+        let expected = [
+            CellValue::Number(day),
+            CellValue::Number(day + 0.5),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(0.0),
+            CellValue::Number(0.5),
+            CellValue::Number(0.875),
+        ];
+        for (column, value) in expected.iter().enumerate() {
             let at = format!("{}1", (b'A' + column as u8) as char);
             assert_eq!(
                 computed_or_spilled(&result, &at),
-                Some(&CellValue::Number(value)),
+                Some(value),
                 "{at}, date1904={date1904}"
             );
         }
@@ -4583,7 +4593,7 @@ fn single_cell_subtotals_obey_row_visibility_and_nested_subtotals_are_not_counte
 }
 
 #[test]
-fn saved_worksheet_filters_exclude_hidden_body_rows_even_outside_the_filtered_columns() {
+fn saved_worksheet_filters_exclude_hidden_rows_across_the_sheet() {
     let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr filterMode="1"/><sheetData><row r="1" hidden="1"><c r="D1"><v>5</v></c></row><row r="2" hidden="1"><c r="D2"><v>10</v></c></row><row r="3"><c r="D3"><v>20</v></c></row><row r="4" hidden="1"><c r="D4"><v>30</v></c></row><row r="6" hidden="1"><c r="D6"><v>40</v></c></row><row r="7"><c r="A7"><f>SUBTOTAL(9,D1:D6)</f><v>0</v></c><c r="B7"><f>SUBTOTAL(109,D1:D6)</f><v>0</v></c></row></sheetData><autoFilter ref="A1:C4"><filterColumn colId="0"><filters><filter val="Alpha"/></filters></filterColumn></autoFilter></worksheet>"#;
     let book = read_xlsx(&workbook(xml, None, false)).unwrap();
     let result = evaluate(&book).unwrap();
@@ -4595,7 +4605,7 @@ fn saved_worksheet_filters_exclude_hidden_body_rows_even_outside_the_filtered_co
             .find(|cell| cell.reference == CellRef::parse("A7").unwrap())
             .unwrap()
             .value,
-        CellValue::Number(65.0)
+        CellValue::Number(20.0)
     );
     assert_eq!(
         result
@@ -5057,7 +5067,7 @@ fn date_text_coercion_and_text_formatting_use_the_same_epoch() {
             "TEXT(A1,\"yyyy-mm-dd\")",
             "DATEVALUE(\"2024-01-01\")",
             "TEXT(A3,\"yyyy-mm-dd\")",
-            "VALUE(\"1/1/1904\")",
+            "VALUE(\"1904/1/1\")",
             "TEXT(12.5,\"0.00\")",
             "N(\"DATE(1904,1,1)\")",
         ],

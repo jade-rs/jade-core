@@ -7,13 +7,13 @@ fn arguments() {
     model._set("A1", "=DATEDIF()");
     model._set("A2", "=DATEDIF(\"1/1/2025\")");
     model._set("A3", "=DATEDIF(\"1/1/2025\", \"1/1/2026\")");
-    model._set("A4", "=DATEDIF(\"1/1/2025\", \"1/1/2026\", \"D\")");
+    model._set("A4", "=DATEDIF(\"2025-01-01\", \"2026-01-01\", \"D\")");
     model._set("A5", "=DATEDIF(\"1/1/2025\", \"1/1/2026\", \"D\", \"D\")");
 
     model._set("B1", "=YEARFRAC()");
     model._set("B2", "=YEARFRAC(\"1/1/2025\")");
-    model._set("B3", "=YEARFRAC(\"1/1/2025\", \"1/1/2026\")");
-    model._set("B4", "=YEARFRAC(\"1/1/2025\", \"1/1/2026\", 3)");
+    model._set("B3", "=YEARFRAC(\"2025-01-01\", \"2026-01-01\")");
+    model._set("B4", "=YEARFRAC(\"2025-01-01\", \"2026-01-01\", 3)");
     model._set("B5", "=YEARFRAC(\"1/1/2025\", \"1/1/2026\", 3, 3)");
 
     model.evaluate();

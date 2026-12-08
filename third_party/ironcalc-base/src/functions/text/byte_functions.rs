@@ -4,6 +4,7 @@
 // byte for ASCII and half-width katakana, two for the rest
 // (`functions/japanese.rs`).
 
+use super::common::TextSearch;
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, types::CellReferenceIndex},
@@ -12,8 +13,7 @@ use crate::{
 
 impl<'a> Model<'a> {
     pub(crate) fn fn_findb(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let found = self.fn_find(args, cell);
-        self.dbcs_position(found, args, cell)
+        self.text_search(args, cell, TextSearch::LiteralBytes)
     }
 
     pub(crate) fn fn_leftb(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -37,7 +37,6 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_searchb(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let found = self.fn_search(args, cell);
-        self.dbcs_position(found, args, cell)
+        self.text_search(args, cell, TextSearch::WildcardBytes)
     }
 }

@@ -785,25 +785,22 @@ impl CellParagraph {
             )
     }
 
-    /// The same paragraph with only `columns` of its vertical columns, for
-    /// the part of it that fits on a page. Line indices are kept, so the
-    /// selection still finds every character where it is drawn.
-    pub(super) fn with_vertical_columns(
-        &self,
+    /// Keep the vertical columns placed in the current band. Keep the line
+    /// indices so selection still finds each character where it is drawn.
+    pub(super) fn select_vertical_columns(
+        &mut self,
         columns: Range<usize>,
         pitch: f64,
         exact_pitch: bool,
-    ) -> Self {
-        let mut part = self.clone();
-        if let Some(layout) = part.vertical_layout.as_mut() {
+    ) {
+        if let Some(layout) = self.vertical_layout.as_mut() {
             let end = columns.end.min(layout.column_ranges.len());
-            let start = columns.start.min(end);
-            layout.column_ranges = layout.column_ranges[start..end].to_vec();
+            layout.column_ranges.truncate(end);
+            layout.column_ranges.drain(..columns.start.min(end));
             layout.section_column_pitch = Some(pitch);
         }
-        part.exact_line_spacing = exact_pitch;
-        part.is_continuation = columns.start > 0;
-        part
+        self.exact_line_spacing = exact_pitch;
+        self.is_continuation = columns.start > 0;
     }
 
     #[cfg(all(debug_assertions, target_arch = "wasm32"))]
@@ -1759,7 +1756,10 @@ fn vertical_block_placements(
             // Share the available width across paragraph gaps to keep the measured columns in view.
             let reduction = overflow.min(spacing) / spacing;
             let mut preceding_spacing = 0.0;
-            for (placement, block) in placements[first..index].iter_mut().zip(&blocks[first..index]) {
+            for (placement, block) in placements[first..index]
+                .iter_mut()
+                .zip(&blocks[first..index])
+            {
                 if let CellBlockKind::Paragraph(paragraph) = &block.kind {
                     if placement.width > 0.0 {
                         preceding_spacing += paragraph.spacing_before;
@@ -3388,9 +3388,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.style.get("text-align").is_some_and(|alignment| {
                 alignment.eq_ignore_ascii_case("right") || alignment.eq_ignore_ascii_case("end")
             })
@@ -3426,9 +3425,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().any(|row| !table_row_is_hidden(row))
             && table.rows.iter().all(|row| {
                 table_row_is_hidden(row)
@@ -3472,9 +3470,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != self.current_column_width())
+                .widths()
+                .any(|width| width != self.current_column_width())
             && table
                 .rows
                 .iter()
@@ -3510,9 +3507,8 @@ where
             && self.column_layout.start_x(0) < self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().any(|row| !table_row_is_hidden(row))
             && (((preferred_width.is_none() || percentage_width)
                 && uniform_single_column_cell_percentage(table).is_some())
@@ -3558,9 +3554,8 @@ where
             && self.column_layout.start_x(0) > self.column_layout.start_x(1)
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.style.get("text-align").is_some_and(|alignment| {
                 alignment.eq_ignore_ascii_case("right") || alignment.eq_ignore_ascii_case("end")
             })
@@ -3628,9 +3623,8 @@ where
             && leading_header_row_count(&table.rows) > 0
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != available_width)
+                .widths()
+                .any(|width| width != available_width)
             && table.rows.iter().all(|row| {
                 row.height_rule == Some(TableRowHeightRule::Exact)
                     && row.height.is_some()
@@ -3659,11 +3653,7 @@ where
             || windows_legacy_autofit_column_table)
             && percentage_width
         {
-            self.column_layout
-                .widths
-                .iter()
-                .copied()
-                .fold(available_width, f64::min)
+            self.column_layout.widths().fold(available_width, f64::min)
         } else {
             available_width
         };
@@ -4434,9 +4424,8 @@ where
             && self.footnote_reserve_px == 0.0
             && self
                 .column_layout
-                .widths
-                .iter()
-                .any(|&width| width != self.current_column_width())
+                .widths()
+                .any(|width| width != self.current_column_width())
             && table.rows.iter().zip(&hidden_rows).all(|(row, &hidden)| {
                 hidden
                     || (row.height_rule == Some(TableRowHeightRule::Exact)
@@ -5139,8 +5128,7 @@ where
                 let advanced = if force_page_break {
                     self.force_table_page_break()?
                 } else {
-                    can_advance
-                        && self.ensure_table_row_space(required_height, use_column_frame)?
+                    can_advance && self.ensure_table_row_space(required_height, use_column_frame)?
                 };
                 if advanced {
                     if wrap_before_table && opening_float.is_some() {
@@ -9744,7 +9732,13 @@ where
         };
 
         let style = self.resolve_applied_run_style_cached(line.break_properties.as_deref());
-        self.draw_control_mark(&self.host.painter(), symbol, x, line_top + line_height, &style)
+        self.draw_control_mark(
+            &self.host.painter(),
+            symbol,
+            x,
+            line_top + line_height,
+            &style,
+        )
     }
 
     fn draw_lr_tbv_line(

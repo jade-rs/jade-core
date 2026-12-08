@@ -7,7 +7,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::parse_formatted_number,
+    formatter::format::{parse_conversion_number_text, parse_formatted_number},
     model::Model,
 };
 
@@ -26,6 +26,15 @@ pub(crate) enum ValueOrArray {
 pub(crate) enum StringOrArray {
     String(String),
     Array(Vec<Vec<ArrayNode>>),
+}
+
+#[derive(Clone, Copy)]
+enum BroadcastReferences {
+    Arrays,
+    NumericArrays { scalar_singletons: bool },
+    ScalarSingletons,
+    SingleCellOnly,
+    ReferenceOrigin,
 }
 
 /// Collapses a scalar [`CalcResult`] into a single array element.
@@ -118,11 +127,51 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
-        scalar_singleton_references: bool,
+        references: BroadcastReferences,
     ) -> Result<CalcResult, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
-            CalcResult::Range { left, right } if scalar_singleton_references && left == right => {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.normalize_broadcast_operand(value, cell, references)
+    }
+
+    fn normalize_broadcast_operand(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+        references: BroadcastReferences,
+    ) -> Result<CalcResult, CalcResult> {
+        match value {
+            CalcResult::Range { left, right }
+                if matches!(
+                    references,
+                    BroadcastReferences::ScalarSingletons
+                        | BroadcastReferences::SingleCellOnly
+                        | BroadcastReferences::NumericArrays {
+                            scalar_singletons: true
+                        }
+                ) && left == right =>
+            {
                 Ok(self.evaluate_cell(left))
+            }
+            CalcResult::Range { .. }
+                if matches!(references, BroadcastReferences::SingleCellOnly) =>
+            {
+                Ok(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a single-cell reference".into(),
+                ))
+            }
+            CalcResult::Range { left, right }
+                if matches!(references, BroadcastReferences::NumericArrays { .. }) =>
+            {
+                if left.sheet != right.sheet {
+                    return Err(CalcResult::new_error(
+                        Error::ERROR,
+                        cell,
+                        "3D ranges are not allowed".into(),
+                    ));
+                }
+                Ok(CalcResult::Array(self.evaluate_range(left, right)))
             }
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
@@ -131,6 +180,9 @@ impl<'a> Model<'a> {
                         cell,
                         "3D ranges are not allowed".into(),
                     ));
+                }
+                if matches!(references, BroadcastReferences::ReferenceOrigin) {
+                    return Ok(self.evaluate_cell(left));
                 }
                 let rows = (i64::from(right.row) - i64::from(left.row) + 1).max(0) as usize;
                 let columns =
@@ -151,9 +203,47 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_values_with_references(node, cell, BroadcastReferences::Arrays, map)
+    }
+
+    pub(crate) fn map_scalar_values_with_singleton_references(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_values_with_references(
+            node,
+            cell,
+            BroadcastReferences::ScalarSingletons,
+            map,
+        )
+    }
+
+    pub(crate) fn map_scalar_values_at_reference_origin(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_values_with_references(
+            node,
+            cell,
+            BroadcastReferences::ReferenceOrigin,
+            map,
+        )
+    }
+
+    fn map_scalar_values_with_references(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        references: BroadcastReferences,
         mut map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
     ) -> CalcResult {
-        let array = match self.evaluate_broadcast_operand(node, cell, false) {
+        let array = match self.evaluate_broadcast_operand(node, cell, references) {
             Ok(CalcResult::Array(array)) => array,
             Ok(value) => return map(self, value),
             Err(error) => return error,
@@ -206,15 +296,71 @@ impl<'a> Model<'a> {
         scalar_singleton_references: bool,
         mut map: impl FnMut(&mut Self, &[CalcResult], bool) -> CalcResult,
     ) -> CalcResult {
+        let references = if scalar_singleton_references {
+            BroadcastReferences::ScalarSingletons
+        } else {
+            BroadcastReferences::Arrays
+        };
+        self.map_scalar_operands(nodes, cell, references, 0, |model, values, lifted, _| {
+            map(model, values, lifted)
+        })
+    }
+
+    pub(crate) fn map_scalar_arguments_with_reference_origins(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        tracked_operands: usize,
+        mut map: impl FnMut(&mut Self, &[CalcResult], &[bool]) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_operands(
+            nodes,
+            cell,
+            BroadcastReferences::Arrays,
+            tracked_operands,
+            |model, values, _, origins| map(model, values, origins),
+        )
+    }
+
+    pub(crate) fn map_scalar_arguments_with_single_cells(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        mut map: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_operands(
+            nodes,
+            cell,
+            BroadcastReferences::SingleCellOnly,
+            0,
+            |model, values, _, _| map(model, values),
+        )
+    }
+
+    fn map_scalar_operands(
+        &mut self,
+        nodes: &[Node],
+        cell: CellReferenceIndex,
+        references: BroadcastReferences,
+        tracked_operands: usize,
+        mut map: impl FnMut(&mut Self, &[CalcResult], bool, &[bool]) -> CalcResult,
+    ) -> CalcResult {
         let mut values = Vec::with_capacity(nodes.len());
+        let mut reference_origins = Vec::with_capacity(tracked_operands.min(nodes.len()));
         let (mut rows, mut columns) = (1, 1);
         let mut has_array = false;
         for node in nodes {
-            let value =
-                match self.evaluate_broadcast_operand(node, cell, scalar_singleton_references) {
-                    Ok(value) => value,
-                    Err(error) => return error,
-                };
+            let operand = if reference_origins.len() < tracked_operands {
+                let (value, is_reference) = self.evaluate_operand_with_reference_origin(node, cell);
+                reference_origins.push(is_reference);
+                self.normalize_broadcast_operand(value, cell, BroadcastReferences::ScalarSingletons)
+            } else {
+                self.evaluate_broadcast_operand(node, cell, references)
+            };
+            let value = match operand {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
             if matches!(
                 &value,
                 CalcResult::Error {
@@ -232,7 +378,7 @@ impl<'a> Model<'a> {
             values.push(value);
         }
         if !has_array {
-            return map(self, &values, false);
+            return map(self, &values, false, &reference_origins);
         }
         if let Some((error, message)) = crate::functions::check_array_size(rows, columns) {
             return CalcResult::new_error(error, cell, message);
@@ -267,7 +413,12 @@ impl<'a> Model<'a> {
                     };
                     elements.push(value);
                 }
-                output.push(calc_result_to_array_node(map(self, &elements, true)));
+                output.push(calc_result_to_array_node(map(
+                    self,
+                    &elements,
+                    true,
+                    &reference_origins,
+                )));
             }
             result.push(output);
         }
@@ -297,7 +448,21 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<NumberOrArray, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
+        let value = self.evaluate_node_in_context(node, cell);
+        if matches!(value, CalcResult::String(_)) {
+            return self
+                .cast_to_localized_argument_number(&value, cell)
+                .map(NumberOrArray::Number);
+        }
+        self.as_number_or_array(value, cell)
+    }
+
+    pub(crate) fn as_number_or_array(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<NumberOrArray, CalcResult> {
+        match value {
             CalcResult::Number(f) => Ok(NumberOrArray::Number(f)),
             CalcResult::String(s) => match self.cast_number(&s) {
                 Some(f) => Ok(NumberOrArray::Number(f)),
@@ -335,7 +500,7 @@ impl<'a> Model<'a> {
                                 CalcResult::Number(f) => ArrayNode::Number(f),
                                 CalcResult::Boolean(b) => ArrayNode::Boolean(b),
                                 CalcResult::Error { error, .. } => ArrayNode::Error(error),
-                                CalcResult::Range { .. } => {
+                                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
                                     // if we do things right this can never happen.
                                     // the evaluation of a cell should never return a range
                                     ArrayNode::Number(0.0)
@@ -354,6 +519,7 @@ impl<'a> Model<'a> {
                 }
                 Ok(NumberOrArray::Array(array))
             }
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Array(s) => Ok(NumberOrArray::Array(s)),
             error @ CalcResult::Error { .. } => Err(error),
             CalcResult::Lambda(_) => Err(CalcResult::new_error(
@@ -376,6 +542,7 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right } => {
                 Ok(ValueOrArray::Array(self.evaluate_range(left, right)))
             }
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Array(arr) => Ok(ValueOrArray::Array(arr)),
             other => Ok(ValueOrArray::Value(other)),
         }
@@ -398,56 +565,39 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Applies a scalar numeric transform element-wise over a node that may evaluate
-    /// to a number, a range, or an array. Mirrors the `single_number_fn!` /
-    /// `date_part_fn!` macros but accepts a closure, so callers can capture extra
-    /// scalar arguments (e.g. WEEKDAY's `return_type`) or use non-arithmetic
-    /// transforms (e.g. date helpers).
-    ///
-    /// Element coercion matches the rest of the array machinery: booleans → 0/1,
-    /// empty → 0, strings are parsed with `cast_number` (`#VALUE!` if they don't
-    /// parse), and errors propagate.
-    pub(crate) fn apply_number_unary(
+    /// Applies a scalar numeric transform to values from a scalar, array, or range.
+    pub(crate) fn apply_number_unary_with_coercion(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
+        scalar_singleton_references: bool,
+        cast: impl Fn(&mut Self, CalcResult, CellReferenceIndex) -> Result<f64, CalcResult>,
         op: impl Fn(f64) -> Result<f64, Error>,
     ) -> CalcResult {
-        match self.get_number_or_array(node, cell) {
-            Ok(NumberOrArray::Number(f)) => match op(f) {
-                Ok(x) => CalcResult::Number(x),
-                Err(e) => CalcResult::new_error(e, cell, String::new()),
+        self.map_scalar_values_with_references(
+            node,
+            cell,
+            BroadcastReferences::NumericArrays {
+                scalar_singletons: scalar_singleton_references,
             },
-            Ok(NumberOrArray::Array(a)) => {
-                let mut array = Vec::with_capacity(a.len());
-                for row in a {
-                    let mut data_row = Vec::with_capacity(row.len());
-                    for value in row {
-                        let n = match value {
-                            ArrayNode::Number(n) => Some(n),
-                            ArrayNode::Boolean(b) => Some(if b { 1.0 } else { 0.0 }),
-                            ArrayNode::Empty => Some(0.0),
-                            ArrayNode::String(s) => self.cast_number(&s),
-                            ArrayNode::Error(e) => {
-                                data_row.push(ArrayNode::Error(e));
-                                continue;
-                            }
-                        };
-                        let out = match n {
-                            Some(f) => match op(f) {
-                                Ok(x) => ArrayNode::Number(x),
-                                Err(e) => ArrayNode::Error(e),
-                            },
-                            None => ArrayNode::Error(Error::VALUE),
-                        };
-                        data_row.push(out);
-                    }
-                    array.push(data_row);
+            |model, value| {
+                if matches!(value, CalcResult::Lambda(_)) {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "LAMBDA cannot be used as a number".to_string(),
+                    );
                 }
-                CalcResult::Array(array)
-            }
-            Err(e) => e,
-        }
+                let number = match cast(model, value, cell) {
+                    Ok(number) => number,
+                    Err(error) => return error,
+                };
+                match op(number) {
+                    Ok(number) => CalcResult::Number(number),
+                    Err(error) => CalcResult::new_error(error, cell, String::new()),
+                }
+            },
+        )
     }
 
     pub(crate) fn get_number(
@@ -457,6 +607,23 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         let result = self.evaluate_node_in_context(node, cell);
         self.cast_to_number(result, cell)
+    }
+
+    pub(crate) fn cast_to_number_with_finite_text(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let is_text = matches!(value, CalcResult::String(_));
+        let number = self.cast_to_number(value, cell)?;
+        if is_text && !number.is_finite() {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting finite number text".into(),
+            ));
+        }
+        Ok(number)
     }
 
     pub(crate) fn cast_to_number(
@@ -483,6 +650,7 @@ impl<'a> Model<'a> {
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(0.0),
             error @ CalcResult::Error { .. } => Err(error),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
@@ -494,6 +662,66 @@ impl<'a> Model<'a> {
                 message: "Arrays not supported yet".to_string(),
             }),
         }
+    }
+
+    pub(crate) fn cast_to_conversion_number(
+        &mut self,
+        result: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        if let CalcResult::String(text) = result {
+            parse_conversion_number_text(text, self.locale)
+                .or_else(|| self.conversion_temporal_number(text))
+                .ok_or_else(|| CalcResult::new_error(Error::VALUE, cell, "Expecting number".into()))
+        } else {
+            self.cast_to_number(result.clone(), cell)
+        }
+    }
+
+    pub(crate) fn get_localized_argument_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_localized_argument_number(&value, cell)
+    }
+
+    pub(crate) fn get_formatted_argument_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_formatted_argument_number(&value, cell)
+    }
+
+    pub(crate) fn cast_to_formatted_argument_number(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(text) => self.text_position_number(text).ok_or_else(|| {
+                CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+            }),
+            value => self.cast_to_number(value.clone(), cell),
+        }
+    }
+
+    pub(crate) fn cast_to_formatted_argument_number_no_bools(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        if matches!(value, CalcResult::Boolean(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting number".to_string(),
+            ));
+        }
+        self.cast_to_formatted_argument_number(value, cell)
     }
 
     pub(crate) fn get_number_no_bools(
@@ -546,6 +774,7 @@ impl<'a> Model<'a> {
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok("".to_string()),
             error @ CalcResult::Error { .. } => Err(error),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
@@ -590,6 +819,7 @@ impl<'a> Model<'a> {
             CalcResult::Boolean(b) => Ok(b),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(false),
             error @ CalcResult::Error { .. } => Err(error),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
@@ -634,7 +864,9 @@ impl<'a> Model<'a> {
                 let value = if matches!(
                     node,
                     Node::FunctionKind {
-                        kind: crate::functions::Function::If | crate::functions::Function::Xlookup,
+                        kind: crate::functions::Function::If
+                            | crate::functions::Function::Index
+                            | crate::functions::Function::Xlookup,
                         ..
                     }
                 ) {
@@ -645,14 +877,18 @@ impl<'a> Model<'a> {
                 if value.is_error() {
                     return Err(value);
                 }
-                if let CalcResult::Range { left, right } = value {
-                    Ok(Range { left, right })
-                } else {
-                    Err(CalcResult::Error {
-                        error: Error::VALUE,
-                        origin: cell,
-                        message: "Expected reference".to_string(),
-                    })
+                match value {
+                    CalcResult::Range { left, right } => Ok(Range { left, right }),
+                    CalcResult::ReferenceUnion(_) => Err(CalcResult::new_error(
+                        Error::REF,
+                        cell,
+                        "Expected a single reference area".into(),
+                    )),
+                    _ => Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Expected reference".into(),
+                    )),
                 }
             }
         }

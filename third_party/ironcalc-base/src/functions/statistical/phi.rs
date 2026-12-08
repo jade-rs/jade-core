@@ -11,19 +11,17 @@ impl<'a> Model<'a> {
         }
 
         self.map_scalar_values(&args[0], cell, |model, value| {
-            if matches!(value, CalcResult::Boolean(_)) {
-                return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
-            }
-            let x = match model.cast_to_number(value, cell) {
+            let x = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            if !x.is_finite() {
+            let squared = x * x;
+            if !squared.is_finite() {
                 return CalcResult::new_error(Error::NUM, cell, "Invalid PHI parameter".into());
             }
             // Retain the standard normal density expression and tail behavior.
-            let result = (-(x * x) / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
-            CalcResult::Number(result)
+            let result = (-0.5 * squared).exp() / (2.0 * std::f64::consts::PI).sqrt();
+            CalcResult::from_number(result, cell)
         })
     }
 }

@@ -174,6 +174,7 @@ impl<'a> Model<'a> {
             CalcResult::String(s) => Ok(vec![vec![ArrayNode::String(s)]]),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![vec![ArrayNode::Number(0.0)]]),
             err @ CalcResult::Error { .. } => Err(err),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Lambda(_) => Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
@@ -735,13 +736,65 @@ impl<'a> Model<'a> {
         Ok(Some(mask))
     }
 
+    fn groupby_sort_columns(
+        &mut self,
+        option: Option<&Node>,
+        key_width: usize,
+        value_width: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<(usize, bool)>, CalcResult> {
+        let invalid = || {
+            CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "sort_order must identify a field or value column or distinct field columns"
+                    .to_string(),
+            )
+        };
+        let orders = match self.evaluate_sort_argument(option, cell) {
+            CalcResult::EmptyArg | CalcResult::EmptyCell => vec![1.0],
+            array @ (CalcResult::Array(_) | CalcResult::Range { .. }) => self
+                .sort_vector_array(
+                    array,
+                    "sort_order must be a scalar or one-dimensional vector",
+                    cell,
+                )?
+                .into_iter()
+                .flatten()
+                .map(|item| match item {
+                    ArrayNode::Number(order) => Ok(order),
+                    _ => Err(invalid()),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            scalar => vec![self.cast_to_number(scalar, cell)?],
+        };
+        let width = if orders.len() == 1 {
+            key_width + value_width
+        } else {
+            key_width
+        };
+        let mut columns = Vec::with_capacity(orders.len());
+        for order in orders {
+            let index = order.abs();
+            if index.fract() != 0.0 || !(1.0..=width as f64).contains(&index) {
+                return Err(invalid());
+            }
+            let column = index as usize - 1;
+            if columns.iter().any(|&(previous, _)| previous == column) {
+                return Err(invalid());
+            }
+            columns.push((column, order > 0.0));
+        }
+        Ok(columns)
+    }
+
     /// `=GROUPBY(row_fields, values, function, [field_headers], [total_depth],
     /// [sort_order], [filter_array], [field_relationship])`
     ///
     /// One row per distinct value of `row_fields`, each with `function`
     /// applied to that group's `values`, column by column; a grand total.
     ///   * function      – a LAMBDA, or a function by name, as `SUM`
-    ///   * field_headers – automatic by default, 0 none, 1 headers not shown, 3 shown
+    ///   * field_headers – automatic by default, 0 none, 1 headers hidden, 2 generated, 3 shown
     ///   * total_depth   – 1 a grand total at the bottom (default), 0 none,
     ///     -1 at the top; 2 and more (or -2 and less) subtotals too, after (or
     ///     before) each run of the first keys, one level per step
@@ -771,22 +824,9 @@ impl<'a> Model<'a> {
         }
         let key_width = fields[0].len();
         let value_width = values[0].len();
-        // Excel detects a header only when the first value is text and the
-        // second value is numeric. Explicit field_headers still takes priority.
-        let automatic_headers = if matches!(
-            values.first().and_then(|row| row.first()),
-            Some(ArrayNode::String(_))
-        ) && matches!(
-            values.get(1).and_then(|row| row.first()),
-            Some(ArrayNode::Number(_))
-        ) {
-            if fields[0].len() > 1 || values[0].len() > 1 {
-                3.0
-            } else {
-                1.0
-            }
-        } else {
-            0.0
+        let headers = match self.report_field_headers(args.get(3), &values, cell) {
+            Ok(headers) => headers,
+            Err(error) => return error,
         };
         let mut option = |index: usize, default: f64| -> Result<f64, CalcResult> {
             if index >= args.len() {
@@ -797,15 +837,7 @@ impl<'a> Model<'a> {
                 _ => self.get_number(&args[index], cell),
             }
         };
-        let headers = match option(3, automatic_headers) {
-            Ok(n) => n.trunc() as i64,
-            Err(error) => return error,
-        };
         let total = match option(4, 1.0) {
-            Ok(n) => n,
-            Err(error) => return error,
-        };
-        let sort = match option(5, 1.0) {
             Ok(n) => n,
             Err(error) => return error,
         };
@@ -830,15 +862,12 @@ impl<'a> Model<'a> {
                 "total_depth is not valid for these fields".to_string(),
             );
         }
-        if sort.fract() != 0.0 || !(1.0..=(key_width + value_width) as f64).contains(&sort.abs()) {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "sort_order must identify a field or value column".to_string(),
-            );
-        }
+        let mut sort_columns =
+            match self.groupby_sort_columns(args.get(5), key_width, value_width, cell) {
+                Ok(columns) => columns,
+                Err(error) => return error,
+            };
         let total = total as i64;
-        let sort = sort as i64;
         let has_headers = headers == 1 || headers == 3;
         let first = usize::from(has_headers);
         let filter = match self.report_filter(args.get(6), fields.len(), first, cell) {
@@ -867,10 +896,9 @@ impl<'a> Model<'a> {
         if groups.is_empty() {
             return CalcResult::new_error(Error::VALUE, cell, "nothing to group".to_string());
         }
-        // A function of two arguments measures each group against the
-        // grand total.
-        let aggregate = |model: &mut Self, rows: &[usize]| -> Vec<ArrayNode> {
-            let pick = |rows: &[usize], column: usize| -> Vec<ArrayNode> {
+        // A function of two arguments measures each group against the grand total.
+        let aggregate_column = |model: &mut Self, rows: &[usize], column: usize| -> ArrayNode {
+            let pick = |rows: &[usize]| -> Vec<ArrayNode> {
                 rows.iter()
                     .map(|row| {
                         values[*row]
@@ -880,49 +908,88 @@ impl<'a> Model<'a> {
                     })
                     .collect()
             };
+            model.groupby_apply(&args[2], pick(rows), pick(&all), cell)
+        };
+        let (first_column, ascending) = sort_columns[0];
+        let measure = first_column.checked_sub(key_width);
+        let hierarchical = relationship == 0.0;
+        let mut sort_totals = HashMap::new();
+        if let Some(column) = measure.filter(|_| hierarchical) {
+            // Rank siblings by their aggregate at each level, even when the
+            // parent totals are hidden by total_depth.
+            sort_keys_by_total(
+                &mut groups,
+                ascending,
+                key_width.saturating_sub(1),
+                cell,
+                |depth, rows| {
+                    let summary = aggregate_column(self, rows, column);
+                    sort_totals.insert((depth, rows[0]), summary.clone());
+                    summary
+                },
+            );
+        }
+        let mut aggregate = |model: &mut Self, rows: &[usize], depth: usize| -> Vec<ArrayNode> {
+            let sort_total = sort_totals.remove(&(depth, rows[0]));
             (0..value_width)
                 .map(|column| {
-                    model.groupby_apply(&args[2], pick(rows, column), pick(&all, column), cell)
+                    if let Some(summary) = sort_total.as_ref().filter(|_| measure == Some(column)) {
+                        return summary.clone();
+                    }
+                    aggregate_column(model, rows, column)
                 })
                 .collect()
         };
-        let mut lines: Vec<(Vec<ArrayNode>, Vec<ArrayNode>, Vec<usize>)> =
-            Vec::with_capacity(groups.len());
-        for (key, rows) in &groups {
-            let summary = aggregate(self, rows);
-            lines.push((key.clone(), summary, rows.clone()));
-        }
+        let mut lines: Vec<_> = groups
+            .into_iter()
+            .map(|(key, rows)| {
+                let summary = aggregate(self, &rows, key_width);
+                (key, summary, rows)
+            })
+            .collect();
         // Subtotals |total_depth| - 1 levels deep, as far as there are key
         // columns to subtotal by.
         let levels = (total.unsigned_abs() as usize)
             .saturating_sub(1)
             .min(key_width.saturating_sub(1));
-        let by = sort.unsigned_abs() as usize;
-        if levels > 0 {
-            // Subtotals need each group's rows together: sorted by the keys,
-            // level by level, the sort order's direction kept.
-            let ascending = sort >= 0;
+        if !hierarchical || measure.is_none() {
+            let mut remaining_keys: Vec<_> = (0..key_width)
+                .filter(|key| !sort_columns.iter().any(|(column, _)| column == key))
+                .map(|column| (column, true))
+                .collect();
+            // Flat measure sorts break ties using the innermost field first.
+            if measure.is_some() {
+                remaining_keys.reverse();
+            }
+            sort_columns.extend(remaining_keys);
+            if hierarchical {
+                sort_columns.sort_unstable_by_key(|(column, _)| *column);
+            }
             lines.sort_by(|a, b| {
-                a.0.iter()
-                    .zip(&b.0)
-                    .map(|(x, y)| sort_key_cmp(x, y, ascending, cell))
+                sort_columns
+                    .iter()
+                    .map(|&(column, ascending)| {
+                        let (x, y) = if column < key_width {
+                            (&a.0[column], &b.0[column])
+                        } else {
+                            (&a.1[column - key_width], &b.1[column - key_width])
+                        };
+                        sort_key_cmp(x, y, ascending, cell)
+                    })
                     .find(|ordering| *ordering != Ordering::Equal)
                     .unwrap_or(Ordering::Equal)
-            });
-        } else if by >= 1 && by <= key_width + value_width {
-            let ascending = sort > 0;
-            lines.sort_by(|a, b| {
-                let (x, y) = if by <= key_width {
-                    (&a.0[by - 1], &b.0[by - 1])
-                } else {
-                    (&a.1[by - 1 - key_width], &b.1[by - 1 - key_width])
-                };
-                sort_key_cmp(x, y, ascending, cell)
             });
         }
 
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
-        if headers == 3 {
+        if headers == 2 {
+            let heading = generated_header_names("Row Field", key_width)
+                .into_iter()
+                .chain(generated_header_names("Value", value_width))
+                .map(ArrayNode::String)
+                .collect();
+            out.push(heading);
+        } else if headers == 3 {
             let mut heading = fields[0].clone();
             heading.extend(values[0].iter().cloned());
             out.push(heading);
@@ -930,7 +997,7 @@ impl<'a> Model<'a> {
         let total_row = if total != 0 {
             let mut row = vec![ArrayNode::String("Total".to_string())];
             row.extend(std::iter::repeat_n(blank(), key_width.saturating_sub(1)));
-            row.extend(aggregate(self, &all));
+            row.extend(aggregate(self, &all, 0));
             Some(row)
         } else {
             None
@@ -944,14 +1011,16 @@ impl<'a> Model<'a> {
         };
         // The subtotal of the run of lines round `i` sharing its first
         // `level` keys: those keys, blanks, and the function over the run.
-        let subtotal = |model: &mut Self, i: usize, level: usize| -> Vec<ArrayNode> {
-            let rows: Vec<usize> = (0..lines.len())
+        let mut subtotal = |model: &mut Self, i: usize, level: usize| -> Vec<ArrayNode> {
+            let mut rows: Vec<usize> = (0..lines.len())
                 .filter(|j| same(i, *j, level))
                 .flat_map(|j| lines[j].2.iter().copied())
                 .collect();
+            // Reducers receive source row order, independent of field sorting.
+            rows.sort_unstable();
             let mut row = lines[i].0[..level].to_vec();
             row.extend(std::iter::repeat_n(blank(), key_width - level));
-            row.extend(aggregate(model, &rows));
+            row.extend(aggregate(model, &rows, level));
             row
         };
         for i in 0..lines.len() {
@@ -1001,7 +1070,7 @@ impl<'a> Model<'a> {
         // name: a function's.
         let bare = match function {
             Node::NamedVariableKind { name, id: None } => Some(name),
-            Node::DefinedNameKind((name, _, _)) => Some(name),
+            Node::DefinedNameKind((name, _, _), None) => Some(name),
             _ => None,
         };
         if let Some(name) = bare {
@@ -1238,7 +1307,13 @@ fn sort_keys_by_total(
     keys.extend(ranked.into_iter().map(|(_, group)| group));
 }
 
-fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
+fn generated_header_names(prefix: &str, width: usize) -> Vec<String> {
+    (1..=width)
+        .map(|index| format!("{prefix} {index}"))
+        .collect()
+}
+
+fn report_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
     let Some(ArrayNode::String(_)) = values.first().and_then(|row| row.first()) else {
         return Some(false);
     };
@@ -1253,6 +1328,39 @@ fn pivot_has_inferred_headers(values: &[Vec<ArrayNode>]) -> Option<bool> {
 }
 
 impl<'a> Model<'a> {
+    fn report_field_headers(
+        &mut self,
+        option: Option<&Node>,
+        values: &[Vec<ArrayNode>],
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        match option.map(|arg| self.evaluate_node_in_context(arg, cell)) {
+            None | Some(CalcResult::EmptyArg | CalcResult::EmptyCell) => {
+                report_has_inferred_headers(values)
+                    .map(i64::from)
+                    .ok_or_else(|| {
+                        CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "cannot infer field headers from the values".to_string(),
+                        )
+                    })
+            }
+            Some(value) => {
+                let value = self.cast_to_number(value, cell)?;
+                if value.fract() == 0.0 && (0.0..=3.0).contains(&value) {
+                    Ok(value as i64)
+                } else {
+                    Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "field_headers must be an integer between 0 and 3".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
     fn pivot_sort_order(
         &mut self,
         option: Option<&Node>,
@@ -1349,31 +1457,9 @@ impl<'a> Model<'a> {
                 "row_fields, col_fields and values must have as many rows".to_string(),
             );
         }
-        let headers = match args
-            .get(4)
-            .map(|arg| self.evaluate_node_in_context(arg, cell))
-        {
-            None | Some(CalcResult::EmptyArg | CalcResult::EmptyCell) => {
-                let Some(inferred) = pivot_has_inferred_headers(&values) else {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "cannot infer field headers from the values".to_string(),
-                    );
-                };
-                i64::from(inferred)
-            }
-            Some(value) => match self.cast_to_number(value, cell) {
-                Ok(value) if value.fract() == 0.0 && (0.0..=3.0).contains(&value) => value as i64,
-                Ok(_) => {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "field_headers must be an integer between 0 and 3".to_string(),
-                    );
-                }
-                Err(error) => return error,
-            },
+        let headers = match self.report_field_headers(args.get(4), &values, cell) {
+            Ok(headers) => headers,
+            Err(error) => return error,
         };
         let key_width = fields[0].len();
         let depth = columns[0].len();
@@ -1575,15 +1661,10 @@ impl<'a> Model<'a> {
         let down = pivot_axis_groups(&row_keys, &taken, key_width, row_total);
         let across = pivot_axis_groups(&col_keys, &taken, depth, col_total);
 
-        let generate_names = |prefix: &str, width: usize| {
-            (1..=width)
-                .map(|index| format!("{prefix} {index}"))
-                .collect::<Vec<_>>()
-        };
         let mut out: Vec<Vec<ArrayNode>> = Vec::new();
         if show_headers {
             let title_names = if generate_headers {
-                Ok(generate_names("Column Field", depth))
+                Ok(generated_header_names("Column Field", depth))
             } else {
                 columns[0].iter().map(array_node_to_string).collect()
             };
@@ -1618,11 +1699,11 @@ impl<'a> Model<'a> {
         }
         if show_headers {
             let (mut row, measures) = if generate_headers {
-                let row = generate_names("Row Field", key_width)
+                let row = generated_header_names("Row Field", key_width)
                     .into_iter()
                     .map(ArrayNode::String)
                     .collect();
-                let measures = generate_names("Value", value_width)
+                let measures = generated_header_names("Value", value_width)
                     .into_iter()
                     .map(ArrayNode::String)
                     .collect();

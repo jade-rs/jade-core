@@ -185,8 +185,14 @@ fn has_inline_container(node: &XmlNode) -> bool {
     };
     match element.name.as_str() {
         "w:hyperlink" | "w:sdt" | "w:smartTag" | "w:customXml" => true,
-        "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" | "w:fldSimple" | "mc:AlternateContent"
-        | "mc:Choice" | "mc:Fallback" => element.children.iter().any(has_inline_container),
+        "w:ins"
+        | "w:del"
+        | "w:moveFrom"
+        | "w:moveTo"
+        | "w:fldSimple"
+        | "mc:AlternateContent"
+        | "mc:Choice"
+        | "mc:Fallback" => element.children.iter().any(has_inline_container),
         _ => false,
     }
 }

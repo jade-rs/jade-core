@@ -1,3 +1,6 @@
+use crate::expressions::utils::{
+    is_valid_column_number, is_valid_row, parse_reference_a1, parse_reference_r1c1,
+};
 use crate::functions::Function;
 
 use super::Node;
@@ -45,6 +48,56 @@ use super::Node;
 ///
 /// Assumes formula return a scalar
 pub fn add_implicit_intersection(node: &mut Node, add: bool) {
+    add_implicit_intersection_in_context(node, add, false);
+}
+
+// Legacy ROW and COLUMN produce only their first coordinate unless their
+// enclosing expression requests arrays. That decision is independent of
+// whether an argument can also accept a multi-cell reference.
+fn coordinate_array_argument(kind: &Function, index: usize, inherited: bool) -> bool {
+    match kind {
+        Function::Sumproduct | Function::Mmult | Function::Rows | Function::Columns => true,
+        Function::Index if index == 0 => true,
+        Function::Lookup if index != 0 => true,
+        Function::If => false,
+        _ => inherited,
+    }
+}
+
+fn intersect_coordinates(node: &Node, coordinate_array: bool) -> bool {
+    !coordinate_array
+        && matches!(
+            node,
+            Node::FunctionKind {
+                kind: Function::Row | Function::Column,
+                ..
+            }
+        )
+        && !matches!(run_static_analysis_on_node(node), StaticResult::Scalar)
+}
+
+// INDIRECT already intersects bare reference operands in ordinary formulas.
+// Keep explicit intersections visible when those formulas are saved.
+fn indirect_intersects_range(kind: &Function, argument: &Node) -> bool {
+    if *kind != Function::Indirect {
+        return false;
+    }
+    let argument = match argument {
+        Node::ImplicitIntersection { child, .. } => child,
+        argument => argument,
+    };
+    matches!(argument, Node::RangeKind { .. })
+}
+
+fn accepts_scalar_argument_without_intersection(
+    kind: &Function,
+    argument: &Node,
+    array_context: bool,
+) -> bool {
+    indirect_intersects_range(kind, argument) || (*kind == Function::Value && array_context)
+}
+
+fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
     match node {
         Node::BooleanKind(_)
         | Node::NumberKind(_)
@@ -63,13 +116,13 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
         Node::ImplicitIntersection { child, .. } => {
             // We need to check wether the II can be automatic or not
             let mut new_node = child.as_ref().clone();
-            add_implicit_intersection(&mut new_node, add);
+            add_implicit_intersection_in_context(&mut new_node, add, coordinate_array);
             if matches!(&new_node, Node::ImplicitIntersection { .. }) {
                 *node = new_node
             }
         }
         Node::SpillRangeOperator { child } => {
-            add_implicit_intersection(child, add);
+            add_implicit_intersection_in_context(child, add, coordinate_array);
         }
         Node::RangeKind {
             row1,
@@ -101,6 +154,17 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
                 };
             }
         }
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                add_implicit_intersection_in_context(area, false, coordinate_array);
+            }
+            if add {
+                *node = Node::ImplicitIntersection {
+                    automatic: true,
+                    child: Box::new(node.clone()),
+                };
+            }
+        }
         Node::OpRangeKind { left, right } => {
             if add {
                 *node = Node::ImplicitIntersection {
@@ -114,24 +178,26 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
         }
 
         // operations
-        Node::UnaryKind { right, .. } => add_implicit_intersection(right, add),
+        Node::UnaryKind { right, .. } => {
+            add_implicit_intersection_in_context(right, add, coordinate_array)
+        }
         Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right, .. }
         | Node::CompareKind { left, right, .. } => {
-            add_implicit_intersection(left, add);
-            add_implicit_intersection(right, add);
+            add_implicit_intersection_in_context(left, add, coordinate_array);
+            add_implicit_intersection_in_context(right, add, coordinate_array);
         }
 
-        Node::DefinedNameKind(v) => {
+        Node::DefinedNameKind(definition, qualifier) => {
             if add {
                 // A definition may return a range through OFFSET, INDIRECT
                 // or another name. Its source spelling does not establish
                 // its shape. Intersection leaves scalar definitions intact.
                 *node = Node::ImplicitIntersection {
                     automatic: true,
-                    child: Box::new(Node::DefinedNameKind(v.to_owned())),
+                    child: Box::new(Node::DefinedNameKind(definition.clone(), qualifier.clone())),
                 }
             }
         }
@@ -153,25 +219,37 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
             let arg_count = args.len();
             let signature = get_function_args_signature(kind, arg_count);
             for index in 0..arg_count {
-                if matches!(signature[index], Signature::Scalar)
-                    && matches!(
-                        run_static_analysis_on_node(&args[index]),
-                        StaticResult::Range(_, _) | StaticResult::Unknown
+                let child_add = matches!(signature[index], Signature::Scalar)
+                    && !accepts_scalar_argument_without_intersection(
+                        kind,
+                        &args[index],
+                        coordinate_array,
                     )
-                {
-                    add_implicit_intersection(&mut args[index], true);
-                } else {
-                    add_implicit_intersection(&mut args[index], false);
-                }
+                    && if *kind == Function::If {
+                        // The condition is scalar in legacy formulas. A branch
+                        // keeps its reference when the caller expects an array.
+                        index == 0 || add
+                    } else {
+                        matches!(
+                            run_static_analysis_on_node(&args[index]),
+                            StaticResult::Range(_, _) | StaticResult::Unknown
+                        )
+                    };
+                add_implicit_intersection_in_context(
+                    &mut args[index],
+                    child_add,
+                    coordinate_array_argument(kind, index, coordinate_array),
+                );
             }
             // There are some function that will never add an automatic II:
             let new_function = matches!(kind, Function::Let | Function::Lambda);
-            if !new_function
-                && add
-                && matches!(
-                    run_static_analysis_on_node(node),
-                    StaticResult::Range(_, _) | StaticResult::Unknown
-                )
+            if intersect_coordinates(node, coordinate_array)
+                || (!new_function
+                    && add
+                    && matches!(
+                        run_static_analysis_on_node(node),
+                        StaticResult::Range(_, _) | StaticResult::Unknown
+                    ))
             {
                 *node = Node::ImplicitIntersection {
                     automatic: true,
@@ -201,6 +279,14 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
 /// `add` mirrors the flag in `add_implicit_intersection` and must start `true`
 /// (a formula is evaluated in a scalar context).
 pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
+    remove_redundant_implicit_intersection_in_context(node, add, false);
+}
+
+fn remove_redundant_implicit_intersection_in_context(
+    node: &mut Node,
+    add: bool,
+    coordinate_array: bool,
+) {
     match node {
         // Leaves and nodes that never contain a nested implicit intersection.
         Node::BooleanKind(_)
@@ -217,41 +303,52 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
         | Node::ReferenceKind { .. }
         | Node::RangeKind { .. }
         | Node::OpRangeKind { .. }
-        | Node::DefinedNameKind(_)
+        | Node::DefinedNameKind(..)
         | Node::NamedVariableKind { .. }
         | Node::TableNameKind(_)
         | Node::LambdaDefKind { .. }
         | Node::LambdaCallKind { .. } => {}
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                remove_redundant_implicit_intersection_in_context(area, false, coordinate_array);
+            }
+        }
         Node::ImplicitIntersection { child, .. } => {
-            if add {
+            if add || intersect_coordinates(child, coordinate_array) {
                 // Would `add_implicit_intersection` re-insert this operator on
                 // import? Probe the child in a scalar context to find out.
                 let mut probe = child.as_ref().clone();
-                add_implicit_intersection(&mut probe, true);
+                add_implicit_intersection_in_context(&mut probe, add, coordinate_array);
                 if matches!(probe, Node::ImplicitIntersection { .. }) {
                     // Redundant: drop the operator and keep cleaning the child.
                     // The child is still in the same (scalar) context, so recurse
                     // with `add` to also remove any nested redundant operators.
                     let mut inner = child.as_ref().clone();
-                    remove_redundant_implicit_intersection(&mut inner, add);
+                    remove_redundant_implicit_intersection_in_context(
+                        &mut inner,
+                        add,
+                        coordinate_array,
+                    );
                     *node = inner;
                     return;
                 }
             }
             // Meaningful operator: keep it, but still clean any nested ones.
-            remove_redundant_implicit_intersection(child, false);
+            remove_redundant_implicit_intersection_in_context(child, false, coordinate_array);
         }
         Node::SpillRangeOperator { child } => {
-            remove_redundant_implicit_intersection(child, add);
+            remove_redundant_implicit_intersection_in_context(child, add, coordinate_array);
         }
-        Node::UnaryKind { right, .. } => remove_redundant_implicit_intersection(right, add),
+        Node::UnaryKind { right, .. } => {
+            remove_redundant_implicit_intersection_in_context(right, add, coordinate_array)
+        }
         Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right, .. }
         | Node::CompareKind { left, right, .. } => {
-            remove_redundant_implicit_intersection(left, add);
-            remove_redundant_implicit_intersection(right, add);
+            remove_redundant_implicit_intersection_in_context(left, add, coordinate_array);
+            remove_redundant_implicit_intersection_in_context(right, add, coordinate_array);
         }
         Node::FunctionKind { kind, args } => {
             let arg_count = args.len();
@@ -259,8 +356,18 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
             for index in 0..arg_count {
                 // Scalar arguments are an intersecting context; vector arguments
                 // (ranges/arrays) are not.
-                let child_add = matches!(signature[index], Signature::Scalar);
-                remove_redundant_implicit_intersection(&mut args[index], child_add);
+                let child_add = matches!(signature[index], Signature::Scalar)
+                    && !accepts_scalar_argument_without_intersection(
+                        kind,
+                        &args[index],
+                        coordinate_array,
+                    )
+                    && (*kind != Function::If || index == 0 || add);
+                remove_redundant_implicit_intersection_in_context(
+                    &mut args[index],
+                    child_add,
+                    coordinate_array_argument(kind, index, coordinate_array),
+                );
             }
         }
     };
@@ -291,8 +398,10 @@ pub(crate) fn needs_excel_array_persistence(node: &Node) -> bool {
                 && [0, 3, 4, 5].into_iter().any(array_operand))
                 || (*kind == Function::Textsplit
                     && [1, 2].into_iter().any(split_delimiter_reference))
+                || (*kind == Function::If && array_operand(0))
                 || args.iter().any(needs_excel_array_persistence)
         }
+        Node::ReferenceUnion(areas) => areas.iter().any(needs_excel_array_persistence),
         Node::NamedFunctionKind { args, .. } => args.iter().any(needs_excel_array_persistence),
         Node::LambdaCallKind { lambda, args } => {
             needs_excel_array_persistence(lambda) || args.iter().any(needs_excel_array_persistence)
@@ -392,7 +501,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
             column2,
             ..
         } => StaticResult::Range(row2 - row1, column2 - column1),
-        Node::OpRangeKind { .. } => {
+        Node::ReferenceUnion(_) | Node::OpRangeKind { .. } => {
             // TODO: We could do a bit better here
             StaticResult::Unknown
         }
@@ -408,7 +517,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
         | Node::CompareKind { left, right, .. } => static_analysis_op_nodes(left, right),
 
         // defined names
-        Node::DefinedNameKind(_) => {
+        Node::DefinedNameKind(..) => {
             // TODO: We could do better if we tracked the defined names
             StaticResult::Unknown
         }
@@ -496,14 +605,57 @@ fn static_analysis_offset(args: &[Node]) -> StaticResult {
 //     StaticResult::Unknown
 // }
 
-fn static_analysis_indirect(_args: &[Node]) -> StaticResult {
-    // We will always insert the @, but we don't need to do that in every scenario`
-    StaticResult::Unknown
+fn static_analysis_indirect(args: &[Node]) -> StaticResult {
+    let Some(Node::StringKind(text)) = args.first() else {
+        return StaticResult::Unknown;
+    };
+    let text = text.to_ascii_uppercase();
+    // A valid cell address cannot name a multi-cell definition in the other mode.
+    let single_cell = parse_reference_a1(&text).is_some()
+        || parse_reference_r1c1(&text).is_some_and(|reference| {
+            reference.absolute_row
+                && reference.absolute_column
+                && is_valid_row(reference.row)
+                && is_valid_column_number(reference.column)
+        });
+    if single_cell {
+        StaticResult::Scalar
+    } else {
+        StaticResult::Unknown
+    }
 }
 
-fn static_analysis_index(_args: &[Node]) -> StaticResult {
-    // INDEX has two forms, but they are indistinguishable at parse time.
-    StaticResult::Unknown
+fn static_analysis_index(args: &[Node]) -> StaticResult {
+    match args {
+        [Node::ArrayKind(rows), Node::NumberKind(index)]
+            if *index >= 1.0
+                && (rows.len() == 1 || rows.first().is_some_and(|row| row.len() == 1)) =>
+        {
+            StaticResult::Scalar
+        }
+        _ => StaticResult::Unknown,
+    }
+}
+
+fn static_analysis_coordinates(args: &[Node], by_row: bool) -> StaticResult {
+    let [arg] = args else {
+        return StaticResult::Scalar;
+    };
+    // A function such as IF can preserve the selected reference here even
+    // when its ordinary scalar analysis only considers the condition.
+    if matches!(arg, Node::FunctionKind { kind, .. } if *kind != Function::Indirect) {
+        return StaticResult::Unknown;
+    }
+    match run_static_analysis_on_node(arg) {
+        StaticResult::Range(row_span, _) if by_row && row_span != 0 => {
+            StaticResult::Array(row_span.abs() + 1, 1)
+        }
+        StaticResult::Range(_, column_span) if !by_row && column_span != 0 => {
+            StaticResult::Array(1, column_span.abs() + 1)
+        }
+        StaticResult::Unknown => StaticResult::Unknown,
+        _ => StaticResult::Scalar,
+    }
 }
 
 #[derive(Clone)]
@@ -585,17 +737,6 @@ fn args_signature_sumif(arg_count: usize) -> Vec<Signature> {
         vec![Signature::Vector, Signature::Vector]
     } else if arg_count == 3 {
         vec![Signature::Vector, Signature::Vector, Signature::Vector]
-    } else {
-        vec![Signature::Error; arg_count]
-    }
-}
-
-// 1 or none scalars
-fn args_signature_sheet(arg_count: usize) -> Vec<Signature> {
-    if arg_count == 0 {
-        vec![]
-    } else if arg_count == 1 {
-        vec![Signature::Scalar]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -1002,7 +1143,15 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Atan => args_signature_scalars(arg_count, 1, 0),
         Function::Atan2 => args_signature_scalars(arg_count, 2, 0),
         Function::Atanh => args_signature_scalars(arg_count, 1, 0),
-        Function::Choose => vec![Signature::Scalar; arg_count],
+        Function::Choose => {
+            if arg_count == 0 {
+                vec![]
+            } else {
+                let mut signature = vec![Signature::Vector; arg_count];
+                signature[0] = Signature::Scalar;
+                signature
+            }
+        }
         Function::Column => args_signature_row(arg_count),
         Function::Columns => args_signature_one_vector(arg_count),
         Function::Ln => args_signature_scalars(arg_count, 1, 0),
@@ -1032,7 +1181,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Iserr => args_signature_scalars(arg_count, 1, 0),
         Function::Iserror => args_signature_scalars(arg_count, 1, 0),
         Function::Iseven => args_signature_scalars(arg_count, 1, 0),
-        Function::Isformula => args_signature_scalars(arg_count, 1, 0),
+        Function::Isformula => args_signature_one_vector(arg_count),
         Function::Islogical => args_signature_scalars(arg_count, 1, 0),
         Function::Isna => args_signature_scalars(arg_count, 1, 0),
         Function::Isnontext => args_signature_scalars(arg_count, 1, 0),
@@ -1042,7 +1191,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Isref => args_signature_one_vector(arg_count),
         Function::Istext => args_signature_scalars(arg_count, 1, 0),
         Function::Na => args_signature_no_args(arg_count),
-        Function::Sheet => args_signature_sheet(arg_count),
+        Function::Sheet | Function::Sheets => args_signature_one_vector(arg_count),
         Function::Type => args_signature_one_vector(arg_count),
         Function::Address => args_signature_address(arg_count),
         Function::Areas => args_signature_one_vector(arg_count),
@@ -1251,7 +1400,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Imlog10 => args_signature_scalars(arg_count, 1, 0),
         Function::Imlog2 => args_signature_scalars(arg_count, 1, 0),
         Function::Impower => args_signature_scalars(arg_count, 2, 0),
-        Function::Improduct => args_signature_scalars(arg_count, 1, 254),
+        Function::Improduct => vec![Signature::Vector; arg_count],
         Function::Imreal => args_signature_scalars(arg_count, 1, 0),
         Function::Imsec => args_signature_scalars(arg_count, 1, 0),
         Function::Imsech => args_signature_scalars(arg_count, 1, 0),
@@ -1259,7 +1408,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Imsinh => args_signature_scalars(arg_count, 1, 0),
         Function::Imsqrt => args_signature_scalars(arg_count, 1, 0),
         Function::Imsub => args_signature_scalars(arg_count, 2, 0),
-        Function::Imsum => args_signature_scalars(arg_count, 1, 254),
+        Function::Imsum => vec![Signature::Vector; arg_count],
         Function::Imtan => args_signature_scalars(arg_count, 1, 0),
         Function::Convert => args_signature_scalars(arg_count, 3, 0),
         Function::Delta => args_signature_scalars(arg_count, 1, 1),
@@ -1361,8 +1510,11 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
             }
         }
         Function::N => args_signature_scalars(arg_count, 1, 0),
-        Function::Sheets => args_signature_scalars(arg_count, 0, 1),
-        Function::Cell => args_signature_scalars(arg_count, 1, 1),
+        Function::Cell => match arg_count {
+            1 => vec![Signature::Scalar],
+            2 => vec![Signature::Scalar, Signature::Vector],
+            _ => vec![Signature::Error; arg_count],
+        },
         Function::Info => args_signature_scalars(arg_count, 1, 1),
         Function::Daverage => vec![Signature::Vector, Signature::Scalar, Signature::Vector],
         Function::Dcount => vec![Signature::Vector, Signature::Scalar, Signature::Vector],
@@ -1674,7 +1826,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Atan2 => scalar_arguments(args),
         Function::Atanh => scalar_arguments(args),
         Function::Choose => scalar_arguments(args),
-        Function::Column => not_implemented(args),
+        Function::Column => static_analysis_coordinates(args, false),
         Function::Columns => not_implemented(args),
         Function::Cos => scalar_arguments(args),
         Function::Cosh => scalar_arguments(args),
@@ -1713,7 +1865,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Isref => not_implemented(args),
         Function::Istext => scalar_arguments(args),
         Function::Na => StaticResult::Scalar,
-        Function::Sheet => StaticResult::Scalar,
+        Function::Sheet | Function::Sheets => StaticResult::Scalar,
         Function::Type => not_implemented(args),
         Function::Address => not_implemented(args),
         Function::Areas => StaticResult::Scalar,
@@ -1727,7 +1879,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Lookup => not_implemented(args),
         Function::Match => scalar_argument_shapes(args.iter().take(1).chain(args.iter().skip(2))),
         Function::Offset => static_analysis_offset(args),
-        Function::Row => StaticResult::Scalar,
+        Function::Row => static_analysis_coordinates(args, true),
         Function::Rows => not_implemented(args),
         Function::Vlookup => not_implemented(args),
         Function::Vstack => StaticResult::Unknown,
@@ -1795,14 +1947,14 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Dollar => scalar_arguments(args),
         Function::Findb => not_implemented(args),
         Function::Fixed => scalar_arguments(args),
-        Function::Leftb => not_implemented(args),
+        Function::Leftb => scalar_arguments(args),
         Function::Lenb => not_implemented(args),
-        Function::Midb => not_implemented(args),
+        Function::Midb => scalar_arguments(args),
         Function::Numbervalue => scalar_arguments(args),
         Function::Proper => scalar_arguments(args),
         Function::Replace => scalar_arguments(args),
-        Function::Replaceb => not_implemented(args),
-        Function::Rightb => not_implemented(args),
+        Function::Replaceb => scalar_arguments(args),
+        Function::Rightb => scalar_arguments(args),
         Function::Searchb => not_implemented(args),
         Function::Upper => scalar_arguments(args),
         Function::Value => scalar_arguments(args),
@@ -1852,24 +2004,24 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Received => StaticResult::Scalar,
         Function::Yielddisc => StaticResult::Scalar,
         Function::Yieldmat => StaticResult::Scalar,
-        Function::Cumipmt => not_implemented(args),
-        Function::Cumprinc => not_implemented(args),
+        Function::Cumipmt => scalar_arguments(args),
+        Function::Cumprinc => scalar_arguments(args),
         Function::Db => not_implemented(args),
         Function::Ddb => not_implemented(args),
         Function::Dollarde => scalar_arguments(args),
         Function::Dollarfr => scalar_arguments(args),
         Function::Effect => scalar_arguments(args),
         Function::Fv => not_implemented(args),
-        Function::Ipmt => not_implemented(args),
+        Function::Ipmt => scalar_arguments(args),
         Function::Irr => not_implemented(args),
-        Function::Ispmt => not_implemented(args),
+        Function::Ispmt => scalar_arguments(args),
         Function::Mirr => not_implemented(args),
         Function::Nominal => scalar_arguments(args),
         Function::Nper => not_implemented(args),
         Function::Npv => not_implemented(args),
         Function::Pduration => scalar_arguments(args),
-        Function::Pmt => not_implemented(args),
-        Function::Ppmt => not_implemented(args),
+        Function::Pmt => scalar_arguments(args),
+        Function::Ppmt => scalar_arguments(args),
         Function::Pv => not_implemented(args),
         Function::Rate => scalar_arguments(args),
         Function::Rri => scalar_arguments(args),
@@ -1888,12 +2040,12 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Oddfyield => StaticResult::Scalar,
         Function::Oddlprice => StaticResult::Scalar,
         Function::Oddlyield => StaticResult::Scalar,
-        Function::Coupdaybs => StaticResult::Scalar,
-        Function::Coupdays => StaticResult::Scalar,
-        Function::Coupdaysnc => StaticResult::Scalar,
-        Function::Coupncd => StaticResult::Scalar,
-        Function::Coupnum => StaticResult::Scalar,
-        Function::Couppcd => StaticResult::Scalar,
+        Function::Coupdaybs => scalar_arguments(args),
+        Function::Coupdays => scalar_arguments(args),
+        Function::Coupdaysnc => scalar_arguments(args),
+        Function::Coupncd => scalar_arguments(args),
+        Function::Coupnum => scalar_arguments(args),
+        Function::Couppcd => scalar_arguments(args),
         Function::Amordegrc => StaticResult::Scalar,
         Function::Amorlinc => StaticResult::Scalar,
         Function::Vdb => StaticResult::Scalar,
@@ -1938,7 +2090,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Imlog10 => scalar_arguments(args),
         Function::Imlog2 => scalar_arguments(args),
         Function::Impower => scalar_arguments(args),
-        Function::Improduct => scalar_arguments(args),
+        Function::Improduct => StaticResult::Scalar,
         Function::Imreal => scalar_arguments(args),
         Function::Imsec => scalar_arguments(args),
         Function::Imsech => scalar_arguments(args),
@@ -1946,7 +2098,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Imsinh => scalar_arguments(args),
         Function::Imsqrt => scalar_arguments(args),
         Function::Imsub => scalar_arguments(args),
-        Function::Imsum => scalar_arguments(args),
+        Function::Imsum => StaticResult::Scalar,
         Function::Imtan => scalar_arguments(args),
         Function::Convert => scalar_arguments(args),
         Function::Delta => scalar_arguments(args),
@@ -2013,7 +2165,6 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Sumproduct => StaticResult::Scalar,
         Function::Percentof => StaticResult::Scalar,
         Function::N => scalar_arguments(args),
-        Function::Sheets => scalar_arguments(args),
         Function::Cell => StaticResult::Unknown,
         Function::Info => StaticResult::Unknown,
         Function::Dget => not_implemented(args),

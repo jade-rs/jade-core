@@ -167,7 +167,7 @@ fn manually_hidden_positions_survive_filter_record_movement_and_clear() {
         .unwrap();
     assert!(hidden(&book, 2));
     assert!(hidden(&book, 3));
-    assert_eq!(text(&book, "C6"), "50");
+    assert_eq!(text(&book, "C6"), "30");
     let saved = book.export_bytes().unwrap();
     let mut book = HeadlessWorkbook::open_for_editing(&saved).unwrap();
     book.change_auto_filter(

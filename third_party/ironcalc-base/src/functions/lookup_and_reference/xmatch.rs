@@ -297,6 +297,7 @@ impl<'a> Model<'a> {
         }
         let mut operands = vec![args[0].clone()];
         operands.extend_from_slice(&args[2..]);
+        let mut lookup_array = None;
         let mut search_vector = None;
         self.map_scalar_arguments_with_references(&operands, cell, true, |model, values, _| {
             let zero = CalcResult::Number(0.0);
@@ -305,15 +306,27 @@ impl<'a> Model<'a> {
                 error if error.is_error() => return error.clone(),
                 value => value,
             };
+            let vector = lookup_array
+                .get_or_insert_with(|| model.evaluate_node_with_reference(&args[1], cell));
+            match vector {
+                error @ CalcResult::Error { .. } => return error.clone(),
+                CalcResult::Range { left, right } if left.sheet != right.sheet => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "MATCH does not accept a 3-D lookup array".into(),
+                    );
+                }
+                _ => {}
+            }
             let match_type = match values.get(1) {
                 None => 1.0,
-                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                Some(value) => match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 },
             };
             let array = match search_vector.get_or_insert_with(|| {
-                let vector = model.evaluate_node_with_reference(&args[1], cell);
                 model
                     .lookup_vector(vector, VectorDialect::Match, cell)
                     .map(LegacyMatchVector::new)
@@ -383,7 +396,7 @@ impl<'a> Model<'a> {
             // The table is shared by every broadcast lookup and mode.
             let array = match lookup_array.get_or_insert_with(|| {
                 let vector = model.evaluate_node_in_context(&args[1], cell);
-                model.lookup_vector(vector, VectorDialect::Xmatch, cell)
+                model.lookup_vector(&vector, VectorDialect::Xmatch, cell)
             }) {
                 Ok(array) => array,
                 Err(error) => return error.clone(),
@@ -447,7 +460,7 @@ impl<'a> Model<'a> {
 
     fn lookup_vector(
         &mut self,
-        result: CalcResult,
+        result: &CalcResult,
         dialect: VectorDialect,
         cell: CellReferenceIndex,
     ) -> Result<MatchVector, CalcResult> {
@@ -469,7 +482,7 @@ impl<'a> Model<'a> {
                     return Err(invalid_shape());
                 }
 
-                return self.lookup_match_range(left, right, cell);
+                return self.lookup_match_range(*left, *right, cell);
             }
             CalcResult::Array(rows) => {
                 let columns = rows.first().map_or(0, Vec::len);
@@ -490,9 +503,9 @@ impl<'a> Model<'a> {
             | CalcResult::EmptyCell)
                 if matches!(dialect, VectorDialect::Xmatch) =>
             {
-                vec![value]
+                vec![value.clone()]
             }
-            error @ CalcResult::Error { .. } => return Err(error),
+            error @ CalcResult::Error { .. } => return Err(error.clone()),
             _ => return Err(invalid_shape()),
         };
         Ok(MatchVector::from_values(values.into_iter()))

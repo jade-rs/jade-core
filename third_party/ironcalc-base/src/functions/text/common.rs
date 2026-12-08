@@ -10,13 +10,22 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::{format_number, parse_date, parse_formatted_number},
+    formatter::format::{format_number, parse_conversion_number_text, parse_mixed_fraction_text},
     functions::{
+        date_and_time::parse_timevalue_clock,
+        japanese::{byte_length, byte_width, era_text_serial, to_halfwidth},
         text::util::{match_any_delimiter, substitute},
         util::wildcard_regex_pattern,
     },
     model::Model,
 };
+
+pub(super) enum TextSearch {
+    Literal,
+    Wildcard,
+    LiteralBytes,
+    WildcardBytes,
+}
 
 enum DelimitedPart {
     Before,
@@ -29,51 +38,6 @@ enum DelimitedPart {
 pub(super) enum TextArg {
     Scalar(ArrayNode),
     Array(Vec<Vec<ArrayNode>>),
-}
-
-/// Time constants for VALUE retain complete elapsed days, unlike TIMEVALUE's
-/// time-of-day result. A date prefix is handled separately in the cell's locale.
-fn value_time_fraction(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let period = [("am", false), ("pm", true), (" a", false), (" p", true)]
-        .into_iter()
-        .find_map(|(suffix, pm)| {
-            text.get(text.len().checked_sub(suffix.len())?..)
-                .filter(|end| end.eq_ignore_ascii_case(suffix))
-                .map(|_| (suffix.len(), pm))
-        });
-    let time = period.map_or(text, |(length, _)| text[..text.len() - length].trim_end());
-    let parts: Vec<_> = time.split(':').collect();
-    if !(1..=3).contains(&parts.len()) || (parts.len() == 1 && period.is_none()) {
-        return None;
-    }
-    let integer = |part: &str| -> Option<u32> {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let mut hours = integer(parts[0])?;
-    let minutes = parts.get(1).map_or(Some(0), |part| integer(part))?;
-    let seconds = match parts.get(2) {
-        None => 0.0,
-        Some(part) => {
-            if !part.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return None;
-            }
-            part.parse::<f64>().ok()?
-        }
-    };
-    if minutes >= 60 || !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
-        return None;
-    }
-    if let Some((_, pm)) = period {
-        if !(1..=12).contains(&hours) {
-            return None;
-        }
-        hours = hours % 12 + if pm { 12 } else { 0 };
-    }
-    Some((f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds) / 86400.0)
 }
 
 /// A bounded TEXTJOIN result. Empty runs advance delimiter cycling without
@@ -237,7 +201,7 @@ fn text_num_arg(node: &ArrayNode, model: &Model<'_>) -> Result<f64, Error> {
                 0.0
             }
         }
-        ArrayNode::String(text) => model.cast_number(text).ok_or(Error::VALUE)?,
+        ArrayNode::String(text) => model.text_position_number(text).ok_or(Error::VALUE)?,
     };
     if value.is_finite() {
         Ok(value)
@@ -298,16 +262,14 @@ fn mid_element(
         _ => return Err(Error::NA),
     };
     let s = array_node_to_string(text)?;
-    let start = text_num_arg(start, model)?;
-    let length = text_num_arg(length, model)?;
-    if start < 1.0 {
+    let start = text_num_arg(start, model)?.floor();
+    let length = text_num_arg(length, model)?.floor();
+    let largest_index = f64::from(i32::MAX);
+    if !(1.0..=largest_index).contains(&start) || !(0.0..=largest_index).contains(&length) {
         return Err(Error::VALUE);
     }
-    if length < 0.0 {
-        return Err(Error::VALUE);
-    }
-    let offset = start.floor() as usize - 1;
-    let num_chars = length.floor() as usize;
+    let offset = start as usize - 1;
+    let num_chars = length as usize;
     let result = if model.calculation.utf16_text_indices {
         let units: Vec<_> = s.encode_utf16().skip(offset).take(num_chars).collect();
         String::from_utf16_lossy(&units)
@@ -378,8 +340,66 @@ fn utf16_search_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(encoded)
 }
 
+fn dbcs_search_width(c: char) -> usize {
+    // A supplementary character contributes one byte for each UTF-16 unit.
+    if (SURROGATE_MARKER_START..SURROGATE_MARKER_START + 0x800).contains(&(c as u32)) {
+        1
+    } else {
+        byte_width(c)
+    }
+}
+
+fn dbcs_search_offset(text: &str, start: usize) -> usize {
+    let mut position = 1;
+    for (offset, c) in text.char_indices() {
+        if position >= start {
+            return offset;
+        }
+        position += dbcs_search_width(c);
+    }
+    text.len()
+}
+
 fn low_surrogate_marker(c: char) -> bool {
     (SURROGATE_MARKER_START + 0x400..SURROGATE_MARKER_START + 0x800).contains(&(c as u32))
+}
+
+fn search_wildcard_pattern(needle: &str, dbcs: bool) -> String {
+    let mut pattern = wildcard_regex_pattern(&utf16_search_text(needle), false);
+    if !dbcs {
+        return pattern;
+    }
+
+    // With a literal suffix, a pair of question marks must span two bytes.
+    // The wildcard converter escapes literal dots and stars in the pattern.
+    let mut chars = pattern.char_indices();
+    let mut questions = None;
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '.' => match &mut questions {
+                None => questions = Some(offset..offset + 1),
+                Some(run) if run.len() == 1 && run.end == offset && offset + 1 < pattern.len() => {
+                    run.end += 1;
+                }
+                _ => return pattern,
+            },
+            '*' => return pattern,
+            _ => {}
+        }
+    }
+    if let Some(run) = questions {
+        const SINGLE_BYTE_UNITS: &str = r"\x00-\x7F\u{FF61}-\u{FF9F}\u{F0000}-\u{F07FF}";
+        let bytes = if run.len() == 1 {
+            format!("(?-i:[{SINGLE_BYTE_UNITS}])")
+        } else {
+            format!("(?-i:[{SINGLE_BYTE_UNITS}]{{2}}|[^{SINGLE_BYTE_UNITS}])")
+        };
+        pattern.replace_range(run, &bytes);
+    }
+    pattern
 }
 
 impl<'a> Model<'a> {
@@ -422,10 +442,18 @@ impl<'a> Model<'a> {
                 return Err(error.clone());
             }
             let code = array_node_to_string(format)?;
+            // TEXT accepts these unquoted letters and spaces as a literal-only format.
+            let literal_format = !code.trim_matches(' ').is_empty()
+                && code.bytes().all(|byte| {
+                    byte == b' ' || b"cfijklopqtuvwxz".contains(&byte.to_ascii_lowercase())
+                });
+            if literal_format && code.len() > 83 {
+                return Err(Error::VALUE);
+            }
             let number = match value {
                 ArrayNode::Number(number) => *number,
                 ArrayNode::Empty => 0.0,
-                ArrayNode::String(text) => match self.cast_number(text) {
+                ArrayNode::String(text) => match self.text_position_number(text) {
                     Some(number) if number.is_finite() => number,
                     _ => return Ok(ArrayNode::String(text.clone())),
                 },
@@ -436,6 +464,14 @@ impl<'a> Model<'a> {
                 }
                 ArrayNode::Error(error) => return Err(error.clone()),
             };
+            if literal_format {
+                let text = if number < 0.0 {
+                    format!("-{code}")
+                } else {
+                    code
+                };
+                return Ok(ArrayNode::String(text));
+            }
             let formatted = format_number(number, &code, self.locale);
             if formatted.error.is_some() || formatted.text.encode_utf16().count() > 32767 {
                 Err(Error::VALUE)
@@ -451,16 +487,15 @@ impl<'a> Model<'a> {
     ///  * If find_text does not appear in within_text, FIND and FINDB return the #VALUE! error value.
     ///  * If start_num is not greater than zero, FIND and FINDB return the #VALUE! error value.
     ///  * If start_num is greater than the length of within_text, FIND and FINDB return the #VALUE! error value.
-    ///    NB: FINDB is not implemented. It is the same as FIND function unless locale is a DBCS (Double Byte Character Set)
     pub(crate) fn fn_find(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.text_search(args, cell, false)
+        self.text_search(args, cell, TextSearch::Literal)
     }
 
-    fn text_search(
+    pub(super) fn text_search(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        wildcard: bool,
+        kind: TextSearch,
     ) -> CalcResult {
         if args.len() < 2 || args.len() > 3 {
             return CalcResult::new_args_number_error(cell);
@@ -473,7 +508,9 @@ impl<'a> Model<'a> {
             }
         }
         let refs: Vec<_> = operands.iter().collect();
-        let utf16_positions = self.calculation.utf16_text_indices;
+        let wildcard = matches!(kind, TextSearch::Wildcard | TextSearch::WildcardBytes);
+        let dbcs = matches!(kind, TextSearch::LiteralBytes | TextSearch::WildcardBytes);
+        let utf16_positions = dbcs || self.calculation.utf16_text_indices;
         // Reuse common patterns within one formula evaluation. Keep the cache
         // bounded when the search argument itself contains many distinct texts.
         let mut patterns = std::collections::HashMap::<String, Option<regex::Regex>>::new();
@@ -483,34 +520,31 @@ impl<'a> Model<'a> {
             let needle = array_node_to_string(values[0])?;
             let text = array_node_to_string(values[1])?;
             let start = if let Some(value) = values.get(2) {
-                match value {
-                    ArrayNode::Number(n) => *n,
-                    ArrayNode::Boolean(b) => {
-                        if *b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    ArrayNode::Empty => 0.0,
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
-                    ArrayNode::Error(error) => return Err(error.clone()),
-                }
-                .floor()
+                text_num_arg(value, self)?.floor()
             } else {
                 1.0
             };
             let empty_find = !wildcard && needle.is_empty();
-            let len = if utf16_positions {
+            let len = if dbcs {
+                byte_length(&text)
+            } else if utf16_positions {
                 text.encode_utf16().count()
             } else {
                 text.chars().count()
             };
             let last_start = len + usize::from(empty_find);
-            if !start.is_finite() || start < 1.0 || start > last_start as f64 {
+            if !start.is_finite() || start < 1.0 {
                 return Err(Error::VALUE);
             }
-            if empty_find {
+            let start = if dbcs && empty_find {
+                start.min(last_start as f64)
+            } else {
+                if start > last_start as f64 {
+                    return Err(Error::VALUE);
+                }
+                start
+            };
+            if empty_find && !dbcs {
                 return Ok(ArrayNode::Number(start));
             }
             let indexed = if wildcard || utf16_positions {
@@ -519,25 +553,37 @@ impl<'a> Model<'a> {
                 std::borrow::Cow::Borrowed(text.as_str())
             };
             let position_boundary = |c| utf16_positions || !wildcard || !low_surrogate_marker(c);
-            let byte_start = indexed
-                .char_indices()
-                .filter(|&(_, c)| position_boundary(c))
-                .nth(start as usize - 1)
-                .ok_or(Error::VALUE)?
-                .0;
+            let byte_start = if dbcs {
+                let offset = dbcs_search_offset(&indexed, start as usize);
+                if empty_find {
+                    let position = indexed[..offset]
+                        .chars()
+                        .map(dbcs_search_width)
+                        .sum::<usize>();
+                    return Ok(ArrayNode::Number((position + 1) as f64));
+                }
+                if offset == indexed.len() {
+                    return Err(Error::VALUE);
+                }
+                offset
+            } else {
+                indexed
+                    .char_indices()
+                    .filter(|&(_, c)| position_boundary(c))
+                    .nth(start as usize - 1)
+                    .ok_or(Error::VALUE)?
+                    .0
+            };
             let matched = if wildcard {
                 if patterns.len() >= 8 && !patterns.contains_key(&needle) {
                     patterns.clear();
                 }
                 let regex = patterns.entry(needle.clone()).or_insert_with(|| {
-                    regex::RegexBuilder::new(&wildcard_regex_pattern(
-                        &utf16_search_text(&needle),
-                        false,
-                    ))
-                    .case_insensitive(true)
-                    .dot_matches_new_line(true)
-                    .build()
-                    .ok()
+                    regex::RegexBuilder::new(&search_wildcard_pattern(&needle, dbcs))
+                        .case_insensitive(true)
+                        .dot_matches_new_line(true)
+                        .build()
+                        .ok()
                 });
                 let regex = regex.as_ref().ok_or(Error::VALUE)?;
                 let mut next = byte_start;
@@ -559,10 +605,12 @@ impl<'a> Model<'a> {
                         .find(needle.as_ref())
                         .ok_or(Error::VALUE)?
             };
-            let position = indexed[..matched]
-                .chars()
-                .filter(|&c| position_boundary(c))
-                .count();
+            let prefix = &indexed[..matched];
+            let position = if dbcs {
+                prefix.chars().map(dbcs_search_width).sum()
+            } else {
+                prefix.chars().filter(|&c| position_boundary(c)).count()
+            };
             Ok(ArrayNode::Number((position + 1) as f64))
         })
     }
@@ -571,7 +619,7 @@ impl<'a> Model<'a> {
     ///  * It is case insensitive
     ///    SEARCH(find_text, within_text, [start_num])
     pub(crate) fn fn_search(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.text_search(args, cell, true)
+        self.text_search(args, cell, TextSearch::Wildcard)
     }
     // LEN, LEFT, RIGHT, MID, LOWER, UPPER, TRIM
     pub(crate) fn fn_len(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -602,14 +650,22 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            // Excel trims ASCII spaces only; tabs, NBSP and other Unicode
-            // whitespace remain part of the text.
-            CalcResult::String(
-                text.split(' ')
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
+            // An interior run of ASCII and ideographic spaces retains its first space.
+            let mut result = String::with_capacity(text.len());
+            let mut separator = None;
+            for character in text.chars() {
+                if matches!(character, ' ' | '\u{3000}') {
+                    if !result.is_empty() {
+                        separator.get_or_insert(character);
+                    }
+                } else {
+                    if let Some(separator) = separator.take() {
+                        result.push(separator);
+                    }
+                    result.push(character);
+                }
+            }
+            CalcResult::String(result)
         })
     }
     pub(crate) fn fn_lower(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -785,23 +841,14 @@ impl<'a> Model<'a> {
                 return Err(Error::NA);
             };
             let text = array_node_to_string(text)?;
-            let times = match times {
-                ArrayNode::Number(n) => *n,
-                ArrayNode::Boolean(b) => {
-                    if *b {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
-                ArrayNode::Empty => 0.0,
-                ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
-                ArrayNode::Error(error) => return Err(error.clone()),
-            };
+            let times = text_num_arg(times, self)?;
             if !times.is_finite() || times < 0.0 {
                 return Err(Error::VALUE);
             }
             let times = times.trunc();
+            if times > f64::from(i32::MAX) {
+                return Err(Error::VALUE);
+            }
             let units = text.encode_utf16().count();
             if times == 0.0 || units == 0 {
                 return Ok(ArrayNode::String(String::new()));
@@ -1062,6 +1109,24 @@ impl<'a> Model<'a> {
         result.finish(cell)
     }
 
+    pub(crate) fn text_position_number(&self, text: &str) -> Option<f64> {
+        let normalized = to_halfwidth(text);
+        let text = normalized.as_str();
+        parse_conversion_number_text(text, self.locale)
+            .or_else(|| parse_mixed_fraction_text(text))
+            .or_else(|| {
+                let clock = text.trim_end_matches(' ');
+                if clock.ends_with([':', '：']) && !clock.starts_with(char::is_whitespace) {
+                    parse_timevalue_clock(clock)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.conversion_temporal_number(text))
+            .or_else(|| self.partial_numeric_date_number(text.trim_end_matches(' '), false))
+            .or_else(|| era_text_serial(text, self.locale))
+    }
+
     // SUBSTITUTE(text, old_text, new_text, [instance_num])
     pub(crate) fn fn_substitute(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(3..=4).contains(&args.len()) {
@@ -1085,7 +1150,7 @@ impl<'a> Model<'a> {
                 let number = match value {
                     ArrayNode::Number(n) => *n,
                     ArrayNode::Empty => 0.0,
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE)?,
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE)?,
                     ArrayNode::Boolean(_) => return Err(Error::VALUE),
                     ArrayNode::Error(error) => return Err(error.clone()),
                 }
@@ -1114,15 +1179,20 @@ impl<'a> Model<'a> {
         let refs: Vec<_> = operands.iter().collect();
         broadcast_text(cell, &refs, |i, j| {
             let mut result = String::new();
-            let mut units = 0usize;
+            let mut remaining = 32767;
+            // Read every argument even after the output limit so its errors propagate.
             for operand in &operands {
                 let value = operand.elem(i, j).ok_or(Error::NA)?;
                 let text = array_node_to_string(value)?;
-                units = units.saturating_add(text.encode_utf16().count());
-                if units > 32767 {
-                    return Err(Error::VALUE);
+                let units = text.encode_utf16().take(remaining + 1).count();
+                if units <= remaining {
+                    result.push_str(&text);
+                    remaining -= units;
+                } else {
+                    let prefix: Vec<_> = text.encode_utf16().take(remaining).collect();
+                    result.push_str(&String::from_utf16(&prefix).map_err(|_| Error::VALUE)?);
+                    remaining = 0;
                 }
-                result.push_str(&text);
             }
             Ok(ArrayNode::String(result))
         })
@@ -1152,34 +1222,11 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| match value {
+        self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| match value
+        {
             CalcResult::String(text) => {
-                let currency = model.locale.currency.symbol.as_str();
-                let mut currencies = vec!["$", "€"];
-                if !currencies.contains(&currency) {
-                    currencies.push(currency);
-                }
-                if let Ok((value, _)) = parse_formatted_number(&text, &currencies, model.locale) {
-                    if value.is_finite() {
-                        return CalcResult::Number(value);
-                    }
-                };
-                if let Some(time) = value_time_fraction(&text) {
-                    return CalcResult::Number(time);
-                }
-                let text = text.trim();
-                for (at, separator) in text.char_indices() {
-                    if !matches!(separator, ' ' | 'T') {
-                        continue;
-                    }
-                    if let (Ok((day, _)), Some(time)) = (
-                        parse_date(text[..at].trim_end(), model.locale),
-                        value_time_fraction(text[at + separator.len_utf8()..].trim_start()),
-                    ) {
-                        if time < 1.0 {
-                            return CalcResult::Number(f64::from(day) + time);
-                        }
-                    }
+                if let Some(number) = model.formatted_scalar_number(text.trim_matches(' ')) {
+                    return CalcResult::Number(number);
                 }
                 CalcResult::Error {
                     error: Error::VALUE,
@@ -1195,6 +1242,7 @@ impl<'a> Model<'a> {
             },
             error @ CalcResult::Error { .. } => error,
             CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
+            CalcResult::ReferenceUnion(_) => CalcResult::reference_union_value_error(cell),
             CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
                 CalcResult::Error {
                     error: Error::NIMPL,
@@ -1209,9 +1257,15 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |_, value| match value {
-            CalcResult::String(_) | CalcResult::Error { .. } => value,
-            _ => CalcResult::String("".to_string()),
+        self.map_scalar_values_at_reference_origin(&args[0], cell, |model, value| {
+            let value = match value {
+                CalcResult::ReferenceUnion(areas) => model.evaluate_cell(areas[0].left),
+                value => value,
+            };
+            match value {
+                CalcResult::String(_) | CalcResult::Error { .. } => value,
+                _ => CalcResult::String(String::new()),
+            }
         })
     }
 
