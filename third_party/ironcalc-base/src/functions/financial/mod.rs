@@ -21,6 +21,7 @@ mod financial_depreciation;
 mod financial_util;
 
 use super::date_and_time::parse_timevalue_clock;
+use super::lookup_and_reference::array_node_to_calc_result;
 use financial_util::{compute_irr, compute_npv, compute_rate, compute_xirr, compute_xnpv};
 
 // See:
@@ -1622,6 +1623,17 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn required_formatted_financial_number(
+        &mut self,
+        value: CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(_) => self.cast_to_formatted_argument_number(&value, cell),
+            value => self.required_financial_number(value, cell),
+        }
+    }
+
     // DOLLARDE(fractional_dollar, fraction)
     pub(crate) fn fn_dollarde(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
@@ -2142,11 +2154,50 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let principal = match self.get_number(&args[0], cell) {
+        let principal = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            CalcResult::Array(rows) => rows
+                .first()
+                .and_then(|row| row.first())
+                .map_or(CalcResult::EmptyCell, |node| {
+                    array_node_to_calc_result(node, cell)
+                }),
+            CalcResult::Range { .. } | CalcResult::Lambda(_) => {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected a principal".into());
+            }
+            value => value,
+        };
+        let principal = match self.required_formatted_financial_number(principal, cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let schedule = match self.get_array_of_numbers(&args[1], &cell) {
+        let schedule = match self.evaluate_node_in_context(&args[1], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        let schedule = match schedule {
+            value @ (CalcResult::Range { .. } | CalcResult::Array(_)) => self
+                .get_array_of_numbers_generic(
+                    value,
+                    &cell,
+                    false,
+                    || Ok(None),
+                    || {
+                        Err(CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected numeric rates".into(),
+                        ))
+                    },
+                ),
+            CalcResult::Lambda(_) => {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected numeric rates".into());
+            }
+            value => self
+                .required_formatted_financial_number(value, cell)
+                .map(|rate| vec![rate]),
+        };
+        let schedule = match schedule {
             Ok(s) => s,
             Err(e) => return e,
         };
