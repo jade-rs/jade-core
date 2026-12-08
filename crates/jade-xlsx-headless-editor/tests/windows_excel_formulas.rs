@@ -4278,6 +4278,20 @@ fn windows_excel_numberstring_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_datestring_epoch_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-epoch-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_epoch_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-epoch-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -15,10 +15,10 @@ use unicode_normalization::{
 };
 use unicode_script::{Script, UnicodeScript};
 
+use super::date_and_time::excel_serial_to_ymd;
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
-    formatter::dates::from_excel_date,
     model::Model,
 };
 
@@ -377,16 +377,18 @@ const ERAS: [((i32, u32, u32), &str); 5] = [
     ((2019, 5, 1), "令和"),
 ];
 
-fn datestring(serial: i64) -> Option<String> {
-    use chrono::Datelike;
-    let date = from_excel_date(serial).ok()?;
-    let key = (date.year(), date.month(), date.day());
+fn datestring(value: f64) -> Option<String> {
+    let negative = value < 0.0;
+    if !value.is_finite() || (negative && !crate::date_system::is_1904()) {
+        return None;
+    }
+    let serial = ((value.abs() * 86_400.0).round() / 86_400.0).floor() as i64;
+    let key @ (year, month, day) = excel_serial_to_ymd(serial)?;
     let (start, name) = ERAS.iter().rev().find(|(start, _)| key >= *start)?;
+    let sign = if negative { "-" } else { "" };
     Some(format!(
-        "{name}{:02}年{:02}月{:02}日",
-        date.year() - start.0 + 1,
-        date.month(),
-        date.day()
+        "{sign}{name}{:02}年{month:02}月{day:02}日",
+        year - start.0 + 1
     ))
 }
 
@@ -481,11 +483,11 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let serial = match self.get_number(&args[0], cell) {
-            Ok(value) => value.floor() as i64,
+        let value = match self.get_number(&args[0], cell) {
+            Ok(value) => value,
             Err(error) => return error,
         };
-        match datestring(serial) {
+        match datestring(value) {
             Some(text) => CalcResult::String(text),
             None => CalcResult::new_error(Error::VALUE, cell, "Not a date".to_string()),
         }
