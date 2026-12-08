@@ -1963,70 +1963,102 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let serial = match model.cast_to_formatted_argument_number_no_bools(&values[0], cell) {
-                Ok(c) if c.is_finite() => c.floor() as i64,
-                Ok(_) => {
+        self.map_scalar_arguments_with_reference_origins(
+            args,
+            cell,
+            args.len(),
+            |model, values, origins| {
+                let serial =
+                    match model.cast_to_formatted_argument_number_no_bools(&values[0], cell) {
+                        Ok(c) if c.is_finite() => c.floor() as i64,
+                        Ok(_) => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                DATE_OUT_OF_RANGE_MESSAGE.into(),
+                            )
+                        }
+                        Err(s) => return s,
+                    };
+                if !is_valid_calendar_serial(serial) {
                     return CalcResult::new_error(
                         Error::NUM,
                         cell,
                         DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
+                    );
                 }
-                Err(s) => return s,
-            };
-            let Some((year, _, _)) = excel_serial_to_ymd(serial) else {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            };
-            let return_type = if args.len() == 2 {
-                match model.cast_to_formatted_argument_number_no_bools(&values[1], cell) {
-                    Ok(f) if f.is_finite() => f as i32,
-                    Ok(_) => {
+                let return_type = if args.len() == 2 {
+                    match model.cast_to_formatted_argument_number_no_bools(&values[1], cell) {
+                        Ok(f) if f.is_finite() => f as i32,
+                        Ok(_) => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                "Invalid return_type".into(),
+                            )
+                        }
+                        Err(s) => return s,
+                    }
+                } else {
+                    1
+                };
+                let calculate = || {
+                    let Some((year, _, _)) = excel_serial_to_ymd(serial) else {
                         return CalcResult::new_error(
                             Error::NUM,
                             cell,
-                            "Invalid return_type".into(),
-                        )
+                            DATE_OUT_OF_RANGE_MESSAGE.into(),
+                        );
+                    };
+                    if return_type == 21 {
+                        return match iso_week_number(serial) {
+                            Ok(week) => CalcResult::Number(week),
+                            Err(error) => {
+                                CalcResult::new_error(error, cell, DATE_OUT_OF_RANGE_MESSAGE.into())
+                            }
+                        };
                     }
-                    Err(s) => return s,
-                }
-            } else {
-                1
-            };
-            if return_type == 21 {
-                return match iso_week_number(serial) {
-                    Ok(week) => CalcResult::Number(week),
-                    Err(error) => {
-                        CalcResult::new_error(error, cell, DATE_OUT_OF_RANGE_MESSAGE.into())
-                    }
+                    let start_offset = match return_type {
+                        1 => 6,
+                        2 => 0,
+                        11..=17 => i64::from(return_type - 11),
+                        _ => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                "Invalid return_type".to_string(),
+                            )
+                        }
+                    };
+                    let first = match date_to_serial_number(1, 1, year) {
+                        Ok(value) => i64::from(value),
+                        Err(_) => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                DATE_OUT_OF_RANGE_MESSAGE.into(),
+                            )
+                        }
+                    };
+                    let offset = (serial_weekday(first) as i64 - start_offset).rem_euclid(7);
+                    let week = (serial - first + offset).div_euclid(7) + 1;
+                    CalcResult::Number(week as f64)
                 };
-            }
-            let start_offset = match return_type {
-                1 => 6,
-                2 => 0,
-                11..=17 => i64::from(return_type - 11),
-                _ => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Invalid return_type".to_string(),
+                // Excel parses direct text in the workbook's epoch, then numbers
+                // that serial's week on the 1900 calendar.
+                if crate::date_system::is_1904()
+                    && !origins[0]
+                    && matches!(values[0], CalcResult::String(_))
+                {
+                    crate::date_system::with_date_system(
+                        crate::date_system::DateSystem::Excel1900,
+                        calculate,
                     )
+                } else {
+                    calculate()
                 }
-            };
-            let first = match date_to_serial_number(1, 1, year) {
-                Ok(value) => i64::from(value),
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-            };
-            let offset = (serial_weekday(first) as i64 - start_offset).rem_euclid(7);
-            let week = (serial - first + offset).div_euclid(7) + 1;
-            CalcResult::Number(week as f64)
-        })
+            },
+        )
     }
 
     pub(crate) fn fn_isoweeknum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
