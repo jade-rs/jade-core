@@ -4775,6 +4775,20 @@ fn windows_excel_forecast_ets_aligned_31_day_timeline_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_dense_multi_month_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-multi-month-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_multi_month_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-multi-month-step-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_gapped_multi_month_step_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-gapped-multi-month-step-1900.xlsx"

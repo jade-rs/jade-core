@@ -337,6 +337,15 @@ impl Series {
                             .then_with(|| second[0].total_cmp(&first[0]))
                     })
                     .map_or(step, |intervals| intervals[0])
+            } else if every >= 3 && missing == 0 {
+                // Excel uses the longest gap only when it accounts for a majority.
+                let longest = differences.iter().copied().fold(step, f64::max);
+                let longest_count = differences.iter().filter(|&&gap| gap == longest).count();
+                if longest_count > differences.len() / 2 {
+                    longest
+                } else {
+                    step
+                }
             } else if one_step_majority
                 && missing > 0
                 && (every > 1 || (30.0..=31.0).contains(&step))
