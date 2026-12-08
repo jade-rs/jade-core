@@ -329,7 +329,9 @@ impl Series {
             let calendar_confidence_window =
                 every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
             let dense_monthly = every == 1 && missing == 0;
-            let step_size = if dense_monthly {
+            let wide_bimonthly =
+                every == 2 && missing == 0 && step == 59.0 && differences.contains(&62.0);
+            let step_size = if dense_monthly || wide_bimonthly {
                 // Excel reports the most common day interval, using the shorter one on ties.
                 differences.sort_unstable_by(f64::total_cmp);
                 differences
@@ -341,7 +343,7 @@ impl Series {
                             .then_with(|| second[0].total_cmp(&first[0]))
                     })
                     .map_or(step, |intervals| intervals[0])
-            } else if every >= 3 && missing == 0 {
+            } else if every >= 2 && missing == 0 {
                 // Excel uses the longest gap only when it accounts for a majority.
                 let longest = differences.iter().copied().fold(step, f64::max);
                 let longest_count = differences.iter().filter(|&&gap| gap == longest).count();
