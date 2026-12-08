@@ -3361,6 +3361,13 @@ fn index_position_text_matches_windows_excel() {
     ));
 }
 
+#[test]
+fn logarithm_formatted_arguments_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-logarithm-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

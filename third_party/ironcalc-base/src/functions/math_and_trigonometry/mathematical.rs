@@ -751,16 +751,37 @@ impl<'a> Model<'a> {
         })
     }
 
-    single_number_fn!(fn_log10, |f| if f <= 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok(f64::log10(f))
-    });
-    single_number_fn!(fn_ln, |f| if f <= 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok(f64::ln(f))
-    });
+    pub(crate) fn fn_ln(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.logarithm_unary(args, cell, f64::ln)
+    }
+
+    pub(crate) fn fn_log10(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.logarithm_unary(args, cell, f64::log10)
+    }
+
+    fn logarithm_unary(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        logarithm: fn(f64) -> f64,
+    ) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.apply_number_unary_with_coercion(
+            &args[0],
+            cell,
+            |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+            |value| {
+                if value <= 0.0 {
+                    Err(Error::NUM)
+                } else {
+                    Ok(logarithm(value))
+                }
+            },
+        )
+    }
+
     single_number_fn!(fn_sin, |f| circular_trig(f, |(sine, _)| sine));
     single_number_fn!(fn_cos, |f| circular_trig(f, |(_, cosine)| cosine));
     single_number_fn!(fn_tan, |f| circular_trig(f, |(sine, cosine)| sine / cosine));
@@ -969,14 +990,14 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number(values[0].clone(), cell) {
+            let x = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
             let y = if n_args == 1 {
                 10.0
             } else {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_formatted_argument_number(&values[1], cell) {
                     Ok(f) => f,
                     Err(s) => return s,
                 }
