@@ -99,14 +99,23 @@ fn accepts_scalar_argument_without_intersection(
             && matches!(
                 kind,
                 Function::Abs
+                    | Function::Acos
+                    | Function::Acosh
+                    | Function::Asin
+                    | Function::Asinh
+                    | Function::Atan
+                    | Function::Atanh
                     | Function::Ceiling
                     | Function::Char
                     | Function::Clean
+                    | Function::Cos
+                    | Function::Cosh
                     | Function::Date
                     | Function::Day
                     | Function::Degrees
                     | Function::Even
                     | Function::Exact
+                    | Function::Exp
                     | Function::Find
                     | Function::Findb
                     | Function::Floor
@@ -124,7 +133,9 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Leftb
                     | Function::Len
                     | Function::Lenb
+                    | Function::Ln
                     | Function::Log
+                    | Function::Log10
                     | Function::Lower
                     | Function::Mid
                     | Function::Midb
@@ -149,8 +160,11 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Second
                     | Function::Sign
                     | Function::Sin
+                    | Function::Sinh
                     | Function::Sqrt
                     | Function::Substitute
+                    | Function::Tan
+                    | Function::Tanh
                     | Function::Text
                     | Function::Time
                     | Function::Trim
