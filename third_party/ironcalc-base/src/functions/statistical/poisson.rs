@@ -76,13 +76,13 @@ impl<'a> Model<'a> {
         }
 
         // x
-        let x = match self.get_formatted_argument_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // mean (lambda)
-        let lambda = match self.get_formatted_argument_number(&args[1], cell) {
+        let lambda = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
