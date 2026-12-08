@@ -3656,6 +3656,13 @@ fn windows_excel_angular_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_replaceb_split_byte_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-replaceb-split-byte-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

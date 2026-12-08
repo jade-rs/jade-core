@@ -575,8 +575,7 @@ impl<'a> Model<'a> {
         CalcResult::String(slice)
     }
 
-    /// REPLACEB: `new_text` in place of the characters whose bytes start
-    /// inside `start..start + count` (bytes counted from 1).
+    /// REPLACEB: replace a byte range with split-boundary padding.
     pub(crate) fn dbcs_replace(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
@@ -600,27 +599,34 @@ impl<'a> Model<'a> {
             Ok(text) => text,
             Err(error) => return error,
         };
-        let end = start.saturating_add(count);
-        let mut out = String::new();
+        let end = start + count;
+        let mut prefix_count = start - 1;
+        let mut suffix_start = Some(end);
         let mut position = 1;
-        let mut inserted = false;
-        for c in text.chars() {
-            if position >= start && position < end {
-                if !inserted {
-                    out.push_str(&new_text);
-                    inserted = true;
-                }
-            } else {
-                if position >= end && !inserted {
-                    out.push_str(&new_text);
-                    inserted = true;
-                }
-                out.push(c);
+        for (offset, c) in text.char_indices() {
+            if position >= start {
+                break;
             }
-            position += byte_width(c);
+            let next = position + byte_width(c);
+            if next > start {
+                // A start inside the final character appends after it.
+                // Keep supplementary characters whole at a split insertion.
+                if offset + c.len_utf8() == text.len() || c.len_utf16() > 1 {
+                    prefix_count = next - 1;
+                    suffix_start = Some(end.max(next));
+                } else if count == 0 {
+                    // A zero-length splice after a lead byte retains the padded prefix.
+                    suffix_start = None;
+                }
+                break;
+            }
+            position = next;
         }
-        if !inserted {
-            out.push_str(&new_text);
+
+        let mut out = byte_slice(&text, 1, prefix_count);
+        out.push_str(&new_text);
+        if let Some(suffix_start) = suffix_start {
+            out.push_str(&byte_slice(&text, suffix_start, usize::MAX));
         }
         CalcResult::String(out)
     }
