@@ -2106,41 +2106,44 @@ impl SkiaPainter {
         if Self::glyph_for_char(&font.typeface(), first) != 0 {
             return font;
         }
+        self.fallback_font_covering(first)
+            .map_or(font, |(fallback, _)| fallback)
+    }
+
+    fn fallback_font_covering(&self, ch: char) -> Option<(Font, u16)> {
         let style = self.shared.style.borrow();
         let fonts = self.shared.fonts.borrow();
-        let covers = |index: usize| {
-            fonts
-                .get(index)
-                .is_some_and(|entry| Self::glyph_for_char(&entry.typeface, first) != 0)
+        let covering_glyph = |entry: &RegisteredTypeface| {
+            let glyph = Self::glyph_for_char(&entry.typeface, ch);
+            (glyph != 0).then_some(glyph)
         };
         // The descriptor's later families first, then whichever registered
         // face has the character, nearest the weight and style asked for.
-        let resolved = style
+        let (resolved, glyph) = style
             .font_fallbacks
             .iter()
-            .find(|resolved| covers(resolved.index))
-            .copied()
+            .find_map(|&resolved| Some((resolved, covering_glyph(fonts.get(resolved.index)?)?)))
             .or_else(|| {
-                let (index, entry) = fonts
+                let (index, entry, glyph) = fonts
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| covers(*index))
-                    .min_by_key(|(_, entry)| {
+                    .filter_map(|(index, entry)| Some((index, entry, covering_glyph(entry)?)))
+                    .min_by_key(|(_, entry, _)| {
                         (
                             entry.italic != style.requested_italic,
                             (entry.weight as i32 - style.requested_weight).abs(),
                         )
                     })?;
-                Some(ResolvedFont {
-                    index,
-                    size_px: style.font_size_px,
-                    synthetic_italic: style.requested_italic && !entry.italic,
-                    synthetic_bold: style.requested_weight >= 600 && entry.weight < 600,
-                })
-            });
-        let Some(resolved) = resolved else {
-            return font;
-        };
+                Some((
+                    ResolvedFont {
+                        index,
+                        size_px: style.font_size_px,
+                        synthetic_italic: style.requested_italic && !entry.italic,
+                        synthetic_bold: style.requested_weight >= 600 && entry.weight < 600,
+                    },
+                    glyph,
+                ))
+            })?;
         let mut fallback =
             Font::from_typeface(fonts[resolved.index].typeface.clone(), style.font_size_px);
         if resolved.synthetic_italic {
@@ -2149,7 +2152,7 @@ impl SkiaPainter {
         if resolved.synthetic_bold {
             fallback.set_embolden(true);
         }
-        fallback
+        Some((fallback, glyph))
     }
 
     /// Splits text at shaping boundaries and retains composed colour glyphs.
@@ -2262,15 +2265,21 @@ impl SkiaPainter {
     /// segment's baseline.
     fn draw_segments(&self, text: &str, x: f64, y: f64, paint: &Paint) {
         #[cfg(target_os = "windows")]
-        if text.chars().next().is_some_and(|ch| {
+        if let Some(ch) = text.chars().next().filter(|ch| {
             ch.len_utf8() == text.len()
-                && !jade_painter::is_thai(ch)
-                && !jade_painter::is_arabic(ch)
-        }) && matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_))
-        {
-            let font = self.font_covering(text);
+                && !jade_painter::is_thai(*ch)
+                && !jade_painter::is_arabic(*ch)
+                && matches!(&*self.shared.surface.borrow(), PaintSurface::Raster(_))
+        }) {
+            let font = self.font();
+            let glyph = font.unichar_to_glyph(ch as i32);
+            let (font, glyph) = if glyph == 0 {
+                self.fallback_font_covering(ch).unwrap_or((font, glyph))
+            } else {
+                (font, glyph)
+            };
             let baseline_y = self.baseline_y(&font, y);
-            self.draw_text(text, &font, x as f32, baseline_y, paint);
+            self.draw_glyphs(text, &[glyph], &font, (x as f32, baseline_y), paint, None);
             return;
         }
 
@@ -3860,6 +3869,52 @@ mod print_target_tests {
         let (nominal_advance, nominal_width) = render(true);
         assert_eq!(fitted_advance, nominal_advance);
         assert!(nominal_width > fitted_width);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn raster_scalar_pixels_match_legacy_glyph_mapping() {
+        const MISSING: &str = "\u{10ffff}";
+        let primary = include_bytes!("../../jade-docx-layout/tests/fixtures/math-font.ttf");
+        let fallback = include_bytes!("../../jade-docx-layout/tests/fixtures/math-script-font.ttf");
+        let primary = SkiaPainter::load_typeface(primary, 0).unwrap();
+        let fallback = SkiaPainter::load_typeface(fallback, 0).unwrap();
+        let primary_font = Font::from_typeface(primary.clone(), 24.0);
+        let fallback_font = Font::from_typeface(fallback.clone(), 24.0);
+        assert_eq!(primary_font.str_to_glyphs_vec("s"), [0]);
+        assert_eq!(fallback_font.str_to_glyphs_vec(MISSING), [0]);
+
+        for (text, font) in [
+            ("x", &primary_font),
+            ("s", &fallback_font),
+            (MISSING, &primary_font),
+        ] {
+            let actual = SkiaPainter::new(96, 64).unwrap();
+            let expected = SkiaPainter::new(96, 64).unwrap();
+            actual.register_face("Primary", 400, primary.clone());
+            actual.register_face("Fallback", 400, fallback.clone());
+            actual.set_font("24px Primary, Fallback");
+
+            let glyphs = font.str_to_glyphs_vec(text);
+            assert_eq!(glyphs.len(), 1);
+            assert_eq!(glyphs[0] == 0, text == MISSING);
+            let paint = expected.fill_paint();
+            for (baseline, x, y) in [("alphabetic", 8.25, 30.5), ("top", 48.75, 10.25)] {
+                actual.set_text_baseline(baseline);
+                expected.set_text_baseline(baseline);
+                actual.fill_text(text, x, y).unwrap();
+                let origin = (x as f32, expected.baseline_y(font, y));
+                expected.draw_glyphs(text, &glyphs, font, origin, &paint, None);
+            }
+            let pixels = actual.read_bgra_premultiplied().unwrap();
+            if text != MISSING {
+                assert!(pixels.0.iter().any(|&channel| channel != 255));
+            }
+            assert!(
+                pixels == expected.read_bgra_premultiplied().unwrap(),
+                "{text:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
