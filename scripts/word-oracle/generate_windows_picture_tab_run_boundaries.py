@@ -26,7 +26,7 @@ def tracked_move(content, side):
 
 
 def generate(output, kind, mode):
-    revision_mode = {'view-del': 'orig-del-break', 'view-move': 'move-to-break', 'link-ins': 'ins-break', 'sdt-del': 'orig-del-break', 'rev-old': 'orig-del-break'}.get(mode, mode)
+    revision_mode = {'view-del': 'orig-del-break', 'view-move': 'move-to-break', 'link-ins': 'ins-break', 'sdt-del': 'orig-del-break', 'rev-old': 'orig-del-break', 'rev-new': 'ins-break'}.get(mode, mode)
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
@@ -96,6 +96,10 @@ def generate(output, kind, mode):
                         inserted = ('<w:ins w:id="535" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">'
                                     '<w:r><w:t xml:space="preserve"> Replacement</w:t></w:r></w:ins>')
                         after = left + rich + opening + tail + closing + inserted + end_control
+                    elif mode == 'rev-new':
+                        deleted = ('<w:del w:id="536" w:author="Word Oracle" w:date="2026-01-01T00:00:00Z">'
+                                   '<w:r><w:delText xml:space="preserve"> Replaced</w:delText></w:r></w:del>')
+                        after = left + rich + deleted + opening + tail + closing + end_control
                     if revision_mode in ('move-from-break', 'move-to-break'):
                         earlier, later = ('To', 'From') if revision_mode == 'move-from-break' else ('From', 'To')
                         after = tracked_move(tail, earlier) + left + tracked_move(tail, later)
@@ -114,7 +118,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break', 'view-del', 'view-move', 'link-ins', 'sdt-del', 'rev-old'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break', 'link-sdt', 'sdt-link', 'ins-break', 'del-space', 'orig-ins-space', 'orig-del-break', 'move-from-break', 'move-to-break', 'view-del', 'view-move', 'link-ins', 'sdt-del', 'rev-old', 'rev-new'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
