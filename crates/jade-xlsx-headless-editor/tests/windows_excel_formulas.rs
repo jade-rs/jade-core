@@ -3424,6 +3424,20 @@ fn windows_excel_effect_period_power_boundary_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_growth_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-growth-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_growth_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-growth-underflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

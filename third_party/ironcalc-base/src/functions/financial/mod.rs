@@ -1160,36 +1160,42 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let nper = match model.cast_to_number(values[0].clone(), cell) {
+            let nper = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let pv = match model.cast_to_number(values[1].clone(), cell) {
+            let pv = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let fv = match model.cast_to_number(values[2].clone(), cell) {
+            let fv = match model.cast_to_formatted_argument_number(&values[2], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
             if nper <= 0.0 {
                 return CalcResult::new_error(Error::NUM, cell, "nper should be >0".to_string());
             }
-            // When the value is unchanged the rate is zero (this also covers the
-            // pv == fv == 0 case, which Excel returns as 0 rather than an error).
-            if fv == pv {
-                return CalcResult::Number(0.0);
-            }
             if pv == 0.0 {
-                // Note error is NUM not DIV/0 also bellow
+                if fv == 0.0 {
+                    return CalcResult::Number(0.0);
+                }
                 return CalcResult::new_error(Error::NUM, cell, "Division by 0".to_string());
             }
-            if fv != 0.0 && pv.is_sign_negative() != fv.is_sign_negative() {
+            if fv == 0.0 {
+                return CalcResult::Number(-1.0);
+            }
+            if pv.is_sign_negative() != fv.is_sign_negative() {
                 return CalcResult::new_error(
                     Error::NUM,
                     cell,
                     "Present and future values must have the same sign".to_string(),
                 );
+            }
+            if nper.is_subnormal() || pv.is_subnormal() {
+                return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
+            }
+            if fv == pv {
+                return CalcResult::Number(0.0);
             }
             let result = (fv / pv).powf(1.0 / nper) - 1.0;
             if result.is_infinite() {
@@ -1394,15 +1400,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let rate = match model.cast_to_number(values[0].clone(), cell) {
+            let rate = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let pv = match model.cast_to_number(values[1].clone(), cell) {
+            let pv = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let fv = match model.cast_to_number(values[2].clone(), cell) {
+            let fv = match model.cast_to_formatted_argument_number(&values[2], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
