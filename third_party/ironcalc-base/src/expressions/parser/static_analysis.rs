@@ -112,6 +112,14 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Floor
                     | Function::Hour
                     | Function::Int
+                    | Function::Isblank
+                    | Function::Iserr
+                    | Function::Iserror
+                    | Function::Islogical
+                    | Function::Isna
+                    | Function::Isnontext
+                    | Function::Isnumber
+                    | Function::Istext
                     | Function::Left
                     | Function::Leftb
                     | Function::Len
@@ -123,6 +131,7 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Minute
                     | Function::Mod
                     | Function::Month
+                    | Function::Not
                     | Function::Odd
                     | Function::Power
                     | Function::Proper
@@ -1863,7 +1872,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Ifs => not_implemented(args),
         Function::Lambda => StaticResult::Unknown,
         Function::Let => StaticResult::Unknown,
-        Function::Not => StaticResult::Scalar,
+        Function::Not => scalar_arguments(args),
         Function::Or => StaticResult::Scalar,
         Function::Switch => not_implemented(args),
         Function::True => StaticResult::Scalar,
