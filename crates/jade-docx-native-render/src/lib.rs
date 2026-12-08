@@ -539,7 +539,13 @@ impl CanvasRenderHost for SkiaRenderHost {
         let index = self.current_page.get().min(pages.len().saturating_sub(1));
         let painter = pages[index].clone();
         #[cfg(target_os = "windows")]
-        let painter = painter.with_positioned_glyph_batch(self.band_retry_painting);
+        let painter = painter.with_positioned_glyph_batch(
+            self.band_retry_painting
+                || self
+                    .raster_band
+                    .as_ref()
+                    .is_some_and(RasterBandCapture::is_active),
+        );
         painter
     }
 

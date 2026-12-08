@@ -332,18 +332,28 @@ pub struct RasterBandCapture {
     before: u32,
     top: usize,
     bottom: usize,
-    save_count: usize,
+    save_count: Option<usize>,
     after: Option<u32>,
 }
 
 impl RasterBandCapture {
+    /// Whether the capture is still observing the clipped paint.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.save_count.is_some()
+    }
+
     /// Measure after the outer restore so its completed drawing is included.
     pub fn end(&mut self) {
+        let Some(save_count) = self.save_count.take() else {
+            return;
+        };
         let mut target = self.painter.shared.surface.borrow_mut();
         let PaintSurface::Raster(surface) = &mut *target else {
             return;
         };
-        if surface.canvas().save_count().checked_add(1) == Some(self.save_count) {
+        if surface.canvas().save_count().checked_add(1) == Some(save_count) {
             self.after = Some(surface.generation_id());
         }
     }
@@ -1907,7 +1917,7 @@ impl SkiaPainter {
             before: surface.generation_id(),
             top,
             bottom,
-            save_count,
+            save_count: Some(save_count),
             after: None,
         })
     }
