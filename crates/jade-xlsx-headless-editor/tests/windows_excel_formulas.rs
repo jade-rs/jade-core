@@ -4065,6 +4065,13 @@ fn windows_excel_trimmean_prob_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_aggregate_subtotal_formatted_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-aggregate-subtotal-formatted-operands.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

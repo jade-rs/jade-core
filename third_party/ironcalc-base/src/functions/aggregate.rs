@@ -10,7 +10,7 @@
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
-    functions::Function,
+    functions::{lookup_and_reference::array_node_to_calc_result, Function},
     model::Model,
 };
 
@@ -214,11 +214,11 @@ impl<'a> Model<'a> {
         if args.len() < 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let function = match self.get_number(&args[0], cell) {
+        let function = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(value) => value.trunc() as i32,
             Err(error) => return error,
         };
-        let Some(skip) = (match self.get_number(&args[1], cell) {
+        let Some(skip) = (match self.get_formatted_argument_number(&args[1], cell) {
             Ok(value) if value < 0.0 => None,
             Ok(value) => Skip::of(value.trunc() as i32),
             Err(error) => return error,
@@ -234,7 +234,27 @@ impl<'a> Model<'a> {
             if args.len() != 4 {
                 return CalcResult::new_args_number_error(cell);
             }
-            let k = match self.get_number(&args[3], cell) {
+            let invalid_rank = || {
+                CalcResult::new_error(Error::VALUE, cell, "Invalid AGGREGATE rank operand".into())
+            };
+            let rank = match self.evaluate_node_with_reference(&args[3], cell) {
+                CalcResult::Range { left, right } if left == right => {
+                    let value = self.evaluate_cell(left);
+                    if value.is_error() {
+                        return invalid_rank();
+                    }
+                    value
+                }
+                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => return invalid_rank(),
+                CalcResult::Array(rows) => {
+                    let Some(value) = rows.first().and_then(|row| row.first()) else {
+                        return invalid_rank();
+                    };
+                    array_node_to_calc_result(value, cell)
+                }
+                value => value,
+            };
+            let k = match self.cast_to_formatted_argument_number(&rank, cell) {
                 Ok(k) => k,
                 Err(error) => return error,
             };
