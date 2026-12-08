@@ -5784,6 +5784,8 @@ where
     /// layout path for editing. Keys are (physical page, is_header); auxiliary
     /// paragraph indices are rebased to the story's own paragraph indices.
     hf_story_layouts: HashMap<(usize, bool), RefCell<SelectionManager>>,
+    /// Witness from the last whole paint of plain stories on the terminal page.
+    terminal_chrome: Option<TerminalChrome>,
     /// The page-local vertical span of the header (`[0]`) and footer (`[1]`)
     /// story painted on each page (0-based) since that page was last cleared
     /// whole: what its retained pixels hold. A band clear over either would
@@ -6570,6 +6572,8 @@ where
     band_redraw_skipped_pages: Cell<u64>,
     /// Skipped table cell fragments kept in place across terminal band seeks.
     band_redraw_retained_seek_cells: u64,
+    /// Completed clipped page renders that reused both header and footer.
+    band_redraw_retained_chrome_pages: u64,
     band_redraw_fallback_page_not_dirty: Cell<u64>,
     band_redraw_fallback_no_layout: Cell<u64>,
     band_redraw_fallback_unstable: Cell<u64>,
@@ -6653,6 +6657,8 @@ struct BandRedrawPlan {
     /// 1-indexed page number carrying the edited paragraph's band.
     page: usize,
     retains_edited_line: bool,
+    retain_chrome: bool,
+    chrome_retained: bool,
     /// Page-local top Y of the band (padded), clamped to `>= 0`.
     local_top: f64,
     /// Page-local bottom Y of the band (padded).
@@ -6665,6 +6671,20 @@ struct BandRedrawPlan {
     paint_bottom: f64,
     first_repainted_paragraph: usize,
     last_repainted_paragraph: usize,
+}
+
+struct TerminalChrome {
+    page: usize,
+    header: Rc<Body>,
+    footer: Rc<Body>,
+    geometry: [f64; 9],
+    heights: (Option<f64>, Option<f64>),
+    marks: crate::FormattingMarkKinds,
+    dark_mode: bool,
+    ignore_fonts: bool,
+    platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+    font_environment: u64,
+    decorations: u64,
 }
 
 impl BandRedrawPlan {
@@ -12416,6 +12436,7 @@ where
             footer_content_heights: Vec::new(),
             header_footer_height_baseline: None,
             hf_story_layouts: HashMap::new(),
+            terminal_chrome: None,
             painted_story_spans: Vec::new(),
             rendering_header_footer_story: false,
             auxiliary_story_capture_mode: AuxiliaryStoryCaptureMode::Disabled,
@@ -12733,6 +12754,7 @@ where
             edit_render_this_pass: false,
             band_redraw_skipped_pages: Cell::new(0),
             band_redraw_retained_seek_cells: 0,
+            band_redraw_retained_chrome_pages: 0,
             band_redraw_fallback_page_not_dirty: Cell::new(0),
             band_redraw_fallback_no_layout: Cell::new(0),
             band_redraw_fallback_unstable: Cell::new(0),
@@ -12872,6 +12894,10 @@ where
 
     pub fn band_redraw_retained_seek_cells(&self) -> u64 {
         self.band_redraw_retained_seek_cells
+    }
+
+    pub fn band_redraw_retained_chrome_pages(&self) -> u64 {
+        self.band_redraw_retained_chrome_pages
     }
 
     /// Makes band renders paint only the band page. Set for lazy sessions,
@@ -13493,6 +13519,7 @@ where
     /// Clears the text measurement cache.
     #[allow(dead_code)]
     pub fn clear_text_measure_cache(&mut self) {
+        self.terminal_chrome = None;
         // Wrapped table lines also retain measured advances and font ascents.
         self.clear_paragraph_wrap_cache();
         self.paragraph_font_cache.borrow_mut().clear();
@@ -13718,6 +13745,7 @@ where
     /// Clears the paragraph layout cache.
     #[allow(dead_code)]
     pub fn clear_paragraph_layout_cache(&mut self) {
+        self.terminal_chrome = None;
         self.paragraph_layout_cache.borrow_mut().clear();
         // Seek snapshots are validated against the layout cache; without it
         // they cannot be checked.
@@ -14772,6 +14800,13 @@ where
         // 1-based page number; the host uses 0-based indices (0 == base canvas).
         self.host.mark_page_rendered(page.saturating_sub(1));
         self.current_page_cleared_whole = true;
+        if self
+            .terminal_chrome
+            .as_ref()
+            .is_some_and(|chrome| chrome.page == page)
+        {
+            self.terminal_chrome = None;
+        }
         if let Some(spans) = self.painted_story_spans.get_mut(page.saturating_sub(1)) {
             *spans = [None, None];
         }
@@ -16283,6 +16318,7 @@ where
     /// body area moved (see `settle_header_footer_edit`). The first call
     /// since the last render wins.
     pub fn begin_header_footer_edit(&mut self) {
+        self.terminal_chrome = None;
         if self.header_footer_height_baseline.is_none() {
             self.header_footer_height_baseline = Some((
                 self.header_content_heights.clone(),
@@ -17673,6 +17709,8 @@ where
         Some(BandRedrawPlan {
             page,
             retains_edited_line,
+            retain_chrome: false,
+            chrome_retained: false,
             local_top,
             local_bottom,
             paint_bottom,
@@ -19950,6 +19988,7 @@ where
             self.settle_header_footer_edit();
         }
         if result.is_err() {
+            self.terminal_chrome = None;
             self.host.finish_page_raster_band(false);
             // The failed pass may have replaced last_options without rebuilding
             // every cached paragraph. Require hash checks on the next render.
@@ -20375,12 +20414,6 @@ where
         self.line_overflow_debug_regions.borrow_mut().clear();
         self.word_oracle_report_x_offsets.borrow_mut().clear();
         self.auxiliary_story_debug_lines.clear();
-        // Bitmap fetches repaint an unchanged page window. Keep the geometry
-        // of other pages, as with the frozen main-story selection above, so a
-        // neighboring page's bitmap cannot invalidate active story editing.
-        if !preserve_pixel_pagination {
-            self.hf_story_layouts.clear();
-        }
         self.pending_image_promises.borrow_mut().clear();
         self.footnote_counter = 0;
         self.footnote_numbering_scope = NoteNumberingScope::default();
@@ -20589,6 +20622,24 @@ where
             Some(snapshot) => (Some(snapshot), window_seek_snapshot),
             None => (window_seek_snapshot, None),
         };
+        // Keep geometry for pixel-only walks, and keep a candidate terminal
+        // page's story geometry until its backing and chrome are checked.
+        if !preserve_pixel_pagination {
+            if let Some((plan, chrome)) = self
+                .band_redraw_plan
+                .as_mut()
+                .zip(self.terminal_chrome.as_ref())
+                .filter(|(plan, chrome)| {
+                    terminal_mid_page_retry.is_some() && plan.page == chrome.page
+                })
+            {
+                plan.retain_chrome = true;
+                self.hf_story_layouts
+                    .retain(|(page, _), _| *page == chrome.page - 1);
+            } else {
+                self.hf_story_layouts.clear();
+            }
+        }
         let window_seek_active = window_seek_snapshot.is_some();
         let disable_seek_replay =
             explicit_disable || (self.prefer_visible_window_seek_once && !window_seek_active);
@@ -21988,6 +22039,9 @@ where
         // pixel-identical canvases without another presentation. Unstable bands
         // return through the escalation above and keep all wide dirty regions.
         if let Some(plan) = completed_band_plan {
+            if plan.chrome_retained {
+                self.band_redraw_retained_chrome_pages += 1;
+            }
             if self.band_redraw_paints_band_page_only && self.edit_render_this_pass {
                 // Pages this pass would have repainted but skipped keep pixels
                 // from an earlier layout generation.
@@ -49909,6 +49963,7 @@ where
     /// result kept so far, so the next pass asks about every paragraph again
     /// — after a word is ignored or learnt, say.
     pub fn configure_spelling(&mut self, enabled: bool, generation: u32) {
+        self.terminal_chrome = None;
         self.spelling_cache
             .borrow_mut()
             .configure(enabled, generation);
@@ -49942,6 +49997,7 @@ where
             .apply_issues(generation, key, issues)
             .is_some();
         if changed {
+            self.terminal_chrome = None;
             self.clear_paragraph_render_cache();
         }
         changed
@@ -53223,6 +53279,73 @@ where
         self.reserve_carried_footnote_on_new_page()
     }
 
+    fn terminal_chrome_geometry(&self) -> [f64; 9] {
+        [
+            self.page_width,
+            self.page_height,
+            self.margin_left,
+            self.margin_right,
+            self.margin_top,
+            self.margin_bottom,
+            self.header_edit_content_top(),
+            self.footer_edit_content_bottom(),
+            self.host.device_pixel_ratio(),
+        ]
+    }
+
+    fn capture_terminal_chrome(&self) -> Option<TerminalChrome> {
+        let page = self.current_page_number;
+        let index = page.checked_sub(1)?;
+        let options = self.last_options.as_ref()?;
+        let header = self.active_header_body()?;
+        let footer = self.active_footer_body()?;
+        let plain = |body: &Body| {
+            !body.elements.is_empty()
+                && body.elements.iter().all(|element| {
+                    element.as_paragraph().is_some_and(|paragraph| {
+                        paragraph_is_retainable_terminal_line(paragraph)
+                            && paragraph
+                                .runs
+                                .iter()
+                                .all(|run| !run.text.contains(char::is_control))
+                    })
+                })
+        };
+        if self.editing_mode != crate::canvas_view::EditingMode::Body
+            || self.auxiliary_story_capture_mode.enabled()
+            || !plain(header)
+            || !plain(footer)
+            || !self.hf_story_layouts.contains_key(&(index, true))
+            || !self.hf_story_layouts.contains_key(&(index, false))
+            || !matches!(
+                self.painted_story_spans.get(index),
+                Some([Some(_), Some(_)])
+            )
+        {
+            return None;
+        }
+        Some(TerminalChrome {
+            page,
+            header: Rc::clone(header),
+            footer: Rc::clone(footer),
+            geometry: self.terminal_chrome_geometry(),
+            heights: self.header_footer_extent_for_page(index),
+            marks: options.shown_formatting_marks(),
+            dark_mode: options.dark_mode(),
+            ignore_fonts: options.ignore_fonts,
+            platform: jade_docx_layout::line_metrics::word_layout_platform(),
+            font_environment: jade_docx_layout::font_resolver::font_environment_version(),
+            decorations: self.decoration_cache.borrow().paint_version(),
+        })
+    }
+
+    fn retain_chrome_in_active_band(&self) -> bool {
+        self.band_redraw_clip_active
+            && self
+                .band_redraw_plan
+                .is_some_and(|plan| plan.retain_chrome && plan.page == self.current_page_number)
+    }
+
     fn render_page_header(&mut self) -> Result<(), JsValue> {
         if self.pageless_mode {
             return Ok(());
@@ -53234,6 +53357,47 @@ where
         }
         if self.header_drawn {
             return Ok(());
+        }
+        if self.retain_chrome_in_active_band()
+            && self.terminal_chrome.as_ref().is_some_and(|chrome| {
+                chrome.geometry == self.terminal_chrome_geometry()
+                    && chrome.heights == self.header_footer_extent_for_page(chrome.page - 1)
+                    && self.hf_story_layouts.contains_key(&(chrome.page - 1, true))
+                    && self
+                        .hf_story_layouts
+                        .contains_key(&(chrome.page - 1, false))
+                    && self
+                        .active_header_body()
+                        .is_some_and(|body| Rc::ptr_eq(body, &chrome.header))
+                    && self
+                        .active_footer_body()
+                        .is_some_and(|body| Rc::ptr_eq(body, &chrome.footer))
+                    && self.last_options.as_ref().is_some_and(|options| {
+                        chrome.marks == options.shown_formatting_marks()
+                            && chrome.dark_mode == options.dark_mode()
+                            && chrome.ignore_fonts == options.ignore_fonts
+                    })
+                    && self.editing_mode == crate::canvas_view::EditingMode::Body
+                    && chrome.platform == jade_docx_layout::line_metrics::word_layout_platform()
+                    && chrome.decorations == self.decoration_cache.borrow().paint_version()
+                    && chrome.font_environment
+                        == jade_docx_layout::font_resolver::font_environment_version()
+            })
+        {
+            self.header_drawn = true;
+            return Ok(());
+        }
+        if self.band_redraw_clip_active {
+            if let Some(plan) = &mut self.band_redraw_plan {
+                plan.retain_chrome = false;
+            }
+            if self
+                .terminal_chrome
+                .as_ref()
+                .is_some_and(|chrome| chrome.page == self.current_page_number)
+            {
+                self.terminal_chrome = None;
+            }
         }
         self.measure_page_footer()?;
         let draw_enabled = self.should_draw_current_page_for_render();
@@ -53371,7 +53535,15 @@ where
         if finishing_page {
             self.draw_front_page_borders();
         }
-        footer.and(layers)
+        let result = footer.and(layers);
+        if result.is_ok()
+            && finishing_page
+            && self.current_page_cleared_whole
+            && self.current_page_number == self.host.page_count()
+        {
+            self.terminal_chrome = self.capture_terminal_chrome();
+        }
+        result
     }
 
     /// Paints the finished page's `w:zOrder="front"` page borders over its
@@ -53402,6 +53574,14 @@ where
         self.render_pending_footnotes_for_current_page()?;
         // The footer belongs under the body's floating objects.
         self.end_page_body_layer();
+
+        if self.retain_chrome_in_active_band() {
+            if let Some(plan) = &mut self.band_redraw_plan {
+                plan.chrome_retained = true;
+            }
+            self.footer_drawn = true;
+            return Ok(());
+        }
 
         if self.hides_page_chrome() || self.parity_filler_pages.contains(&self.current_page_number)
         {
@@ -57714,6 +57894,135 @@ mod tests {
     }
 
     #[test]
+    fn terminal_join_retains_painted_header_footer_until_font_cache_is_cleared() {
+        use jade_painter::recording::Op;
+
+        let mut document = doc_with_paragraph_texts(&[
+            "Page one",
+            "Page two",
+            "Before tail",
+            "Before tail",
+            "Before tail",
+            "Q",
+            "",
+        ]);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        let [_, BodyElement::Paragraph(second_page), .., BodyElement::Paragraph(prefix), _, _] =
+            elements.as_mut_slice()
+        else {
+            unreachable!();
+        };
+        second_page.properties = Some(ParagraphProperties {
+            page_break_before: Some(true),
+            ..Default::default()
+        });
+        prefix.properties = Some(ParagraphProperties {
+            spacing: Some(Spacing {
+                after: Some(12.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let options = Options::default();
+        let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
+            renderer
+                .render_with_numbering_rc(
+                    Rc::clone(model.document.as_ref().unwrap()),
+                    &options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        for clear_font_cache in [false, true] {
+            let mut model = WordDocument::from_document(document.clone());
+            let (host, pages) = PerPageRecordingHost::new(2);
+            let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+            renderer.set_band_redraw_enabled(true);
+            renderer.set_header_footer_bodies(
+                doc_with_paragraph_texts(&["H"]).body.map(Rc::new),
+                doc_with_paragraph_texts(&["F"]).body.map(Rc::new),
+                None,
+                None,
+                None,
+                None,
+            );
+            render(&mut renderer, &model);
+            let paints_text = |text: &str| {
+                pages[1].ops().iter().any(|op| match op {
+                    Op::FillText(value, ..) | Op::FillShapedText(value, ..) => value == text,
+                    _ => false,
+                })
+            };
+            let story_lines = |renderer: &CanvasRenderer<_>| {
+                [true, false].map(|is_header| {
+                    renderer.hf_story_layouts[&(1, is_header)]
+                        .borrow()
+                        .paragraphs()[0]
+                        .lines
+                        .clone()
+                })
+            };
+            assert!(paints_text("H") && paints_text("F"));
+            let original = story_lines(&renderer);
+
+            renderer.set_visible_page_range(Some(2..=2));
+            let edited = model.paragraph_count() - 2;
+            let band = renderer
+                .trailing_join_band_candidate(&model, edited)
+                .unwrap();
+            model
+                .document_mut()
+                .unwrap()
+                .body
+                .as_mut()
+                .unwrap()
+                .elements
+                .pop();
+            model.rebuild_paragraph_surfaces();
+
+            pages[1].clear();
+            renderer.hf_story_layout_count = 0;
+            if clear_font_cache {
+                renderer.clear_text_measure_cache();
+            }
+            renderer.clear_dirty_regions();
+            renderer.set_incremental_dirty_from(edited);
+            renderer.invalidate_layout_from(edited);
+            renderer.invalidate_paragraph_wrap_cache_from(edited);
+            renderer.prefer_dirty_page_seek_once();
+            renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+            renderer.set_selection_range_for_render(Some(SelectionRange::collapsed(
+                TextPosition::new(edited, 0),
+            )));
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            renderer.prefer_trailing_join_band_once(Some(band));
+            render(&mut renderer, &model);
+
+            assert_eq!(
+                renderer.last_edit_full_page_valid(),
+                Some((1, EditRenderKind::Band)),
+                "band stats: {:?}",
+                renderer.band_redraw_stats(),
+            );
+            assert_eq!(
+                renderer.band_redraw_retained_chrome_pages(),
+                u64::from(!clear_font_cache)
+            );
+            if clear_font_cache {
+                // The band stays clipped, but its header and footer must be laid out again.
+                assert!(renderer.hf_story_layout_count >= 2);
+            } else {
+                assert_eq!(renderer.hf_story_layout_count, 0);
+                assert!(!paints_text("H") && !paints_text("F"));
+            }
+            assert_eq!(story_lines(&renderer), original);
+        }
+    }
+
+    #[test]
     fn final_empty_join_band_checks_markup_snapshot_and_nearby_revisions() {
         let options = Options {
             render_changes: true,
@@ -58201,6 +58510,8 @@ mod tests {
         renderer.current_page_number = 1;
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             retains_edited_line: false,
+            retain_chrome: false,
+            chrome_retained: false,
             page: 1,
             local_top: 100.0,
             local_bottom: 140.0,
@@ -58257,6 +58568,8 @@ mod tests {
             renderer.current_page_number = 1;
             renderer.band_redraw_plan = Some(BandRedrawPlan {
                 retains_edited_line: false,
+                retain_chrome: false,
+                chrome_retained: false,
                 page: 1,
                 local_top: 100.0,
                 local_bottom: 140.0,
@@ -58424,6 +58737,8 @@ mod tests {
         let mut renderer = test_renderer();
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             retains_edited_line: false,
+            retain_chrome: false,
+            chrome_retained: false,
             page: 2,
             local_top: 571.93,
             local_bottom: 588.81,
@@ -69441,6 +69756,8 @@ mod tests {
         renderer.visible_page_range = Some(1..=3);
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             retains_edited_line: false,
+            retain_chrome: false,
+            chrome_retained: false,
             page: 2,
             local_top: 100.0,
             local_bottom: 140.0,
