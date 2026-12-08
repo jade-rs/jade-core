@@ -402,7 +402,7 @@ impl<'a> Model<'a> {
         if arg_count != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| {
+        self.map_scalar_values_at_reference_origin(&args[0], cell, |model, value| {
             let value = match value {
                 CalcResult::ReferenceUnion(areas) => model.evaluate_cell(areas[0].left),
                 value => value,

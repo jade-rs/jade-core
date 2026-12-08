@@ -34,6 +34,7 @@ enum BroadcastReferences {
     NumericArrays,
     ScalarSingletons,
     SingleCellOnly,
+    ReferenceOrigin,
 }
 
 /// Collapses a scalar [`CalcResult`] into a single array element.
@@ -166,6 +167,9 @@ impl<'a> Model<'a> {
                         "3D ranges are not allowed".into(),
                     ));
                 }
+                if matches!(references, BroadcastReferences::ReferenceOrigin) {
+                    return Ok(self.evaluate_cell(left));
+                }
                 let rows = (i64::from(right.row) - i64::from(left.row) + 1).max(0) as usize;
                 let columns =
                     (i64::from(right.column) - i64::from(left.column) + 1).max(0) as usize;
@@ -188,6 +192,20 @@ impl<'a> Model<'a> {
         map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
     ) -> CalcResult {
         self.map_scalar_values_with_references(node, cell, BroadcastReferences::Arrays, map)
+    }
+
+    pub(crate) fn map_scalar_values_at_reference_origin(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_values_with_references(
+            node,
+            cell,
+            BroadcastReferences::ReferenceOrigin,
+            map,
+        )
     }
 
     fn map_scalar_values_with_references(

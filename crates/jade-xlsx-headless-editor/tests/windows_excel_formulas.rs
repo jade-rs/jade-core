@@ -3508,6 +3508,14 @@ fn windows_excel_ispmt_underflow_matches() {
     ));
 }
 
+#[test]
+fn text_number_reference_arguments_match_windows_excel() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-text-number-reference-arguments-cse.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=135, 5, 134);
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
