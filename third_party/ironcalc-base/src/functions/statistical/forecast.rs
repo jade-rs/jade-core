@@ -180,7 +180,7 @@ impl<'a> Model<'a> {
     ) -> Result<(f64, f64), CalcResult> {
         let target = self.get_formatted_argument_number(node, cell)?;
         match series.position(target) {
-            Some(position) if position >= 0.0 && position.is_finite() => Ok((target, position)),
+            Some(position) if series.accepts_target_position(position) => Ok((target, position)),
             _ => Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
