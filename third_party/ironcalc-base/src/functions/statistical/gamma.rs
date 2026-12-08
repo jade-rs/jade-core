@@ -1,6 +1,7 @@
-use statrs::distribution::{Continuous, Gamma};
+use statrs::distribution::{Continuous, Gamma, Poisson};
 use statrs::function::gamma::{gamma, gamma_lr, gamma_ur, ln_gamma};
 
+use super::poisson::poisson_tail;
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
@@ -42,6 +43,17 @@ fn gamma_lower_cdf(shape: f64, standardized: f64) -> f64 {
     gamma_lr(shape, standardized)
 }
 
+fn large_integer_gamma_tail(shape: f64, standardized: f64, upper: bool) -> Option<f64> {
+    // The lower gamma tail is the Poisson probability of at least shape events.
+    let distribution = Poisson::new(standardized).ok()?;
+    let (tail, poisson_upper) = poisson_tail(shape as u64 - 1, &distribution)?;
+    Some(if poisson_upper == upper {
+        1.0 - tail
+    } else {
+        tail
+    })
+}
+
 fn gamma_quantile(shape: f64, probability: f64) -> f64 {
     if probability == 0.0 {
         return 0.0;
@@ -55,11 +67,27 @@ fn gamma_quantile(shape: f64, probability: f64) -> f64 {
 
     // Work in the smaller tail so subtracting a probability near 1 does
     // not erase the information needed to locate the root.
+    let integral_shape = (1_000.0..=250_000.0).contains(&shape)
+        && shape.fract() == 0.0
+        && (0.0001..=0.9999).contains(&probability);
+    let upper_tail = probability > 0.5;
     let before_quantile = |x| {
-        if probability > 0.5 {
-            gamma_ur(shape, x) > 1.0 - probability
+        let stable_tail = if integral_shape {
+            large_integer_gamma_tail(shape, x, upper_tail)
         } else {
-            gamma_lower_cdf(shape, x) < probability
+            None
+        };
+        let tail = stable_tail.unwrap_or_else(|| {
+            if upper_tail {
+                gamma_ur(shape, x)
+            } else {
+                gamma_lower_cdf(shape, x)
+            }
+        });
+        if upper_tail {
+            tail > 1.0 - probability
+        } else {
+            tail < probability
         }
     };
     let mut lower = 0.0;
