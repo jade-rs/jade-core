@@ -5,6 +5,7 @@ use crate::{
     constants::{LAST_COLUMN, LAST_ROW},
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     formatter::format::parse_conversion_number_text,
+    functions::util::excel_sin_cos,
     locale::Locale,
     model::Model,
     number_format::to_precision,
@@ -594,9 +595,9 @@ impl<'a> Model<'a> {
             }
 
             let magnitude = r.powf(n);
-            let angle = f64::atan2(y, x) * n;
-            let x = magnitude * angle.cos();
-            let y = magnitude * angle.sin();
+            let (sine, cosine) = excel_sin_cos(f64::atan2(y, x) * n);
+            let x = magnitude * cosine;
+            let y = magnitude * sine;
 
             let complex = Complex { x, y, suffix };
             complex.into_result(cell)
@@ -715,11 +716,11 @@ impl<'a> Model<'a> {
             };
 
             let r = magnitude_from_squares(x, y).sqrt();
-            let a = f64::atan2(y, x);
+            let (sine, cosine) = excel_sin_cos(f64::atan2(y, x) / 2.0);
 
             let complex = Complex {
-                x: r * f64::cos(a / 2.0),
-                y: r * f64::sin(a / 2.0),
+                x: r * cosine,
+                y: r * sine,
                 suffix,
             };
             complex.into_result(cell)

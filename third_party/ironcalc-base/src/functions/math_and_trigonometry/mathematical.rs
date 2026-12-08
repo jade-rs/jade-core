@@ -1,6 +1,7 @@
 use crate::constants::EXCEL_PRECISION;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::util::{excel_sin_cos, EXCEL_TRIG_ANGLE_LIMIT};
 use crate::number_format::{round_decimal, to_excel_precision, DecimalRounding};
 use crate::single_number_fn;
 use crate::{
@@ -8,12 +9,11 @@ use crate::{
 };
 use std::f64::consts::PI;
 
-fn circular_trig(angle: f64, operation: fn(f64) -> f64) -> Result<f64, Error> {
-    const EXCEL_ANGLE_LIMIT: f64 = 134_217_728.0;
-    if angle.abs() >= EXCEL_ANGLE_LIMIT {
+fn circular_trig(angle: f64, operation: fn((f64, f64)) -> f64) -> Result<f64, Error> {
+    if angle.abs() >= EXCEL_TRIG_ANGLE_LIMIT {
         return Err(Error::NUM);
     }
-    Ok(operation(angle))
+    Ok(operation(excel_sin_cos(angle)))
 }
 
 fn round_formula_number(
@@ -702,9 +702,9 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::ln(f))
     });
-    single_number_fn!(fn_sin, |f| circular_trig(f, f64::sin));
-    single_number_fn!(fn_cos, |f| circular_trig(f, f64::cos));
-    single_number_fn!(fn_tan, |f| circular_trig(f, f64::tan));
+    single_number_fn!(fn_sin, |f| circular_trig(f, |(sine, _)| sine));
+    single_number_fn!(fn_cos, |f| circular_trig(f, |(_, cosine)| cosine));
+    single_number_fn!(fn_tan, |f| circular_trig(f, |(sine, cosine)| sine / cosine));
     single_number_fn!(fn_sinh, |f| Ok(f64::sinh(f)));
     single_number_fn!(fn_cosh, |f| Ok(f64::cosh(f)));
     single_number_fn!(fn_tanh, |f| Ok(f64::tanh(f)));
@@ -744,7 +744,7 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_cot, |f| if f == 0.0 {
         Err(Error::DIV)
     } else {
-        circular_trig(f, |angle| angle.cos() / angle.sin())
+        circular_trig(f, |(sine, cosine)| cosine / sine)
     });
     single_number_fn!(fn_coth, |f: f64| if f == 0.0 {
         Err(Error::DIV)
@@ -757,14 +757,14 @@ impl<'a> Model<'a> {
     single_number_fn!(fn_csc, |f| if f == 0.0 {
         Err(Error::DIV)
     } else {
-        circular_trig(f, |angle| 1.0 / angle.sin())
+        circular_trig(f, |(sine, _)| sine.recip())
     });
     single_number_fn!(fn_csch, |f| if f == 0.0 {
         Err(Error::DIV)
     } else {
         Ok(1.0 / f64::sinh(f))
     });
-    single_number_fn!(fn_sec, |f| circular_trig(f, |angle| 1.0 / angle.cos()));
+    single_number_fn!(fn_sec, |f| circular_trig(f, |(_, cosine)| cosine.recip()));
     single_number_fn!(fn_sech, |f| Ok(1.0 / f64::cosh(f)));
     single_number_fn!(fn_exp, |f: f64| Ok(f64::exp(f)));
     pub(crate) fn fn_fact(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

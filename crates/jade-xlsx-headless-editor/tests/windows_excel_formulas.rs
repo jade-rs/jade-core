@@ -2484,6 +2484,27 @@ fn windows_excel_if_legacy_array_modes() {
     );
 }
 
+#[test]
+fn windows_excel_complex_quadrant_rounding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-quadrant-rounding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trig_quadrant_neighbors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-quadrant-neighbors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trig_reduction_range() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-reduction-range.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
