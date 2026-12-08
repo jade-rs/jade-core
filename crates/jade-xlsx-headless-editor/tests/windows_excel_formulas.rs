@@ -4422,6 +4422,20 @@ fn windows_excel_forecast_ets_formatted_options() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_localized_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-localized-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_localized_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-localized-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_season_length() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-season-length.xlsx"
