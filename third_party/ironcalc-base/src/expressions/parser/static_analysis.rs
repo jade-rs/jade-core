@@ -94,7 +94,8 @@ fn accepts_scalar_argument_without_intersection(
     argument: &Node,
     array_context: bool,
 ) -> bool {
-    indirect_intersects_range(kind, argument) || (*kind == Function::Value && array_context)
+    indirect_intersects_range(kind, argument)
+        || (matches!(kind, Function::Value | Function::Lenb) && array_context)
 }
 
 fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
@@ -1948,7 +1949,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Findb => not_implemented(args),
         Function::Fixed => scalar_arguments(args),
         Function::Leftb => scalar_arguments(args),
-        Function::Lenb => not_implemented(args),
+        Function::Lenb => scalar_arguments(args),
         Function::Midb => scalar_arguments(args),
         Function::Numbervalue => scalar_arguments(args),
         Function::Proper => scalar_arguments(args),
