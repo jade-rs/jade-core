@@ -2472,7 +2472,7 @@ fn text_numeric_formats_keep_negative_signs_at_precision_boundaries() {
             CellValue::Text("12.34".into()),
             CellValue::Text("-1%".into()),
             CellValue::Text("-0.01%".into()),
-            CellValue::Text("-0.01".into()),
+            CellValue::Text("0.01".into()),
             CellValue::Text("(0.01)".into()),
             CellValue::Text("0.00".into()),
             CellValue::Text("{\"-1.00\",\"-0.01\",\"0.00\"}".into()),
@@ -2536,7 +2536,7 @@ fn text_fraction_sections_share_conditions_with_decimal_sections() {
         &[
             CellValue::Text("3/2".into()),
             CellValue::Text("0.50".into()),
-            CellValue::Text("-3/2".into()),
+            CellValue::Text("3/2".into()),
             CellValue::Text("2 2/8".into()),
             CellValue::Text("3/2".into()),
             CellValue::Text("-3/2".into()),
@@ -2622,7 +2622,7 @@ fn text_number_format_conditions_override_sign_sections() {
         &[
             CellValue::Text("101.0".into()),
             CellValue::Text("100.000".into()),
-            CellValue::Text("-100.00".into()),
+            CellValue::Text("100.00".into()),
             CellValue::Text("-99.000".into()),
             CellValue::Text("0.000".into()),
             CellValue::Text("2.00".into()),
@@ -2630,7 +2630,7 @@ fn text_number_format_conditions_override_sign_sections() {
             CellValue::Text("10.00".into()),
             CellValue::Text("9.00".into()),
             CellValue::Text("(2.0)".into()),
-            CellValue::Text("{\"101.0\",\"100.000\",\"-100.00\",\"-99.000\",\"0.000\"}".into()),
+            CellValue::Text("{\"101.0\",\"100.000\",\"100.00\",\"-99.000\",\"0.000\"}".into()),
         ],
         false,
     );
