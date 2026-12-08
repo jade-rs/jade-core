@@ -96,6 +96,20 @@ fn compute_payment(
     Ok(result)
 }
 
+fn payment_discount_denominator(exponent: f64) -> f64 {
+    if exponent >= std::f64::consts::LN_2 {
+        // This denominator is in [0.5, 1], where a 64-bit significand
+        // rounds the discount in units of 2^-64 before conversion to f64.
+        const EXTENDED_PRECISION_SCALE: f64 = (1u128 << 64) as f64;
+        let discount = (-exponent).exp();
+        let rounded_discount =
+            (discount * EXTENDED_PRECISION_SCALE).round_ties_even() / EXTENDED_PRECISION_SCALE;
+        1.0 - rounded_discount
+    } else {
+        -(-exponent).exp_m1()
+    }
+}
+
 fn compute_rounded_payment(
     rate: f64,
     nper: f64,
@@ -107,18 +121,7 @@ fn compute_rounded_payment(
         return compute_payment(rate, nper, pv, fv, period_start);
     }
 
-    let exponent = nper * rate.ln_1p();
-    let denominator = if exponent >= std::f64::consts::LN_2 {
-        // This denominator is in [0.5, 1], where a 64-bit significand
-        // rounds the discount in units of 2^-64 before conversion to f64.
-        const EXTENDED_PRECISION_SCALE: f64 = (1u128 << 64) as f64;
-        let discount = (-exponent).exp();
-        let rounded_discount =
-            (discount * EXTENDED_PRECISION_SCALE).round_ties_even() / EXTENDED_PRECISION_SCALE;
-        1.0 - rounded_discount
-    } else {
-        -(-exponent).exp_m1()
-    };
+    let denominator = payment_discount_denominator(nper * rate.ln_1p());
     let payment_rate = if period_start {
         rate / (1.0 + rate)
     } else {
@@ -181,6 +184,22 @@ fn compute_ipmt(
     future_value: f64,
     period_start: bool,
 ) -> Result<f64, (Error, String)> {
+    if present_value == 0.0 && !period_start && rate > 0.0 {
+        let log_rate = rate.ln_1p();
+        if payment_discount_denominator(period_count * log_rate) == 1.0 {
+            validate_installment_period(period, period_count)?;
+            // Once the full-term denominator rounds to one, discount the
+            // future value over the remaining term to recover the balance.
+            let remaining_exponent = (period_count - (period - 1.0)) * log_rate;
+            let remaining_discount = payment_discount_denominator(remaining_exponent);
+            let interest = (future_value - future_value * remaining_discount) * rate;
+            if !interest.is_finite() {
+                return Err((Error::NUM, "Invalid result".to_string()));
+            }
+            return Ok(interest);
+        }
+    }
+
     // http://www.staff.city.ac.uk/o.s.kerr/CompMaths/WSheet4.pdf
     // https://www.experts-exchange.com/articles/1948/A-Guide-to-the-PMT-FV-IPMT-and-PPMT-Functions.html
     // type = 0 (end of period)
