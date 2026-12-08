@@ -306,7 +306,7 @@ impl<'a> Model<'a> {
                 Ok(s) => s,
                 Err(error) => return error,
             };
-            CalcResult::Number(f64::sqrt(x * x + y * y))
+            CalcResult::Number(x.hypot(y))
         })
     }
 
@@ -486,16 +486,28 @@ impl<'a> Model<'a> {
                 Ok(operands) => operands,
                 Err(error) => return error,
             };
-            let t = x2 * x2 + y2 * y2;
-            if t == 0.0 {
-                return CalcResult::new_error(Error::NUM, cell, "Invalid".to_string());
+            if x2 == 0.0 && y2 == 0.0 {
+                return CalcResult::new_error(Error::NUM, cell, "Division by zero".into());
             }
-            let complex = Complex {
-                x: (x1 * x2 + y1 * y2) / t,
-                y: (-x1 * y2 + y1 * x2) / t,
-                suffix,
+
+            // Use a ratio whose magnitude is at most one so the denominator
+            // does not square away extremely large or small components.
+            let (x, y) = if x2.abs() >= y2.abs() {
+                let ratio = y2 / x2;
+                let denominator = x2 + y2 * ratio;
+                (
+                    (x1 + y1 * ratio) / denominator,
+                    (y1 - x1 * ratio) / denominator,
+                )
+            } else {
+                let ratio = x2 / y2;
+                let denominator = y2 + x2 * ratio;
+                (
+                    (x1 * ratio + y1) / denominator,
+                    (y1 * ratio - x1) / denominator,
+                )
             };
-            complex.into_result(cell)
+            Complex { x, y, suffix }.into_result(cell)
         })
     }
 
