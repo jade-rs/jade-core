@@ -492,7 +492,11 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
+        let argument = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::String(text) => CalcResult::String(to_halfwidth(&text)),
+            value => value,
+        };
+        let value = match self.cast_to_formatted_argument_number(&argument, cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
