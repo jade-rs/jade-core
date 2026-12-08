@@ -6453,3 +6453,17 @@ fn compare_type_formula_modes(bytes: &[u8]) {
     workbook.set_cells("Cases", &edits).unwrap();
     compare_exported_formula_results(&workbook, &expected, 'C', 0.0, |_| 0.0);
 }
+
+#[test]
+fn windows_excel_type_formula_modes_computed_1900() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-computed-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_formula_modes_computed_1904() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-computed-1904.xlsx"
+    ));
+}

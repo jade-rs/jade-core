@@ -180,6 +180,23 @@ fn accepts_scalar_argument_without_intersection(
             ))
 }
 
+fn type_intersects_choice(node: &Node) -> bool {
+    let Node::FunctionKind {
+        kind: Function::Choose,
+        args,
+    } = node
+    else {
+        return false;
+    };
+    let Some(Node::NumberKind(index)) = args.first() else {
+        return false;
+    };
+    *index >= 1.0
+        && args.get(*index as usize).is_some_and(|choice| {
+            !matches!(run_static_analysis_on_node(choice), StaticResult::Scalar)
+        })
+}
+
 fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
     match node {
         Node::BooleanKind(_)
@@ -308,7 +325,9 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
                         &args[index],
                         coordinate_array,
                     )
-                    && if *kind == Function::If {
+                    && if *kind == Function::Type {
+                        true
+                    } else if *kind == Function::If {
                         // The condition is scalar in legacy formulas. A branch
                         // keeps its reference when the caller expects an array.
                         index == 0 || add
@@ -323,6 +342,14 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
                     child_add,
                     coordinate_array_argument(kind, index, coordinate_array),
                 );
+                // A scalar CHOOSE selector can return an entire reference or
+                // array. In an ordinary TYPE formula, Excel intersects that result.
+                if child_add && *kind == Function::Type && type_intersects_choice(&args[index]) {
+                    args[index] = Node::ImplicitIntersection {
+                        automatic: true,
+                        child: Box::new(args[index].clone()),
+                    };
+                }
             }
             // There are some function that will never add an automatic II:
             let new_function = matches!(kind, Function::Let | Function::Lambda);
