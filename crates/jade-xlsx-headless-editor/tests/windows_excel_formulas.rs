@@ -4803,6 +4803,20 @@ fn windows_excel_forecast_ets_tied_even_step_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_affine_seasonal_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-affine-seasonal-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_affine_seasonal_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-affine-seasonal-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_sparse_even_timeline() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"

@@ -633,6 +633,15 @@ fn start(values: &[f64], season: usize) -> Start {
             seasonal: Vec::new(),
         };
     }
+    let trend = values[1] - values[0];
+    if values.windows(2).all(|pair| pair[1] - pair[0] == trend) {
+        // A fixed trend has no seasonal deviations, even with a forced period.
+        return Start {
+            level: values[0] - trend,
+            trend,
+            seasonal: vec![0.0; season],
+        };
+    }
     let cycles = values.len() / season;
     let means: Vec<f64> = (0..cycles)
         .map(|cycle| mean(&values[cycle * season..(cycle + 1) * season]))
