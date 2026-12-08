@@ -141,7 +141,7 @@ impl<'a> Model<'a> {
             CalcResult::Range { .. }
                 if matches!(references, BroadcastReferences::SingleCellOnly) =>
             {
-                Err(CalcResult::new_error(
+                Ok(CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "Expected a single-cell reference".into(),
