@@ -2652,6 +2652,13 @@ fn windows_excel_formula_info_reference_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_type_values() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-values.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
