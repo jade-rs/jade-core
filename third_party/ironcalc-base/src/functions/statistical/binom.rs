@@ -52,13 +52,31 @@ fn negative_binomial_wide_mass(failures: u32, successes: f64, p: f64) -> f64 {
         let half_mass = (0.5 * log_mass).exp();
         (half_mass, half_mass)
     };
-    let mass =
-        negative_binomial_failure_recurrence(failures, successes, 1.0 - p, seed, false) * scale;
-    if mass.is_subnormal() {
-        0.0
+    negative_binomial_failure_recurrence(failures, successes, 1.0 - p, seed, false) * scale
+}
+
+fn wide_binomial_deviance(observed: f64, expected: f64) -> f64 {
+    let difference = observed - expected;
+    let ratio = observed / expected;
+    if (difference / observed).abs() >= 0.1 && ratio.is_normal() {
+        observed * ratio.ln() - difference
     } else {
-        mass
+        probability_deviance(observed, expected, difference)
     }
+}
+
+fn negative_binomial_wide_density(trials: f64, successes: f64, failures: f64, p: f64) -> f64 {
+    let q = 1.0 - p;
+    let expected_successes = p * trials;
+    let expected_failures = q * trials;
+    let exponent = stirling_correction(trials)
+        - stirling_correction(successes)
+        - stirling_correction(failures)
+        - wide_binomial_deviance(successes, expected_successes)
+        - wide_binomial_deviance(failures, expected_failures);
+    let scale = std::f64::consts::TAU.sqrt() * ((successes / trials) * failures).sqrt();
+    // The beta-density representation is p times this binomial mass.
+    p * exponent.exp() / scale
 }
 
 fn negative_binomial_small_successes(
@@ -581,7 +599,8 @@ impl<'a> Model<'a> {
             // Excel forms the beta density using binomial counts (s + (f + 1)) - 2
             // and s - 1. The remainder loses precision when those counts are wide.
             let trials = (number_s + (failures + 1.0)) - 2.0;
-            let effective_failures = trials - (number_s - 1.0);
+            let beta_successes = number_s - 1.0;
+            let effective_failures = trials - beta_successes;
             if effective_failures <= 0.0 {
                 return CalcResult::new_error(
                     Error::NUM,
@@ -589,12 +608,24 @@ impl<'a> Model<'a> {
                     "Negative binomial trial counts round to the same value".into(),
                 );
             }
-            if effective_failures <= 64.0 {
-                return CalcResult::Number(negative_binomial_wide_mass(
+            let wide_mass = if effective_failures <= 64.0 {
+                Some(negative_binomial_wide_mass(
                     effective_failures as u32,
                     number_s,
                     probability_s,
-                ));
+                ))
+            } else if beta_successes >= NEGATIVE_BINOMIAL_SMALL_COUNT && trials.is_finite() {
+                Some(negative_binomial_wide_density(
+                    trials,
+                    beta_successes,
+                    effective_failures,
+                    probability_s,
+                ))
+            } else {
+                None
+            };
+            if let Some(mass) = wide_mass.filter(|mass| mass.is_finite()) {
+                return CalcResult::Number(if mass.is_subnormal() { 0.0 } else { mass });
             }
         }
 
