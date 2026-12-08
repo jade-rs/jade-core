@@ -321,7 +321,7 @@ impl<'a> Model<'a> {
             }
             let match_type = match values.get(1) {
                 None => 1.0,
-                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                Some(value) => match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 },
