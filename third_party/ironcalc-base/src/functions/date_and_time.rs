@@ -218,7 +218,9 @@ macro_rules! time_part_fn {
                     Ok(value) => value,
                     Err(error) => return error,
                 };
-                let maximum = f64::from(crate::date_system::maximum_serial()) + 1.0;
+                // Rounding to a whole second can carry the last date past the limit.
+                let maximum = f64::from(crate::date_system::maximum_serial()) + 1.0
+                    - 0.5 / SECONDS_PER_DAY_F64;
                 if !(0.0..maximum).contains(&value) {
                     return CalcResult::new_error(Error::NUM, cell, "Invalid time".into());
                 }
