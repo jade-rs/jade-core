@@ -163,7 +163,7 @@ fn preceding_months_length(serial: f64, months: u32) -> Option<f64> {
     ))
 }
 
-fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
+fn has_clamped_month_anchor(months: &[(i64, u32, u32)]) -> bool {
     let Some(anchor) = months.iter().map(|(_, day, _)| *day).max() else {
         return false;
     };
@@ -172,7 +172,6 @@ fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
         && months
             .iter()
             .all(|(_, day, last)| *day == anchor.min(*last))
-        && months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
 }
 
 fn has_one_shifted_observation(months: &[(i64, u32, u32)]) -> bool {
@@ -270,7 +269,8 @@ impl Series {
         } else {
             None
         };
-        let clamped = may_be_dense_monthly && months.as_deref().is_some_and(is_clamped_monthly);
+        let clamped =
+            may_be_dense_monthly && months.as_deref().is_some_and(has_clamped_month_anchor);
         // Three consecutive monthly observations can all be 31 days apart.
         let aligned_31 = even && step == 31.0 && months.as_deref().is_some_and(is_aligned_monthly);
         let (positions, steps, step_size) = if even && !clamped && !aligned_31 {
@@ -293,7 +293,8 @@ impl Series {
             let ordinary =
                 clamped || month_ends || months.iter().all(|(_, other, _)| *other == day);
             let shifted = !ordinary && may_be_dense_monthly && has_one_shifted_observation(&months);
-            if !ordinary && !shifted {
+            let gapped_clamped = !ordinary && !shifted && has_clamped_month_anchor(&months);
+            if !ordinary && !shifted && !gapped_clamped {
                 return Err(EtsError::Number);
             }
             let start_month = months[0].0;
@@ -318,6 +319,9 @@ impl Series {
                 return Err(EtsError::Number);
             }
             let one_step_majority = one_step_intervals > (positions.len() - 1) / 2;
+            if gapped_clamped && (!one_step_majority || every != 1) {
+                return Err(EtsError::Number);
+            }
             // A majority of one-step intervals establishes the calendar cadence.
             if one_step_majority && missing > length * 3 / 10 {
                 return Err(EtsError::Number);
@@ -348,7 +352,7 @@ impl Series {
                 }
             } else if one_step_majority
                 && missing > 0
-                && (every > 1 || (30.0..=31.0).contains(&step))
+                && (gapped_clamped || every > 1 || (30.0..=31.0).contains(&step))
             {
                 // With a clear calendar cadence, Excel reports the shortest observed gap
                 // for gapped multi-month schedules and for 30–31-day monthly intervals.
@@ -369,7 +373,7 @@ impl Series {
                         MonthAnchor::ShiftedMonthly {
                             last_day: months[months.len() - 1].1,
                         }
-                    } else if clamped || aligned_31 {
+                    } else if clamped || aligned_31 || gapped_clamped {
                         MonthAnchor::LastObservationDay(months[months.len() - 1].1)
                     } else {
                         MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
