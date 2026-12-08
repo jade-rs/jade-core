@@ -561,6 +561,15 @@ impl<'a> Model<'a> {
         Ok(number)
     }
 
+    fn get_localized_financial_number(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(arg, cell);
+        self.cast_to_localized_argument_number(&value, cell)
+    }
+
     /// PMT(rate, nper, pv, [fv], [type])
     pub(crate) fn fn_pmt(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(3..=5).contains(&args.len()) {
@@ -578,23 +587,23 @@ impl<'a> Model<'a> {
         if !(3..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_formatted_argument_number(&args[0], cell) {
+        let rate = match self.get_localized_financial_number(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // nper
-        let period_count = match self.get_formatted_argument_number(&args[1], cell) {
+        let period_count = match self.get_localized_financial_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // pmt
-        let payment = match self.get_formatted_argument_number(&args[2], cell) {
+        let payment = match self.get_localized_financial_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // fv
         let future_value = if arg_count > 3 {
-            match self.get_formatted_argument_number(&args[3], cell) {
+            match self.get_localized_financial_number(&args[3], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -602,7 +611,7 @@ impl<'a> Model<'a> {
             0.0
         };
         let period_start = if arg_count > 4 {
-            match self.get_formatted_argument_number(&args[4], cell) {
+            match self.get_localized_financial_number(&args[4], cell) {
                 Ok(f) => f != 0.0,
                 Err(s) => return s,
             }
@@ -667,23 +676,23 @@ impl<'a> Model<'a> {
         if !(3..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_formatted_argument_number(&args[0], cell) {
+        let rate = match self.get_localized_financial_number(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // pmt
-        let payment = match self.get_formatted_argument_number(&args[1], cell) {
+        let payment = match self.get_localized_financial_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // pv
-        let present_value = match self.get_formatted_argument_number(&args[2], cell) {
+        let present_value = match self.get_localized_financial_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // fv
         let future_value = if arg_count > 3 {
-            match self.get_formatted_argument_number(&args[3], cell) {
+            match self.get_localized_financial_number(&args[3], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -691,7 +700,7 @@ impl<'a> Model<'a> {
             0.0
         };
         let period_start = if arg_count > 4 {
-            match self.get_formatted_argument_number(&args[4], cell) {
+            match self.get_localized_financial_number(&args[4], cell) {
                 Ok(f) => f != 0.0,
                 Err(s) => return s,
             }
@@ -750,23 +759,23 @@ impl<'a> Model<'a> {
         if !(3..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_formatted_argument_number(&args[0], cell) {
+        let rate = match self.get_localized_financial_number(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // number of periods
-        let nper = match self.get_formatted_argument_number(&args[1], cell) {
+        let nper = match self.get_localized_financial_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // payment
-        let pmt = match self.get_formatted_argument_number(&args[2], cell) {
+        let pmt = match self.get_localized_financial_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         // present value
         let pv = if arg_count > 3 {
-            match self.get_formatted_argument_number(&args[3], cell) {
+            match self.get_localized_financial_number(&args[3], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -774,7 +783,7 @@ impl<'a> Model<'a> {
             0.0
         };
         let period_start = if arg_count > 4 {
-            match self.get_formatted_argument_number(&args[4], cell) {
+            match self.get_localized_financial_number(&args[4], cell) {
                 Ok(f) => f != 0.0,
                 Err(s) => return s,
             }
@@ -1810,7 +1819,7 @@ impl<'a> Model<'a> {
             let mut numbers = [0.0; N];
             for (number, value) in numbers.iter_mut().zip(values) {
                 let converted = if coerce_booleans || !matches!(value, CalcResult::Boolean(_)) {
-                    model.cast_to_formatted_argument_number(value, cell)
+                    model.cast_to_localized_argument_number(value, cell)
                 } else {
                     model.cast_to_number_no_bools(value.clone(), cell)
                 };
