@@ -1504,6 +1504,20 @@ fn windows_excel_networkdays_scalar_holidays_1904() {
 }
 
 #[test]
+fn windows_excel_networkdays_text_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-networkdays-text-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_networkdays_text_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-networkdays-text-origin-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_holiday_text_1904() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-holiday-text-1904.xlsx"
