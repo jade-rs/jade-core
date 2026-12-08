@@ -4947,6 +4947,27 @@ fn windows_excel_indirect_reference_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_trimmean_cutoff_ties() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-cutoff-ties.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_range_sum_order() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-range-sum-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_untrimmed_order() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-untrimmed-order.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
