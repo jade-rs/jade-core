@@ -7,6 +7,7 @@ use crate::expressions::parser::static_analysis::{
     add_implicit_intersection, needs_excel_array_persistence, run_static_analysis_on_node,
 };
 use crate::{
+    arithmetic::bcast_idx,
     calc_result::{CalcResult, Range},
     cell::CellValue,
     constants::{self, LAST_COLUMN, LAST_ROW},
@@ -1282,28 +1283,12 @@ impl<'a> Model<'a> {
         Ok(format!("{}!{}{}", sheet.name, column, cell_reference.row))
     }
 
-    fn get_value_from_array(
-        &self,
-        array: &[Vec<ArrayNode>],
-        row: i32,
-        column: i32,
-    ) -> Option<ArrayNode> {
-        let width = array[0].len() as i32;
-        let height = array.len() as i32;
-        if row < 1 || row > height || column < 1 || column > width {
-            return None;
-        }
-        let value = &array[(row - 1) as usize][(column - 1) as usize];
-        Some(value.clone())
-    }
-
     /// Sets `result` in the cell given by `sheet` sheet index, row and column
     /// Note that will panic if the cell does not exist
     /// It will do nothing if the cell does not have a formula
     /// If the result is an array it will spill over other cells
     /// If the formula is an array formula it will update the spill area.
-    ///    If the array is smaller than the spill area it will fill the remaining cells with #N/A error
-    ///    If the array is just one element it will fill the original range with that element
+    /// CSE output repeats singleton axes and fills other positions beyond the result with #N/A.
     fn set_cells_with_result(
         &mut self,
         cell_reference: CellReferenceIndex,
@@ -1473,13 +1458,15 @@ impl<'a> Model<'a> {
                     return Ok(());
                 }
                 Some((false, (original_width, original_height))) => {
-                    // CSE array formula: fill the declared range with the array values.
-                    // Use relative indices for get_value_from_array (1-based).
                     for r in row..row + original_height {
+                        let source_row = bcast_idx(array_height as usize, (r - row) as usize);
                         for c in column..column + original_width {
-                            let rel_row = r - row + 1;
-                            let rel_col = c - column + 1;
-                            let value = self.get_value_from_array(array, rel_row, rel_col);
+                            let source_column =
+                                bcast_idx(array_width as usize, (c - column) as usize);
+                            let value = source_row
+                                .zip(source_column)
+                                .and_then(|(r, c)| array[r].get(c))
+                                .cloned();
                             let new_cell = if r == row && c == column {
                                 let fv = match value {
                                     Some(node) => array_node_to_formula_value(node),
@@ -1531,14 +1518,7 @@ impl<'a> Model<'a> {
                     // available here; picking [0][0] could silently produce wrong results.
                     // Emit #VALUE! instead so the divergence is visible.
                     let coerced = if array_width == 1 && array_height == 1 {
-                        match self.get_value_from_array(array, 1, 1) {
-                            Some(node) => array_node_to_formula_value(node),
-                            None => FormulaValue::Error {
-                                ei: Error::VALUE,
-                                o: "".to_string(),
-                                m: "Unexpected array result".to_string(),
-                            },
-                        }
+                        array_node_to_formula_value(array[0][0].clone())
                     } else {
                         // Currently unreachable from normal user formulas: static
                         // analysis wraps array-returning subexpressions in scalar
