@@ -213,12 +213,21 @@ macro_rules! time_part_fn {
                 return CalcResult::new_args_number_error(cell);
             }
             self.map_scalar_values(&args[0], cell, |model, value| {
-                if let CalcResult::String(text) = &value {
-                    if let Some(seconds) = parse_time_component_text(text, model.locale) {
-                        return CalcResult::Number(($extract)(seconds) as f64);
+                let value = match value {
+                    CalcResult::String(text) if !text.is_ascii() && text.contains([':', '：']) => {
+                        CalcResult::String(super::japanese::to_halfwidth(&text))
                     }
-                }
-                let value = match model.cast_to_formatted_argument_number(&value, cell) {
+                    value => value,
+                };
+                let clock = match &value {
+                    CalcResult::String(text) if !text.starts_with(char::is_whitespace) => {
+                        parse_timevalue_clock(text)
+                    }
+                    _ => None,
+                };
+                let number =
+                    clock.map_or_else(|| model.cast_to_formatted_argument_number(&value, cell), Ok);
+                let value = match number {
                     Ok(value) => value,
                     Err(error) => return error,
                 };
@@ -394,31 +403,6 @@ fn split_worksheet_date_clock(text: &str) -> Option<(&str, &str)> {
     let boundary = clock_head.trim_end().rfind(' ')?;
     let (date, clock) = text.split_at(boundary);
     Some((date.trim_end(), clock.trim_start()))
-}
-
-fn localized_date_time_clock<'a>(text: &'a str, locale: &crate::locale::Locale) -> Option<&'a str> {
-    let text = text.trim();
-    let colon = text.find(':')?;
-    // The whitespace immediately before the clock separates it from a date
-    // whose month name may itself be surrounded by spaces.
-    let boundary = text[..colon].rfind(char::is_whitespace)?;
-    let (date, clock) = text.split_at(boundary);
-    parse_datevalue_text(date, locale).ok()?;
-    Some(clock.trim_start())
-}
-
-fn parse_time_component_text(text: &str, locale: &crate::locale::Locale) -> Option<i64> {
-    if text.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let serial = if let Some(clock) = localized_date_time_clock(text, locale) {
-        parse_component_clock_seconds(clock)
-            .map(|seconds| seconds / SECONDS_PER_DAY_F64)
-            .or_else(|| parse_time_string(clock))?
-    } else {
-        parse_timevalue_clock(text)?
-    };
-    Some(rounded_seconds_of_day(serial))
 }
 
 fn rounded_seconds_of_day(serial: f64) -> i64 {

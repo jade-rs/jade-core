@@ -4736,6 +4736,20 @@ fn windows_excel_time_parts_clock_syntax_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_time_parts_dated_clock_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-dated-clock-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_dated_clock_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-dated-clock-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
