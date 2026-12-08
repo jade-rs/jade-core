@@ -112,8 +112,11 @@ fn placeholder(c: char) -> bool {
 
 impl Pattern {
     fn parse(section: &str) -> Option<Pattern> {
-        let (section, prefix, suffix) = currency_affixes(section)?;
-        let (left, right) = section.split_once('/')?;
+        if !section.contains('/') {
+            return None;
+        }
+        let (body, prefix, suffix) = Lexer::new(section).fraction_parts()?;
+        let (left, right) = body.split_once('/')?;
         let denominator = if !right.is_empty() && right.chars().all(placeholder) {
             Denominator::Placeholders(right.to_string())
         } else if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) {
@@ -201,33 +204,6 @@ impl Pattern {
             Denominator::Fixed(denominator) => denominator.to_string().len(),
         }
     }
-}
-
-fn currency_affixes(section: &str) -> Option<(&str, String, String)> {
-    const LEADING_AFFIX: [char; 2] = [' ', '('];
-    const TRAILING_AFFIX: [char; 2] = [' ', ')'];
-
-    let Some(start) = section.find("[$") else {
-        return Some((section.trim(), String::new(), String::new()));
-    };
-    let (before, tag_and_after) = section.split_at(start);
-    let end = tag_and_after.find(']')? + 1;
-    let (tag, after) = tag_and_after.split_at(end);
-    let Token::Currency(symbol) = Lexer::new(tag).next_token() else {
-        return None;
-    };
-    let (body, mut prefix, mut suffix) = if before.trim_matches(LEADING_AFFIX).is_empty() {
-        (after, format!("{before}{symbol}"), String::new())
-    } else if after.trim_matches(TRAILING_AFFIX).is_empty() {
-        (before, String::new(), format!("{symbol}{after}"))
-    } else {
-        return None;
-    };
-    let start = body.len() - body.trim_start_matches(LEADING_AFFIX).len();
-    let end = body.trim_end_matches(TRAILING_AFFIX).len().max(start);
-    prefix.push_str(&body[..start]);
-    suffix.insert_str(0, &body[end..]);
-    Some((&body[start..end], prefix, suffix))
 }
 
 /// `value` right-aligned in `places`: `0` pads with a zero, `?` with a
