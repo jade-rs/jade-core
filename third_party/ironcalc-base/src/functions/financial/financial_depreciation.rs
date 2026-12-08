@@ -88,6 +88,9 @@ fn vdb_depr_between(
             0.0
         };
     }
+    if straight_line && life < 1.0 {
+        return (remaining / life) * (end_period - start_period);
+    }
 
     let rate = (factor / life).min(1.0);
     if !straight_line {
