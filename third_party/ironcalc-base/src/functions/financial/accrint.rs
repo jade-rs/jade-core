@@ -3,7 +3,7 @@ use chrono::{Datelike, NaiveDate};
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
-    formatter::dates::from_excel_date,
+    formatter::dates::{convert_to_serial_number, from_excel_date},
     model::Model,
 };
 
@@ -248,13 +248,15 @@ fn compute_accrint(
     // Regular coupon period [reg_pcd, first_interest]; its length is the
     // denominator used for the settlement slice.
     let reg_pcd = acc_change_month(first_interest, -num_months, end_month_bond)?;
+    let minimum_serial = crate::date_system::minimum_serial();
+    let reg_pcd_is_valid = convert_to_serial_number(reg_pcd) >= minimum_serial;
     // Coupon date immediately before settlement. When settlement is past
     // first_interest (only meaningful for the default calc_method) walk the
     // schedule forward to find it; otherwise it is the regular coupon start.
     let pcd = if settlement_serial > first_interest_serial && calc_method {
         acc_find_pcd_ncd(first_interest, settlement, num_months, end_month_bond)?.1
     } else {
-        if reg_pcd.year() < 1900 {
+        if !reg_pcd_is_valid {
             return Err("Previous coupon date precedes Excel's calendar".into());
         }
         reg_pcd
@@ -262,7 +264,7 @@ fn compute_accrint(
 
     let first_date = if issue > pcd { issue } else { pcd };
     let days0 = acc_days_between(first_date, settlement, true, basis)?;
-    let coup_days0 = if basis == 1 && reg_pcd.year() < 1900 {
+    let coup_days0 = if basis == 1 && !reg_pcd_is_valid {
         // Excel measures this forward coupon from serial zero.
         first_interest_serial as f64
     } else {
@@ -275,7 +277,7 @@ fn compute_accrint(
     while front > issue {
         let period_end = front;
         front = acc_change_month(front, -num_months, end_month_bond)?;
-        if front.year() < 1900 {
+        if convert_to_serial_number(front) < minimum_serial {
             return Ok(0.0);
         }
         let period_start = front;
@@ -408,15 +410,25 @@ impl<'a> Model<'a> {
         // Excel applies the workbook epoch again when looking up coupon dates.
         let calendar_offset =
             i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
-        let issue = match from_excel_date(issue_serial + calendar_offset) {
+        let issue_serial = issue_serial + calendar_offset;
+        let first_interest_serial = first_interest_serial + calendar_offset;
+        let settlement_serial = settlement_serial + calendar_offset;
+        if [issue_serial, first_interest_serial, settlement_serial].contains(&0) {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Expected a positive coupon date".into(),
+            );
+        }
+        let issue = match from_excel_date(issue_serial) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
-        let first_interest = match from_excel_date(first_interest_serial + calendar_offset) {
+        let first_interest = match from_excel_date(first_interest_serial) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
-        let settlement = match from_excel_date(settlement_serial + calendar_offset) {
+        let settlement = match from_excel_date(settlement_serial) {
             Ok(d) => d,
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
