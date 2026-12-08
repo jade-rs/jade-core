@@ -88,8 +88,6 @@ impl<'a> Model<'a> {
         })
     }
 
-    // Returns true if it is a reference or evaluates to a reference
-    // But DOES NOT evaluate
     pub(crate) fn fn_isref(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
@@ -102,16 +100,17 @@ impl<'a> Model<'a> {
             node @ Node::ReferenceUnion(_)
             | node @ Node::FunctionKind {
                 kind:
-                    crate::functions::Function::If
+                    crate::functions::Function::Choose
+                    | crate::functions::Function::If
                     | crate::functions::Function::Index
                     | crate::functions::Function::Indirect
+                    | crate::functions::Function::Offset
                     | crate::functions::Function::Xlookup,
                 ..
             } => CalcResult::Boolean(matches!(
                 self.evaluate_node_with_reference(node, cell),
                 CalcResult::Range { .. } | CalcResult::ReferenceUnion(_)
             )),
-            Node::FunctionKind { kind, args: _ } => CalcResult::Boolean(kind.returns_reference()),
             _ => CalcResult::Boolean(false),
         }
     }
