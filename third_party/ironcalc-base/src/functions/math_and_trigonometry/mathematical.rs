@@ -716,6 +716,7 @@ impl<'a> Model<'a> {
         self.apply_number_unary_with_coercion(
             &args[0],
             cell,
+            false,
             |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
             |value| {
                 if value <= 0.0 {
@@ -891,6 +892,7 @@ impl<'a> Model<'a> {
         self.apply_number_unary_with_coercion(
             &args[0],
             cell,
+            false,
             |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
             |number| {
                 let result = number * factor;

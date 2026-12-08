@@ -31,7 +31,7 @@ pub(crate) enum StringOrArray {
 #[derive(Clone, Copy)]
 enum BroadcastReferences {
     Arrays,
-    NumericArrays,
+    NumericArrays { scalar_singletons: bool },
     ScalarSingletons,
     SingleCellOnly,
     ReferenceOrigin,
@@ -143,7 +143,11 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right }
                 if matches!(
                     references,
-                    BroadcastReferences::ScalarSingletons | BroadcastReferences::SingleCellOnly
+                    BroadcastReferences::ScalarSingletons
+                        | BroadcastReferences::SingleCellOnly
+                        | BroadcastReferences::NumericArrays {
+                            scalar_singletons: true
+                        }
                 ) && left == right =>
             {
                 Ok(self.evaluate_cell(left))
@@ -158,7 +162,7 @@ impl<'a> Model<'a> {
                 ))
             }
             CalcResult::Range { left, right }
-                if matches!(references, BroadcastReferences::NumericArrays) =>
+                if matches!(references, BroadcastReferences::NumericArrays { .. }) =>
             {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -552,13 +556,16 @@ impl<'a> Model<'a> {
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
+        scalar_singleton_references: bool,
         cast: impl Fn(&mut Self, CalcResult, CellReferenceIndex) -> Result<f64, CalcResult>,
         op: impl Fn(f64) -> Result<f64, Error>,
     ) -> CalcResult {
         self.map_scalar_values_with_references(
             node,
             cell,
-            BroadcastReferences::NumericArrays,
+            BroadcastReferences::NumericArrays {
+                scalar_singletons: scalar_singleton_references,
+            },
             |model, value| {
                 if matches!(value, CalcResult::Lambda(_)) {
                     return CalcResult::new_error(
