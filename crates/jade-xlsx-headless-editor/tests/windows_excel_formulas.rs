@@ -3705,6 +3705,13 @@ fn windows_excel_normal_distribution_formatted_arguments_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_gcd_lcm_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
