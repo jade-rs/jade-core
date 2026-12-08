@@ -376,6 +376,23 @@ impl Lexer {
         token
     }
 
+    pub(super) fn has_repeated_currency(&mut self) -> bool {
+        let mut has_currency = false;
+        loop {
+            // Only fraction patterns use nonzero digits as fixed denominators.
+            if matches!(self.peek_char(), Some('1'..='9')) {
+                self.read_next_char();
+                continue;
+            }
+            match self.next_token() {
+                Token::Currency(_) if has_currency => return true,
+                Token::Currency(_) => has_currency = true,
+                Token::EOF | Token::ILLEGAL => return false,
+                _ => {}
+            }
+        }
+    }
+
     /// A leading decimal point can be separated from its first digit by
     /// literals. `first` is the already-read lookahead token. Inspect a clone
     /// so the parser still consumes every literal and formatting directive.
