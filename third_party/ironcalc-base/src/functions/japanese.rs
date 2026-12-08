@@ -15,10 +15,12 @@ use unicode_normalization::{
 };
 use unicode_script::{Script, UnicodeScript};
 
-use super::date_and_time::excel_serial_to_ymd;
+use super::date_and_time::{excel_serial_to_ymd, parse_datevalue_text};
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
+    formatter::JAPANESE_ERAS,
+    locale::Locale,
     model::Model,
     number_format::format_decimal_abs,
     types::Cell,
@@ -371,14 +373,6 @@ fn byte_slice(text: &str, first: usize, count: usize) -> String {
 }
 
 /// The eras a date serial can reach: first day, name.
-const ERAS: [((i32, u32, u32), &str); 5] = [
-    ((1868, 1, 1), "明治"),
-    ((1912, 7, 30), "大正"),
-    ((1926, 12, 25), "昭和"),
-    ((1989, 1, 8), "平成"),
-    ((2019, 5, 1), "令和"),
-];
-
 fn datestring(value: f64) -> Option<String> {
     let negative = value < 0.0;
     if !value.is_finite() || (negative && !crate::date_system::is_1904()) {
@@ -386,12 +380,51 @@ fn datestring(value: f64) -> Option<String> {
     }
     let serial = ((value.abs() * 86_400.0).round() / 86_400.0).floor() as i64;
     let key @ (year, month, day) = excel_serial_to_ymd(serial)?;
-    let (start, name) = ERAS.iter().rev().find(|(start, _)| key >= *start)?;
+    let (start, _, _, name) = JAPANESE_ERAS
+        .iter()
+        .rev()
+        .find(|(start, ..)| key >= *start)?;
     let sign = if negative { "-" } else { "" };
     Some(format!(
         "{sign}{name}{:02}年{month:02}月{day:02}日",
         year - start.0 + 1
     ))
+}
+
+fn era_text_serial(text: &str, locale: &Locale) -> Option<f64> {
+    let text = text.trim_matches(' ');
+    let named_era = JAPANESE_ERAS
+        .iter()
+        .find_map(|(start, _, _, name)| text.strip_prefix(*name).map(|rest| (start.0, rest)));
+    let (first_year, [year, month, day]) = if let Some((first_year, rest)) = named_era {
+        let (year, rest) = rest.split_once('年')?;
+        let (month, day) = rest.split_once('月')?;
+        (first_year, [year, month, day.strip_suffix('日')?])
+    } else {
+        let initial = text.get(..1)?;
+        let (start, ..) = JAPANESE_ERAS
+            .iter()
+            .find(|(_, latin, ..)| latin.eq_ignore_ascii_case(initial))?;
+        let mut parts = text[1..].split(['/', '-', '.']);
+        let fields = [parts.next()?, parts.next()?, parts.next()?];
+        if parts.next().is_some() {
+            return None;
+        }
+        (start.0, fields)
+    };
+    let component = |part: &str| {
+        if !part.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    let year = component(year).filter(|year| (1..=99).contains(year))?;
+    let year = first_year + year as i32 - 1;
+    let month = component(month)?;
+    let day = component(day)?;
+    parse_datevalue_text(&format!("{year}/{month}/{day}"), locale)
+        .ok()
+        .map(f64::from)
 }
 
 /// NUMBERSTRING's three styles: kanji with units (1), the formal numerals
@@ -497,7 +530,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let argument = match self.evaluate_node_in_context(&args[0], cell) {
-            CalcResult::String(text) => CalcResult::String(to_halfwidth(&text)),
+            CalcResult::String(text) => {
+                let text = to_halfwidth(&text);
+                era_text_serial(&text, self.locale)
+                    .map_or_else(|| CalcResult::String(text), CalcResult::Number)
+            }
             value => value,
         };
         let value = match self.cast_to_formatted_argument_number(&argument, cell) {

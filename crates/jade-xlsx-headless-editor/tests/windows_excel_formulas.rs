@@ -4355,6 +4355,20 @@ fn windows_excel_phonetic_reference_errors() {
     ));
 }
 
+#[test]
+fn windows_excel_datestring_era_text_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-era-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_era_text_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-era-text-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
