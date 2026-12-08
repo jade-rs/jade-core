@@ -1478,6 +1478,13 @@ fn windows_excel_f_weighted_overflow() {
 }
 
 #[test]
+fn windows_excel_f_denominator_density() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-denominator-density.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_f_inverse_boundaries() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-f-inverse-boundaries.xlsx"
