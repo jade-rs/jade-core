@@ -1108,7 +1108,7 @@ impl<'a> Model<'a> {
             };
             let number = parse_conversion_number_text(text, self.locale)
                 .or_else(|| parse_mixed_fraction_text(text))
-                .or_else(|| self.date_difference_temporal_number(text))
+                .or_else(|| self.formatted_calendar_number(text))
                 .or_else(|| super::japanese::era_text_serial(text, self.locale))
                 .or_else(|| {
                     if text.contains(':') && !text.starts_with(' ') {
@@ -1127,7 +1127,7 @@ impl<'a> Model<'a> {
         self.cast_date_serial(value, cell)
     }
 
-    fn date_difference_temporal_number(&self, text: &str) -> Option<f64> {
+    pub(super) fn formatted_calendar_number(&self, text: &str) -> Option<f64> {
         let (date, suffix) = split_worksheet_date_clock(text)
             .map_or((text, ""), |(date, _)| (date, &text[date.len()..]));
         let partial = date.split_once(['/', '-']).and_then(|(first, month)| {

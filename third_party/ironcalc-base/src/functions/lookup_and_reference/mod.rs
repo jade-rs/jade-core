@@ -345,11 +345,23 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         let value = self.evaluate_node_in_context(node, cell);
         if let CalcResult::String(text) = &value {
-            if let Some(number) = parse_mixed_fraction_text(text) {
-                return Ok(number);
-            }
+            let text = to_halfwidth(text);
+            return parse_conversion_number_text(&text, self.locale)
+                .or_else(|| parse_mixed_fraction_text(&text))
+                .or_else(|| self.formatted_calendar_number(&text))
+                .or_else(|| {
+                    let clock = text.trim_end_matches(' ');
+                    if clock.ends_with(':') && !clock.starts_with(char::is_whitespace) {
+                        parse_timevalue_clock(clock)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+                });
         }
-        self.cast_to_conversion_number(&value, cell)
+        self.cast_to_number(value, cell)
     }
 
     pub(crate) fn index(
