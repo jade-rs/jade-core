@@ -1923,7 +1923,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let serial = match model.cast_to_number(values[0].clone(), cell) {
+            let serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(number) if number.is_finite() => number.floor() as i64,
                 Ok(_) => {
                     return CalcResult::new_error(
@@ -1938,7 +1938,7 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             }
             let return_type = if values.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_formatted_argument_number(&values[1], cell) {
                     Ok(number) if number.is_finite() => number as i32,
                     Ok(_) => {
                         return CalcResult::new_error(
@@ -1964,7 +1964,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let serial = match model.cast_to_number(values[0].clone(), cell) {
+            let serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(c) if c.is_finite() => c.floor() as i64,
                 Ok(_) => {
                     return CalcResult::new_error(
@@ -1979,7 +1979,7 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             };
             let return_type = if args.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_formatted_argument_number(&values[1], cell) {
                     Ok(f) if f.is_finite() => f as i32,
                     Ok(_) => {
                         return CalcResult::new_error(
@@ -2034,12 +2034,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         // Broadcasts element-wise over a range/array date argument.
-        self.apply_number_unary(&args[0], cell, |serial| {
-            if !serial.is_finite() {
-                return Err(Error::NUM);
-            }
-            iso_week_number(serial.floor() as i64)
-        })
+        self.apply_number_unary_with_coercion(
+            &args[0],
+            cell,
+            |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+            |serial| {
+                if !serial.is_finite() {
+                    return Err(Error::NUM);
+                }
+                iso_week_number(serial.floor() as i64)
+            },
+        )
     }
 
     pub(crate) fn fn_workday(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
