@@ -2286,6 +2286,20 @@ fn windows_excel_sum_pairs_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_gcd_lcm_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gcd_lcm_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
