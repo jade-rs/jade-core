@@ -564,6 +564,13 @@ fn match_argument_error_priority_matches_windows_excel() {
 }
 
 #[test]
+fn match_formatted_type_matches_windows_excel() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-match-formatted-type.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_xlookup_fallback_reference() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-xlookup-fallback-reference.xlsx"
