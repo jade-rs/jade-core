@@ -102,7 +102,9 @@ impl PairedMoments {
     }
 
     pub(super) fn forecast(&self, x: f64, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
-        Ok(self.left_mean + self.slope(cell)? * (x - self.right_mean))
+        let slope = self.slope(cell)?;
+        let intercept = self.left_mean - slope * self.right_mean;
+        Ok(intercept + slope * x)
     }
 
     pub(super) fn standard_error(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
