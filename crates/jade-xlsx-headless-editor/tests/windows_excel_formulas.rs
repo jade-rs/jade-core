@@ -4236,6 +4236,13 @@ fn windows_excel_bahttext_full_magnitude() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_ets_formatted_options() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-formatted-options.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

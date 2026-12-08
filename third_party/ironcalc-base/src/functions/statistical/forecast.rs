@@ -84,7 +84,7 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         match args.get(index) {
             None | Some(Node::EmptyArgKind) => Ok(default),
-            Some(node) => self.get_number(node, cell),
+            Some(node) => self.get_formatted_argument_number(node, cell),
         }
     }
 
@@ -103,19 +103,23 @@ impl<'a> Model<'a> {
         let values = self.ets_vector(&args[values], cell)?;
         let timeline = self.ets_vector(&args[timeline], cell)?;
         let seasonality = match options {
-            Some(index) => self.ets_option(args, index, 1.0, cell)?.trunc(),
+            Some(index) => self.ets_option(args, index, 1.0, cell)?,
             None => 1.0,
         };
-        let completion = self.ets_option(args, completion_at, 1.0, cell)?.trunc();
+        let completion = self.ets_option(args, completion_at, 1.0, cell)?;
         let aggregation = self.ets_option(args, completion_at + 1, 1.0, cell)?;
-        if !(0.0..=8760.0).contains(&seasonality) {
-            return Err(number_error("Seasonality must be between 0 and 8760"));
+        if !(0.0..=8760.0).contains(&seasonality) || seasonality.fract() != 0.0 {
+            return Err(number_error(
+                "Seasonality must be an integer between 0 and 8760",
+            ));
         }
         if completion != 0.0 && completion != 1.0 {
             return Err(number_error("Data completion must be 0 or 1"));
         }
         let Some(aggregation) = ets::Aggregation::from_code(aggregation) else {
-            return Err(number_error("Aggregation must be between 1 and 7"));
+            return Err(number_error(
+                "Aggregation must be an integer between 1 and 7",
+            ));
         };
         let series = match ets::Series::new(&values, &timeline, completion == 1.0, aggregation) {
             Ok(series) => series,
@@ -149,7 +153,7 @@ impl<'a> Model<'a> {
         series: &ets::Series,
         cell: CellReferenceIndex,
     ) -> Result<f64, CalcResult> {
-        let target = self.get_number(node, cell)?;
+        let target = self.get_formatted_argument_number(node, cell)?;
         match series.position(target) {
             Some(position) if position >= 0.0 && position.is_finite() => Ok(position),
             _ => Err(CalcResult::new_error(
@@ -243,15 +247,15 @@ impl<'a> Model<'a> {
         if !(3..=6).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let statistic = match self.get_number(&args[2], cell) {
-            Ok(statistic) => statistic.trunc(),
+        let statistic = match self.get_formatted_argument_number(&args[2], cell) {
+            Ok(statistic) => statistic,
             Err(error) => return error,
         };
-        if !(1.0..=8.0).contains(&statistic) {
+        if !(1.0..=8.0).contains(&statistic) || statistic.fract() != 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "The statistic type must be between 1 and 8".to_string(),
+                "The statistic type must be an integer between 1 and 8".to_string(),
             );
         }
         let (series, smoothed) = match self.ets_smoothed(args, (0, 1), Some(3), 4, cell) {
