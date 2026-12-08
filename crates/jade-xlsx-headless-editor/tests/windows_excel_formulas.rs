@@ -4817,6 +4817,20 @@ fn windows_excel_forecast_ets_affine_seasonal_1904() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_exact_linear_weights_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-exact-linear-weights-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_exact_linear_weights_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-exact-linear-weights-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_sparse_even_timeline() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"
