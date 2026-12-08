@@ -524,6 +524,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn dbcs_argument_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.cast_to_formatted_argument_number(&value, cell)
+    }
+
     /// LEFTB, RIGHTB, MIDB: a byte range with padding at split boundaries.
     pub(crate) fn dbcs_slice(
         &mut self,
@@ -541,7 +550,7 @@ impl<'a> Model<'a> {
         };
         let mut numbers = Vec::new();
         for arg in rest {
-            match self.get_number(arg, cell) {
+            match self.dbcs_argument_number(arg, cell) {
                 Ok(value) if value >= 0.0 => numbers.push(value.trunc() as usize),
                 Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Negative count".into()),
                 Err(error) => return error,
@@ -553,9 +562,13 @@ impl<'a> Model<'a> {
             ('L', [count]) => byte_slice(&text, 1, *count),
             ('R', []) => byte_slice(&text, total, 1),
             ('R', [count]) => byte_slice(&text, total.saturating_sub(*count) + 1, *count),
-            ('M', [start, count]) if *start >= 1 => byte_slice(&text, *start, *count),
+            ('M', [start, count])
+                if (1..=i32::MAX as usize).contains(start) && *count <= i32::MAX as usize =>
+            {
+                byte_slice(&text, *start, *count)
+            }
             ('M', [_, _]) => {
-                return CalcResult::new_error(Error::VALUE, cell, "Start below 1".into())
+                return CalcResult::new_error(Error::VALUE, cell, "Invalid byte range".into())
             }
             _ => return CalcResult::new_args_number_error(cell),
         };
@@ -572,14 +585,15 @@ impl<'a> Model<'a> {
             Ok(text) => text,
             Err(error) => return error,
         };
-        let start = match self.get_number(&args[1], cell) {
-            Ok(value) if value >= 1.0 => value.trunc() as usize,
-            Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Start below 1".into()),
+        const REPLACE_BYTE_LIMIT: f64 = 32_768.0;
+        let start = match self.dbcs_argument_number(&args[1], cell) {
+            Ok(value) if (1.0..REPLACE_BYTE_LIMIT).contains(&value) => value.trunc() as usize,
+            Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Invalid byte start".into()),
             Err(error) => return error,
         };
-        let count = match self.get_number(&args[2], cell) {
-            Ok(value) if value >= 0.0 => value.trunc() as usize,
-            Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Negative count".into()),
+        let count = match self.dbcs_argument_number(&args[2], cell) {
+            Ok(value) if (0.0..REPLACE_BYTE_LIMIT).contains(&value) => value.trunc() as usize,
+            Ok(_) => return CalcResult::new_error(Error::VALUE, cell, "Invalid byte count".into()),
             Err(error) => return error,
         };
         let new_text = match self.get_string(&args[3], cell) {
