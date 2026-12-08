@@ -40,11 +40,17 @@ def generate(output, kind, mode):
                     before = visible + suffix + '</w:t>' + delimiter
                     if xml.count(before) != 1:
                         raise ValueError(f'{original} does not have the expected Closing run')
-                    after = visible + end + blank + suffix[0] + end + second + suffix[1] + end
+                    left = visible + end + blank + suffix[0] + end
+                    tail = second + suffix[1] + end
                     if mode == 'bookmark':
-                        left = visible + end + blank + suffix[0] + end
-                        after = (left + '<w:bookmarkStart w:id="412" w:name="TabSuffix"/>'
-                                 + second + suffix[1] + end + '<w:bookmarkEnd w:id="412"/>')
+                        tail = ('<w:bookmarkStart w:id="412" w:name="TabSuffix"/>'
+                                + tail + '<w:bookmarkEnd w:id="412"/>')
+                    elif mode == 'hyperlink':
+                        tail = ('<w:hyperlink w:anchor="PictureTabTail" w:history="1">'
+                                + tail + '</w:hyperlink>'
+                                + '<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
+                                + '<w:bookmarkEnd w:id="419"/>')
+                    after = left + tail
                     if before_break:
                         after += '<w:r>' + delimiter
                     data = xml.replace(before, after).encode()
@@ -54,7 +60,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
