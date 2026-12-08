@@ -4414,6 +4414,20 @@ fn windows_excel_week_formatted_arguments_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_forecast_ets_gapped_confidence_window_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-confidence-window-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_confidence_window() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-confidence-window.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

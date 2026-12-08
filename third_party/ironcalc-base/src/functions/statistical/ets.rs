@@ -93,7 +93,7 @@ enum Steps {
         start_month: i64,
         start_day: u32,
         months: i64,
-        contiguous: bool,
+        calendar_confidence_window: bool,
     },
 }
 
@@ -229,7 +229,18 @@ impl Series {
                 .iter()
                 .map(|(month, _, _)| ((month - start_month) / every) as usize)
                 .collect();
-            let contiguous = positions.last() == Some(&(dates.len() - 1));
+            let length = positions[positions.len() - 1] + 1;
+            let missing = length - positions.len();
+            let one_step_intervals = positions
+                .windows(2)
+                .filter(|pair| pair[1] - pair[0] == 1)
+                .count();
+            // Excel keeps the multi-month window when one-step intervals are
+            // a majority and at most 30% of the calendar positions are missing.
+            let calendar_confidence_window = every == 1
+                || ((matches!(every, 3 | 6) || every % 12 == 0)
+                    && one_step_intervals > (positions.len() - 1) / 2
+                    && missing <= length * 3 / 10);
             // Excel reports the longest step in days.
             let step_size = dates
                 .windows(2)
@@ -243,7 +254,7 @@ impl Series {
                     start_month,
                     start_day: if month_ends { 31 } else { day },
                     months: every,
-                    contiguous,
+                    calendar_confidence_window,
                 },
                 step_size,
             )
@@ -319,11 +330,11 @@ impl Series {
                 from_previous > 0.001 && from_end.abs() > 0.001
             }
             Steps::Months {
-                months, contiguous, ..
-            } if months == 1 || (contiguous && (matches!(months, 3 | 6) || months % 12 == 0)) => {
-                preceding_months_length(self.end, months as u32)
-                    .is_some_and(|days| date > self.end - days && date != self.end)
-            }
+                months,
+                calendar_confidence_window: true,
+                ..
+            } => preceding_months_length(self.end, months as u32)
+                .is_some_and(|days| date > self.end - days && date != self.end),
             Steps::Months { .. } => true,
         }
     }
