@@ -451,7 +451,7 @@ impl<'a> Model<'a> {
         let value = self.evaluate_node_in_context(node, cell);
         if matches!(value, CalcResult::String(_)) {
             return self
-                .cast_to_formatted_argument_number(&value, cell)
+                .cast_to_localized_argument_number(&value, cell)
                 .map(NumberOrArray::Number);
         }
         self.as_number_or_array(value, cell)

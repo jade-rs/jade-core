@@ -1153,7 +1153,7 @@ impl<'a> Model<'a> {
         self.cast_date_serial(value, cell)
     }
 
-    pub(super) fn cast_to_localized_argument_number(
+    pub(crate) fn cast_to_localized_argument_number(
         &mut self,
         value: &CalcResult,
         cell: CellReferenceIndex,
@@ -1166,7 +1166,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    pub(super) fn formatted_scalar_number(&self, text: &str) -> Option<f64> {
+    pub(crate) fn formatted_scalar_number(&self, text: &str) -> Option<f64> {
         let text = super::japanese::to_halfwidth(text);
         parse_conversion_number_text(&text, self.locale)
             .or_else(|| parse_mixed_fraction_text(&text))
