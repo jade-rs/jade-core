@@ -231,8 +231,9 @@ fn acc_coup_days(settl: NaiveDate, mat: NaiveDate, freq: i32, basis: i32) -> Res
 fn compute_accrint(
     issue: NaiveDate,
     first_interest: NaiveDate,
+    first_interest_serial: i64,
     settlement: NaiveDate,
-    settles_after_first: bool,
+    settlement_serial: i64,
     rate: f64,
     par: f64,
     frequency: i32,
@@ -250,7 +251,7 @@ fn compute_accrint(
     // Coupon date immediately before settlement. When settlement is past
     // first_interest (only meaningful for the default calc_method) walk the
     // schedule forward to find it; otherwise it is the regular coupon start.
-    let pcd = if settles_after_first && calc_method {
+    let pcd = if settlement_serial > first_interest_serial && calc_method {
         acc_find_pcd_ncd(first_interest, settlement, num_months, end_month_bond)?.1
     } else {
         if reg_pcd.year() < 1900 {
@@ -261,7 +262,12 @@ fn compute_accrint(
 
     let first_date = if issue > pcd { issue } else { pcd };
     let days0 = acc_days_between(first_date, settlement, true, basis)?;
-    let coup_days0 = acc_coup_days(reg_pcd, first_interest, frequency, basis)?;
+    let coup_days0 = if basis == 1 && reg_pcd.year() < 1900 {
+        // Excel measures this forward coupon from serial zero.
+        first_interest_serial as f64
+    } else {
+        acc_coup_days(reg_pcd, first_interest, frequency, basis)?
+    };
     let mut acc = days0 / coup_days0;
 
     // Walk coupon periods backward from `pcd` toward `issue`.
@@ -418,8 +424,9 @@ impl<'a> Model<'a> {
         match compute_accrint(
             issue,
             first_interest,
+            first_interest_serial,
             settlement,
-            settlement_serial > first_interest_serial,
+            settlement_serial,
             rate,
             par,
             frequency,
