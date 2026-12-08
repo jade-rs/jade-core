@@ -41,7 +41,8 @@ fn datevalue_reads_regional_dates_for_days() {
         ("fr", "01/02/2024", "45323"),
         ("de", "1 MÄRZ 2024", "45352"),
         ("fr", "1 FÉVRIER 2024", "45323"),
-        ("de", "2024-02-01T06:45", "45323"),
+        ("de", "2024-02-01 06:45", "45323"),
+        ("de", "2024-02-01T06:45", "#VALUE!"),
     ] {
         let mut model = new_empty_model();
         model.set_locale(locale).unwrap();
@@ -63,19 +64,20 @@ fn datevalue_reads_regional_dates_for_days() {
 
 #[test]
 fn datevalue_preserves_month_names_and_date_spaces() {
-    for (text, days) in [
-        ("2 OCT 2023", "1"),
-        ("OCTOBER 2, 2023", "1"),
-        ("2-OCT-2023", "1"),
-        ("2 October 2023 06:45", "1"),
-        ("2023-10-02T06:45", "#VALUE!"),
+    for (text, date, days) in [
+        ("2 OCT 2023", "45201", "1"),
+        ("OCTOBER 2, 2023", "45201", "1"),
+        ("2-OCT-2023", "45201", "1"),
+        ("2 October 2023 06:45", "45201", "1"),
+        ("2023-10-02 06:45", "45201", "1"),
+        ("2023-10-02T06:45", "#VALUE!", "#VALUE!"),
     ] {
         let mut model = new_empty_model();
         model._set("A1", &format!("=DATEVALUE(\"{text}\")"));
         model._set("A2", &format!("=DAYS(\"{text}\",DATE(2023,10,1))"));
         model._set("A3", "=DATEVALUE(\"2 OCTOBER junk\")");
         model.evaluate();
-        assert_eq!(model._get_text("A1"), "45201", "{text}");
+        assert_eq!(model._get_text("A1"), date, "{text}");
         assert_eq!(model._get_text("A2"), days, "{text}");
         assert_eq!(model._get_text("A3"), "#VALUE!");
     }
