@@ -4618,6 +4618,13 @@ fn windows_excel_forecast_ets_numeric_observations() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_sparse_even_timeline() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_weeknum_text_origin_1900() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-weeknum-text-origin-1900.xlsx"
