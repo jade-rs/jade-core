@@ -1140,15 +1140,34 @@ impl<'a> Model<'a> {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_loan_arguments(args, cell, true, |[rate, per, nper, pv]| {
-            if nper == 0.0 {
-                return Err(CalcResult::new_error(
-                    Error::DIV,
-                    cell,
-                    "Division by 0".into(),
-                ));
+        self.map_scalar_arguments(args, cell, |model, values| {
+            let mut numbers = [0.0; 4];
+            for (number, value) in numbers.iter_mut().zip(values) {
+                *number = match model.cast_to_formatted_argument_number(value, cell) {
+                    Ok(number) => number,
+                    Err(error) => return error,
+                };
             }
-            Ok(pv * rate * (per / nper - 1.0))
+            let [rate, per, nper, pv] = numbers;
+            if nper.abs() < f64::MIN_POSITIVE {
+                return CalcResult::new_error(Error::DIV, cell, "Division by 0".into());
+            }
+
+            // Excel subtracts the periods before multiplying and divides last.
+            let flush_underflow = |number: f64| {
+                if number.is_subnormal() {
+                    0.0
+                } else {
+                    number
+                }
+            };
+            let remaining_value = flush_underflow((per - nper) * pv);
+            let interest = flush_underflow(remaining_value * rate);
+            let result = flush_underflow(interest / nper);
+            if !result.is_finite() {
+                return CalcResult::new_error(Error::NUM, cell, "Interest is out of range".into());
+            }
+            CalcResult::Number(result)
         })
     }
 

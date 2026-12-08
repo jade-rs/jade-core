@@ -3487,6 +3487,27 @@ fn windows_excel_rounding_legacy_multiple_boundaries_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_financial_arithmetic_order_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-financial-arithmetic-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_ispmt_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ispmt-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_ispmt_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ispmt-underflow.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
