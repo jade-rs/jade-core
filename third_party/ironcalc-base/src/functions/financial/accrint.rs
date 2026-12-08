@@ -232,6 +232,7 @@ fn compute_accrint(
     issue: NaiveDate,
     first_interest: NaiveDate,
     settlement: NaiveDate,
+    settles_after_first: bool,
     rate: f64,
     par: f64,
     frequency: i32,
@@ -249,9 +250,12 @@ fn compute_accrint(
     // Coupon date immediately before settlement. When settlement is past
     // first_interest (only meaningful for the default calc_method) walk the
     // schedule forward to find it; otherwise it is the regular coupon start.
-    let pcd = if settlement > first_interest && calc_method {
+    let pcd = if settles_after_first && calc_method {
         acc_find_pcd_ncd(first_interest, settlement, num_months, end_month_bond)?.1
     } else {
+        if reg_pcd.year() < 1900 {
+            return Err("Previous coupon date precedes Excel's calendar".into());
+        }
         reg_pcd
     };
 
@@ -412,6 +416,7 @@ impl<'a> Model<'a> {
             issue,
             first_interest,
             settlement,
+            settlement_serial > first_interest_serial,
             rate,
             par,
             frequency,
