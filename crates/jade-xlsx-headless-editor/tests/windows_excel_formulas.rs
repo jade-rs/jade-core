@@ -5636,6 +5636,13 @@ fn windows_excel_forecast_linear_localized_target_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_legacy_lookup_flag_scalarization() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-flag-scalarization.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

@@ -521,11 +521,11 @@ impl<'a> Model<'a> {
         self.table_lookup(args, cell, false)
     }
 
-    fn table_lookup_index(
+    fn table_lookup_scalar_operand(
         &mut self,
         argument: &Node,
         cell: CellReferenceIndex,
-    ) -> Result<Option<i32>, CalcResult> {
+    ) -> (Option<CalcResult>, bool) {
         let (value, referenced) = self.evaluate_operand_with_reference_origin(argument, cell);
         let collection = referenced || matches!(value, CalcResult::Array(_));
         let value = match value {
@@ -539,6 +539,15 @@ impl<'a> Model<'a> {
                 .map(|item| array_node_to_calc_result(item, cell)),
             value => Some(value),
         };
+        (value, collection)
+    }
+
+    fn table_lookup_index(
+        &mut self,
+        argument: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<i32>, CalcResult> {
+        let (value, collection) = self.table_lookup_scalar_operand(argument, cell);
         let Some(value) = value else {
             return Ok(None);
         };
@@ -585,12 +594,17 @@ impl<'a> Model<'a> {
             Ok(index) => index,
             Err(error) => return error,
         };
-        let approximate = match args.get(3) {
-            Some(argument) => match self.get_boolean(argument, cell) {
+        let approximate = if let Some(argument) = args.get(3) {
+            let (value, _) = self.table_lookup_scalar_operand(argument, cell);
+            let Some(value) = value else {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected boolean".into());
+            };
+            match self.cast_to_bool(value, cell) {
                 Ok(value) => value,
                 Err(error) => return error,
-            },
-            None => true,
+            }
+        } else {
+            true
         };
 
         let not_found = CalcResult::new_error(Error::NA, cell, "Not found".into());
