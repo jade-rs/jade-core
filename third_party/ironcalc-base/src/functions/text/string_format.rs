@@ -66,17 +66,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut operands = Vec::with_capacity(3);
-        for arg in args {
-            match self.text_arg(arg, cell) {
-                Ok(value) => operands.push(value),
-                Err(error) => return error,
-            }
-        }
-        if operands.len() == 1 {
-            operands.push(TextArg::Scalar(ArrayNode::Number(2.0)));
-        }
-        if operands.len() == 2 {
-            operands.push(TextArg::Scalar(ArrayNode::Boolean(false)));
+        for index in 0..3 {
+            let value = match args.get(index) {
+                Some(arg) if index != 1 || !matches!(arg, Node::EmptyArgKind) => {
+                    match self.text_arg(arg, cell) {
+                        Ok(value) => value,
+                        Err(error) => return error,
+                    }
+                }
+                _ if index == 1 => TextArg::Scalar(ArrayNode::Number(2.0)),
+                _ => TextArg::Scalar(ArrayNode::Boolean(false)),
+            };
+            operands.push(value);
         }
         let refs: Vec<_> = operands.iter().collect();
         broadcast_text(cell, &refs, |i, j| {
@@ -112,7 +113,7 @@ impl<'a> Model<'a> {
                 } else {
                     format!("${text}")
                 }
-            } else if value < 0.0 {
+            } else if value < 0.0 && text.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
                 format!("-{text}")
             } else {
                 text

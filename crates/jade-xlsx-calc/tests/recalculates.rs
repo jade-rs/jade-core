@@ -3030,8 +3030,8 @@ fn fixed_and_dollar_array_decimal_errors_do_not_discard_other_elements() {
         &[
             CellValue::Text("{\"1\",\"1.00\",#VALUE!,#N/A}".into()),
             CellValue::Text("{\"$1\",\"$1.00\",#VALUE!,#N/A}".into()),
-            CellValue::Text("{\"1\",\"2\"}".into()),
-            CellValue::Text("{\"$1\",\"$2\"}".into()),
+            CellValue::Text("{\"1.00\",\"2.00\"}".into()),
+            CellValue::Text("{\"$1.00\",\"$2.00\"}".into()),
         ],
         false,
     );
