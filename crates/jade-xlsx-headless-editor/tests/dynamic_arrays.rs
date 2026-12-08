@@ -231,6 +231,89 @@ fn entered_index_vector_selections_save_scalar_and_spill_modes() {
 }
 
 #[test]
+fn entered_indirect_retains_ordinary_intersection_and_actual_spills() {
+    const CASES: &str = "Cases";
+    let mut workbook = HeadlessWorkbook::open(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-reference-arguments.xlsx"
+    ))
+    .unwrap();
+    workbook
+        .set_defined_name(&jade_xlsx_reader::DefinedName {
+            name: "F1048577".into(),
+            formula: "Cases!$F$9:$F$10".into(),
+            local_sheet_index: None,
+            hidden: false,
+        })
+        .unwrap();
+    let ordinary_rows = [100, 104, 116, 117, 118, 120, 121];
+    let mut edits: Vec<_> = ordinary_rows
+        .iter()
+        .map(|row| {
+            let formula = workbook
+                .cell(CASES, &format!("B{row}"))
+                .unwrap()
+                .formula
+                .unwrap();
+            (format!("C{row}"), CellInput::Formula(formula))
+        })
+        .collect();
+    edits.extend(
+        [
+            ("J1", "INDIRECT(\"F9:F10\")"),
+            ("J4", "ROW(INDIRECT(\"F9:F10\"))"),
+            ("J7", "SUM(INDIRECT(\"F9:F10\"))"),
+            ("J10", "SUM(INDIRECT(IF(F119:F120,\"F10\",\"F9\")))"),
+            ("J12", "SUM(INDIRECT(@F115:F116))"),
+            ("J16", "ROW(INDIRECT(\"F1048577\"))"),
+        ]
+        .map(|(address, formula)| (address.into(), CellInput::Formula(formula.into()))),
+    );
+    workbook.set_cells(CASES, &edits).unwrap();
+
+    let saved = workbook.export_bytes().unwrap();
+    let reopened = HeadlessWorkbook::open_for_editing(&saved).unwrap();
+    for row in ordinary_rows {
+        let expected = reopened.cell(CASES, &format!("B{row}")).unwrap();
+        let actual = reopened.cell(CASES, &format!("C{row}")).unwrap();
+        assert_eq!(
+            (actual.kind, actual.number, actual.text),
+            (expected.kind, expected.number, expected.text),
+            "C{row}"
+        );
+    }
+    for (address, expected) in [
+        ("J1", "8"),
+        ("J2", "2"),
+        ("J4", "9"),
+        ("J5", "10"),
+        ("J7", "10"),
+        ("J10", "2"),
+        ("J12", "#VALUE!"),
+        ("J16", "9"),
+        ("J17", "10"),
+    ] {
+        assert_eq!(reopened.cell(CASES, address).unwrap().display, expected);
+    }
+    let explicit_intersection = reopened.cell(CASES, "J12").unwrap().formula.unwrap();
+    assert!(explicit_intersection.contains('@') || explicit_intersection.contains("SINGLE("));
+    let ranges: Vec<_> = reopened.workbook().sheets[0]
+        .array_formulas
+        .iter()
+        .map(|array| (array.anchor, array.range))
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            ("J1", "J1:J2"),
+            ("J4", "J4:J5"),
+            ("J10", "J10"),
+            ("J16", "J16:J17"),
+        ]
+        .map(|(anchor, cells)| (CellRef::parse(anchor).unwrap(), range(cells)))
+    );
+}
+
+#[test]
 fn a_typed_spill_fills_its_cells_and_is_saved_as_one() {
     let mut book = book();
     book.set(SHEET, "J1", CellInput::Formula("SEQUENCE(3)".into()))
