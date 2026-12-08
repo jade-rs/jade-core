@@ -179,7 +179,7 @@ impl<'a> Model<'a> {
             if matches!(value, CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
             }
-            let number = match model.cast_to_formatted_argument_number(&value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.abs().trunc(),
                 Err(error) => return error,
             };
