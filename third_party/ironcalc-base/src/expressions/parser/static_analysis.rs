@@ -99,11 +99,15 @@ fn accepts_scalar_argument_without_intersection(
             && matches!(
                 kind,
                 Function::Value
+                    | Function::Find
+                    | Function::Findb
                     | Function::Leftb
                     | Function::Lenb
                     | Function::Midb
                     | Function::Replaceb
                     | Function::Rightb
+                    | Function::Search
+                    | Function::Searchb
             ))
 }
 
