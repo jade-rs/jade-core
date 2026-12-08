@@ -87,7 +87,7 @@ impl Aggregation {
 #[derive(Debug, Clone, PartialEq)]
 enum Steps {
     /// A constant step in the timeline's own units from `start`.
-    Even { start: f64, step: f64 },
+    Even { start: f64, end: f64, step: f64 },
     /// Dates a whole number of months apart, on the same day of the month.
     Months {
         start_month: i64,
@@ -191,6 +191,7 @@ impl Series {
                 positions,
                 Steps::Even {
                     start: dates[0],
+                    end: dates[dates.len() - 1],
                     step,
                 },
                 step,
@@ -280,7 +281,7 @@ impl Series {
     /// Where `date` falls on the series, in steps from its first point.
     pub(crate) fn position(&self, date: f64) -> Option<f64> {
         match &self.steps {
-            Steps::Even { start, step } => Some((date - start) / step),
+            Steps::Even { start, step, .. } => Some((date - start) / step),
             Steps::Months {
                 start_month,
                 start_day,
@@ -293,6 +294,16 @@ impl Series {
                 Some(((month - start_month) as f64 + offset) / *months as f64)
             }
         }
+    }
+
+    pub(crate) fn accepts_confidence_target(&self, date: f64) -> bool {
+        let Steps::Even { end, step, .. } = self.steps else {
+            return true;
+        };
+        // Excel measures both endpoint tolerances in units of the series step.
+        let from_previous = (date - (end - step)) / step;
+        let from_end = (date - end) / step;
+        from_previous > 0.001 && from_end.abs() > 0.001
     }
 }
 
