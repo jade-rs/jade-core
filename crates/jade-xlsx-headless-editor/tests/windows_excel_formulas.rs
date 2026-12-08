@@ -4792,6 +4792,20 @@ fn windows_excel_value_clock_milliseconds_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_datevalue_clock_and_partial_date_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-clock-and-partial-date-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datevalue_clock_and_partial_date_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-clock-and-partial-date-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

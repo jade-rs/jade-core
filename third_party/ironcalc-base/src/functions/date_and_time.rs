@@ -749,6 +749,13 @@ fn parse_year_simple(year_str: &str) -> Result<i32, String> {
     }
 }
 
+fn iso_clock_separator(text: &str) -> Option<usize> {
+    text.as_bytes()
+        .windows(3)
+        .position(|part| part[0].is_ascii_digit() && part[1] == b'T' && part[2].is_ascii_digit())
+        .map(|idx| idx + 1)
+}
+
 pub(crate) fn parse_datevalue_text(
     value: &str,
     locale: &crate::locale::Locale,
@@ -756,12 +763,7 @@ pub(crate) fn parse_datevalue_text(
     // A month name can contain T and dates can contain spaces. Only remove
     // an ISO time separator or the whitespace preceding a clock value.
     let mut date_str = value.trim();
-    if let Some(idx) = date_str
-        .as_bytes()
-        .windows(3)
-        .position(|part| part[0].is_ascii_digit() && part[1] == b'T' && part[2].is_ascii_digit())
-        .map(|idx| idx + 1)
-    {
+    if let Some(idx) = iso_clock_separator(date_str) {
         date_str = &date_str[..idx];
     }
     if let Some(idx) = date_str.find(':') {
@@ -1822,11 +1824,20 @@ impl<'a> Model<'a> {
     fn datevalue_serial(&self, text: &str) -> Option<i32> {
         let text = super::japanese::to_halfwidth(text);
         let text = text.trim();
+        if iso_clock_separator(text).is_some() {
+            return None;
+        }
+        if let Some(clock) = parse_timevalue_clock(text) {
+            return Some(clock.floor() as i32);
+        }
         let (date, extra_days) = match split_worksheet_date_clock(text) {
             Some((date, clock)) => (date, parse_timevalue_clock(clock)?.floor() as i32),
             None => (text, 0),
         };
-        self.datevalue_calendar_serial(date)?
+        self.datevalue_calendar_serial(date)
+            .or_else(|| {
+                parse_holiday_without_year(date, self.locale, &self.tz).map(|serial| serial as i32)
+            })?
             .checked_add(extra_days)
     }
 
