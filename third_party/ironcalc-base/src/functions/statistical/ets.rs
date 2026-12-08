@@ -376,15 +376,17 @@ impl Series {
         if length > 1_000_000 {
             return Err(EtsError::Number);
         }
-        if matches!(steps, Steps::Even { .. })
-            && length - positions.len() > length * 3 / 10
-            && positions
+        if matches!(steps, Steps::Even { .. }) {
+            let one_step_intervals = positions
                 .windows(2)
                 .filter(|pair| pair[1] - pair[0] == 1)
-                .count()
-                > (positions.len() - 1) / 2
-        {
-            return Err(EtsError::Number);
+                .count();
+            let intervals = positions.len() - 1;
+            if one_step_intervals * 2 == intervals
+                || (one_step_intervals > intervals / 2 && length - positions.len() > length * 3 / 10)
+            {
+                return Err(EtsError::Number);
+            }
         }
         let mut regular: Vec<Option<f64>> = vec![None; length];
         for (position, value) in positions.iter().zip(aggregated) {
