@@ -3851,6 +3851,13 @@ fn windows_excel_db_fractional_period_bounds() {
     ));
 }
 
+#[test]
+fn windows_excel_ddb_direct_depreciation() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ddb-direct-depreciation.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
