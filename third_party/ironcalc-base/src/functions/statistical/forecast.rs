@@ -149,10 +149,10 @@ impl<'a> Model<'a> {
         node: &Node,
         series: &ets::Series,
         cell: CellReferenceIndex,
-    ) -> Result<f64, CalcResult> {
+    ) -> Result<(f64, f64), CalcResult> {
         let target = self.get_formatted_argument_number(node, cell)?;
         match series.position(target) {
-            Some(position) if position >= 0.0 && position.is_finite() => Ok(position),
+            Some(position) if position >= 0.0 && position.is_finite() => Ok((target, position)),
             _ => Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -175,7 +175,7 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         match self.ets_target(&args[0], &series, cell) {
-            Ok(position) => CalcResult::Number(smoothed.forecast(position)),
+            Ok((_, position)) => CalcResult::Number(smoothed.forecast(position)),
             Err(error) => error,
         }
     }
@@ -209,7 +209,14 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
         let position = match self.ets_target(&args[0], &series, cell) {
-            Ok(position) => position,
+            Ok((target, position)) if series.accepts_confidence_target(target) => position,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "The confidence interval is unavailable at the target date".to_string(),
+                );
+            }
             Err(error) => return error,
         };
         let z = match Normal::new(0.0, 1.0) {
