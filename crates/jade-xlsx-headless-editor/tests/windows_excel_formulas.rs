@@ -3399,6 +3399,13 @@ fn windows_excel_legacy_lookup_indices_matches() {
 }
 
 #[test]
+fn legacy_lookup_formatted_indices_match_windows_excel() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-formatted-indices.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_unary_coercion_arrays() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-unary-coercion-arrays.xlsx"

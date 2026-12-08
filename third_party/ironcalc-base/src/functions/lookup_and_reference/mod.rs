@@ -545,7 +545,7 @@ impl<'a> Model<'a> {
             }
             _ => None,
         };
-        let index = match self.get_number_with_finite_text(&args[2], cell) {
+        let index = match self.get_formatted_argument_number(&args[2], cell) {
             // Excel rounds up just below an integer before truncating the index.
             Ok(value) => (value + 0.000_000_238_42).floor() as i32,
             Err(error) => return error,
