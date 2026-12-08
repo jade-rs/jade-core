@@ -201,6 +201,36 @@ fn range(reference: &str) -> CellRange {
 }
 
 #[test]
+fn entered_index_vector_selections_save_scalar_and_spill_modes() {
+    let mut workbook = book();
+    let formulas = [
+        ("J1", "TYPE(HOUR(INDEX({2;3},1)))"),
+        ("J2", "TYPE(MINUTE(INDEX({2;3},1)))"),
+        ("J3", "TYPE(SECOND(INDEX({2;3},1)))"),
+        ("J4", "TYPE(HOUR(INDEX({2,3},1)))"),
+        ("J5", "TYPE(HOUR({2}))"),
+        ("J7", "INDEX({2;3},0)"),
+    ];
+    workbook
+        .set_cells(
+            SHEET,
+            &formulas
+                .map(|(address, formula)| (address.into(), CellInput::Formula(formula.into()))),
+        )
+        .unwrap();
+    let saved = workbook.export_bytes().unwrap();
+    let reopened = HeadlessWorkbook::open_for_editing(&saved).unwrap();
+    assert_eq!(
+        column(&reopened, &["J1", "J2", "J3", "J4", "J5", "J7", "J8"]),
+        ["1", "1", "1", "1", "64", "2", "3"]
+    );
+    assert_eq!(
+        array_ranges(&reopened),
+        [(CellRef::parse("J7").unwrap(), range("J7:J8"))]
+    );
+}
+
+#[test]
 fn a_typed_spill_fills_its_cells_and_is_saved_as_one() {
     let mut book = book();
     book.set(SHEET, "J1", CellInput::Formula("SEQUENCE(3)".into()))
