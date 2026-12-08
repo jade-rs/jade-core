@@ -1236,7 +1236,8 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| match value {
+        self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| match value
+        {
             CalcResult::String(text) => {
                 let currency = model.locale.currency.symbol.as_str();
                 let mut currencies = vec!["$", "€"];

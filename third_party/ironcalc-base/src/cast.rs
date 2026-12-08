@@ -208,6 +208,20 @@ impl<'a> Model<'a> {
         self.map_scalar_values_with_references(node, cell, BroadcastReferences::Arrays, map)
     }
 
+    pub(crate) fn map_scalar_values_with_singleton_references(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        map: impl FnMut(&mut Self, CalcResult) -> CalcResult,
+    ) -> CalcResult {
+        self.map_scalar_values_with_references(
+            node,
+            cell,
+            BroadcastReferences::ScalarSingletons,
+            map,
+        )
+    }
+
     pub(crate) fn map_scalar_values_at_reference_origin(
         &mut self,
         node: &Node,
