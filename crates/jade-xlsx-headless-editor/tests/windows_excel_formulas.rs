@@ -3150,6 +3150,20 @@ fn windows_excel_legacy_lookup_indices_matches() {
     ));
 }
 
+#[test]
+fn windows_excel_unary_coercion_arrays() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-coercion-arrays.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_finite_number_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-finite-number-text.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
