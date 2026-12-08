@@ -15,7 +15,7 @@ impl<'a> Model<'a> {
         if data.is_error() {
             return data;
         }
-        let percent = match self.get_number(&args[1], cell) {
+        let percent = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(v) => v,
             Err(e) => return e,
         };
