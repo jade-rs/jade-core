@@ -142,7 +142,11 @@ fn beta_symmetric_lower(distribution: &Beta, x: f64) -> f64 {
     base * sum
 }
 
-fn invert_beta_tail(probability: f64, limit: f64, cumulative: impl Fn(f64) -> f64) -> f64 {
+pub(super) fn invert_beta_tail(
+    probability: f64,
+    limit: f64,
+    cumulative: impl Fn(f64) -> f64,
+) -> f64 {
     let mut low = 0_u64;
     let mut high = limit.to_bits();
     while high - low > 1 {

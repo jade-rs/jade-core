@@ -3953,6 +3953,13 @@ fn windows_excel_vdb_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_student_inverse_tiny_probabilities() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-student-inverse-tiny-probabilities.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
