@@ -113,6 +113,7 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Date
                     | Function::Day
                     | Function::Degrees
+                    | Function::ErrorType
                     | Function::Even
                     | Function::Exact
                     | Function::Exp
@@ -168,6 +169,7 @@ fn accepts_scalar_argument_without_intersection(
                     | Function::Text
                     | Function::Time
                     | Function::Trim
+                    | Function::Type
                     | Function::Trunc
                     | Function::Unichar
                     | Function::Unicode
@@ -1266,7 +1268,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Istext => args_signature_scalars(arg_count, 1, 0),
         Function::Na => args_signature_no_args(arg_count),
         Function::Sheet | Function::Sheets => args_signature_one_vector(arg_count),
-        Function::Type => args_signature_one_vector(arg_count),
+        Function::Type => args_signature_scalars(arg_count, 1, 0),
         Function::Address => args_signature_address(arg_count),
         Function::Areas => args_signature_one_vector(arg_count),
         Function::Choosecols => args_signature_choosecols(arg_count),
