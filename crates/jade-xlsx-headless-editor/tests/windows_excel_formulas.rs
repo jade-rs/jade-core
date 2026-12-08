@@ -1471,6 +1471,13 @@ fn windows_excel_chisq_nearzero() {
 }
 
 #[test]
+fn windows_excel_f_weighted_overflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-weighted-overflow.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_f_inverse_boundaries() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-f-inverse-boundaries.xlsx"
