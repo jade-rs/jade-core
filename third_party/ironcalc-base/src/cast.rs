@@ -446,56 +446,30 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Applies a scalar numeric transform element-wise over a node that may evaluate
-    /// to a number, a range, or an array. Mirrors the `single_number_fn!` /
-    /// `date_part_fn!` macros but accepts a closure, so callers can capture extra
-    /// scalar arguments (e.g. WEEKDAY's `return_type`) or use non-arithmetic
-    /// transforms (e.g. date helpers).
-    ///
-    /// Element coercion matches the rest of the array machinery: booleans → 0/1,
-    /// empty → 0, strings are parsed with `cast_number` (`#VALUE!` if they don't
-    /// parse), and errors propagate.
+    /// Applies a scalar numeric transform to values from a scalar, array, or range.
     pub(crate) fn apply_number_unary(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
         op: impl Fn(f64) -> Result<f64, Error>,
     ) -> CalcResult {
-        match self.get_number_or_array(node, cell) {
-            Ok(NumberOrArray::Number(f)) => match op(f) {
-                Ok(x) => CalcResult::Number(x),
-                Err(e) => CalcResult::new_error(e, cell, String::new()),
-            },
-            Ok(NumberOrArray::Array(a)) => {
-                let mut array = Vec::with_capacity(a.len());
-                for row in a {
-                    let mut data_row = Vec::with_capacity(row.len());
-                    for value in row {
-                        let n = match value {
-                            ArrayNode::Number(n) => Some(n),
-                            ArrayNode::Boolean(b) => Some(if b { 1.0 } else { 0.0 }),
-                            ArrayNode::Empty => Some(0.0),
-                            ArrayNode::String(s) => self.cast_number(&s),
-                            ArrayNode::Error(e) => {
-                                data_row.push(ArrayNode::Error(e));
-                                continue;
-                            }
-                        };
-                        let out = match n {
-                            Some(f) => match op(f) {
-                                Ok(x) => ArrayNode::Number(x),
-                                Err(e) => ArrayNode::Error(e),
-                            },
-                            None => ArrayNode::Error(Error::VALUE),
-                        };
-                        data_row.push(out);
-                    }
-                    array.push(data_row);
-                }
-                CalcResult::Array(array)
+        self.map_scalar_values(node, cell, |model, value| {
+            if matches!(value, CalcResult::Lambda(_)) {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "LAMBDA cannot be used as a number".to_string(),
+                );
             }
-            Err(e) => e,
-        }
+            let number = match model.cast_to_number_with_finite_text(value, cell) {
+                Ok(number) => number,
+                Err(error) => return error,
+            };
+            match op(number) {
+                Ok(number) => CalcResult::Number(number),
+                Err(error) => CalcResult::new_error(error, cell, String::new()),
+            }
+        })
     }
 
     pub(crate) fn get_number(

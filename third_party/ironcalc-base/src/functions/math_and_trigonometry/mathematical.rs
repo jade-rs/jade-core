@@ -776,11 +776,21 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::sqrt(f))
     });
-    single_number_fn!(fn_sqrtpi, |f: f64| if f < 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok((f * PI).sqrt())
-    });
+    pub(crate) fn fn_sqrtpi(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        self.map_scalar_values(&args[0], cell, |model, value| {
+            if matches!(value, CalcResult::Boolean(_)) {
+                return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
+            }
+            let number = match model.cast_to_number_with_finite_text(value, cell) {
+                Ok(number) => number,
+                Err(error) => return error,
+            };
+            CalcResult::from_number((number * PI).sqrt(), cell)
+        })
+    }
 
     single_number_fn!(fn_acot, |f| {
         let v = f64::atan(1.0 / f);
