@@ -5,7 +5,7 @@ use crate::{
         parser::Node, token::Error, types::CellReferenceIndex, utils::parse_reference_a1,
     },
     formatter::format::parse_mixed_fraction_text,
-    functions::date_and_time::parse_timevalue_clock,
+    functions::{date_and_time::parse_timevalue_clock, japanese::to_halfwidth},
     model::Model,
 };
 
@@ -70,6 +70,27 @@ fn address_sheet_prefix(name: &str) -> String {
 impl<'a> Model<'a> {
     // ── ADDRESS ───────────────────────────────────────────────────────────────
 
+    fn address_dated_clock_number(&self, text: &str) -> Option<f64> {
+        let normalized = to_halfwidth(text);
+        let (date, clock) = normalized.split_once(' ')?;
+        let separator = if date.contains('/') { '/' } else { '-' };
+        let mut parts = date.split(separator);
+        let year = parts.next()?;
+        let month = parts.next()?;
+        let month_or_day = |part: &str| {
+            (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if year.len() != 4
+            || !year.bytes().all(|byte| byte.is_ascii_digit())
+            || !month_or_day(month)
+            || parts.next().is_some_and(|day| !month_or_day(day))
+            || parts.next().is_some()
+        {
+            return None;
+        }
+        Some(self.conversion_temporal_number(date)? + parse_timevalue_clock(clock)?)
+    }
+
     fn get_address_number(
         &mut self,
         node: &Node,
@@ -81,7 +102,7 @@ impl<'a> Model<'a> {
                 if text.starts_with(char::is_whitespace) {
                     return None;
                 }
-                parse_timevalue_clock(text)
+                parse_timevalue_clock(text).or_else(|| self.address_dated_clock_number(text))
             });
             if let Some(number) = number {
                 return Ok(number);
