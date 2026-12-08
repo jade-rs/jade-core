@@ -21197,8 +21197,55 @@ where
                     {
                         self.float_lookahead_pin = None;
                     }
-                    // If we overflowed onto the next page while rendering this element, stop ASAP.
-                    if self.layout_limit_reached() {
+                    let stop_rejected_band = cfg!(target_os = "windows")
+                        && self.band_redraw_escalate
+                        && self.band_redraw_clip_active
+                        && self.band_redraw_edited_paragraph.is_some_and(|edited| {
+                            self.paragraph_counter.checked_sub(1) == Some(edited)
+                        })
+                        && self.host.requires_full_page_repaint_without_band()
+                        && self.edit_render_this_pass
+                        && !self.render_skip_draw
+                        && !preserve_pixel_pagination
+                        && !self.last_fast_replay_stable
+                        && trailing_join_band.is_none()
+                        && self.paragraph_join_last.is_none()
+                        && self.paragraph_join_surfaces.is_empty()
+                        && render_entry_layout_page_limit == Some(1)
+                        && authoritative_page_count > 1
+                        && self.current_page_number == 1
+                        && seek_snapshot.is_none()
+                        && sections.len() == 1
+                        && self.column_layout.count() == 1
+                        && !crate::word_document::manuscript::manuscript_is_vertical(
+                            self.current_text_direction,
+                        )
+                        && !self.any_section_valign_enabled()
+                        && !horizontal_float_wrap
+                        && !self.document_has_notes
+                        && !self.document_has_comments
+                        && !self.auxiliary_story_capture_mode.enabled()
+                        && !self.structure.borrow().enabled
+                        && self.style_ref_style_ids.borrow().is_empty()
+                        && self.active_header_lines().is_none_or(<[_]>::is_empty)
+                        && self.active_footer_lines().is_none_or(<[_]>::is_empty)
+                        && self
+                            .active_header_body()
+                            .is_none_or(|body| body.elements.is_empty())
+                        && self
+                            .active_footer_body()
+                            .is_none_or(|body| body.elements.is_empty())
+                        && document.alt_chunks.is_empty()
+                        && body_element_index + 1 < end
+                        && body.elements.iter().all(|element| {
+                            element.as_paragraph().is_some_and(|paragraph| {
+                                paragraph.properties.as_ref().is_none_or(|props| {
+                                    props.frame.is_none() && props.drop_cap.is_none()
+                                }) && !paragraph_has_floating_or_math(paragraph)
+                                    && paragraph.runs.iter().all(|run| run.field.is_none())
+                            })
+                        });
+                    if self.layout_limit_reached() || stop_rejected_band {
                         truncated = true;
                         break 'sections;
                     }
