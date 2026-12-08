@@ -5,6 +5,7 @@ use crate::{
         parser::Node, token::Error, types::CellReferenceIndex, utils::parse_reference_a1,
     },
     formatter::format::parse_mixed_fraction_text,
+    functions::date_and_time::parse_timevalue_clock,
     model::Model,
 };
 
@@ -60,7 +61,13 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         let value = self.evaluate_node_in_context(node, cell);
         if let CalcResult::String(text) = &value {
-            if let Some(number) = parse_mixed_fraction_text(text) {
+            let number = parse_mixed_fraction_text(text).or_else(|| {
+                if text.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                parse_timevalue_clock(text)
+            });
+            if let Some(number) = number {
                 return Ok(number);
             }
         }

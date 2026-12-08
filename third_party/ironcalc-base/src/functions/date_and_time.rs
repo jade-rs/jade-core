@@ -582,7 +582,7 @@ fn parse_conversion_clock(clock: &str) -> Option<f64> {
     Some((total_seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64))
 }
 
-fn parse_timevalue_clock(text: &str) -> Option<f64> {
+pub(super) fn parse_timevalue_clock(text: &str) -> Option<f64> {
     let text = super::japanese::to_halfwidth(text);
     let text = text.trim_matches(' ');
     if text
@@ -614,6 +614,7 @@ fn parse_timevalue_clock(text: &str) -> Option<f64> {
         matches!((second, third), (Some(field), None | Some("")) if has_fraction(field));
     let (hours, minutes, seconds) = match (second, third) {
         (None, None) if meridiem.is_some() => (first, "0", "0"),
+        (Some(field), Some("")) if field.ends_with('.') => return None,
         (Some(second), _) if elapsed_minutes => ("0", first, second),
         (Some(""), None) => (first, "0", "0"),
         (Some(second), third) => (
