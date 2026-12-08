@@ -645,6 +645,8 @@ impl<'a> Model<'a> {
         let left_result = self.evaluate_node_with_reference(left, cell);
         let right_result = self.evaluate_node_with_reference(right, cell);
         match (left_result, right_result) {
+            (error @ CalcResult::Error { .. }, _)
+            | (CalcResult::Range { .. }, error @ CalcResult::Error { .. }) => error,
             (
                 CalcResult::Range {
                     left: left1,

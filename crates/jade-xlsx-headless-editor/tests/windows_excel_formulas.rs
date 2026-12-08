@@ -32,6 +32,13 @@ fn windows_excel_reference_union_scalars() {
     ));
 }
 
+#[test]
+fn windows_excel_range_endpoint_errors() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-range-endpoint-errors.xlsx"
+    ));
+}
+
 fn compare_imported_and_reauthored_formulas(bytes: &[u8]) {
     compare_formulas(bytes);
     compare_imported_formulas(bytes);
