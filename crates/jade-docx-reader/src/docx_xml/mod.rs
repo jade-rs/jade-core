@@ -650,7 +650,7 @@ impl DocxXmlDocument {
             }
         }
         let mut path = Vec::new();
-        Self::find_path(&self.root, id, &mut path).then(|| Cow::Owned(path))
+        Self::find_path(&self.root, id, &mut path).then_some(Cow::Owned(path))
     }
 
     /// 親要素の ID を返す。ルートの場合は `None`。
