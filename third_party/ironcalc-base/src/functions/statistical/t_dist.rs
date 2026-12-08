@@ -390,7 +390,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if !(0.0..=1.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
+        if !(0.0..2.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -399,7 +399,8 @@ impl<'a> Model<'a> {
         }
 
         // The two-tailed worksheet function checks the probability in one tail.
-        student_inverse_result(p, p * 0.5, df, 1.0, cell)
+        let (probability, sign) = if p > 1.0 { (2.0 - p, -1.0) } else { (p, 1.0) };
+        student_inverse_result(probability, probability * 0.5, df, sign, cell)
     }
 
     // T.TEST(array1, array2, tails, type)
