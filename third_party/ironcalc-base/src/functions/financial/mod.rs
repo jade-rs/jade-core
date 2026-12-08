@@ -226,7 +226,21 @@ fn compute_ppmt(
         return Ok(payment);
     }
 
-    // Compute the principal directly so subtracting the interest does not cancel it.
+    let principal = installment_principal(rate, period, period_count, total_value, period_start);
+    if !principal.is_finite() {
+        return Err((Error::NUM, "Invalid result".to_string()));
+    }
+    Ok(principal)
+}
+
+// Compute the principal directly so subtracting the interest does not cancel it.
+fn installment_principal(
+    rate: f64,
+    period: f64,
+    period_count: f64,
+    total_value: f64,
+    period_start: bool,
+) -> f64 {
     let log_rate = rate.ln_1p();
     let elapsed = period - if period_start { 2.0 } else { 1.0 };
     let full_growth = period_count * log_rate;
@@ -238,11 +252,7 @@ fn compute_ppmt(
     } else {
         ((elapsed * log_rate).exp(), -rate / full_growth.exp_m1())
     };
-    let principal = total_value * rate_factor * growth;
-    if !principal.is_finite() {
-        return Err((Error::NUM, "Invalid result".to_string()));
-    }
-    Ok(principal)
+    total_value * rate_factor * growth
 }
 
 // These formulas revolve around compound interest and annuities.
@@ -1783,21 +1793,59 @@ impl<'a> Model<'a> {
                 if first > last {
                     return Ok(0.0);
                 }
-                let payment = compute_payment(rate, nper, pv, 0.0, period_start)
-                    .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
-                let mut total_principal = 0.0;
-                for period in first..=last {
-                    let interest = compute_installment_interest(
-                        rate,
-                        f64::from(period),
-                        nper,
-                        pv,
-                        period_start,
-                        payment,
-                    )
-                    .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
-                    total_principal += payment - interest;
-                }
+                let payment = || {
+                    compute_payment(rate, nper, pv, 0.0, period_start)
+                        .map_err(|(error, message)| CalcResult::new_error(error, cell, message))
+                };
+                let full_growth = nper * rate.ln_1p();
+                // Once interest can exceed half a payment, subtracting it can erase
+                // the much smaller principal. Preserve Excel's accumulation order
+                // for short, low-rate loans, where that subtraction is well conditioned.
+                let (total_principal, payment) = if full_growth > std::f64::consts::LN_2 {
+                    let total_principal = (first..=last)
+                        .map(|period| {
+                            if period == 1 && period_start {
+                                let discount = -(-full_growth).exp_m1();
+                                -pv * (rate / (1.0 + rate)) / discount
+                            } else {
+                                installment_principal(
+                                    rate,
+                                    f64::from(period),
+                                    nper,
+                                    pv,
+                                    period_start,
+                                )
+                            }
+                        })
+                        .sum::<f64>();
+                    if !total_principal.is_finite() {
+                        return Err(CalcResult::new_error(
+                            Error::NUM,
+                            cell,
+                            "Invalid result".into(),
+                        ));
+                    }
+                    if principal {
+                        return Ok(total_principal);
+                    }
+                    (total_principal, payment()?)
+                } else {
+                    let payment = payment()?;
+                    let mut total_principal = 0.0;
+                    for period in first..=last {
+                        let interest = compute_installment_interest(
+                            rate,
+                            f64::from(period),
+                            nper,
+                            pv,
+                            period_start,
+                            payment,
+                        )
+                        .map_err(|(error, message)| CalcResult::new_error(error, cell, message))?;
+                        total_principal += payment - interest;
+                    }
+                    (total_principal, payment)
+                };
                 Ok(if principal {
                     total_principal
                 } else {
