@@ -554,15 +554,6 @@ impl<'a> Model<'a> {
         self.cast_to_number(result, cell)
     }
 
-    pub(crate) fn get_number_with_finite_text(
-        &mut self,
-        node: &Node,
-        cell: CellReferenceIndex,
-    ) -> Result<f64, CalcResult> {
-        let value = self.evaluate_node_in_context(node, cell);
-        self.cast_to_number_with_finite_text(value, cell)
-    }
-
     pub(crate) fn cast_to_number_with_finite_text(
         &mut self,
         value: CalcResult,
