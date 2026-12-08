@@ -11,7 +11,7 @@ impl<'a> Model<'a> {
         }
 
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let x = match model.cast_to_formatted_argument_number(&value, cell) {
+            let x = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
