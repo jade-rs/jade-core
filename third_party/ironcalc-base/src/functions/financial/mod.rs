@@ -298,6 +298,9 @@ fn xirr_decimal_text(text: &str, number: f64) -> Option<f64> {
     })
 }
 
+// DB and DDB treat this lower range as zero during period and factor validation.
+const MIN_DEPRECIATION_INPUT: f64 = f64::MIN_POSITIVE / 16.0;
+
 impl<'a> Model<'a> {
     fn get_array_of_numbers_generic(
         &mut self,
@@ -1834,11 +1837,20 @@ impl<'a> Model<'a> {
             // If factor is omitted, it is assumed to be 2 (the double-declining balance method).
             2.0
         };
-        if period > life || cost < 0.0 || salvage < 0.0 || period <= 0.0 || factor <= 0.0 {
+        if period > life
+            || cost < 0.0
+            || salvage < 0.0
+            || period < MIN_DEPRECIATION_INPUT
+            || factor < MIN_DEPRECIATION_INPUT
+        {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
-        };
-        let result = financial_depreciation::ddb_depreciation(cost, salvage, life, period, factor);
-        CalcResult::Number(result)
+        }
+        if life.is_subnormal() {
+            return CalcResult::new_error(Error::DIV, cell, "Zero useful life".to_string());
+        }
+        let rate = factor / life;
+        let result = financial_depreciation::ddb_depreciation(cost, salvage, period, rate);
+        CalcResult::from_number(result, cell)
     }
 
     // DB(cost, salvage, life, period, [month])
@@ -1876,18 +1888,21 @@ impl<'a> Model<'a> {
             || whole_period > life + 1.0
             || month <= 0.0
             || month > 12.0
-            || period <= 0.0
+            || period < MIN_DEPRECIATION_INPUT
             || life <= 0.0
             || cost < 0.0
             || salvage < 0.0
         {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         };
+        if life.is_subnormal() {
+            return CalcResult::new_error(Error::DIV, cell, "Zero useful life".to_string());
+        }
         if cost == 0.0 {
             return CalcResult::Number(0.0);
         }
         let result = financial_depreciation::db_depreciation(cost, salvage, life, period, month);
-        CalcResult::Number(result)
+        CalcResult::from_number(result, cell)
     }
 
     // ACCRINTM(issue, settlement, rate, [par], [basis])

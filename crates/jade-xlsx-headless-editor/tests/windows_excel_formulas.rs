@@ -3898,6 +3898,13 @@ fn windows_excel_text_formatted_value() {
     ));
 }
 
+#[test]
+fn windows_excel_db_ddb_underflow_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-ddb-underflow-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

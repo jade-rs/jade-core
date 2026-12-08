@@ -134,24 +134,16 @@ pub(super) fn db_depreciation(cost: f64, salvage: f64, life: f64, period: f64, m
 
 // `ddb`: double-declining-balance depreciation for a single `period`.
 // (see LibreOffice's `ScGetDDB`)
-pub(super) fn ddb_depreciation(
-    cost: f64,
-    salvage: f64,
-    life: f64,
-    period: f64,
-    factor: f64,
-) -> f64 {
+pub(super) fn ddb_depreciation(cost: f64, salvage: f64, period: f64, rate: f64) -> f64 {
     // Excel special-cases a fractional period in (0, 1), treating it as period 1
     // (`period` is already guaranteed > 0 by the caller's validation).
     let period = if period < 1.0 { 1.0 } else { period };
 
-    let mut rate = factor / life;
     // Excel flushes a subnormal rate before applying it to the book value.
     if rate.is_subnormal() {
         return 0.0;
     }
     let old_value = if rate >= 1.0 {
-        rate = 1.0;
         if period == 1.0 {
             cost
         } else {
@@ -161,7 +153,11 @@ pub(super) fn ddb_depreciation(
         cost * (1.0 - rate).powf(period - 1.0)
     };
     // Apply the rate directly to avoid subtracting nearly equal book values.
-    (old_value * rate).min(old_value - salvage).max(0.0)
+    let depreciation = old_value * rate;
+    if !depreciation.is_finite() {
+        return depreciation;
+    }
+    depreciation.min(old_value - salvage).max(0.0)
 }
 
 fn is_leap_year(year: i32) -> bool {
