@@ -9,10 +9,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values: Vec<f64> = Vec::new();
-        if let Err(e) = self.for_each_value(args, cell, |f| values.push(f)) {
-            return e;
-        }
+        let values = match self.mean_values(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
 
         if values.is_empty() {
             return CalcResult::new_error(
