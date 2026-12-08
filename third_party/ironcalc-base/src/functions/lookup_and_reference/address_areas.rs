@@ -231,7 +231,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         match self.evaluate_node_with_reference(&args[0], cell) {
-            CalcResult::Range { .. } => CalcResult::Number(1.0),
+            CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                CalcResult::Number(1.0)
+            }
             CalcResult::ReferenceUnion(areas) => CalcResult::Number(areas.len() as f64),
             error @ CalcResult::Error { .. } => error,
             _ => CalcResult::new_error(Error::VALUE, cell, "Expected a reference".into()),

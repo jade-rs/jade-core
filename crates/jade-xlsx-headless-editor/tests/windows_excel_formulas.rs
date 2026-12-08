@@ -976,6 +976,13 @@ fn windows_excel_index_integer_boundaries() {
 }
 
 #[test]
+fn three_dimensional_reference_geometry_matches_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-three-dimensional-geometry.xlsx");
+    compare_in_place_formulas(bytes, 2..=131, 0, 0);
+}
+
+#[test]
 fn windows_excel_choose_grid() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-choose-grid.xlsx"
