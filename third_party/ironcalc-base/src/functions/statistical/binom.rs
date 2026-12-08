@@ -561,7 +561,7 @@ impl<'a> Model<'a> {
                     cumulative,
                 )
             } else if failures < NEGATIVE_BINOMIAL_SMALL_COUNT
-                && total < NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT
+                && (cumulative || total < NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT)
             {
                 negative_binomial_small_failures(
                     failures as u32,
