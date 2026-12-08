@@ -4320,6 +4320,13 @@ fn windows_excel_forecast_ets_monthly_confidence_window() {
     ));
 }
 
+#[test]
+fn windows_excel_numberstring_decimal_precision() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numberstring-decimal-precision.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
