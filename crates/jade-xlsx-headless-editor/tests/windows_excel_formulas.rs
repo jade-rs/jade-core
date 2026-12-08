@@ -1667,6 +1667,13 @@ fn windows_excel_weibull_scale() {
 }
 
 #[test]
+fn windows_excel_gamma_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gamma-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_gamma_scale() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-gamma-scale.xlsx"
