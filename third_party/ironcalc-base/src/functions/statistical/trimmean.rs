@@ -25,6 +25,12 @@ impl<'a> Model<'a> {
             CalcResult::Array(array) => self.values_from_array(array).map_err(|error| {
                 CalcResult::new_error(error, cell, "Invalid TRIMMEAN data".to_string())
             }),
+            CalcResult::String(text) => self
+                .formatted_scalar_number(&text)
+                .map(|number| vec![Some(number)])
+                .ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Invalid TRIMMEAN data".into())
+                }),
             scalar => self
                 .cast_to_number(scalar, cell)
                 .map(|value| vec![Some(value)]),
