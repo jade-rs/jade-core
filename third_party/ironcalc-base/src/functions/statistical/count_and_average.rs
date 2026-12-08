@@ -419,7 +419,7 @@ impl<'a> Model<'a> {
         CalcResult::Number(median)
     }
 
-    pub(super) fn mean_values(
+    pub(super) fn numeric_statistical_values(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
@@ -439,7 +439,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let values = match self.mean_values(args, cell) {
+        let values = match self.numeric_statistical_values(args, cell) {
             Ok(values) => values,
             Err(error) => return error,
         };
@@ -539,10 +539,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values: Vec<f64> = Vec::new();
-        if let Err(e) = self.for_each_value(args, cell, |f| values.push(f)) {
-            return e;
-        }
+        let values = match self.numeric_statistical_values(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
 
         let n = values.len();
         if n < 3 {
@@ -588,17 +588,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values: Vec<f64> = Vec::new();
-        if let Err(e) = self.for_each_value(args, cell, |f| values.push(f)) {
-            return e;
-        }
+        let values = match self.numeric_statistical_values(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
 
         let n = values.len();
-        if n < 2 {
+        if n < 3 {
             return CalcResult::Error {
                 error: Error::DIV,
                 origin: cell,
-                message: "SKEW.P requires at least 2 data points".to_string(),
+                message: "SKEW.P requires at least 3 data points".to_string(),
             };
         }
 
@@ -636,10 +636,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut values: Vec<f64> = Vec::new();
-        if let Err(e) = self.for_each_value(args, cell, |f| values.push(f)) {
-            return e;
-        }
+        let values = match self.numeric_statistical_values(args, cell) {
+            Ok(values) => values,
+            Err(error) => return error,
+        };
 
         let n = values.len();
         if n < 4 {
