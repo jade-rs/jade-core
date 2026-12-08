@@ -3368,6 +3368,20 @@ fn logarithm_formatted_arguments_match_windows_excel() {
     ));
 }
 
+#[test]
+fn windows_excel_arithmetic_formatted_operands_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arithmetic-formatted-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_power_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-power-formatted-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
