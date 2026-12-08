@@ -5031,6 +5031,20 @@ fn windows_excel_bit_formatted_text_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_accrint_actual360_stub_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-actual360-stub-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_actual360_stub_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-actual360-stub-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
