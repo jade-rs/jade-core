@@ -1,4 +1,4 @@
-"""Generate picture-tab fixtures with paragraph-end blanks in separate runs."""
+"""Generate picture-tab fixtures with trailing blanks in separate runs."""
 
 import argparse
 from pathlib import Path
@@ -19,6 +19,8 @@ def generate(output, kind, mode):
     visible = '<w:r><w:t xml:space="preserve"> Closing'
     blank = '<w:r><w:t xml:space="preserve">'
     end = '</w:t></w:r>'
+    before_break = kind.startswith('kept-tab-after-')
+    delimiter = '<w:br' if before_break else '</w:r>'
     properties = {
         'styled': '<w:rPr><w:color w:val="146B8C"/></w:rPr>',
         'small': '<w:rPr><w:sz w:val="16"/></w:rPr>',
@@ -35,7 +37,7 @@ def generate(output, kind, mode):
                 data = seed.read(part)
                 if part.filename == 'word/document.xml':
                     xml = data.decode()
-                    before = visible + suffix + end
+                    before = visible + suffix + '</w:t>' + delimiter
                     if xml.count(before) != 1:
                         raise ValueError(f'{original} does not have the expected Closing run')
                     after = visible + end + blank + suffix[0] + end + second + suffix[1] + end
@@ -43,6 +45,8 @@ def generate(output, kind, mode):
                         left = visible + end + blank + suffix[0] + end
                         after = (left + '<w:bookmarkStart w:id="412" w:name="TabSuffix"/>'
                                  + second + suffix[1] + end + '<w:bookmarkEnd w:id="412"/>')
+                    if before_break:
+                        after += '<w:r>' + delimiter
                     data = xml.replace(before, after).encode()
                 document.writestr(part, data)
 
