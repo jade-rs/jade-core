@@ -1089,6 +1089,39 @@ impl<'a> Model<'a> {
         Ok(serial)
     }
 
+    fn cast_date_difference_serial(
+        &mut self,
+        value: CalcResult,
+        trim_leading_spaces: bool,
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        let value = if let CalcResult::String(text) = value {
+            let normalized = super::japanese::to_halfwidth(&text);
+            let text = if trim_leading_spaces {
+                normalized.trim_start_matches(' ')
+            } else {
+                &normalized
+            };
+            let number = parse_conversion_number_text(text, self.locale)
+                .or_else(|| parse_mixed_fraction_text(text))
+                .or_else(|| self.conversion_temporal_number(text))
+                .or_else(|| {
+                    if text.contains(':') && !text.starts_with(' ') {
+                        parse_timevalue_clock(text)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Invalid date text".into())
+                })?;
+            CalcResult::Number(number)
+        } else {
+            value
+        };
+        self.cast_date_serial(value, cell)
+    }
+
     // -----------------------------------------------------------------------
     // Auto-generated DATE part helpers (DAY / MONTH / YEAR)
     // -----------------------------------------------------------------------
@@ -1781,11 +1814,11 @@ impl<'a> Model<'a> {
         }
 
         self.map_scalar_arguments(args, cell, |model, values| {
-            let start = match model.cast_date_serial(values[0].clone(), cell) {
+            let start = match model.cast_date_difference_serial(values[0].clone(), false, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
-            let end = match model.cast_date_serial(values[1].clone(), cell) {
+            let end = match model.cast_date_difference_serial(values[1].clone(), false, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
@@ -1851,11 +1884,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let end = match model.cast_date_serial(values[0].clone(), cell) {
+            let end = match model.cast_date_difference_serial(values[0].clone(), true, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
-            let start = match model.cast_date_serial(values[1].clone(), cell) {
+            let start = match model.cast_date_difference_serial(values[1].clone(), true, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };

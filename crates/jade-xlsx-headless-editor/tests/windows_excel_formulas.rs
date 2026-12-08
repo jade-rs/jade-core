@@ -1609,6 +1609,20 @@ fn windows_excel_days_1904() {
 }
 
 #[test]
+fn windows_excel_days_datedif_formatted_text_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-datedif-formatted-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days_datedif_formatted_text_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-datedif-formatted-text-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_month_shift_text_1900() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-month-shift-text-1900.xlsx"
