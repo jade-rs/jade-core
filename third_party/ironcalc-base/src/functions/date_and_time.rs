@@ -1402,56 +1402,60 @@ impl<'a> Model<'a> {
         {
             return error.clone();
         }
-        self.map_scalar_arguments(
-            &args[..args.len().min(scalar_count)],
-            cell,
-            |model, values| {
-                let numeric = |model: &mut Self, value: &CalcResult| match model
-                    .cast_to_number(value.clone(), cell)
-                {
-                    Ok(number) if number.is_finite() => Ok(number.floor() as i64),
-                    Ok(_) => Err(CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )),
-                    Err(error) => Err(error),
-                };
-                let start = match numeric(model, &values[0]) {
-                    Ok(value) => value,
-                    Err(error) => return error,
-                };
-                let end = match numeric(model, &values[1]) {
-                    Ok(value) => value,
-                    Err(error) => return error,
-                };
-                let weekend = match Self::weekend_mask_value(
-                    values.get(2).cloned().unwrap_or(CalcResult::EmptyArg),
+        let operands = &args[..args.len().min(scalar_count)];
+        let epoch_shift = i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let calculate = |model: &mut Self, values: &[CalcResult], origins: &[bool]| {
+            let numeric = |model: &mut Self, value: &CalcResult| match model
+                .cast_to_formatted_argument_number_no_bools(value, cell)
+            {
+                Ok(number) if number.is_finite() => Ok(number.floor() as i64),
+                Ok(_) => Err(CalcResult::new_error(
+                    Error::NUM,
                     cell,
-                ) {
-                    Ok(mask) => mask,
-                    Err(error) => return error,
-                };
-                let holidays = match &holidays {
-                    Ok(holidays) => holidays,
-                    Err(error) => return error.clone(),
-                };
-                model.networkdays_result(start, end, &weekend, holidays, cell)
-            },
-        )
+                    DATE_OUT_OF_RANGE_MESSAGE.into(),
+                )),
+                Err(error) => Err(error),
+            };
+            let start = match numeric(model, &values[0]) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let end = match numeric(model, &values[1]) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let weekend = match Self::weekend_mask_value(
+                values.get(2).cloned().unwrap_or(CalcResult::EmptyArg),
+                cell,
+            ) {
+                Ok(mask) => mask,
+                Err(error) => return error,
+            };
+            let holidays = match &holidays {
+                Ok(holidays) => holidays,
+                Err(error) => return error.clone(),
+            };
+            if !is_valid_calendar_serial(start) || !is_valid_calendar_serial(end) {
+                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            }
+            let adjust = |serial: i64, index: usize| {
+                if !origins[index] && matches!(values[index], CalcResult::String(_)) {
+                    serial - epoch_shift
+                } else {
+                    serial
+                }
+            };
+            Self::networkdays_result(adjust(start, 0), adjust(end, 1), &weekend, holidays)
+        };
+        self.map_scalar_arguments_with_reference_origins(operands, cell, operands.len(), calculate)
     }
 
     fn networkdays_result(
-        &self,
         start: i64,
         end: i64,
         weekend: &[bool; 7],
         holidays: &std::collections::HashSet<i64>,
-        cell: CellReferenceIndex,
     ) -> CalcResult {
-        if !is_valid_calendar_serial(start) || !is_valid_calendar_serial(end) {
-            return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-        }
         let (from, to, sign) = if start <= end {
             (start, end, 1.0)
         } else {
@@ -2413,12 +2417,6 @@ mod tests {
 
     #[test]
     fn networkdays_week_counts_match_daily_serial_iteration() {
-        let model = crate::test::util::new_empty_model();
-        let cell = CellReferenceIndex {
-            sheet: 0,
-            row: 1,
-            column: 1,
-        };
         for system in [
             crate::date_system::DateSystem::Excel1900,
             crate::date_system::DateSystem::Excel1904,
@@ -2444,8 +2442,7 @@ mod tests {
                             if start > end {
                                 expected = -expected;
                             }
-                            let actual =
-                                model.networkdays_result(start, end, &weekend, &holidays, cell);
+                            let actual = Model::networkdays_result(start, end, &weekend, &holidays);
                             assert!(
                                 matches!(actual, CalcResult::Number(value) if value == expected as f64),
                                 "mask={bits}, start={start}, end={end}"
