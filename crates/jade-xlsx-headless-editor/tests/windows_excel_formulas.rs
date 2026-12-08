@@ -2230,6 +2230,27 @@ fn windows_excel_negative_binomial_numeric_text() {
     ));
 }
 
+#[test]
+fn windows_excel_sumproduct_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sumproduct-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sumproduct_arithmetic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sumproduct-arithmetic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sumproduct_errors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sumproduct-errors.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
