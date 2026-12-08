@@ -9,6 +9,14 @@ use crate::{
 const NEGATIVE_BINOMIAL_SMALL_COUNT: f64 = 16.0;
 const NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
+fn negative_binomial_probability_result(probability: f64) -> CalcResult {
+    CalcResult::Number(if probability.is_subnormal() {
+        0.0
+    } else {
+        probability
+    })
+}
+
 fn negative_binomial_small_failures(
     failures: u32,
     successes: f64,
@@ -557,16 +565,16 @@ impl<'a> Model<'a> {
         let failures = number_f.trunc();
         if failures == 0.0 {
             // Both tails at zero failures are exactly the first probability mass.
-            return CalcResult::Number((number_s * probability_s.ln()).exp());
+            return negative_binomial_probability_result((number_s * probability_s.ln()).exp());
         }
         if number_s == 1.0 {
             let log_failure = (-probability_s).ln_1p();
             let result = if cumulative {
                 -((failures + 1.0) * log_failure).exp_m1()
             } else {
-                (failures * log_failure + probability_s.ln()).exp()
+                probability_s * (failures * log_failure).exp()
             };
-            return CalcResult::Number(result);
+            return negative_binomial_probability_result(result);
         }
 
         let total = failures + number_s;
@@ -625,7 +633,7 @@ impl<'a> Model<'a> {
                 None
             };
             if let Some(mass) = wide_mass.filter(|mass| mass.is_finite()) {
-                return CalcResult::Number(if mass.is_subnormal() { 0.0 } else { mass });
+                return negative_binomial_probability_result(mass);
             }
         }
 
