@@ -4618,6 +4618,20 @@ fn windows_excel_forecast_ets_numeric_observations() {
 }
 
 #[test]
+fn windows_excel_forecast_ets_gapped_monthly_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-monthly-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_monthly_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-monthly-step-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_forecast_ets_sparse_even_timeline() {
     compare_imported_and_reauthored_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"

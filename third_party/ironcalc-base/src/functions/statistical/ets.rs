@@ -264,13 +264,22 @@ impl Series {
             }
             let calendar_confidence_window =
                 every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
-            // Excel reports the longest step in days.
-            let step_size = dates
-                .windows(2)
-                .zip(positions.windows(2))
-                .map(|(pair, at)| (pair[1] - pair[0]) / (at[1] - at[0]) as f64)
-                .fold(0.0, f64::max)
-                .round();
+            // When a gapped monthly series has a clear cadence and no short
+            // February intervals, Excel reports its shortest observed gap.
+            let step_size = if every == 1
+                && one_step_majority
+                && missing > 0
+                && (30.0..=31.0).contains(&step)
+            {
+                step
+            } else {
+                dates
+                    .windows(2)
+                    .zip(positions.windows(2))
+                    .map(|(pair, at)| (pair[1] - pair[0]) / (at[1] - at[0]) as f64)
+                    .fold(0.0, f64::max)
+                    .round()
+            };
             (
                 positions,
                 Steps::Months {
