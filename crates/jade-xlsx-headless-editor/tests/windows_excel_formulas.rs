@@ -1030,6 +1030,20 @@ fn windows_excel_index_reference_controls() {
 }
 
 #[test]
+fn windows_excel_index_formatted_selectors_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-formatted-selectors-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_formatted_selectors_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-formatted-selectors-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_index_integer_boundaries() {
     compare_formulas_exactly(include_bytes!(
         "../../../public/fixtures/windows-excel-index-integer-boundaries.xlsx"
