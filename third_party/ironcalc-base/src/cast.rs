@@ -645,6 +645,21 @@ impl<'a> Model<'a> {
         }
     }
 
+    pub(crate) fn cast_to_formatted_argument_number_no_bools(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        if matches!(value, CalcResult::Boolean(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting number".to_string(),
+            ));
+        }
+        self.cast_to_formatted_argument_number(value, cell)
+    }
+
     pub(crate) fn get_number_no_bools(
         &mut self,
         node: &Node,
