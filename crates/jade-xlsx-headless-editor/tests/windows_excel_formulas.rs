@@ -5335,6 +5335,20 @@ fn windows_excel_accrint_1900_leap_day() {
     ));
 }
 
+#[test]
+fn windows_excel_count_localized_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-count-localized-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_count_localized_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-count-localized-arguments-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
