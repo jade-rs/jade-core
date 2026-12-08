@@ -6364,3 +6364,50 @@ fn windows_excel_formula_queries_extents_1904() {
         "../../../public/fixtures/windows-excel-formula-queries-extents-1904.xlsx"
     ));
 }
+
+#[test]
+fn windows_excel_type_formula_modes_1900() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_formula_modes_1904() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_error_type_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-error-type-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_error_type_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-error-type-nested-ranges-1904.xlsx"
+    ));
+}
+
+fn compare_type_formula_modes(bytes: &[u8]) {
+    compare_imported_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+    let rows = 2..=workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = rows
+        .clone()
+        .map(|row| workbook.cell("Cases", &format!("D{row}")).unwrap())
+        .collect();
+    let edits: Vec<_> = rows
+        .map(|row| {
+            let cell = workbook.cell("Cases", &format!("B{row}")).unwrap();
+            (format!("C{row}"), CellInput::Formula(cell.formula.unwrap()))
+        })
+        .collect();
+    workbook.set_cells("Cases", &edits).unwrap();
+    compare_exported_formula_results(&workbook, &expected, 'C', 0.0, |_| 0.0);
+}
