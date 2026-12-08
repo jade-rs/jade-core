@@ -1299,7 +1299,7 @@ fn percentile_and_quartile_ranges_follow_history_and_saved_caches() {
         book.set(name, at, input).unwrap();
     }
     for at in ["F2", "I2", "L2", "O2"] {
-        assert_eq!(book.cell(name, at).unwrap().number, Some(0.0));
+        assert_eq!(book.cell(name, at).unwrap().display, "#NUM!");
     }
     book.set(name, "B1", CellInput::Number(-8E307)).unwrap();
     assert!((book.cell(name, "F2").unwrap().number.unwrap() / 1E306 - 5.0).abs() < 1E-12);
@@ -1313,7 +1313,7 @@ fn percentile_and_quartile_ranges_follow_history_and_saved_caches() {
             assert_eq!(reopened.cell(name, at).unwrap().display, "#NUM!");
         }
         for at in ["F2", "I2", "L2", "O2"] {
-            assert_eq!(reopened.cell(name, at).unwrap().number, Some(0.0));
+            assert_eq!(reopened.cell(name, at).unwrap().display, "#NUM!");
         }
     }
 }

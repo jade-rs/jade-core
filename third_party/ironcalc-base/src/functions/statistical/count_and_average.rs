@@ -451,9 +451,18 @@ impl<'a> Model<'a> {
             // even: average of the two middle values
             let a = values[(n / 2) - 1];
             let b = values[n / 2];
-            (a + b) / 2.0
+            let half_gap = (b - a) * 0.5;
+            // Excel flushes the half-gap before adding it to the lower value.
+            if half_gap.is_subnormal() {
+                a
+            } else {
+                a + half_gap
+            }
         };
 
+        if !median.is_finite() {
+            return CalcResult::new_error(Error::NUM, cell, "MEDIAN result is out of range".into());
+        }
         CalcResult::Number(median)
     }
 
