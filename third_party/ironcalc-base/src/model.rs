@@ -423,6 +423,24 @@ impl<'a> Model<'a> {
         self.trace_range_result(cell, &result);
         result
     }
+
+    pub(crate) fn evaluate_operand_with_reference_origin(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> (CalcResult, bool) {
+        if let Node::ImplicitIntersection {
+            automatic: true,
+            child,
+        } = node
+        {
+            return self.evaluate_intersection_with_reference_origin(child, cell, true);
+        }
+        let value = self.evaluate_node_with_reference(node, cell);
+        let is_reference = matches!(value, CalcResult::Range { .. });
+        (value, is_reference)
+    }
+
     fn evaluate_node_with_reference_inner(
         &mut self,
         node: &Node,
@@ -1230,6 +1248,16 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         automatic: bool,
     ) -> CalcResult {
+        self.evaluate_intersection_with_reference_origin(child, cell, automatic)
+            .0
+    }
+
+    fn evaluate_intersection_with_reference_origin(
+        &mut self,
+        child: &Node,
+        cell: CellReferenceIndex,
+        automatic: bool,
+    ) -> (CalcResult, bool) {
         use crate::functions::Function;
 
         if let Node::FunctionKind {
@@ -1237,9 +1265,14 @@ impl<'a> Model<'a> {
             args,
         } = child
         {
-            return self.reference_coordinates(args, cell, *kind == Function::Row, true);
+            return (
+                self.reference_coordinates(args, cell, *kind == Function::Row, true),
+                false,
+            );
         }
-        match self.evaluate_node_with_reference(child, cell) {
+        let value = self.evaluate_node_with_reference(child, cell);
+        let is_reference = matches!(value, CalcResult::Range { .. });
+        let result = match value {
             CalcResult::Range { left, right } => {
                 match implicit_intersection(&cell, &Range { left, right }) {
                     Some(at) => self.evaluate_cell(at),
@@ -1267,7 +1300,8 @@ impl<'a> Model<'a> {
                 }
             },
             value => value,
-        }
+        };
+        (result, is_reference)
     }
 
     fn cell_reference_to_string(

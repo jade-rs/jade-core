@@ -1406,6 +1406,20 @@ fn windows_excel_workday_offset_1904() {
 }
 
 #[test]
+fn windows_excel_workday_formatted_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-workday-formatted-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_workday_formatted_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-workday-formatted-operands-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_xnpv() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-xnpv.xlsx"
