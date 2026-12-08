@@ -77,7 +77,18 @@ pub(super) fn proper_case(text: &str) -> String {
             } else {
                 lower
             };
-            title = original.len_utf16() > 1 || !original.is_alphabetic();
+            title = match original {
+                // Windows Excel treats these Thai and Mongolian marks as alphabetic.
+                '\u{0e31}'
+                | '\u{0e34}'..='\u{0e3a}'
+                | '\u{0e47}'..='\u{0e4e}'
+                | '\u{1885}'..='\u{1886}' => false,
+                _ => {
+                    original.len_utf16() > 1
+                        || !original.is_alphabetic()
+                        || unicode_normalization::char::is_combining_mark(original)
+                }
+            };
             result
         })
         .collect()

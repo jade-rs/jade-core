@@ -3525,7 +3525,7 @@ fn clean_and_unicode_map_arrays_and_compose_with_trim() {
             CellValue::Text("{\" a \",\"12\",\"TRUE\",#N/A}".into()),
             CellValue::Text("  Monthly  report  ".into()),
             CellValue::Text("Monthly report".into()),
-            CellValue::Text("\u{7f}\u{81}\u{a0}".into()),
+            CellValue::Text("\u{7f}\u{a0}".into()),
             CellValue::Text("{65,26085,128512,#VALUE!,#N/A,49,84}".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Number(1.0),
@@ -3557,7 +3557,7 @@ fn clean_and_unicode_ranges_keep_blank_empty_and_error_values_distinct() {
 }
 
 #[test]
-fn trim_maps_arrays_and_preserves_non_ascii_spaces_and_errors() {
+fn trim_maps_arrays_and_preserves_nbsp_tabs_and_errors() {
     let xml = formula_sheet(&["TRIM({\"  a   b  \",\" \";TRUE,#N/A})"]);
     let result = evaluate(&read_xlsx(&workbook(&xml, None, false)).unwrap()).unwrap();
     assert!(result.skipped.is_empty());
@@ -3579,7 +3579,7 @@ fn trim_maps_arrays_and_preserves_non_ascii_spaces_and_errors() {
             "SUM(LEN(TRIM({\" a \",\" b  c \"})))",
         ],
         &[
-            CellValue::Text("a  b　 c".into()),
+            CellValue::Text("a  b　c".into()),
             CellValue::Text("\t a \n".into()),
             CellValue::Text("123".into()),
             CellValue::Error("#N/A".into()),

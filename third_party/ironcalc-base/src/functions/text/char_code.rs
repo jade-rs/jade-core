@@ -147,7 +147,7 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// CLEAN(text) — Removes all non-printable characters (code points 0-31) from text.
+    /// CLEAN(text) — Removes the C0 and C1 control ranges from text.
     pub(crate) fn fn_clean(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
@@ -157,7 +157,11 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            CalcResult::String(text.chars().filter(|&c| (c as u32) >= 32).collect())
+            CalcResult::String(
+                text.chars()
+                    .filter(|&character| !matches!(character, '\0'..='\u{001f}' | '\u{0080}'..='\u{009f}'))
+                    .collect(),
+            )
         })
     }
 

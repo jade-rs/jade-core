@@ -2940,6 +2940,41 @@ fn windows_excel_rept_count_boundaries() {
     ));
 }
 
+#[test]
+fn windows_excel_unicode_clean_controls() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-clean-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_trim_spaces() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-trim-spaces.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_trim_mixed() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-trim-mixed.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_proper_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-proper-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_proper_alpha_marks() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-proper-alpha-marks.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
