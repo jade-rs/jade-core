@@ -15,11 +15,19 @@ use crate::{
         parse_mixed_fraction_text,
     },
     functions::{
+        japanese::{byte_length, byte_width},
         text::util::{match_any_delimiter, substitute},
         util::wildcard_regex_pattern,
     },
     model::Model,
 };
+
+pub(super) enum TextSearch {
+    Literal,
+    Wildcard,
+    LiteralBytes,
+    WildcardBytes,
+}
 
 enum DelimitedPart {
     Before,
@@ -379,6 +387,26 @@ fn utf16_search_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(encoded)
 }
 
+fn dbcs_search_width(c: char) -> usize {
+    // A supplementary character contributes one byte for each UTF-16 unit.
+    if (SURROGATE_MARKER_START..SURROGATE_MARKER_START + 0x800).contains(&(c as u32)) {
+        1
+    } else {
+        byte_width(c)
+    }
+}
+
+fn dbcs_search_offset(text: &str, start: usize) -> usize {
+    let mut position = 1;
+    for (offset, c) in text.char_indices() {
+        if position >= start {
+            return offset;
+        }
+        position += dbcs_search_width(c);
+    }
+    text.len()
+}
+
 fn low_surrogate_marker(c: char) -> bool {
     (SURROGATE_MARKER_START + 0x400..SURROGATE_MARKER_START + 0x800).contains(&(c as u32))
 }
@@ -452,16 +480,15 @@ impl<'a> Model<'a> {
     ///  * If find_text does not appear in within_text, FIND and FINDB return the #VALUE! error value.
     ///  * If start_num is not greater than zero, FIND and FINDB return the #VALUE! error value.
     ///  * If start_num is greater than the length of within_text, FIND and FINDB return the #VALUE! error value.
-    ///    NB: FINDB is not implemented. It is the same as FIND function unless locale is a DBCS (Double Byte Character Set)
     pub(crate) fn fn_find(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.text_search(args, cell, false)
+        self.text_search(args, cell, TextSearch::Literal)
     }
 
-    fn text_search(
+    pub(super) fn text_search(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        wildcard: bool,
+        kind: TextSearch,
     ) -> CalcResult {
         if args.len() < 2 || args.len() > 3 {
             return CalcResult::new_args_number_error(cell);
@@ -474,7 +501,9 @@ impl<'a> Model<'a> {
             }
         }
         let refs: Vec<_> = operands.iter().collect();
-        let utf16_positions = self.calculation.utf16_text_indices;
+        let wildcard = matches!(kind, TextSearch::Wildcard | TextSearch::WildcardBytes);
+        let dbcs = matches!(kind, TextSearch::LiteralBytes | TextSearch::WildcardBytes);
+        let utf16_positions = dbcs || self.calculation.utf16_text_indices;
         // Reuse common patterns within one formula evaluation. Keep the cache
         // bounded when the search argument itself contains many distinct texts.
         let mut patterns = std::collections::HashMap::<String, Option<regex::Regex>>::new();
@@ -489,16 +518,26 @@ impl<'a> Model<'a> {
                 1.0
             };
             let empty_find = !wildcard && needle.is_empty();
-            let len = if utf16_positions {
+            let len = if dbcs {
+                byte_length(&text)
+            } else if utf16_positions {
                 text.encode_utf16().count()
             } else {
                 text.chars().count()
             };
             let last_start = len + usize::from(empty_find);
-            if !start.is_finite() || start < 1.0 || start > last_start as f64 {
+            if !start.is_finite() || start < 1.0 {
                 return Err(Error::VALUE);
             }
-            if empty_find {
+            let start = if dbcs && empty_find {
+                start.min(last_start as f64)
+            } else {
+                if start > last_start as f64 {
+                    return Err(Error::VALUE);
+                }
+                start
+            };
+            if empty_find && !dbcs {
                 return Ok(ArrayNode::Number(start));
             }
             let indexed = if wildcard || utf16_positions {
@@ -507,12 +546,27 @@ impl<'a> Model<'a> {
                 std::borrow::Cow::Borrowed(text.as_str())
             };
             let position_boundary = |c| utf16_positions || !wildcard || !low_surrogate_marker(c);
-            let byte_start = indexed
-                .char_indices()
-                .filter(|&(_, c)| position_boundary(c))
-                .nth(start as usize - 1)
-                .ok_or(Error::VALUE)?
-                .0;
+            let byte_start = if dbcs {
+                let offset = dbcs_search_offset(&indexed, start as usize);
+                if empty_find {
+                    let position = indexed[..offset]
+                        .chars()
+                        .map(dbcs_search_width)
+                        .sum::<usize>();
+                    return Ok(ArrayNode::Number((position + 1) as f64));
+                }
+                if offset == indexed.len() {
+                    return Err(Error::VALUE);
+                }
+                offset
+            } else {
+                indexed
+                    .char_indices()
+                    .filter(|&(_, c)| position_boundary(c))
+                    .nth(start as usize - 1)
+                    .ok_or(Error::VALUE)?
+                    .0
+            };
             let matched = if wildcard {
                 if patterns.len() >= 8 && !patterns.contains_key(&needle) {
                     patterns.clear();
@@ -547,10 +601,12 @@ impl<'a> Model<'a> {
                         .find(needle.as_ref())
                         .ok_or(Error::VALUE)?
             };
-            let position = indexed[..matched]
-                .chars()
-                .filter(|&c| position_boundary(c))
-                .count();
+            let prefix = &indexed[..matched];
+            let position = if dbcs {
+                prefix.chars().map(dbcs_search_width).sum()
+            } else {
+                prefix.chars().filter(|&c| position_boundary(c)).count()
+            };
             Ok(ArrayNode::Number((position + 1) as f64))
         })
     }
@@ -559,7 +615,7 @@ impl<'a> Model<'a> {
     ///  * It is case insensitive
     ///    SEARCH(find_text, within_text, [start_num])
     pub(crate) fn fn_search(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.text_search(args, cell, true)
+        self.text_search(args, cell, TextSearch::Wildcard)
     }
     // LEN, LEFT, RIGHT, MID, LOWER, UPPER, TRIM
     pub(crate) fn fn_len(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
