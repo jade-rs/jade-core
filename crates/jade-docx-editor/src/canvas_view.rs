@@ -19275,6 +19275,7 @@ impl OffscreenDocumentView {
             /// pixels are repainted when fetched.
             skipped_pages: u64,
             retained_seek_cells: u64,
+            retained_chrome_pages: u64,
         }
 
         #[derive(Serialize)]
@@ -19386,6 +19387,7 @@ impl OffscreenDocumentView {
                     .collect(),
                 skipped_pages: renderer.band_redraw_skipped_pages(),
                 retained_seek_cells: renderer.band_redraw_retained_seek_cells(),
+                retained_chrome_pages: renderer.band_redraw_retained_chrome_pages(),
             },
             span_seek: SpanSeekStatsView {
                 enabled: renderer.span_seek_enabled(),

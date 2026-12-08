@@ -6571,6 +6571,8 @@ where
     band_redraw_skipped_pages: Cell<u64>,
     /// Skipped table cell fragments kept in place across terminal band seeks.
     band_redraw_retained_seek_cells: u64,
+    /// Completed clipped page renders that reused both header and footer.
+    band_redraw_retained_chrome_pages: u64,
     band_redraw_fallback_page_not_dirty: Cell<u64>,
     band_redraw_fallback_no_layout: Cell<u64>,
     band_redraw_fallback_unstable: Cell<u64>,
@@ -6655,6 +6657,7 @@ struct BandRedrawPlan {
     page: usize,
     retains_edited_line: bool,
     retain_chrome: bool,
+    chrome_retained: bool,
     /// Page-local top Y of the band (padded), clamped to `>= 0`.
     local_top: f64,
     /// Page-local bottom Y of the band (padded).
@@ -12749,6 +12752,7 @@ where
             edit_render_this_pass: false,
             band_redraw_skipped_pages: Cell::new(0),
             band_redraw_retained_seek_cells: 0,
+            band_redraw_retained_chrome_pages: 0,
             band_redraw_fallback_page_not_dirty: Cell::new(0),
             band_redraw_fallback_no_layout: Cell::new(0),
             band_redraw_fallback_unstable: Cell::new(0),
@@ -12888,6 +12892,10 @@ where
 
     pub fn band_redraw_retained_seek_cells(&self) -> u64 {
         self.band_redraw_retained_seek_cells
+    }
+
+    pub fn band_redraw_retained_chrome_pages(&self) -> u64 {
+        self.band_redraw_retained_chrome_pages
     }
 
     /// Makes band renders paint only the band page. Set for lazy sessions,
@@ -17700,6 +17708,7 @@ where
             page,
             retains_edited_line,
             retain_chrome: false,
+            chrome_retained: false,
             local_top,
             local_bottom,
             paint_bottom,
@@ -21890,6 +21899,9 @@ where
         // pixel-identical canvases without another presentation. Unstable bands
         // return through the escalation above and keep all wide dirty regions.
         if let Some(plan) = completed_band_plan {
+            if plan.chrome_retained {
+                self.band_redraw_retained_chrome_pages += 1;
+            }
             if self.band_redraw_paints_band_page_only && self.edit_render_this_pass {
                 // Pages this pass would have repainted but skipped keep pixels
                 // from an earlier layout generation.
@@ -53418,6 +53430,9 @@ where
         self.end_page_body_layer();
 
         if self.retain_chrome_in_active_band() {
+            if let Some(plan) = &mut self.band_redraw_plan {
+                plan.chrome_retained = true;
+            }
             self.footer_drawn = true;
             return Ok(());
         }
@@ -58221,6 +58236,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             retains_edited_line: false,
             retain_chrome: false,
+            chrome_retained: false,
             page: 1,
             local_top: 100.0,
             local_bottom: 140.0,
@@ -58278,6 +58294,7 @@ mod tests {
             renderer.band_redraw_plan = Some(BandRedrawPlan {
                 retains_edited_line: false,
                 retain_chrome: false,
+                chrome_retained: false,
                 page: 1,
                 local_top: 100.0,
                 local_bottom: 140.0,
@@ -58446,6 +58463,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             retains_edited_line: false,
             retain_chrome: false,
+            chrome_retained: false,
             page: 2,
             local_top: 571.93,
             local_bottom: 588.81,
@@ -69464,6 +69482,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             retains_edited_line: false,
             retain_chrome: false,
+            chrome_retained: false,
             page: 2,
             local_top: 100.0,
             local_bottom: 140.0,
