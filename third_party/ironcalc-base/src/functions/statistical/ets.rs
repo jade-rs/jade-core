@@ -23,8 +23,27 @@ use chrono::{Datelike, Months};
 pub(crate) enum EtsError {
     /// `#N/A`: the values and the timeline differ in size.
     Size,
+    /// `#DIV/0!`: fewer than two usable observations.
+    InsufficientObservations,
     /// `#NUM!`: no constant step, too few points, or an argument out of range.
     Number,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Datum {
+    Number(f64),
+    NonNumeric,
+    Empty,
+}
+
+impl Datum {
+    fn number(self, count_nonempty: bool) -> Option<f64> {
+        match self {
+            Self::Number(value) => Some(value),
+            Self::NonNumeric if count_nonempty => Some(1.0),
+            Self::Empty | Self::NonNumeric => None,
+        }
+    }
 }
 
 /// How points that share a date are combined.
@@ -56,15 +75,9 @@ impl Aggregation {
         })
     }
 
-    fn apply(self, values: &mut [f64]) -> Option<f64> {
-        if values.is_empty() {
-            return match self {
-                Aggregation::Count | Aggregation::CountA => Some(0.0),
-                _ => None,
-            };
-        }
+    fn apply(self, values: &mut [f64]) -> f64 {
         let n = values.len() as f64;
-        Some(match self {
+        match self {
             Aggregation::Average => values.iter().sum::<f64>() / n,
             Aggregation::Count | Aggregation::CountA => n,
             Aggregation::Max => values.iter().cloned().fold(f64::MIN, f64::max),
@@ -79,7 +92,7 @@ impl Aggregation {
                     values[middle]
                 }
             }
-        })
+        }
     }
 }
 
@@ -153,31 +166,37 @@ fn gcd(a: i64, b: i64) -> i64 {
 impl Series {
     /// Sorts, aggregates and completes `values` along `timeline`.
     pub(crate) fn new(
-        values: &[Option<f64>],
-        timeline: &[Option<f64>],
+        values: &[Datum],
+        timeline: &[Datum],
         complete: bool,
         aggregation: Aggregation,
     ) -> Result<Series, EtsError> {
         if values.len() != timeline.len() {
             return Err(EtsError::Size);
         }
-        let mut points: Vec<(f64, Option<f64>)> = timeline
+        let mut points: Vec<(f64, f64)> = timeline
             .iter()
             .zip(values)
-            .filter_map(|(time, value)| time.map(|time| (time, *value)))
+            .filter_map(|(&time, &value)| {
+                Some((
+                    time.number(false)?,
+                    value.number(aggregation == Aggregation::CountA)?,
+                ))
+            })
             .collect();
+        if points.len() < 2 {
+            return Err(EtsError::InsufficientObservations);
+        }
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         // One value per date.
         let mut dates: Vec<f64> = Vec::new();
-        let mut aggregated: Vec<Option<f64>> = Vec::new();
+        let mut aggregated: Vec<f64> = Vec::new();
         let mut index = 0;
         while index < points.len() {
             let date = points[index].0;
             let mut group = Vec::new();
             while index < points.len() && points[index].0 == date {
-                if let Some(value) = points[index].1 {
-                    group.push(value);
-                }
+                group.push(points[index].1);
                 index += 1;
             }
             dates.push(date);
@@ -269,11 +288,7 @@ impl Series {
         }
         let mut regular: Vec<Option<f64>> = vec![None; length];
         for (position, value) in positions.iter().zip(aggregated) {
-            regular[*position] = value;
-        }
-        let known = regular.iter().filter(|value| value.is_some()).count();
-        if known < 2 {
-            return Err(EtsError::Number);
+            regular[*position] = Some(value);
         }
         let mut filled = Vec::with_capacity(length);
         for position in 0..length {
@@ -697,15 +712,15 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn some(values: &[f64]) -> Vec<Option<f64>> {
-        values.iter().map(|v| Some(*v)).collect()
+    fn numbers(values: &[f64]) -> Vec<Datum> {
+        values.iter().copied().map(Datum::Number).collect()
     }
 
     #[test]
     fn a_gap_is_completed_and_dates_sorted() {
         let series = Series::new(
-            &some(&[3.0, 1.0, 7.0]),
-            &some(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
             true,
             Aggregation::Average,
         )
@@ -714,8 +729,8 @@ mod tests {
         assert_eq!(series.values, vec![1.0, 3.0, 5.0, 7.0]);
         assert_eq!(series.step_size, 2.0);
         let zeros = Series::new(
-            &some(&[3.0, 1.0, 7.0]),
-            &some(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0]),
             false,
             Aggregation::Average,
         )
@@ -725,8 +740,8 @@ mod tests {
 
     #[test]
     fn duplicates_are_aggregated() {
-        let values = some(&[1.0, 3.0, 5.0, 6.0]);
-        let timeline = some(&[1.0, 2.0, 2.0, 3.0]);
+        let values = numbers(&[1.0, 3.0, 5.0, 6.0]);
+        let timeline = numbers(&[1.0, 2.0, 2.0, 3.0]);
         let sum = Series::new(&values, &timeline, true, Aggregation::Sum).unwrap();
         assert_eq!(sum.values, vec![1.0, 8.0, 6.0]);
         let max = Series::new(&values, &timeline, true, Aggregation::Max).unwrap();
@@ -736,15 +751,15 @@ mod tests {
     #[test]
     fn an_uneven_timeline_is_refused() {
         let error = Series::new(
-            &some(&[1.0, 2.0, 3.0]),
-            &some(&[1.0, 2.0, 3.5]),
+            &numbers(&[1.0, 2.0, 3.0]),
+            &numbers(&[1.0, 2.0, 3.5]),
             true,
             Aggregation::Average,
         );
         assert_eq!(error, Err(EtsError::Number));
         let size = Series::new(
-            &some(&[1.0, 2.0]),
-            &some(&[1.0, 2.0, 3.0]),
+            &numbers(&[1.0, 2.0]),
+            &numbers(&[1.0, 2.0, 3.0]),
             true,
             Aggregation::Average,
         );
@@ -754,9 +769,9 @@ mod tests {
     #[test]
     fn monthly_dates_step_by_month() {
         // 1 Jan, 1 Feb, 1 Mar 2024 and (missing April) 1 May.
-        let timeline = some(&[45292.0, 45323.0, 45352.0, 45413.0]);
+        let timeline = numbers(&[45292.0, 45323.0, 45352.0, 45413.0]);
         let series = Series::new(
-            &some(&[10.0, 20.0, 30.0, 50.0]),
+            &numbers(&[10.0, 20.0, 30.0, 50.0]),
             &timeline,
             true,
             Aggregation::Average,

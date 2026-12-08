@@ -2,9 +2,19 @@ use statrs::distribution::{ContinuousCDF, Normal};
 
 use super::ets;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::lookup_and_reference::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+fn ets_datum(value: CalcResult) -> Result<ets::Datum, CalcResult> {
+    match value {
+        CalcResult::Number(value) => Ok(ets::Datum::Number(value)),
+        CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(ets::Datum::Empty),
+        error @ CalcResult::Error { .. } => Err(error),
+        _ => Ok(ets::Datum::NonNumeric),
+    }
+}
 
 impl<'a> Model<'a> {
     // FORECAST(x, known_y's, known_x's) / FORECAST.LINEAR(x, known_y's, known_x's)
@@ -43,14 +53,13 @@ impl<'a> Model<'a> {
         self.fn_forecast_linear_impl(args, cell)
     }
 
-    /// A vector argument of the ETS functions: each number, `None` for
-    /// anything else.
+    /// Preserve the difference between blank and nonnumeric cells for COUNTA.
     fn ets_vector(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
-    ) -> Result<Vec<Option<f64>>, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
+    ) -> Result<Vec<ets::Datum>, CalcResult> {
+        match self.evaluate_node_with_reference(node, cell) {
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return Err(CalcResult::new_error(
@@ -59,12 +68,24 @@ impl<'a> Model<'a> {
                         "Ranges are in different sheets".to_string(),
                     ));
                 }
-                self.values_from_range(left, right)
+                let mut values = Vec::new();
+                for row in left.row..=right.row {
+                    for column in left.column..=right.column {
+                        values.push(ets_datum(self.evaluate_cell(CellReferenceIndex {
+                            sheet: left.sheet,
+                            row,
+                            column,
+                        }))?);
+                    }
+                }
+                Ok(values)
             }
-            CalcResult::Array(array) => self
-                .values_from_array(array)
-                .map_err(|error| CalcResult::new_error(error, cell, "Error in array".to_string())),
-            CalcResult::Number(value) => Ok(vec![Some(value)]),
+            CalcResult::Array(array) => array
+                .iter()
+                .flatten()
+                .map(|value| ets_datum(array_node_to_calc_result(value, cell)))
+                .collect(),
+            CalcResult::Number(value) => Ok(vec![ets::Datum::Number(value)]),
             error @ CalcResult::Error { .. } => Err(error),
             _ => Err(CalcResult::new_error(
                 Error::VALUE,
@@ -128,6 +149,13 @@ impl<'a> Model<'a> {
                     Error::NA,
                     cell,
                     "Values and timeline must be the same size".to_string(),
+                ))
+            }
+            Err(ets::EtsError::InsufficientObservations) => {
+                return Err(CalcResult::new_error(
+                    Error::DIV,
+                    cell,
+                    "At least two observations are needed".to_string(),
                 ))
             }
             Err(ets::EtsError::Number) => {
