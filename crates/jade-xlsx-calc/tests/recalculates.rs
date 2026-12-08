@@ -630,7 +630,7 @@ fn complex_transcendentals_and_binary_operations_broadcast() {
             CellValue::Text(r#"{"2+4i","1+2i";#N/A,#N/A}"#.into()),
             CellValue::Text(r#"{"1+4i","4i";#N/A,#N/A}"#.into()),
             CellValue::Text(r#"{"4","8";#N/A,#N/A}"#.into()),
-            CellValue::Text(r#"{"1",#VALUE!}"#.into()),
+            CellValue::Text(r#"{"1",#NUM!}"#.into()),
             CellValue::Text("{#VALUE!,#N/A}".into()),
         ],
         false,

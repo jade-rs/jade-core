@@ -2251,6 +2251,13 @@ fn windows_excel_sumproduct_errors() {
     ));
 }
 
+#[test]
+fn windows_excel_complex_operand_types() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-operand-types.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
