@@ -3960,6 +3960,13 @@ fn windows_excel_student_inverse_tiny_probabilities() {
     ));
 }
 
+#[test]
+fn windows_excel_sln_syd_underflow_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sln-syd-underflow-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

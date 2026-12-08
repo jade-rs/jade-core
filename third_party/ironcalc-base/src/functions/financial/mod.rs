@@ -298,7 +298,7 @@ fn xirr_decimal_text(text: &str, number: f64) -> Option<f64> {
     })
 }
 
-// DB and DDB treat this lower range as zero during period and factor validation.
+// Depreciation functions treat this lower range as zero during period and factor validation.
 const MIN_DEPRECIATION_INPUT: f64 = f64::MIN_POSITIVE / 16.0;
 
 impl<'a> Model<'a> {
@@ -1281,12 +1281,10 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            if life == 0.0 {
+            if life == 0.0 || life.is_subnormal() {
                 return CalcResult::new_error(Error::DIV, cell, "Division by 0".to_string());
             }
-            let result = (cost - salvage) / life;
-
-            CalcResult::Number(result)
+            CalcResult::from_number((cost - salvage) / life, cell)
         })
     }
 
@@ -1314,24 +1312,30 @@ impl<'a> Model<'a> {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            if salvage < 0.0 || per > life || per <= 0.0 {
+            if salvage < 0.0 || per > life || per < MIN_DEPRECIATION_INPUT {
                 return CalcResult::new_error(
                     Error::NUM,
                     cell,
                     "Invalid depreciation arguments".into(),
                 );
             }
-            let denominator = life * (life + 1.0);
-            if denominator.is_infinite() {
+            let denominator = (life * (life + 1.0)) / 2.0;
+            if denominator < f64::MIN_POSITIVE || !denominator.is_finite() {
                 return CalcResult::new_error(
                     Error::DIV,
                     cell,
-                    "Depreciation denominator overflow".into(),
+                    "Depreciation denominator out of range".into(),
                 );
             }
-            let result = ((cost - salvage) * (life - per + 1.0) * 2.0) / denominator;
-
-            CalcResult::Number(result)
+            let periods = life - per + 1.0;
+            let weighted = (cost - salvage) * periods;
+            if !weighted.is_finite() {
+                return CalcResult::from_number(weighted, cell);
+            }
+            if weighted.is_subnormal() || (periods / denominator).is_subnormal() {
+                return CalcResult::Number(0.0);
+            }
+            CalcResult::from_number(weighted / denominator, cell)
         })
     }
 
