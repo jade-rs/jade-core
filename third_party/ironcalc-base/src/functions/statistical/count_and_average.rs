@@ -452,27 +452,41 @@ impl<'a> Model<'a> {
             };
         }
 
-        // Excel HARMEAN: all values must be > 0
-        if values.iter().any(|&v| v <= 0.0) {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "HARMEAN requires strictly positive values".to_string(),
-            };
+        if values
+            .iter()
+            .any(|&v| !v.is_finite() || v <= 0.0 || crate::arithmetic::is_zero_for_sign(v))
+        {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "HARMEAN requires strictly positive values".to_string(),
+            );
         }
 
-        let n = values.len() as f64;
-        let sum_recip: f64 = values.iter().map(|v| 1.0 / v).sum();
+        // Excel flushes subnormal terms and denominators in the reciprocal
+        // average. A subnormal input reaches the first division as zero.
+        if values.iter().any(|&v| v < f64::MIN_POSITIVE) {
+            return CalcResult::new_error(Error::DIV, cell, "Division by Zero".to_string());
+        }
+        let average = values
+            .iter()
+            .map(|v| v.recip())
+            .filter(|&reciprocal| reciprocal >= f64::MIN_POSITIVE)
+            .sum::<f64>()
+            / values.len() as f64;
 
-        if sum_recip == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Division by Zero".to_string(),
-            };
+        if !average.is_finite() {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "HARMEAN reciprocal sum overflowed".to_string(),
+            );
+        }
+        if average < f64::MIN_POSITIVE {
+            return CalcResult::new_error(Error::DIV, cell, "Division by Zero".to_string());
         }
 
-        CalcResult::Number(n / sum_recip)
+        CalcResult::Number(average.recip())
     }
 
     pub(crate) fn fn_mina(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
