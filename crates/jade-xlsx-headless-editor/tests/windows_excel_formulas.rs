@@ -3459,6 +3459,27 @@ fn windows_excel_information_predicate_unions() {
     ));
 }
 
+#[test]
+fn windows_excel_rounding_multiple_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-multiple-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rounding_precise_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-precise-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rounding_legacy_multiple_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-legacy-multiple-boundaries.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
