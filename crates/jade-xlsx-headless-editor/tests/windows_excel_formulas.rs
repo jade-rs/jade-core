@@ -4167,6 +4167,13 @@ fn windows_excel_text_bracketed_currency() {
 }
 
 #[test]
+fn windows_excel_text_bracketed_currency_fractions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-bracketed-currency-fractions.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_text_conditional_negative_sections() {
     compare_formulas_exactly(include_bytes!(
         "../../../public/fixtures/windows-excel-text-conditional-negative-sections.xlsx"
