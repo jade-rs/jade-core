@@ -3837,6 +3837,13 @@ fn windows_excel_npv_formatted_arguments() {
     ));
 }
 
+#[test]
+fn windows_excel_xnpv_mirr_rate_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-mirr-rate-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

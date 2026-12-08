@@ -948,7 +948,15 @@ impl<'a> Model<'a> {
     }
 
     fn xnpv(&mut self, args: &[Node], cell: CellReferenceIndex) -> Result<f64, CalcResult> {
-        let rate = self.get_number(&args[0], cell)?;
+        let rate = self.evaluate_node_in_context(&args[0], cell);
+        if matches!(rate, CalcResult::Boolean(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expecting numeric discount rate".into(),
+            ));
+        }
+        let rate = self.cast_to_formatted_argument_number(&rate, cell)?;
         let values = self.xnpv_series(&args[1], cell)?;
         let dates = self.xnpv_series(&args[2], cell)?;
         if rate <= 0.0 {
@@ -1094,11 +1102,11 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let finance_rate = match self.get_number(&args[1], cell) {
+        let finance_rate = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let reinvest_rate = match self.get_number(&args[2], cell) {
+        let reinvest_rate = match self.get_formatted_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
