@@ -89,6 +89,14 @@ fn indirect_intersects_range(kind: &Function, argument: &Node) -> bool {
     matches!(argument, Node::RangeKind { .. })
 }
 
+fn accepts_scalar_argument_without_intersection(
+    kind: &Function,
+    argument: &Node,
+    array_context: bool,
+) -> bool {
+    indirect_intersects_range(kind, argument) || (*kind == Function::Value && array_context)
+}
+
 fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
     match node {
         Node::BooleanKind(_)
@@ -212,7 +220,11 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
             let signature = get_function_args_signature(kind, arg_count);
             for index in 0..arg_count {
                 let child_add = matches!(signature[index], Signature::Scalar)
-                    && !indirect_intersects_range(kind, &args[index])
+                    && !accepts_scalar_argument_without_intersection(
+                        kind,
+                        &args[index],
+                        coordinate_array,
+                    )
                     && if *kind == Function::If {
                         // The condition is scalar in legacy formulas. A branch
                         // keeps its reference when the caller expects an array.
@@ -345,7 +357,11 @@ fn remove_redundant_implicit_intersection_in_context(
                 // Scalar arguments are an intersecting context; vector arguments
                 // (ranges/arrays) are not.
                 let child_add = matches!(signature[index], Signature::Scalar)
-                    && !indirect_intersects_range(kind, &args[index])
+                    && !accepts_scalar_argument_without_intersection(
+                        kind,
+                        &args[index],
+                        coordinate_array,
+                    )
                     && (*kind != Function::If || index == 0 || add);
                 remove_redundant_implicit_intersection_in_context(
                     &mut args[index],
