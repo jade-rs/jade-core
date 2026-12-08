@@ -88,7 +88,7 @@ impl<'a> Model<'a> {
                     ArrayNode::Number(n) => Ok(*n),
                     ArrayNode::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
                     ArrayNode::Empty => Ok(0.0),
-                    ArrayNode::String(s) => self.cast_number(s).ok_or(Error::VALUE),
+                    ArrayNode::String(s) => self.text_position_number(s).ok_or(Error::VALUE),
                     ArrayNode::Error(error) => Err(error.clone()),
                 }
             };
