@@ -127,11 +127,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         match &args[0] {
-            Node::ReferenceKind { .. }
-            | Node::RangeKind { .. }
-            | Node::OpRangeKind { .. }
-            | Node::Range3DKind { .. } => CalcResult::Boolean(true),
-            node @ Node::ReferenceUnion(_)
+            Node::ReferenceKind { .. } | Node::RangeKind { .. } | Node::OpRangeKind { .. } => {
+                CalcResult::Boolean(true)
+            }
+            Node::Range3DKind {
+                first_sheet,
+                last_sheet,
+                ..
+            } => CalcResult::Boolean(first_sheet == last_sheet),
+            node @ Node::DefinedNameKind(_)
+            | node @ Node::ReferenceUnion(_)
             | node @ Node::FunctionKind {
                 kind:
                     crate::functions::Function::Choose
@@ -141,10 +146,14 @@ impl<'a> Model<'a> {
                     | crate::functions::Function::Offset
                     | crate::functions::Function::Xlookup,
                 ..
-            } => CalcResult::Boolean(matches!(
-                self.evaluate_node_with_reference(node, cell),
-                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_)
-            )),
+            } => {
+                let is_reference = match self.evaluate_node_with_reference(node, cell) {
+                    CalcResult::Range { left, right } => left.sheet == right.sheet,
+                    CalcResult::ReferenceUnion(_) => true,
+                    _ => false,
+                };
+                CalcResult::Boolean(is_reference)
+            }
             _ => CalcResult::Boolean(false),
         }
     }
