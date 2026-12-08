@@ -1142,6 +1142,23 @@ struct NumberOptions {
     decimal_digits: usize,
 }
 
+pub(crate) fn number_text_exponent_in_range(coefficient: &str, exponent: &str) -> bool {
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return false;
+    };
+    let coefficient = coefficient.trim_start_matches(['+', '-']);
+    let point = coefficient.find('.').unwrap_or(coefficient.len()) as i32;
+    let leading_zeros = coefficient
+        .bytes()
+        .filter(|&digit| digit != b'.')
+        .take_while(|&digit| digit == b'0')
+        .count() as i32;
+    // Excel validates the decimal exponent after shifting the point
+    // past the first significant digit, even for a zero coefficient.
+    let adjustment = point - leading_zeros - 1;
+    (-309..=307).contains(&exponent.saturating_add(adjustment))
+}
+
 // tries to parse 'value' as a number.
 // If it is a number it either uses commas as thousands separator or it does not
 fn parse_number(
@@ -1263,19 +1280,7 @@ fn parse_number(
     };
     if text_precision.is_some() {
         let (coefficient, exponent) = chars.split_once('e').unwrap_or((&chars, "0"));
-        let exponent: i32 = exponent
-            .parse()
-            .map_err(|_| "Number is out of range".to_string())?;
-        let point = coefficient.find('.').unwrap_or(coefficient.len()) as i32;
-        let leading_zeros = coefficient
-            .bytes()
-            .filter(|&digit| digit != b'.')
-            .take_while(|&digit| digit == b'0')
-            .count() as i32;
-        // Excel validates the decimal exponent after shifting the point
-        // past the first significant digit, even for a zero coefficient.
-        let adjustment = point - leading_zeros - 1;
-        if !(-309..=307).contains(&exponent.saturating_add(adjustment)) {
+        if !number_text_exponent_in_range(coefficient, exponent) {
             return Err("Number is out of range".to_string());
         }
     }

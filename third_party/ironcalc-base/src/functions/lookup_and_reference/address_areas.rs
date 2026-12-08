@@ -4,7 +4,7 @@ use crate::{
     expressions::{
         parser::Node, token::Error, types::CellReferenceIndex, utils::parse_reference_a1,
     },
-    formatter::format::parse_mixed_fraction_text,
+    formatter::format::{number_text_exponent_in_range, parse_mixed_fraction_text},
     functions::{date_and_time::parse_timevalue_clock, japanese::to_halfwidth},
     model::Model,
 };
@@ -71,8 +71,7 @@ impl<'a> Model<'a> {
     // ── ADDRESS ───────────────────────────────────────────────────────────────
 
     fn address_dated_clock_number(&self, text: &str) -> Option<f64> {
-        let normalized = to_halfwidth(text);
-        let (date, clock) = normalized.split_once(' ')?;
+        let (date, clock) = text.split_once(' ')?;
         let separator = if date.contains('/') { '/' } else { '-' };
         let mut parts = date.split(separator);
         let year = parts.next()?;
@@ -98,11 +97,25 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         let value = self.evaluate_node_in_context(node, cell);
         if let CalcResult::String(text) = &value {
+            let normalized = to_halfwidth(text);
+            let scientific = normalized.trim_matches(' ');
+            if let Some((coefficient, exponent)) = scientific.split_once(['e', 'E']) {
+                if let Ok(number) = scientific.parse::<f64>() {
+                    if !number_text_exponent_in_range(coefficient, exponent) {
+                        return Err(CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Number is out of range".into(),
+                        ));
+                    }
+                    return Ok(if number.is_subnormal() { 0.0 } else { number });
+                }
+            }
             let number = parse_mixed_fraction_text(text).or_else(|| {
                 if text.starts_with(char::is_whitespace) {
                     return None;
                 }
-                parse_timevalue_clock(text).or_else(|| self.address_dated_clock_number(text))
+                parse_timevalue_clock(text).or_else(|| self.address_dated_clock_number(&normalized))
             });
             if let Some(number) = number {
                 return Ok(number);
