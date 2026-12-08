@@ -59,9 +59,10 @@ def generate(output, kind, mode):
                                 + tail + '</w:hyperlink>'
                                 + '<w:bookmarkStart w:id="419" w:name="PictureTabTail"/>'
                                 + '<w:bookmarkEnd w:id="419"/>')
-                    elif mode == 'content-control':
-                        tail = ('<w:sdt><w:sdtPr><w:id w:val="419"/><w:text/></w:sdtPr><w:sdtContent>'
-                                + tail + '</w:sdtContent></w:sdt>')
+                    elif mode in ('content-control', 'sdt-break'):
+                        text_type = '<w:text/>' if mode == 'content-control' else ''
+                        tail = ('<w:sdt><w:sdtPr><w:id w:val="419"/>' + text_type
+                                + '</w:sdtPr><w:sdtContent>' + tail + '</w:sdtContent></w:sdt>')
                     after = left + tail
                     if before_break and not wraps_break:
                         after += '<w:r>' + delimiter
@@ -72,7 +73,7 @@ def generate(output, kind, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
-    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break'))
+    parser.add_argument('mode', choices=('split', 'styled', 'bookmark', 'small', 'large', 'hyperlink', 'content-control', 'link-break', 'sdt-break'))
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     generate(args.output, args.kind, args.mode)
