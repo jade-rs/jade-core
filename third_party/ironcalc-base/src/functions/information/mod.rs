@@ -4,6 +4,7 @@ mod cell_info;
 
 use crate::{
     calc_result::CalcResult,
+    cast::calc_result_to_array_node,
     constants::COLUMN_WIDTH_FACTOR,
     expressions::{
         parser::{ArrayNode, Node},
@@ -146,48 +147,77 @@ impl<'a> Model<'a> {
         })
     }
 
-    pub(crate) fn formula_query_reference(
+    pub(crate) fn map_formula_query(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
-    ) -> Result<CellReferenceIndex, CalcResult> {
-        match self.evaluate_node_with_reference(node, cell) {
-            CalcResult::Range { left, right } if left.sheet == right.sheet => Ok(left),
-            CalcResult::Range { .. } => Err(CalcResult::new_error(
-                Error::ERROR,
-                cell,
-                "3D ranges not supported".into(),
-            )),
-            // Excel's scalar formula queries read the first cell of the first area.
-            CalcResult::ReferenceUnion(areas) => Ok(areas[0].left),
-            error @ CalcResult::Error { .. } => Err(error),
-            _ => Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Argument must be a reference".into(),
-            )),
+        query: impl Fn(&Self, CellReferenceIndex) -> CalcResult,
+    ) -> CalcResult {
+        let (left, right) = match self.evaluate_node_with_reference(node, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => (left, right),
+            CalcResult::Range { .. } => {
+                return CalcResult::new_error(Error::ERROR, cell, "3D ranges not supported".into())
+            }
+            CalcResult::ReferenceUnion(areas) => (areas[0].left, areas[0].right),
+            error @ CalcResult::Error { .. } => return error,
+            _ => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Argument must be a reference".into(),
+                )
+            }
+        };
+        // Scalar queries use the first cell. Legacy array formulas can inspect every
+        // cell in the first area without evaluating the referenced formulas.
+        if !self.is_legacy_array_formula(cell) {
+            return query(self, left);
         }
+        let rows = (right.row - left.row + 1) as usize;
+        let columns = (right.column - left.column + 1) as usize;
+        if let Some((error, message)) = super::check_array_size(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
+        }
+        let result = (left.row..=right.row)
+            .map(|row| {
+                (left.column..=right.column)
+                    .map(|column| {
+                        calc_result_to_array_node(query(
+                            self,
+                            CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            },
+                        ))
+                    })
+                    .collect()
+            })
+            .collect();
+        CalcResult::Array(result)
     }
 
     pub(crate) fn fn_isformula(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let reference = match self.formula_query_reference(&args[0], cell) {
-            Ok(reference) => reference,
-            Err(error) => return error,
-        };
-        let (row, column) =
-            self.formula_information_reference(reference.sheet, reference.row, reference.column);
-        CalcResult::Boolean(
-            self.source_formulas
-                .contains_key(&(reference.sheet, row, column))
-                || self
-                    .get_cell_formula(reference.sheet, row, column)
-                    .ok()
-                    .flatten()
-                    .is_some(),
-        )
+        self.map_formula_query(&args[0], cell, |model, reference| {
+            let (row, column) = model.formula_information_reference(
+                reference.sheet,
+                reference.row,
+                reference.column,
+            );
+            CalcResult::Boolean(
+                model
+                    .source_formulas
+                    .contains_key(&(reference.sheet, row, column))
+                    || model
+                        .get_cell_formula(reference.sheet, row, column)
+                        .ok()
+                        .flatten()
+                        .is_some(),
+            )
+        })
     }
 
     pub(crate) fn fn_errortype(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

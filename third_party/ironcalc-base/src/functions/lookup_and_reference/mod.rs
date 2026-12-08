@@ -927,63 +927,62 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let left = match self.formula_query_reference(&args[0], cell) {
-            Ok(reference) => reference,
-            Err(error) => return error,
-        };
-        if crate::host::cell_look(left.sheet, left.row, left.column)
-            .flatten()
-            .is_some_and(|look| look.formula_hidden)
-        {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "Formula is hidden by worksheet protection".into(),
-            );
-        }
-        let (formula_row, formula_column) =
-            self.formula_information_reference(left.sheet, left.row, left.column);
-        let formula = self
-            .source_formulas
-            .get(&(left.sheet, formula_row, formula_column))
-            .cloned()
-            .or_else(|| {
-                self.get_english_cell_formula(left.sheet, formula_row, formula_column)
-                    .ok()
-                    .flatten()
-                    .map(|formula| {
-                        if self
-                            .workbook
-                            .worksheet(left.sheet)
-                            .ok()
-                            .is_some_and(|sheet| {
-                                matches!(
-                                    sheet.cell(formula_row, formula_column),
-                                    Some(crate::types::Cell::ArrayFormula {
-                                        kind: crate::types::ArrayKind::Cse,
-                                        ..
-                                    })
-                                )
-                            })
-                        {
-                            format!("{{{formula}}}")
-                        } else {
-                            formula
-                        }
-                    })
-            });
-        if let Some(f) = formula {
-            if f.encode_utf16().count() > 8192 {
-                CalcResult::new_error(Error::NA, cell, "Formula exceeds 8192 characters".into())
+        self.map_formula_query(&args[0], cell, |model, left| {
+            if crate::host::cell_look(left.sheet, left.row, left.column)
+                .flatten()
+                .is_some_and(|look| look.formula_hidden)
+            {
+                return CalcResult::new_error(
+                    Error::NA,
+                    cell,
+                    "Formula is hidden by worksheet protection".into(),
+                );
+            }
+            let (formula_row, formula_column) =
+                model.formula_information_reference(left.sheet, left.row, left.column);
+            let formula = model
+                .source_formulas
+                .get(&(left.sheet, formula_row, formula_column))
+                .cloned()
+                .or_else(|| {
+                    model
+                        .get_english_cell_formula(left.sheet, formula_row, formula_column)
+                        .ok()
+                        .flatten()
+                        .map(|formula| {
+                            if model
+                                .workbook
+                                .worksheet(left.sheet)
+                                .ok()
+                                .is_some_and(|sheet| {
+                                    matches!(
+                                        sheet.cell(formula_row, formula_column),
+                                        Some(crate::types::Cell::ArrayFormula {
+                                            kind: crate::types::ArrayKind::Cse,
+                                            ..
+                                        })
+                                    )
+                                })
+                            {
+                                format!("{{{formula}}}")
+                            } else {
+                                formula
+                            }
+                        })
+                });
+            if let Some(f) = formula {
+                if f.encode_utf16().count() > 8192 {
+                    CalcResult::new_error(Error::NA, cell, "Formula exceeds 8192 characters".into())
+                } else {
+                    CalcResult::String(f)
+                }
             } else {
-                CalcResult::String(f)
+                CalcResult::Error {
+                    error: Error::NA,
+                    origin: cell,
+                    message: "Reference does not have a formula".to_string(),
+                }
             }
-        } else {
-            CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Reference does not have a formula".to_string(),
-            }
-        }
+        })
     }
 }
