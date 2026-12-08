@@ -2975,6 +2975,69 @@ fn windows_excel_unicode_proper_alpha_marks() {
     ));
 }
 
+#[test]
+fn windows_excel_disc_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-disc-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_intrate_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-intrate-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_pricedisc_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pricedisc-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_pricemat_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pricemat-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_received_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-received-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_security_date_text_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-security-date-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_security_date_text_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-security-date-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yielddisc_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yielddisc-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yieldmat_stable_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yieldmat-stable-arguments.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }

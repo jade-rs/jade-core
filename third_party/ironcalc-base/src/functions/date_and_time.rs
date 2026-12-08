@@ -855,6 +855,14 @@ fn parse_holiday_without_year(
 
 impl<'a> Model<'a> {
     pub(crate) fn conversion_temporal_number(&self, text: &str) -> Option<f64> {
+        self.conversion_temporal_number_with_date_offset(text, 0.0)
+    }
+
+    pub(crate) fn conversion_temporal_number_with_date_offset(
+        &self,
+        text: &str,
+        date_offset: f64,
+    ) -> Option<f64> {
         if text.starts_with(' ')
             || text
                 .chars()
@@ -910,7 +918,7 @@ impl<'a> Model<'a> {
         if date < 0.0 || (date == 0.0 && !crate::date_system::is_1904()) {
             return None;
         }
-        Some(date + clock.unwrap_or(0.0))
+        Some(date + clock.unwrap_or(0.0) + date_offset)
     }
 
     fn worksheet_date_number(&self, text: &str) -> Option<f64> {

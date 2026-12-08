@@ -2,13 +2,13 @@ use chrono::Datelike;
 
 use crate::{
     calc_result::CalcResult,
-    constants::{LAST_COLUMN, LAST_ROW},
+    constants::{EXCEL_DATE_BASE, LAST_COLUMN, LAST_ROW},
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::dates::from_excel_date,
+    formatter::{dates::from_excel_date, format::parse_conversion_number_text},
     model::Model,
 };
 
@@ -1852,6 +1852,49 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn get_security_date(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        let serial = match value {
+            CalcResult::String(text) => {
+                // These functions apply the workbook epoch offset again to parsed date text.
+                let date_offset = f64::from(EXCEL_DATE_BASE - crate::date_system::base());
+                parse_conversion_number_text(&text, self.locale)
+                    .or_else(|| {
+                        self.conversion_temporal_number_with_date_offset(&text, date_offset)
+                    })
+                    .ok_or_else(|| {
+                        CalcResult::new_error(Error::VALUE, cell, "Invalid date text".into())
+                    })?
+            }
+            value => self.required_financial_number(value, cell)?,
+        };
+        Ok(serial.floor() as i64)
+    }
+
+    fn get_security_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        self.required_financial_number(value, cell)
+    }
+
+    fn get_security_basis(
+        &mut self,
+        node: Option<&Node>,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match node {
+            None | Some(Node::EmptyArgKind) => Ok(0.0),
+            Some(node) => self.get_security_number(node, cell),
+        }
+    }
+
     fn get_yearfrac(
         &mut self,
         start: i64,
@@ -1888,7 +1931,7 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
     ) -> Result<(f64, f64, f64), CalcResult> {
         let a = self.get_yearfrac(issue, settlement, basis, cell)?;
-        let dim = if basis == 1.0 {
+        let dim = if basis.trunc() == 1.0 {
             // Actual/Actual has a date-dependent DaysInYear, so YEARFRAC(issue,
             // maturity) would use a different denominator. Re-base onto `b` via
             // the actual day counts: dim = dim_days * a / a_days = dim_days / b.
@@ -1908,7 +1951,12 @@ impl<'a> Model<'a> {
             // Constant DaysInYear, so the common denominator is automatic.
             self.get_yearfrac(issue, maturity, basis, cell)?
         };
-        Ok((a, dim, dim - a))
+        let dsm = match basis.trunc() as i32 {
+            2 => (maturity - settlement) as f64 / 360.0,
+            3 => (maturity - settlement) as f64 / 365.0,
+            _ => dim - a,
+        };
+        Ok((a, dim, dsm))
     }
 
     // DISC(settlement, maturity, pr, redemption, [basis])
@@ -1917,29 +1965,25 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let pr = match self.get_number_no_bools(&args[2], cell) {
+        let pr = match self.get_security_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let redemption = match self.get_number_no_bools(&args[3], cell) {
+        let redemption = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(4), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if pr <= 0.0 || redemption <= 0.0 {
             return CalcResult::new_error(
@@ -1960,7 +2004,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         if yf == 0.0 {
-            return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
+            return CalcResult::new_error(Error::NUM, cell, "Day count must be positive".into());
         }
         CalcResult::Number((1.0 - pr / redemption) / yf)
     }
@@ -1994,29 +2038,25 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let investment = match self.get_number_no_bools(&args[2], cell) {
+        let investment = match self.get_security_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let redemption = match self.get_number_no_bools(&args[3], cell) {
+        let redemption = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(4), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if investment <= 0.0 || redemption <= 0.0 {
             return CalcResult::new_error(
@@ -2037,7 +2077,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         if yf == 0.0 {
-            return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
+            return CalcResult::new_error(Error::NUM, cell, "Day count must be positive".into());
         }
         CalcResult::Number((redemption / investment - 1.0) / yf)
     }
@@ -2048,29 +2088,25 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let discount = match self.get_number_no_bools(&args[2], cell) {
+        let discount = match self.get_security_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let redemption = match self.get_number_no_bools(&args[3], cell) {
+        let redemption = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(4), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if discount <= 0.0 || redemption <= 0.0 {
             return CalcResult::new_error(
@@ -2099,33 +2135,29 @@ impl<'a> Model<'a> {
         if !(5..=6).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let issue = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
+        let issue = match self.get_security_date(&args[2], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let rate = match self.get_number_no_bools(&args[3], cell) {
+        let rate = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let yld = match self.get_number_no_bools(&args[4], cell) {
+        let yld = match self.get_security_number(&args[4], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 6 {
-            match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(5), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if rate < 0.0 || yld < 0.0 {
             return CalcResult::new_error(
@@ -2165,29 +2197,25 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let investment = match self.get_number_no_bools(&args[2], cell) {
+        let investment = match self.get_security_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let discount = match self.get_number_no_bools(&args[3], cell) {
+        let discount = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(4), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if investment <= 0.0 || discount <= 0.0 {
             return CalcResult::new_error(
@@ -2220,29 +2248,25 @@ impl<'a> Model<'a> {
         if !(4..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let pr = match self.get_number_no_bools(&args[2], cell) {
+        let pr = match self.get_security_number(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let redemption = match self.get_number_no_bools(&args[3], cell) {
+        let redemption = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 5 {
-            match self.get_number_no_bools(&args[4], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(4), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if pr <= 0.0 || redemption <= 0.0 {
             return CalcResult::new_error(
@@ -2263,7 +2287,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         if yf == 0.0 {
-            return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
+            return CalcResult::new_error(Error::NUM, cell, "Day count must be positive".into());
         }
         CalcResult::Number((redemption / pr - 1.0) / yf)
     }
@@ -2274,33 +2298,29 @@ impl<'a> Model<'a> {
         if !(5..=6).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.get_security_date(&args[0], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.get_security_date(&args[1], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let issue = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
+        let issue = match self.get_security_date(&args[2], cell) {
+            Ok(serial) => serial,
             Err(s) => return s,
         };
-        let rate = match self.get_number_no_bools(&args[3], cell) {
+        let rate = match self.get_security_number(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let price = match self.get_number_no_bools(&args[4], cell) {
+        let price = match self.get_security_number(&args[4], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let basis = if arg_count == 6 {
-            match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        } else {
-            0.0
+        let basis = match self.get_security_basis(args.get(5), cell) {
+            Ok(basis) => basis,
+            Err(error) => return error,
         };
         if price <= 0.0 || rate < 0.0 {
             return CalcResult::new_error(
@@ -2332,7 +2352,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
         }
         if dsm == 0.0 {
-            return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
+            return CalcResult::Number(0.0);
         }
         CalcResult::Number(((1.0 + rate * dim) / denom - 1.0) / dsm)
     }
