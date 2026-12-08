@@ -72,12 +72,23 @@ fn compute_payment(
         return Err((Error::NUM, "Rate must be > -1".to_string()));
     };
     let exponent = nper * rate.ln_1p();
-    let growth = exponent.exp();
-    let denominator = -exponent.exp_m1();
-    let result = if period_start {
-        (fv + pv * growth) * rate / ((1.0 + rate) * denominator)
+    let result = if rate > 0.0 && 1.0 - (-exponent).exp() == 1.0 {
+        // Once the discount disappears from the denominator, Excel drops the
+        // future value and computes the payment without the growing power.
+        let payment_rate = if period_start {
+            rate / (1.0 + rate)
+        } else {
+            rate
+        };
+        -pv * payment_rate
     } else {
-        (fv * rate + pv * rate * growth) / denominator
+        let growth = exponent.exp();
+        let denominator = -exponent.exp_m1();
+        if period_start {
+            (fv + pv * growth) * rate / ((1.0 + rate) * denominator)
+        } else {
+            (fv * rate + pv * rate * growth) / denominator
+        }
     };
     if result.is_nan() || result.is_infinite() {
         return Err((Error::NUM, "Invalid result".to_string()));
