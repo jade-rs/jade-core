@@ -405,11 +405,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_formatted_argument_number(&values[0], cell) {
+            let value = match model.cast_to_localized_argument_number(&values[0], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
-            let divisor = match model.cast_to_formatted_argument_number(&values[1], cell) {
+            let divisor = match model.cast_to_localized_argument_number(&values[1], cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -452,7 +452,7 @@ impl<'a> Model<'a> {
                     cell,
                     "Missing operand".into(),
                 )),
-                value => model.cast_to_formatted_argument_number(value, cell),
+                value => model.cast_to_localized_argument_number(value, cell),
             };
             let value = match number(model, &values[0]) {
                 Ok(number) => number,
@@ -646,11 +646,11 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
             }
 
-            let value = match model.cast_to_formatted_argument_number(&value, cell) {
+            let value = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };
-            let multiple = match model.cast_to_formatted_argument_number(&multiple, cell) {
+            let multiple = match model.cast_to_localized_argument_number(&multiple, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             };

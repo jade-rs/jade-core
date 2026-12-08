@@ -1153,6 +1153,19 @@ impl<'a> Model<'a> {
         self.cast_date_serial(value, cell)
     }
 
+    pub(super) fn cast_to_localized_argument_number(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(text) => self.formatted_scalar_number(text).ok_or_else(|| {
+                CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+            }),
+            value => self.cast_to_number(value.clone(), cell),
+        }
+    }
+
     pub(super) fn formatted_scalar_number(&self, text: &str) -> Option<f64> {
         let text = super::japanese::to_halfwidth(text);
         parse_conversion_number_text(&text, self.locale)
