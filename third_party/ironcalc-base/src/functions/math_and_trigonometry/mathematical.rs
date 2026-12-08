@@ -793,7 +793,8 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| {
+        self.map_scalar_arguments_with_single_cells(args, cell, |model, values| {
+            let value = values[0].clone();
             if matches!(value, CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expecting number".to_string());
             }
