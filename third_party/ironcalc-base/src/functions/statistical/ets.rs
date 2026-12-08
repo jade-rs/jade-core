@@ -383,7 +383,18 @@ impl Series {
     /// Where `date` falls on the series, in steps from its first point.
     pub(crate) fn position(&self, date: f64) -> Option<f64> {
         match &self.steps {
-            Steps::Even { start, step } => Some((date - start) / step),
+            Steps::Even { start, step } => {
+                let position = (date - start) / step;
+                let nearest = position.round();
+                // Windows Excel uses a relative window on either side of a
+                // whole step, including on the step before the first point.
+                let offset = date - (start + nearest * step);
+                Some(if offset.abs() < step * 0.001 {
+                    nearest
+                } else {
+                    position
+                })
+            }
             Steps::Months {
                 start_month,
                 anchor,
@@ -425,10 +436,11 @@ impl Series {
                 || (position > -1.0
                     && matches!(
                         self.steps,
-                        Steps::Months {
-                            anchor: MonthAnchor::LastObservationDay(_),
-                            ..
-                        }
+                        Steps::Even { .. }
+                            | Steps::Months {
+                                anchor: MonthAnchor::LastObservationDay(_),
+                                ..
+                            }
                     )))
     }
 
