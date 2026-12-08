@@ -581,7 +581,7 @@ impl<'a> Model<'a> {
                 None
             };
             if let Some(result) = stable_probability {
-                return CalcResult::Number(result);
+                return negative_binomial_probability_result(result);
             }
         }
 
@@ -655,7 +655,7 @@ impl<'a> Model<'a> {
             };
         }
 
-        CalcResult::Number(result)
+        negative_binomial_probability_result(result)
     }
 
     // NEGBINOMDIST(number_f, number_s, probability_s) — always PMF (cumulative=FALSE), 3 args
