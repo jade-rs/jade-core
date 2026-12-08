@@ -5237,6 +5237,13 @@ fn windows_excel_accrint_actualactual_forward_epoch_1904() {
     ));
 }
 
+#[test]
+fn windows_excel_power_integer_squaring() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-power-integer-squaring.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
