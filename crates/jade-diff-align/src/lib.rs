@@ -17,7 +17,7 @@ use std::hash::Hash;
 
 mod ruri;
 
-pub use ruri::{Ruri30m, RuriEmbedding, ruri_score};
+pub use ruri::{Ruri30m, RuriEmbedding, ruri_paragraph_score, ruri_score};
 
 /// 対応付けの結果 1 件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

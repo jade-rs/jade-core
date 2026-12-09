@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ir::{Frame, ParagraphIr, PresentationIr, ShapeIr, ShapeKind, SlideIr, TableIr};
-use diff_align::{pair_by_score, ruri_score, Pairing, Ruri30m, RuriEmbedding, Step};
+use diff_align::{
+    pair_by_score, ruri_paragraph_score, ruri_score, Pairing, Ruri30m, RuriEmbedding, Step,
+};
 use diff_support::{trimmed_lcs_diff, TextProfile};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -940,8 +942,11 @@ fn pair_hunk_by_similarity(
         threshold,
         |key| (TextProfile::new(key), embeddings.get(key)),
         |(old, old_embedding), (new, new_embedding)| {
-            old.similarity_at_least(new, threshold)
-                .max(ruri_score(*old_embedding, *new_embedding))
+            ruri_paragraph_score(
+                *old_embedding,
+                *new_embedding,
+                old.similarity_at_least(new, threshold),
+            )
         },
     )
 }

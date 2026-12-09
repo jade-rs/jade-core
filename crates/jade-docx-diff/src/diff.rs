@@ -5,7 +5,9 @@
 //! 総当たりするので、長い文書でも現実的な時間で終わる。
 
 use diff_support::{MAX_LCS_CELLS, trimmed_lcs_diff};
-use jade_diff_align::{Pairing, Ruri30m, Step, lcs_diff, pair_with_anchors, similarity};
+use jade_diff_align::{
+    Pairing, Ruri30m, Step, lcs_diff, pair_with_anchors, ruri_paragraph_score, similarity,
+};
 use serde::Serialize;
 use std::hash::Hash;
 
@@ -434,10 +436,10 @@ fn anchor_key(block: &BlockIr) -> AnchorKey<'_> {
 /// 足りずに破綻する。「第3回」と「第4回」は共通の bigram が 1 つも無いので
 /// 0.0 になってしまう。表のセルはこの長さのものばかりなので、短いときは
 /// 文字単位の一致数 (LCS) で測り直す。
-fn score_text(old: &str, new: &str, embeddings: &Ruri30m) -> f64 {
+fn lexical_score(old: &str, new: &str) -> f64 {
     const SHORT: usize = 8;
 
-    let dice = similarity(old, new).max(embeddings.score(old, new));
+    let dice = similarity(old, new);
     let old_chars: Vec<char> = old.chars().filter(|c| !c.is_whitespace()).collect();
     let new_chars: Vec<char> = new.chars().filter(|c| !c.is_whitespace()).collect();
     if old_chars.len() > SHORT && new_chars.len() > SHORT {
@@ -458,6 +460,10 @@ fn score_text(old: &str, new: &str, embeddings: &Ruri30m) -> f64 {
     ratio.max(dice)
 }
 
+fn score_table_text(old: &str, new: &str, embeddings: &Ruri30m) -> f64 {
+    lexical_score(old, new).max(embeddings.score(old, new))
+}
+
 /// 錨で決まらなかった隙間を埋めるためのスコア。
 fn block_score(old: &BlockIr, new: &BlockIr, embeddings: &Ruri30m) -> f64 {
     match (old, new) {
@@ -469,10 +475,16 @@ fn block_score(old: &BlockIr, new: &BlockIr, embeddings: &Ruri30m) -> f64 {
             {
                 return 1.0;
             }
-            score_text(&normalize(&a.text), &normalize(&b.text), embeddings)
+            let old = normalize(&a.text);
+            let new = normalize(&b.text);
+            ruri_paragraph_score(
+                embeddings.get(&old),
+                embeddings.get(&new),
+                lexical_score(&old, &new),
+            )
         }
         (BlockIr::Table(a), BlockIr::Table(b)) => {
-            score_text(&normalize(&a.text()), &normalize(&b.text()), embeddings)
+            score_table_text(&normalize(&a.text()), &normalize(&b.text()), embeddings)
         }
         // 段落と表は別物。
         _ => 0.0,
@@ -549,7 +561,7 @@ fn diff_table(
         options.row_match_score,
         options.max_pairwise,
         |i, j| {
-            score_text(
+            score_table_text(
                 &normalize(&old.rows[i].text()),
                 &normalize(&new.rows[j].text()),
                 embeddings,

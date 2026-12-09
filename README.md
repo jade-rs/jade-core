@@ -34,7 +34,7 @@ make plugins-release              # sample decoration plugins -> $(PLUGIN_OUT_DI
 
 ## Use ruri-30m for Japanese file diffs
 
-Pass `--ruri-30m` to let the native diff CLI use local embeddings to pair rewritten Japanese text. DOCX uses the score for paragraphs and tables, PPTX uses it for slides, shapes, and paragraphs, and XLSX uses it for worksheet rows. For sentences with recognizable clauses, the score compares the conditions and actions separately as well as the complete sentences. When both actions end in `てください` or `でください` and a final action phrase can be extracted, that phrase must also be similar. The diff still reports edits in paired content.
+Pass `--ruri-30m` to let the native diff CLI use local embeddings to pair rewritten Japanese text. DOCX uses the score for paragraphs and tables, PPTX uses it for slides, shapes, and paragraphs, and XLSX uses it for worksheet rows. For sentences with recognizable clauses, the score compares the conditions and actions separately as well as the complete sentences. When both actions end in `てください` or `でください` and a final action phrase can be extracted, that phrase must also be similar. For DOCX and PPTX paragraph candidates, a weak character match is discarded when the conditions and final action phrases disagree. Strong character matches and highly similar conditions can still support a revision when the requested action changes. The diff reports edits in paired content.
 
 Use Python 3.12 to install the runtime dependencies and build the CLIs.
 
@@ -55,15 +55,15 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. Each set includes revisions and deletions with similar-topic insertions. The calibration, validation, and follow-up sets contain 20, 12, and 8 cases respectively. The original holdout covers four revisions and four deletions. The clause validation set adds five revisions and five deletions, including instructions with similar subjects and different actions.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. Each set includes revisions and deletions with similar-topic insertions. The calibration, validation, and follow-up sets contain 20, 12, and 8 cases respectively. The original holdout covers four revisions and four deletions. The clause and paragraph validation sets each add five revisions and five deletions. They include instructions that share vocabulary and revisions that change an action under the same condition.
 
-Across all 58 synthetic cases, the pinned model produced the following results. The focused action check removed both XLSX false pairs in the original holdout and four of the five in the clause validation set. DOCX and PPTX still produced 15 false pairs each.
+The 68 synthetic cases contain 36 revisions and 32 deletions. In the pinned-model evaluation, the paragraph check reduced false pairs from 19 to 6 each for DOCX and PPTX. Both formats found 31 of the 36 revisions before and after the check.
 
-| Format | Correct revision pairs out of 31 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 36 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 8 → 26 | 17 → 15 |
-| PPTX | 8 → 26 | 17 → 15 |
-| XLSX | 0 → 26 | 0 → 1 |
+| DOCX | 11 → 31 | 23 → 6 |
+| PPTX | 11 → 31 | 23 → 6 |
+| XLSX | 0 → 30 | 0 → 2 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
