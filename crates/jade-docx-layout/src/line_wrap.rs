@@ -10777,8 +10777,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                     start,
                                     right: target_x,
                                     before_break: picture_field_has_break,
-                                    wraps_ideographic_suffix_spaces: prefix
-                                        .end_spaces_contain_ideographic_space,
+                                    wrap: if prefix.end_spaces_contain_ideographic_space {
+                                        PictureTabSpaceWrap::TrailingIdeographic
+                                    } else {
+                                        PictureTabSpaceWrap::Thin
+                                    },
                                 });
                     } else {
                         picture_tab_end_spaces = prefix
@@ -10788,7 +10791,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                 start,
                                 right: target_x,
                                 before_break: false,
-                                wraps_ideographic_suffix_spaces: false,
+                                wrap: PictureTabSpaceWrap::InteriorIdeographic,
                             });
                         if prefix.retained_space_before_hard_break
                             && fitting_width.is_some_and(|width| width > 0.0)
@@ -11288,8 +11291,13 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let wraps_picture_tab_space = !current_line_tab_stops.is_empty()
                     && picture_tab_end_spaces.is_some_and(|spaces| {
                         (grapheme == "\u{2009}"
-                            || (spaces.wraps_ideographic_suffix_spaces
-                                && wraps_in_ideographic_picture_suffix(grapheme)))
+                            || match spaces.wrap {
+                                PictureTabSpaceWrap::Thin => false,
+                                PictureTabSpaceWrap::TrailingIdeographic => {
+                                    wraps_in_ideographic_picture_suffix(grapheme)
+                                }
+                                PictureTabSpaceWrap::InteriorIdeographic => grapheme == "\u{2007}",
+                            })
                             && grapheme_start_abs >= spaces.start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
                                 + current_line_indent
@@ -13033,7 +13041,14 @@ struct PictureTabEndSpaces {
     start: usize,
     right: f64,
     before_break: bool,
-    wraps_ideographic_suffix_spaces: bool,
+    wrap: PictureTabSpaceWrap,
+}
+
+#[derive(Clone, Copy)]
+enum PictureTabSpaceWrap {
+    Thin,
+    TrailingIdeographic,
+    InteriorIdeographic,
 }
 
 fn wraps_in_ideographic_picture_suffix(grapheme: &str) -> bool {
@@ -13211,7 +13226,8 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut picture_suffix_space = 0.0;
     let mut picture_suffix_space_start = None;
     let mut ideographic_space_start = None;
-    let mut thin_space_suffix_width = 0.0;
+    let mut last_thin_space_end = None;
+    let mut picture_suffix_has_leading_figure_space = false;
     let mut picture_tail_has_retained_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
@@ -13267,7 +13283,8 @@ fn measure_tab_segment<C: LineWrapContext>(
             picture_suffix_space = 0.0;
             picture_suffix_space_start = None;
             ideographic_space_start = None;
-            thin_space_suffix_width = 0.0;
+            last_thin_space_end = None;
+            picture_suffix_has_leading_figure_space = false;
             picture_tail_has_retained_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
@@ -13569,14 +13586,14 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     flow_break_space = 0.0;
                 }
-                // An adjacent thin space remains in the measured width
-                // before the first ideographic space at a picture-tab wrap.
-                let ideographic_word_boundary =
-                    if prefix.right_position_tab && !grapheme.chars().all(char::is_whitespace) {
-                        ideographic_space_start
-                    } else {
-                        None
-                    };
+                let ideographic_word_boundary = if prefix.right_position_tab
+                    && !picture_suffix_has_leading_figure_space
+                    && !grapheme.chars().all(char::is_whitespace)
+                {
+                    ideographic_space_start
+                } else {
+                    None
+                };
                 let prefix_end =
                     ideographic_word_boundary.map_or(width, |(_, fit_width)| fit_width);
                 if flow_break_blank
@@ -13585,21 +13602,28 @@ fn measure_tab_segment<C: LineWrapContext>(
                         && wraps_in_ideographic_picture_suffix(grapheme)
                 {
                     if grapheme == "\u{3000}" {
-                        let fit_width = width - picture_suffix_space + thin_space_suffix_width;
+                        // The aligned prefix includes blanks through the last
+                        // thin space but excludes the blanks that follow it.
+                        let fit_width = last_thin_space_end.unwrap_or(width - picture_suffix_space);
                         ideographic_space_start.get_or_insert((grapheme_start_abs, fit_width));
                     }
                     picture_suffix_space += space_width;
                     picture_suffix_space_start.get_or_insert(grapheme_start_abs);
+                    if grapheme == "\u{2009}" {
+                        last_thin_space_end = Some(end);
+                    }
+                    // A figure space inside the blank sequence prevents the
+                    // preceding text from ending at the next ideographic blank.
+                    if grapheme == "\u{2007}" && ideographic_space_start.is_none() {
+                        picture_suffix_has_leading_figure_space = true;
+                    }
                 } else {
                     picture_suffix_space = 0.0;
                     picture_suffix_space_start = None;
                     ideographic_space_start = None;
+                    last_thin_space_end = None;
+                    picture_suffix_has_leading_figure_space = false;
                 }
-                thin_space_suffix_width = if grapheme == "\u{2009}" {
-                    thin_space_suffix_width + space_width
-                } else {
-                    0.0
-                };
                 if paragraph_end_blank {
                     paragraph_end_space += space_width;
                     paragraph_end_space_start.get_or_insert(grapheme_start_abs);
