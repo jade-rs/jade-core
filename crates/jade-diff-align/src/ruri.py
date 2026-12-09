@@ -7,13 +7,23 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 CLAUSE_BOUNDARY = re.compile(r"(?:場合|とき|時|際)(?:は、?|、)|(?:たら|には)、?|は、")
-ACTION_PARTICLE = re.compile(r"を|(?<=[㐀-龯ァ-ヺー])[にでへ](?=[㐀-龯ァ-ヺお])")
+ACTION_PARTICLE = re.compile(r"を|(?<=[㐀-龯ァ-ヺー])[にでへ](?=[㐀-龯ァ-ヺおご])")
+HONORIFIC_ACTION = re.compile(r"[おご]([㐀-龯ぁ-ゖァ-ヺー]{2,})")
+SURU_ENDING = re.compile(r"(?:する|します)$")
 
 
-def focus_polite_action(action):
-    if not action.endswith(("てください", "でください")):
-        return None
-    parts = ACTION_PARTICLE.split(action.removesuffix("ください"))
+def focus_action(action):
+    if action.endswith("ください"):
+        phrase = action.removesuffix("ください")
+        if not phrase.endswith(("て", "で")):
+            honorific = HONORIFIC_ACTION.fullmatch(ACTION_PARTICLE.split(phrase)[-1])
+            return honorific[1] + "して" if honorific else None
+    else:
+        phrase = SURU_ENDING.sub("して", action)
+        if phrase == action:
+            return None
+
+    parts = ACTION_PARTICLE.split(phrase)
     if len(parts) > 1 and len(parts[-1]) >= 3:
         return parts[-1]
     return None
@@ -27,7 +37,7 @@ def split_clauses(text):
     if len(parts) == 2:
         condition, action = (part.strip() for part in parts)
         if len(condition) >= 4 and len(action) >= 8:
-            return condition, action, focus_polite_action(action)
+            return condition, action, focus_action(action)
     return None
 
 
