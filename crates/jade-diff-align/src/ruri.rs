@@ -8,7 +8,7 @@ const MAX_TEXTS: usize = 2048;
 const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
-const MIN_ACTION_OBJECT_COSINE: f64 = 0.86;
+const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
@@ -340,6 +340,19 @@ mod tests {
 
         new.clauses.as_mut().unwrap().condition = vector_at_cosine(1.0);
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+    }
+
+    #[test]
+    fn shared_request_verb_requires_agreement_on_the_object_when_conditions_change() {
+        let (mut old, mut new) = embeddings_with_clauses(0.92, 0.92, 0.92, Some(1.0));
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.866));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.60), 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.875));
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.60), 0.60);
     }
 
     #[test]

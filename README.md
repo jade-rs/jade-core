@@ -63,13 +63,13 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The cases cover revisions and deletions with similar-topic insertions, including standalone requests, requests whose conditions use different endings, and requests that share a verb and act on different objects.
 
-The 134 synthetic cases contain 69 revisions and 65 deletions. With the pinned model and identical inputs, recognizing `であれば` and `ならば` reduced false pairs from 20 to 14 each for DOCX and PPTX and from 10 to 9 for XLSX compared with the previous opt-in scorer. DOCX and PPTX each recovered two more revisions, and XLSX recovered three. All previously correct pairs were retained. XLSX dropped two false pairs and added one.
+The 134 synthetic cases contain 69 revisions and 65 deletions. Raising the minimum similarity for action objects when conditions differ reduced false pairs from 14 to 10 each for DOCX and PPTX and from 9 to 6 for XLSX compared with the previous opt-in scorer. All previously correct pairs were retained. The higher threshold removed the false pair between a request to restore lighting and a request to investigate electrical equipment in all three formats.
 
 | Format | Correct revision pairs out of 69 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 21 → 56 | 74 → 14 |
-| PPTX | 21 → 56 | 74 → 14 |
-| XLSX | 0 → 54 | 0 → 9 |
+| DOCX | 21 → 58 | 74 → 10 |
+| PPTX | 21 → 58 | 74 → 10 |
+| XLSX | 0 → 55 | 0 → 6 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
