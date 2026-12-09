@@ -52,6 +52,16 @@ pub struct RuriEmbedding {
 }
 
 impl RuriEmbedding {
+    fn has_same_condition_and_object(&self, other: &Self) -> bool {
+        matches!(
+            (&self.clauses, &other.clauses),
+            (Some(old), Some(new))
+                if old.condition == new.condition
+                    && old.action_object.is_some()
+                    && old.action_object == new.action_object
+        )
+    }
+
     fn focused_action_disagrees(&self, other: &Self) -> bool {
         matches!(
             (&self.focused_action, &other.focused_action),
@@ -182,7 +192,8 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
         return 0.0;
     };
     let full = cosine(&old.full, &new.full);
-    if full < MIN_CLAUSE_COSINE || old.focused_action_disagrees(new) {
+    let same_context_edit = full >= MIN_COSINE && old.has_same_condition_and_object(new);
+    if full < MIN_CLAUSE_COSINE || (old.focused_action_disagrees(new) && !same_context_edit) {
         return 0.0;
     }
     let clause_score = match (&old.clauses, &new.clauses) {
@@ -353,6 +364,32 @@ mod tests {
         new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.875));
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.60), 0.60);
+    }
+
+    #[test]
+    fn matching_condition_and_object_preserve_a_direct_action_edit() {
+        let (mut old, mut new) = embeddings_with_clauses(0.97, 1.0, 0.92, Some(0.88));
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.action_object = Some(vector_at_cosine(0.98));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.action_object = Some(vector_at_cosine(1.0));
+        new_clauses.condition = vector_at_cosine(0.98);
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        new.clauses.as_mut().unwrap().condition = vector_at_cosine(1.0);
+        new.full = vector_at_cosine(0.92);
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        new.full = vector_at_cosine(0.97);
+        old.clauses.as_mut().unwrap().action_object = None;
+        new.clauses.as_mut().unwrap().action_object = None;
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
     }
 
     #[test]

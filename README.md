@@ -61,15 +61,15 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The cases cover revisions and deletions with similar-topic insertions, including standalone requests, requests whose conditions use different endings, and requests that share a verb and act on different objects.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 140 synthetic cases include 72 revisions and 68 deletions with similar-topic insertions. Three revisions change the action under the same condition and object. Three deletion cases share either the condition or the action object with a separate insertion.
 
-The 134 synthetic cases contain 69 revisions and 65 deletions. Raising the minimum similarity for action objects when conditions differ reduced false pairs from 14 to 10 each for DOCX and PPTX and from 9 to 6 for XLSX compared with the previous opt-in scorer. All previously correct pairs were retained. The higher threshold removed the false pair between a request to restore lighting and a request to investigate electrical equipment in all three formats.
+On the original 134 cases, extracting the object after a source phrase such as `画面から` removed a false training-course match in all three formats. Accepting direct action edits when the condition and object match recovered three XLSX revisions in those cases and all three added XLSX revisions. Across all 140 cases, the updated opt-in scorer kept every previously correct pair and introduced no new false pairs.
 
-| Format | Correct revision pairs out of 69 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 72 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 21 → 58 | 74 → 10 |
-| PPTX | 21 → 58 | 74 → 10 |
-| XLSX | 0 → 55 | 0 → 6 |
+| DOCX | 24 → 61 | 77 → 12 |
+| PPTX | 24 → 61 | 77 → 12 |
+| XLSX | 0 → 61 | 0 → 5 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl

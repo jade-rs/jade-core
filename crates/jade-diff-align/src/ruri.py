@@ -8,6 +8,9 @@ from sentence_transformers import SentenceTransformer
 
 CLAUSE_BOUNDARY = re.compile(r"(?:場合|とき|時|際)(?:は、?|、)|(?:であれば|ならば|たら|には)、?|は、")
 ACTION_PARTICLE = re.compile(r"を|(?<=[㐀-龯ァ-ヺー])[にでへ](?=[㐀-龯ァ-ヺおご])")
+ACTION_OBJECT_PARTICLE = re.compile(
+    ACTION_PARTICLE.pattern + r"|(?<=[㐀-龯ァ-ヺー])から(?=[㐀-龯ァ-ヺおご])"
+)
 HONORIFIC_ACTION = re.compile(r"[おご]([㐀-龯ぁ-ゖァ-ヺー]{2,})")
 SURU_ENDING = re.compile(r"(?:する|します)$")
 
@@ -34,7 +37,7 @@ def focus_action(action):
 
 def action_object(action):
     if action.count("を") == 1:
-        object_phrase = ACTION_PARTICLE.split(action.split("を", 1)[0])[-1].strip()
+        object_phrase = ACTION_OBJECT_PARTICLE.split(action.split("を", 1)[0])[-1].strip()
         if len(object_phrase) >= 2:
             return object_phrase
     return None

@@ -193,6 +193,16 @@ CONDITIONAL_ENDING_VALIDATION = [
 ]
 
 
+ACTION_EDIT_VALIDATION = [
+    ("入館証を紛失した場合は仮の通行証を窓口で発行してください。", "入館証を紛失した場合は仮の通行証を警備室で受け取ってください。", "入館証の有効期限が切れた場合は仮の通行証を窓口に返却してください。"),
+    ("集計に誤りがあった場合は報告書を管理者に返却してください。", "集計に誤りがあった場合は報告書を担当者が差し替えてください。", "集計が終わった場合は報告書を共有フォルダに保管してください。"),
+    ("検査が完了した場合は結果票を監査室に提出してください。", "検査が完了した場合は結果票を共有台帳に保存してください。", "検査に立ち会えない場合は結果票を受け取る代理人を指定してください。"),
+    ("備品を返却する場合は貸出票を受付で確認してください。", None, "備品を返却する場合は修理申請書を受付で受け取ってください。"),
+    ("案内会が延期になった場合は会場の予約を変更してください。", None, "案内会の日時が確定した場合は会場の予約を取り消してください。"),
+    ("保管期限が過ぎた場合は利用記録を管理室で確認してください。", None, "保管期限が過ぎた場合は棚卸票を管理室に提出してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -206,6 +216,7 @@ EVALUATION_SETS = [
     ("action object validation", ACTION_OBJECT_VALIDATION),
     ("standalone action validation", STANDALONE_ACTION_VALIDATION),
     ("conditional ending validation", CONDITIONAL_ENDING_VALIDATION),
+    ("direct action edits", ACTION_EDIT_VALIDATION),
 ]
 
 
