@@ -15,7 +15,8 @@ const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 
 type Vector = [f32; DIMENSIONS];
 type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
-type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<Vec<f32>>);
+type EncodedAction = (String, Vec<f32>);
+type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<EncodedAction>);
 
 #[derive(Debug)]
 struct ClauseEmbeddings {
@@ -38,19 +39,26 @@ impl ClauseEmbeddings {
 }
 
 #[derive(Debug)]
+struct FocusedAction {
+    prefix: String,
+    phrase: Vector,
+}
+
+#[derive(Debug)]
 pub struct RuriEmbedding {
     full: Vector,
     clauses: Option<ClauseEmbeddings>,
-    focused_action: Option<Vector>,
+    focused_action: Option<FocusedAction>,
 }
 
 impl RuriEmbedding {
     fn focused_action_disagrees(&self, other: &Self) -> bool {
-        (self.clauses.is_some() || other.clauses.is_some())
-            && matches!(
-                (&self.focused_action, &other.focused_action),
-                (Some(old), Some(new)) if cosine(old, new) < MIN_FOCUSED_ACTION_COSINE
-            )
+        matches!(
+            (&self.focused_action, &other.focused_action),
+            (Some(old), Some(new))
+                if (self.clauses.is_some() || other.clauses.is_some() || old.prefix != new.prefix)
+                    && cosine(&old.phrase, &new.phrase) < MIN_FOCUSED_ACTION_COSINE
+        )
     }
 
     fn rejects_weak_paragraph_match(&self, other: &Self) -> bool {
@@ -133,7 +141,14 @@ impl Ruri30m {
                         })
                     })
                     .transpose()?;
-                let focused_action = focused_action.map(validate_vector).transpose()?;
+                let focused_action = focused_action
+                    .map(|(prefix, phrase)| -> Result<_> {
+                        Ok(FocusedAction {
+                            prefix,
+                            phrase: validate_vector(phrase)?,
+                        })
+                    })
+                    .transpose()?;
                 Ok((
                     text.clone(),
                     RuriEmbedding {
@@ -256,9 +271,13 @@ mod tests {
         action: f32,
         focused_action: Option<f32>,
     ) -> (RuriEmbedding, RuriEmbedding) {
+        let focus = |cosine| FocusedAction {
+            prefix: String::new(),
+            phrase: vector_at_cosine(cosine),
+        };
         let old = RuriEmbedding {
             full: vector_at_cosine(1.0),
-            focused_action: Some(vector_at_cosine(1.0)),
+            focused_action: Some(focus(1.0)),
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(1.0),
                 action: vector_at_cosine(1.0),
@@ -267,7 +286,7 @@ mod tests {
         };
         let new = RuriEmbedding {
             full: vector_at_cosine(full),
-            focused_action: focused_action.map(vector_at_cosine),
+            focused_action: focused_action.map(focus),
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(condition),
                 action: vector_at_cosine(action),
@@ -331,9 +350,24 @@ mod tests {
         assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.57), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
 
-        new.focused_action = Some(vector_at_cosine(0.94));
+        new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.94);
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.57), 0.57);
+    }
+
+    #[test]
+    fn standalone_action_edits_require_matching_context_or_strong_text_overlap() {
+        let (mut old, mut new) = embeddings_with_clauses(0.97, 1.0, 1.0, Some(0.88));
+        old.clauses = None;
+        new.clauses = None;
+        old.focused_action.as_mut().unwrap().prefix = "一覧表に".into();
+        new.focused_action.as_mut().unwrap().prefix = "現場で".into();
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.60), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+
+        new.focused_action.as_mut().unwrap().prefix = "一覧表に".into();
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }
 
     #[test]

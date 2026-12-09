@@ -16,8 +16,11 @@ def focus_action(action):
     if action.endswith("ください"):
         phrase = action.removesuffix("ください")
         if not phrase.endswith(("て", "で")):
-            honorific = HONORIFIC_ACTION.fullmatch(ACTION_PARTICLE.split(phrase)[-1])
-            return honorific[1] + "して" if honorific else None
+            ending = ACTION_PARTICLE.split(phrase)[-1]
+            honorific = HONORIFIC_ACTION.fullmatch(ending)
+            if honorific:
+                return phrase.removesuffix(ending), honorific[1] + "して"
+            return None
     else:
         phrase = SURU_ENDING.sub("して", action)
         if phrase == action:
@@ -25,7 +28,7 @@ def focus_action(action):
 
     parts = ACTION_PARTICLE.split(phrase)
     if len(parts) > 1 and len(parts[-1]) >= 3:
-        return parts[-1]
+        return phrase.removesuffix(parts[-1]), parts[-1]
     return None
 
 
@@ -55,7 +58,7 @@ sentences = [parse_sentence(text) for text in texts]
 distinct_texts = list(dict.fromkeys(
     texts
     + [part for clauses, _ in sentences if clauses for part in clauses if part]
-    + [focus for _, focus in sentences if focus is not None]
+    + [focus[1] for _, focus in sentences if focus is not None]
 ))
 
 torch.set_num_threads(min(4, os.cpu_count() or 1))
@@ -78,7 +81,7 @@ json.dump(
         (
             embeddings[text],
             [embeddings.get(part) for part in clauses] if clauses else None,
-            embeddings.get(focus),
+            (focus[0], embeddings[focus[1]]) if focus else None,
         )
         for text, (clauses, focus) in zip(texts, sentences)
     ],

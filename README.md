@@ -36,7 +36,9 @@ make plugins-release              # sample decoration plugins -> $(PLUGIN_OUT_DI
 
 Pass `--ruri-30m` to let the native diff CLI use local embeddings to pair rewritten Japanese text. DOCX uses the score for paragraphs and tables, PPTX uses it for slides, shapes, and paragraphs, and XLSX uses it for worksheet rows.
 
-When both sentences have recognizable conditions, the score compares their conditions and actions as well as the complete sentences. The complete action must also meet its own minimum similarity of 0.89. When the conditions differ and both actions have a recognizable object marked by `を`, the objects must also meet a similarity of 0.86. When either sentence has a recognizable condition, the score can also compare their final action phrases. The extractor handles endings such as `てください`, `お待ちください`, `ご提示ください`, and `提出する` or `提出します`.
+When both sentences have recognizable conditions, the score compares their conditions and actions as well as the complete sentences. The complete action must meet a similarity of 0.89. When the conditions differ and both actions have a recognizable object marked by `を`, the objects must meet a similarity of 0.86.
+
+The score also compares recognizable final action phrases when either sentence has a condition or when two standalone requests differ in the text before their final actions. Two standalone requests with identical preceding text can pair as an edit to the action. Recognized endings include `てください`, `お待ちください`, `ご提示ください`, `提出する`, and `提出します`.
 
 In DOCX and PPTX paragraphs, a weak character match can pair revisions under the same condition. When both conditions are recognizable and differ, a weak match must meet the complete-action minimum and the object minimum when both objects are available. Different final action phrases also require highly similar conditions. Strong character matches can support revisions that change the requested action. The diff reports edits in paired content.
 
@@ -59,15 +61,15 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. Each set includes revisions and deletions with similar-topic insertions. The calibration, validation, and follow-up sets contain 20, 12, and 8 cases respectively. The original holdout covers four revisions and four deletions. The clause, paragraph, action form, mixed condition, and action context validation sets each add five revisions and five deletions. They cover shared vocabulary, action changes under the same condition, changes to request endings, and rewrites that express a condition differently. The action context set includes requests with similar conditions and different actions. The action object set adds six revisions and six deletions, including commands that share a final verb but act on different objects.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The cases cover revisions and deletions with similar-topic insertions. They include changes to request endings, requests with similar conditions and different actions, and requests that share a verb and act on different objects. The standalone action set adds six revisions and six deletions where the original request has no explicit condition.
 
-The 110 synthetic cases contain 57 revisions and 53 deletions. With the pinned model, comparing the action objects reduced false pairs from 11 to 5 each for DOCX and PPTX and from 9 to 5 for XLSX compared with the previous opt-in scorer on the same cases. All three formats retained every previously correct pair. DOCX and PPTX also recovered three intended revisions each.
+The 122 synthetic cases contain 63 revisions and 59 deletions. With the pinned model and the same inputs, comparing standalone actions reduced false pairs from 17 to 10 each for DOCX and PPTX and from 16 to 6 for XLSX compared with the previous opt-in scorer. Every previously correct pair was retained. DOCX and PPTX each recovered three more revisions, and XLSX recovered five.
 
-| Format | Correct revision pairs out of 57 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 63 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 21 → 49 | 50 → 5 |
-| PPTX | 21 → 49 | 50 → 5 |
-| XLSX | 0 → 44 | 0 → 5 |
+| DOCX | 21 → 52 | 62 → 10 |
+| PPTX | 21 → 52 | 62 → 10 |
+| XLSX | 0 → 49 | 0 → 6 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
