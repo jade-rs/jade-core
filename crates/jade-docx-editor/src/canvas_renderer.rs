@@ -7915,12 +7915,20 @@ where
             return None;
         }
 
-        // A full-layout pass normally starts at the document beginning. The
-        // sole edit exception is a band retry: its first pass already consumed
-        // this snapshot before the edited paragraph. Revalidate the anchor after
-        // reflow and refuse any snapshot after the dirty boundary/visible start.
+        // A band retry repaints every visible page. The band may have resumed
+        // directly at the dirty page, so use the first visible page's checkpoint
+        // when the retry needs to repaint an earlier page. Revalidate after reflow.
         if self.render_full_repaint && !self.preserve_pagination_for_pixel_rerender {
-            let valid_retry = retry.filter(|snapshot| {
+            let visible_retry = retry
+                .filter(|snapshot| snapshot.page_number > start_page)
+                .and_then(|_| {
+                    self.page_start_seek_cache_by_page
+                        .borrow()
+                        .get(&start_page)
+                        .filter(|snapshot| !snapshot.spanning)
+                        .cloned()
+                });
+            let valid_retry = visible_retry.as_ref().or(retry).filter(|snapshot| {
                 self.forced_dirty_from
                     .is_some_and(|dirty| snapshot.paragraph_index <= dirty)
                     && self.window_seek_float_state_is_current(snapshot)
@@ -57804,18 +57812,43 @@ mod tests {
 
     #[test]
     fn terminal_band_retry_repaints_the_visible_page_prefix() {
+        assert_terminal_band_retry_repaints_visible_prefix(false);
+    }
+
+    #[test]
+    fn terminal_band_retry_seeks_to_the_earlier_visible_page() {
+        assert_terminal_band_retry_repaints_visible_prefix(true);
+    }
+
+    fn assert_terminal_band_retry_repaints_visible_prefix(previous_page_visible: bool) {
         use jade_painter::recording::Op;
 
         let mut document = doc_with_paragraph_texts(&["Page one", "Page two", "Q", ""]);
         let elements = &mut document.body.as_mut().unwrap().elements;
-        let BodyElement::Paragraph(second_page) = &mut elements[1] else {
+        let mut tail_page = 2;
+        if previous_page_visible {
+            let BodyElement::Paragraph(heading) = &mut elements[0] else {
+                unreachable!();
+            };
+            heading.runs[0].text = "Page zero".into();
+            let mut previous = heading.clone();
+            previous.runs[0].text = "Earlier visible page".into();
+            previous.properties = Some(ParagraphProperties {
+                page_break_before: Some(true),
+                ..Default::default()
+            });
+            elements.insert(1, BodyElement::from_paragraph(*previous));
+            tail_page = 3;
+        }
+        let tail_index = tail_page - 1;
+        let BodyElement::Paragraph(second_page) = &mut elements[tail_index] else {
             unreachable!();
         };
         second_page.properties = Some(ParagraphProperties {
             page_break_before: Some(true),
             ..Default::default()
         });
-        let BodyElement::Paragraph(prefix) = &mut elements[2] else {
+        let BodyElement::Paragraph(prefix) = &mut elements[tail_index + 1] else {
             unreachable!();
         };
         prefix.properties = Some(ParagraphProperties {
@@ -57825,12 +57858,15 @@ mod tests {
             }),
             ..Default::default()
         });
-        elements.insert(2, table_measure_document().body.unwrap().elements.remove(0));
+        elements.insert(
+            tail_index + 1,
+            table_measure_document().body.unwrap().elements.remove(0),
+        );
         let blank = elements.last().unwrap().clone();
         let mut model = WordDocument::from_document(document);
         let edited = model.paragraph_count() - 1;
         let options = Options::default();
-        let (host, pages) = PerPageRecordingHost::new(2);
+        let (host, pages) = PerPageRecordingHost::new(tail_page);
         let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
         let render = |renderer: &mut CanvasRenderer<_>, model: &WordDocument| {
             renderer
@@ -57846,14 +57882,14 @@ mod tests {
         };
         renderer.set_band_redraw_enabled(true);
         render(&mut renderer, &model);
-        renderer.set_visible_page_range(Some(2..=2));
+        renderer.set_visible_page_range(Some(2..=tail_page));
         let mut band = renderer
             .trailing_restore_band_candidate(&model, edited)
             .unwrap();
         assert!(band.mid_page_seek.is_some());
         let line = &renderer.selection.paragraphs()[edited].lines[0];
         // Leave room for the old line but clip the restored line below it.
-        band.local_bottom = line.absolute_top + line.height - renderer.page_top_y(1) + 2.0;
+        band.local_bottom = line.absolute_top + line.height - renderer.page_top_y(tail_index) + 2.0;
         model
             .document_mut()
             .unwrap()
@@ -57864,25 +57900,27 @@ mod tests {
             .push(blank);
         model.rebuild_paragraph_surfaces();
 
-        pages[1].clear();
+        for page in &pages {
+            page.clear();
+        }
         renderer.clear_dirty_regions();
         renderer.set_incremental_dirty_from(edited);
         renderer.invalidate_layout_from(edited);
         renderer.invalidate_paragraph_wrap_cache_from(edited);
         renderer.prefer_dirty_page_seek_once();
-        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, tail_page);
         let caret = Some(SelectionRange::collapsed(TextPosition::new(edited + 1, 0)));
         renderer.set_selection_range_for_render(caret);
         renderer.set_band_redraw_suppressed_for_structural_edit(true);
         renderer.prefer_trailing_join_band_once(Some(band));
         render(&mut renderer, &model);
 
-        let ops = pages[1].ops();
+        let ops = pages[tail_index].ops();
         assert!(ops.iter().any(|op| matches!(op, Op::Clip)));
         assert_eq!(renderer.band_redraw_retained_seek_cells(), 4);
         assert_eq!(
             renderer.last_edit_full_page_valid(),
-            Some((1, EditRenderKind::Full))
+            Some((tail_index, EditRenderKind::Full))
         );
         assert_eq!(renderer.selection_range(), caret);
         assert!(
@@ -57891,6 +57929,12 @@ mod tests {
             }),
             "the full repaint must restore text above the band"
         );
+        if previous_page_visible {
+            assert_eq!(renderer.seek_pass_record.borrow().from, 1);
+            assert!(pages[1].ops().iter().any(|op| {
+                matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "Earlier visible page")
+            }));
+        }
     }
 
     #[test]
