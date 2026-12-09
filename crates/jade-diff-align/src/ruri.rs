@@ -9,6 +9,7 @@ const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
+const MIN_SHARED_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
@@ -30,10 +31,10 @@ impl ClauseEmbeddings {
         cosine(&self.action, &other.action)
     }
 
-    fn action_object_disagrees(&self, other: &Self) -> bool {
+    fn action_object_disagrees(&self, other: &Self, minimum: f64) -> bool {
         matches!(
             (&self.action_object, &other.action_object),
-            (Some(old), Some(new)) if cosine(old, new) < MIN_ACTION_OBJECT_COSINE
+            (Some(old), Some(new)) if cosine(old, new) < minimum
         )
     }
 }
@@ -71,13 +72,25 @@ impl RuriEmbedding {
         )
     }
 
+    fn shared_action_conflicts(&self, other: &Self) -> bool {
+        let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
+            return false;
+        };
+        old.condition != new.condition
+            && matches!(
+                (&self.focused_action, &other.focused_action),
+                (Some(old), Some(new)) if old.phrase == new.phrase
+            )
+            && old.action_object_disagrees(new, MIN_SHARED_ACTION_OBJECT_COSINE)
+    }
+
     fn rejects_weak_paragraph_match(&self, other: &Self) -> bool {
         let focused_disagreement = self.focused_action_disagrees(other);
         match (&self.clauses, &other.clauses) {
             (Some(old), Some(new)) => {
                 old.condition != new.condition
                     && (old.action_similarity(new) < MIN_ACTION_COSINE
-                        || old.action_object_disagrees(new)
+                        || old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE)
                         || (focused_disagreement
                             && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE))
             }
@@ -191,6 +204,13 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
     let (Some(old), Some(new)) = (old, new) else {
         return 0.0;
     };
+    if old.shared_action_conflicts(new) {
+        return 0.0;
+    }
+    semantic_score(old, new)
+}
+
+fn semantic_score(old: &RuriEmbedding, new: &RuriEmbedding) -> f64 {
     let full = cosine(&old.full, &new.full);
     let same_context_edit = full >= MIN_COSINE && old.has_same_condition_and_object(new);
     if full < MIN_CLAUSE_COSINE || (old.focused_action_disagrees(new) && !same_context_edit) {
@@ -202,7 +222,8 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
             let score = (cosine(&old.condition, &new.condition) + action) / 2.0;
             if action < MIN_ACTION_COSINE
                 || score < MIN_CLAUSE_COSINE
-                || (old.condition != new.condition && old.action_object_disagrees(new))
+                || (old.condition != new.condition
+                    && old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE))
             {
                 return 0.0;
             }
@@ -225,14 +246,18 @@ pub fn ruri_paragraph_score(
     new: Option<&RuriEmbedding>,
     lexical: f64,
 ) -> f64 {
-    let semantic = ruri_score(old, new);
+    let (Some(old), Some(new)) = (old, new) else {
+        return lexical;
+    };
+    if old.shared_action_conflicts(new) {
+        return 0.0;
+    }
+
+    let semantic = semantic_score(old, new);
     if lexical == 0.0 || lexical >= STRONG_PARAGRAPH_LEXICAL_SCORE || semantic > 0.0 {
         return lexical.max(semantic);
     }
-
-    if let (Some(old), Some(new)) = (old, new)
-        && old.rejects_weak_paragraph_match(new)
-    {
+    if old.rejects_weak_paragraph_match(new) {
         return 0.0;
     }
     lexical
@@ -341,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn matching_verbs_do_not_hide_different_action_objects() {
-        let (mut old, mut new) = embeddings_with_clauses(0.95, 0.96, 0.93, Some(1.0));
+    fn different_action_objects_reject_weak_paragraph_matches() {
+        let (mut old, mut new) = embeddings_with_clauses(0.95, 0.96, 0.93, Some(0.99));
         old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
         new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.84));
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
@@ -354,8 +379,26 @@ mod tests {
     }
 
     #[test]
-    fn shared_request_verb_requires_agreement_on_the_object_when_conditions_change() {
-        let (mut old, mut new) = embeddings_with_clauses(0.92, 0.92, 0.92, Some(1.0));
+    fn repeated_action_cannot_pair_distinct_objects_under_different_conditions() {
+        let (mut old, mut new) = embeddings_with_clauses(0.97, 0.97, 0.94, Some(1.0));
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.88));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.91));
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.action_object = Some(vector_at_cosine(0.88));
+        new_clauses.condition = vector_at_cosine(1.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+    }
+
+    #[test]
+    fn similar_request_verbs_require_agreement_on_the_object_when_conditions_change() {
+        let (mut old, mut new) = embeddings_with_clauses(0.92, 0.92, 0.92, Some(0.99));
         old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
         new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.866));
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);

@@ -203,6 +203,14 @@ ACTION_EDIT_VALIDATION = [
 ]
 
 
+REPEATED_ACTION_VALIDATION = [
+    ("倉庫の温度が基準を超えた場合は点検票に室温を記入してください。", "保管庫が上限温度を超えたときは確認用紙に室内温度を記入してください。", "倉庫の湿度が基準を下回った場合は点検票に相対湿度を記入してください。"),
+    ("運休が決まった場合は駅員に代替経路を案内してください。", "列車の運行中止が確定したときは係員に迂回経路を案内してください。", "増便が決まった場合は駅員に臨時ダイヤを案内してください。"),
+    ("銀行の窓口が開いた場合は担当者に申込書を提出してください。", None, "銀行の窓口が閉まった場合は担当者に本人確認書類を提出してください。"),
+    ("旅行の予約が成立した場合は窓口で行程表を受け取ってください。", None, "旅行の予約を取り消した場合は窓口で返金明細を受け取ってください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -217,6 +225,7 @@ EVALUATION_SETS = [
     ("standalone action validation", STANDALONE_ACTION_VALIDATION),
     ("conditional ending validation", CONDITIONAL_ENDING_VALIDATION),
     ("direct action edits", ACTION_EDIT_VALIDATION),
+    ("repeated action validation", REPEATED_ACTION_VALIDATION),
 ]
 
 

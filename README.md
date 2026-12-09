@@ -61,15 +61,15 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 140 synthetic cases include 72 revisions and 68 deletions with similar-topic insertions. Three revisions change the action under the same condition and object. Three deletion cases share either the condition or the action object with a separate insertion.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 144 synthetic cases include 74 revisions and 70 deletions with similar-topic insertions. They cover direct action edits, as well as instructions that use the same final action under different conditions.
 
-On the original 134 cases, extracting the object after a source phrase such as `画面から` removed a false training-course match in all three formats. Accepting direct action edits when the condition and object match recovered three XLSX revisions in those cases and all three added XLSX revisions. Across all 140 cases, the updated opt-in scorer kept every previously correct pair and introduced no new false pairs.
+When the conditions differ and the final action is identical, the scorer requires closer agreement on the object. Compared with the previous scorer on these 144 cases, this removed two false pairs each in DOCX and PPTX and one in XLSX, while keeping all previously correct pairs.
 
-| Format | Correct revision pairs out of 72 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 74 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 24 → 61 | 77 → 12 |
-| PPTX | 24 → 61 | 77 → 12 |
-| XLSX | 0 → 61 | 0 → 5 |
+| DOCX | 24 → 63 | 81 → 11 |
+| PPTX | 24 → 63 | 81 → 11 |
+| XLSX | 0 → 63 | 0 → 5 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
