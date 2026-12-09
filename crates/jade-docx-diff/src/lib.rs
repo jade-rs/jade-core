@@ -28,7 +28,7 @@ mod parse;
 
 pub use diff::{
     BlockChange, ChangeKind, DIFF_SCHEMA_VERSION, DiffOptions, DiffSummary, DocumentDiff,
-    RowChange, Segment, SegmentKind, Status, diff_documents,
+    RowChange, Segment, SegmentKind, Status, diff_documents, diff_documents_with_ruri,
 };
 pub use ir::{BlockIr, CellIr, DocumentIr, ParagraphIr, RowIr, TableIr, normalize};
 pub use parse::{Limits, load_document, load_document_bytes};
@@ -51,4 +51,20 @@ pub fn diff_files(
         &new_ir,
         options,
     ))
+}
+
+/// Read and compare two DOCX files with ruri-30m assistance.
+pub fn diff_files_with_ruri(
+    old: &Path,
+    new: &Path,
+    limits: &Limits,
+    options: &DiffOptions,
+) -> anyhow::Result<DocumentDiff> {
+    diff_documents_with_ruri(
+        &old.display().to_string(),
+        &new.display().to_string(),
+        &load_document(old, limits)?,
+        &load_document(new, limits)?,
+        options,
+    )
 }

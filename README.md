@@ -32,6 +32,44 @@ make plugins-release              # sample decoration plugins -> $(PLUGIN_OUT_DI
 
 `jade-skia-painter`, `jade-docx-native-render` and `jade-xlsx-native-render` are outside the workspace on purpose (they pull in Skia's prebuilt binaries); build them from their own directories.
 
+## Use ruri-30m for Japanese file diffs
+
+Pass `--ruri-30m` to let the native diff CLI use local embeddings to pair rewritten Japanese text. DOCX uses the score for paragraphs and tables, PPTX uses it for slides, shapes, and paragraphs, and XLSX uses it for worksheet rows. For sentences with recognizable clauses, the score compares the conditions and actions separately as well as the complete sentences. The diff still reports edits in paired content.
+
+Use Python 3.12 to install the runtime dependencies and build the CLIs.
+
+```sh
+python3.12 -m venv "$HOME/.venvs/jade-ruri"
+export JADE_RURI_PYTHON="$HOME/.venvs/jade-ruri/bin/python"
+"$JADE_RURI_PYTHON" -m pip install 'torch==2.7.1' 'transformers==4.51.3' 'sentence-transformers==4.1.0'
+cargo build -p jade-docx-diff -p jade-pptx-diff -p jade-xlsx-diff --bins
+```
+
+```sh
+target/debug/jade-docx-diff --ruri-30m OLD.docx NEW.docx
+target/debug/pptx-diff --ruri-30m OLD.pptx NEW.pptx
+target/debug/xlsx-diff --ruri-30m OLD.xlsx NEW.xlsx
+```
+
+The first eligible comparison downloads a pinned version of [ruri-v3-30m](https://huggingface.co/cl-nagoya/ruri-v3-30m) to the Hugging Face cache. You can set `JADE_RURI_MODEL_DIR` to an existing model snapshot for offline use. Text stays on the machine. Each eligible comparison loads the model on CPU. The mode considers text containing kana with 12 to 384 non-space characters and accepts up to 2,048 distinct changed texts per comparison. A model error or an input above that limit fails the opt-in comparison explicitly.
+
+### Reproduce the pairing evaluation
+
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. Each set includes revisions and deletions with similar-topic insertions. The calibration, validation, and follow-up sets contain 20, 12, and 8 development cases respectively. The holdout adds four revisions and four deletions after the scoring rule was set.
+
+On the synthetic holdout, the pinned model produced the following results. DOCX and PPTX retained three lexical false pairs each. XLSX paired two unrelated instructions when the flag was enabled.
+
+| Format | Correct revision pairs out of 4 (default → opt-in) | False pairs (default → opt-in) |
+| --- | --- | --- |
+| DOCX | 0 → 4 | 3 → 3 |
+| PPTX | 0 → 4 | 3 → 3 |
+| XLSX | 0 → 4 | 0 → 2 |
+
+```sh
+"$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
+"$JADE_RURI_PYTHON" scripts/eval-ruri-diff.py
+```
+
 ## Performance
 
 Every pull request runs `.github/workflows/perf.yml`: each `jade-docx-perf`

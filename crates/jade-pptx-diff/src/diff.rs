@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ir::{Frame, ParagraphIr, PresentationIr, ShapeIr, ShapeKind, SlideIr, TableIr};
-use diff_align::{pair_by_score, Pairing, Step};
+use diff_align::{pair_by_score, ruri_score, Pairing, Ruri30m, RuriEmbedding, Step};
 use diff_support::{trimmed_lcs_diff, TextProfile};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -207,10 +207,61 @@ pub fn diff_presentations(
     new: &PresentationIr,
     options: &DiffOptions,
 ) -> PresentationDiff {
+    diff_presentations_with_embeddings(old_file, new_file, old, new, options, &Ruri30m::default())
+}
+
+/// Compare presentations with ruri-30m assistance for changed Japanese text.
+pub fn diff_presentations_with_ruri(
+    old_file: &str,
+    new_file: &str,
+    old: &PresentationIr,
+    new: &PresentationIr,
+    options: &DiffOptions,
+) -> anyhow::Result<PresentationDiff> {
+    let embeddings = Ruri30m::load(alignment_texts(old), alignment_texts(new))?;
+    Ok(diff_presentations_with_embeddings(
+        old_file,
+        new_file,
+        old,
+        new,
+        options,
+        &embeddings,
+    ))
+}
+
+fn alignment_texts(deck: &PresentationIr) -> Vec<String> {
+    let mut texts = Vec::new();
+    for slide in &deck.slides {
+        texts.push(comparison_text(&slide.text()));
+        texts.extend(slide.title().map(|title| comparison_text(&title)));
+        for shape in &slide.shapes {
+            texts.push(comparison_text(&shape.text()));
+            texts.extend(shape.paragraphs.iter().map(|p| comparison_text(&p.text)));
+        }
+    }
+    texts
+}
+
+fn diff_presentations_with_embeddings(
+    old_file: &str,
+    new_file: &str,
+    old: &PresentationIr,
+    new: &PresentationIr,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> PresentationDiff {
     // 総当たりはスライド数の 2 乗回スコアを引くので、本文の正規化や bigram は
     // 先に 1 回だけ作っておく。
-    let old_profiles: Vec<SlideProfile> = old.slides.iter().map(SlideProfile::new).collect();
-    let new_profiles: Vec<SlideProfile> = new.slides.iter().map(SlideProfile::new).collect();
+    let old_profiles: Vec<SlideProfile<'_>> = old
+        .slides
+        .iter()
+        .map(|slide| SlideProfile::new(slide, embeddings))
+        .collect();
+    let new_profiles: Vec<SlideProfile<'_>> = new
+        .slides
+        .iter()
+        .map(|slide| SlideProfile::new(slide, embeddings))
+        .collect();
     let threshold = options.slide_match_score;
     let pairings = pair_by_score(old.slides.len(), new.slides.len(), threshold, |i, j| {
         slide_score_at_least(&old_profiles[i], &new_profiles[j], threshold)
@@ -231,6 +282,7 @@ pub fn diff_presentations(
                     moved,
                     confidence,
                     options,
+                    embeddings,
                 ));
             }
             Pairing::Removed(o) => slides.push(one_sided_slide(&old.slides[o], true)),
@@ -311,20 +363,24 @@ fn reposition_removed(slides: &mut Vec<SlideDiff>) {
 }
 
 /// スライド対応付け用の下ごしらえ。
-struct SlideProfile {
+struct SlideProfile<'a> {
     body: TextProfile,
     title: Option<TextProfile>,
     layout: Vec<String>,
+    ruri_body: Option<&'a RuriEmbedding>,
+    ruri_title: Option<&'a RuriEmbedding>,
 }
 
-impl SlideProfile {
-    fn new(slide: &SlideIr) -> Self {
+impl<'a> SlideProfile<'a> {
+    fn new(slide: &SlideIr, embeddings: &'a Ruri30m) -> Self {
+        let body = comparison_text(&slide.text());
+        let title = slide.title().map(|title| comparison_text(&title));
         Self {
-            body: TextProfile::new(&comparison_text(&slide.text())),
-            title: slide
-                .title()
-                .map(|title| TextProfile::new(&comparison_text(&title))),
+            body: TextProfile::new(&body),
+            title: title.as_deref().map(TextProfile::new),
             layout: slide_layout_signature(slide),
+            ruri_body: embeddings.get(&body),
+            ruri_title: title.as_deref().and_then(|title| embeddings.get(title)),
         }
     }
 }
@@ -334,14 +390,19 @@ const SLIDE_TITLE_WEIGHT: f64 = 0.35;
 const SLIDE_LAYOUT_WEIGHT: f64 = 0.10;
 
 fn slide_score(old: &SlideProfile, new: &SlideProfile) -> f64 {
-    let body = old.body.similarity(&new.body);
+    let body = old
+        .body
+        .similarity(&new.body)
+        .max(ruri_score(old.ruri_body, new.ruri_body));
     let title = slide_title_score(old, new, body);
     slide_score_from_parts(old, new, body, title)
 }
 
 fn slide_title_score(old: &SlideProfile, new: &SlideProfile, body: f64) -> f64 {
     match (&old.title, &new.title) {
-        (Some(a), Some(b)) => a.similarity(b),
+        (Some(a), Some(b)) => a
+            .similarity(b)
+            .max(ruri_score(old.ruri_title, new.ruri_title)),
         (None, None) => body,
         _ => 0.0,
     }
@@ -355,12 +416,13 @@ fn slide_score_from_parts(old: &SlideProfile, new: &SlideProfile, body: f64, tit
 /// `threshold` に届かないと長さだけで分かる組は本文を突き合わせずに 0 を返す。
 /// 届きうる組は [`slide_score`] と同じ値を返す。
 fn slide_score_at_least(old: &SlideProfile, new: &SlideProfile, threshold: f64) -> f64 {
-    let body_bound = old.body.similarity_upper_bound(&new.body);
+    let semantic = ruri_score(old.ruri_body, new.ruri_body);
+    let body_bound = old.body.similarity_upper_bound(&new.body).max(semantic);
     let title = slide_title_score(old, new, body_bound);
     if slide_score_from_parts(old, new, body_bound, title) < threshold {
         return 0.0;
     }
-    let body = old.body.similarity(&new.body);
+    let body = old.body.similarity(&new.body).max(semantic);
     let title = if old.title.is_none() && new.title.is_none() {
         body
     } else {
@@ -489,9 +551,18 @@ fn diff_slide(
     moved: bool,
     confidence: f64,
     options: &DiffOptions,
+    embeddings: &Ruri30m,
 ) -> SlideDiff {
-    let old_profiles: Vec<Option<TextProfile>> = old.shapes.iter().map(shape_profile).collect();
-    let new_profiles: Vec<Option<TextProfile>> = new.shapes.iter().map(shape_profile).collect();
+    let old_profiles: Vec<Option<ShapeProfile<'_>>> = old
+        .shapes
+        .iter()
+        .map(|shape| shape_profile(shape, embeddings))
+        .collect();
+    let new_profiles: Vec<Option<ShapeProfile<'_>>> = new
+        .shapes
+        .iter()
+        .map(|shape| shape_profile(shape, embeddings))
+        .collect();
     let pairings = pair_by_score(
         old.shapes.len(),
         new.shapes.len(),
@@ -522,6 +593,7 @@ fn diff_slide(
                     &new.shapes[n],
                     shape_moved,
                     options,
+                    embeddings,
                 ));
             }
             Pairing::Removed(o) => removed.push(one_sided_shape(&old.shapes[o], true)),
@@ -554,15 +626,26 @@ fn diff_slide(
 }
 
 /// 本文で対応付ける図形の下ごしらえ。画像は中身のハッシュで比べるので作らない。
-fn shape_profile(shape: &ShapeIr) -> Option<TextProfile> {
-    (shape.kind != ShapeKind::Picture).then(|| TextProfile::new(&comparison_text(&shape.text())))
+struct ShapeProfile<'a> {
+    text: TextProfile,
+    ruri: Option<&'a RuriEmbedding>,
+}
+
+fn shape_profile<'a>(shape: &ShapeIr, embeddings: &'a Ruri30m) -> Option<ShapeProfile<'a>> {
+    (shape.kind != ShapeKind::Picture).then(|| {
+        let text = comparison_text(&shape.text());
+        ShapeProfile {
+            text: TextProfile::new(&text),
+            ruri: embeddings.get(&text),
+        }
+    })
 }
 
 fn shape_score(
     old: &ShapeIr,
     new: &ShapeIr,
-    old_profile: Option<&TextProfile>,
-    new_profile: Option<&TextProfile>,
+    old_profile: Option<&ShapeProfile<'_>>,
+    new_profile: Option<&ShapeProfile<'_>>,
 ) -> f64 {
     if old.kind != new.kind {
         return 0.0;
@@ -581,7 +664,7 @@ fn shape_score(
             _ => 0.4,
         },
         _ => match (old_profile, new_profile) {
-            (Some(a), Some(b)) => a.similarity(b),
+            (Some(a), Some(b)) => a.text.similarity(&b.text).max(ruri_score(a.ruri, b.ruri)),
             _ => 0.0,
         },
     };
@@ -606,8 +689,14 @@ fn shape_score(
     score
 }
 
-fn diff_shape(old: &ShapeIr, new: &ShapeIr, moved: bool, options: &DiffOptions) -> ShapeDiff {
-    let paragraphs = diff_paragraphs(&old.paragraphs, &new.paragraphs, options);
+fn diff_shape(
+    old: &ShapeIr,
+    new: &ShapeIr,
+    moved: bool,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> ShapeDiff {
+    let paragraphs = diff_paragraphs(&old.paragraphs, &new.paragraphs, options, embeddings);
     let table = match (&old.table, &new.table) {
         (Some(a), Some(b)) => Some(diff_table(a, b, options)),
         (Some(a), None) => Some(one_sided_table(a, true)),
@@ -685,6 +774,7 @@ fn diff_paragraphs(
     old: &[ParagraphIr],
     new: &[ParagraphIr],
     options: &DiffOptions,
+    embeddings: &Ruri30m,
 ) -> Vec<ParagraphChange> {
     let old_text: Vec<&str> = old.iter().map(|p| p.text.as_str()).collect();
     let new_text: Vec<&str> = new.iter().map(|p| p.text.as_str()).collect();
@@ -728,6 +818,7 @@ fn diff_paragraphs(
                         &old_keys,
                         &new_keys,
                         options.text_change_score,
+                        embeddings,
                     )
                 };
                 out.extend(emit_hunk(hunk, &matched, |change| match change {
@@ -839,6 +930,7 @@ fn pair_hunk_by_similarity(
     old_keys: &[String],
     new_keys: &[String],
     threshold: f64,
+    embeddings: &Ruri30m,
 ) -> Vec<(usize, usize)> {
     pair_hunk_by_profile(
         removed,
@@ -846,8 +938,11 @@ fn pair_hunk_by_similarity(
         old_keys,
         new_keys,
         threshold,
-        |key| TextProfile::new(key),
-        |old, new| old.similarity_at_least(new, threshold),
+        |key| (TextProfile::new(key), embeddings.get(key)),
+        |(old, old_embedding), (new, new_embedding)| {
+            old.similarity_at_least(new, threshold)
+                .max(ruri_score(*old_embedding, *new_embedding))
+        },
     )
 }
 
@@ -1432,7 +1527,7 @@ mod tests {
             paragraph("利益は25万円です".to_string()),
         ];
 
-        let changes = diff_paragraphs(&old, &new, &DiffOptions::default());
+        let changes = diff_paragraphs(&old, &new, &DiffOptions::default(), &Ruri30m::default());
         assert_eq!(changes.len(), 2, "{changes:?}");
         assert!(
             changes
@@ -1447,7 +1542,7 @@ mod tests {
         let old = [paragraph("第一四半期".to_string())];
         let new = [paragraph("Completely replaced".to_string())];
 
-        let changes = diff_paragraphs(&old, &new, &DiffOptions::default());
+        let changes = diff_paragraphs(&old, &new, &DiffOptions::default(), &Ruri30m::default());
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(changes[0].kind, ChangeKind::Changed);
         assert_eq!(changes[0].old_index, Some(1));
@@ -1467,7 +1562,8 @@ mod tests {
         align.align = Some("ctr".to_string());
 
         for new in [bold, level, size, align] {
-            let changes = diff_paragraphs(&old, &[new], &DiffOptions::default());
+            let changes =
+                diff_paragraphs(&old, &[new], &DiffOptions::default(), &Ruri30m::default());
             assert_eq!(changes.len(), 1, "{changes:?}");
             assert_eq!(changes[0].kind, ChangeKind::Changed);
             assert!(changes[0].format_changed);
@@ -1964,11 +2060,15 @@ mod tests {
                 body: TextProfile::new(&old_body),
                 title: old_title.as_deref().map(TextProfile::new),
                 layout: vec!["text".to_string()],
+                ruri_body: None,
+                ruri_title: None,
             };
             let new = SlideProfile {
                 body: TextProfile::new(&new_body),
                 title: new_title.as_deref().map(TextProfile::new),
                 layout: vec!["text".to_string()],
+                ruri_body: None,
+                ruri_title: None,
             };
             let expected = slide_score(&old, &new);
             let actual = slide_score_at_least(&old, &new, threshold);
@@ -2104,7 +2204,7 @@ mod tests {
                 .map(|(index, value)| paragraph(format!("項目{index}の予算は{}万円です", value + 10_000)))
                 .collect();
 
-            let changes = diff_paragraphs(&old, &new, &DiffOptions::default());
+            let changes = diff_paragraphs(&old, &new, &DiffOptions::default(), &Ruri30m::default());
             prop_assert_eq!(changes.len(), values.len());
             prop_assert!(changes.iter().all(|change| change.kind == ChangeKind::Changed));
             for (index, change) in changes.iter().enumerate() {
