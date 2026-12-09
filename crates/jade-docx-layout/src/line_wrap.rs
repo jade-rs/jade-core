@@ -10265,7 +10265,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         },
                         width: Some(0.0),
                         previous_width: None,
-                        ends_before_ideographic_space: false,
+                        interior_ideographic_suffix_start: None,
                         ends_at_tab: false,
                         ends_at_picture_break: false,
                         retained_space_before_hard_break: false,
@@ -10761,7 +10761,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 if let Some(prefix) = fitting_prefix.as_ref().filter(|prefix| {
                     complete_picture_field
                         || retain_picture_spaces_on_wrap
-                        || (prefix.ends_before_ideographic_space && fitting_width.is_some())
+                        || (fitting_width.is_some()
+                            && (prefix.interior_ideographic_suffix_start.is_some()
+                                || signed_picture_field
+                                    && !picture_field_has_break
+                                    && !prefix.ends_at_tab))
                 }) {
                     picture_tab_space_advances
                         .extend_from_slice(&prefix.en_space_advances[..prefix.retained_en_spaces]);
@@ -10773,13 +10777,24 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                     start,
                                     right: target_x,
                                     before_break: picture_field_has_break,
-                                    contains_ideographic_space: prefix
+                                    wraps_ideographic_suffix_spaces: prefix
                                         .end_spaces_contain_ideographic_space,
                                 });
-                    } else if prefix.retained_space_before_hard_break
-                        && fitting_width.is_some_and(|width| width > 0.0)
-                    {
-                        blank_picture_line = Some(lines.len());
+                    } else {
+                        picture_tab_end_spaces = prefix
+                            .interior_ideographic_suffix_start
+                            .filter(|_| fitting_width.is_some() && fitting_width == prefix.width)
+                            .map(|start| PictureTabEndSpaces {
+                                start,
+                                right: target_x,
+                                before_break: false,
+                                wraps_ideographic_suffix_spaces: false,
+                            });
+                        if prefix.retained_space_before_hard_break
+                            && fitting_width.is_some_and(|width| width > 0.0)
+                        {
+                            blank_picture_line = Some(lines.len());
+                        }
                     }
                 }
                 current_line_tab_stops.push(TabStopSegment {
@@ -11273,7 +11288,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let wraps_picture_tab_space = !current_line_tab_stops.is_empty()
                     && picture_tab_end_spaces.is_some_and(|spaces| {
                         (grapheme == "\u{2009}"
-                            || (spaces.contains_ideographic_space
+                            || (spaces.wraps_ideographic_suffix_spaces
                                 && wraps_in_ideographic_picture_suffix(grapheme)))
                             && grapheme_start_abs >= spaces.start
                             && paragraph_style.line_base_x(frame_base_x, current_index)
@@ -13018,7 +13033,7 @@ struct PictureTabEndSpaces {
     start: usize,
     right: f64,
     before_break: bool,
-    contains_ideographic_space: bool,
+    wraps_ideographic_suffix_spaces: bool,
 }
 
 fn wraps_in_ideographic_picture_suffix(grapheme: &str) -> bool {
@@ -13042,7 +13057,7 @@ struct TabFieldPrefix {
     /// use the ordinary wrapping policy.
     width: Option<f64>,
     previous_width: Option<f64>,
-    ends_before_ideographic_space: bool,
+    interior_ideographic_suffix_start: Option<usize>,
     ends_at_tab: bool,
     ends_at_picture_break: bool,
     retained_space_before_hard_break: bool,
@@ -13195,7 +13210,8 @@ fn measure_tab_segment<C: LineWrapContext>(
     let mut flow_break_space = 0.0;
     let mut picture_suffix_space = 0.0;
     let mut picture_suffix_space_start = None;
-    let mut picture_suffix_has_ideographic_space = false;
+    let mut ideographic_space_start = None;
+    let mut thin_space_suffix_width = 0.0;
     let mut picture_tail_has_retained_space = false;
     let mut paragraph_end_space_start = None;
     let mut measured_object = false;
@@ -13250,7 +13266,8 @@ fn measure_tab_segment<C: LineWrapContext>(
             flow_break_space = 0.0;
             picture_suffix_space = 0.0;
             picture_suffix_space_start = None;
-            picture_suffix_has_ideographic_space = false;
+            ideographic_space_start = None;
+            thin_space_suffix_width = 0.0;
             picture_tail_has_retained_space = false;
             paragraph_end_space = 0.0;
             paragraph_end_space_start = None;
@@ -13381,15 +13398,15 @@ fn measure_tab_segment<C: LineWrapContext>(
                             prefix.retained_space_before_hard_break =
                                 picture_tail_has_retained_space;
                             prefix.end_spaces_contain_ideographic_space =
-                                picture_suffix_has_ideographic_space;
-                            prefix.paragraph_end_space_start =
-                                if picture_suffix_has_ideographic_space {
-                                    picture_suffix_space_start
-                                } else {
-                                    paragraph_end_space_start
-                                };
+                                ideographic_space_start.is_some();
+                            prefix.paragraph_end_space_start = if ideographic_space_start.is_some()
+                            {
+                                picture_suffix_space_start
+                            } else {
+                                paragraph_end_space_start
+                            };
                         }
-                        let break_space = if picture_suffix_has_ideographic_space {
+                        let break_space = if ideographic_space_start.is_some() {
                             picture_suffix_space
                         } else if grapheme == "\n" {
                             paragraph_end_space
@@ -13552,29 +13569,37 @@ fn measure_tab_segment<C: LineWrapContext>(
                 } else {
                     flow_break_space = 0.0;
                 }
-                // An interior ideographic blank can end an aligned picture prefix
-                // without contributing to the visible width before the next word.
-                let ideographic_word_boundary = prefix.right_position_tab
-                    && picture_suffix_has_ideographic_space
-                    && !grapheme.chars().all(char::is_whitespace);
-                let prefix_end = if ideographic_word_boundary {
-                    width - picture_suffix_space
-                } else {
-                    width
-                };
+                // An adjacent thin space remains in the measured width
+                // before the first ideographic space at a picture-tab wrap.
+                let ideographic_word_boundary =
+                    if prefix.right_position_tab && !grapheme.chars().all(char::is_whitespace) {
+                        ideographic_space_start
+                    } else {
+                        None
+                    };
+                let prefix_end =
+                    ideographic_word_boundary.map_or(width, |(_, fit_width)| fit_width);
                 if flow_break_blank
                     || extends_picture_suffix && grapheme == "\u{202f}"
-                    || picture_suffix_has_ideographic_space
+                    || ideographic_space_start.is_some()
                         && wraps_in_ideographic_picture_suffix(grapheme)
                 {
+                    if grapheme == "\u{3000}" {
+                        let fit_width = width - picture_suffix_space + thin_space_suffix_width;
+                        ideographic_space_start.get_or_insert((grapheme_start_abs, fit_width));
+                    }
                     picture_suffix_space += space_width;
                     picture_suffix_space_start.get_or_insert(grapheme_start_abs);
-                    picture_suffix_has_ideographic_space |= grapheme == "\u{3000}";
                 } else {
                     picture_suffix_space = 0.0;
                     picture_suffix_space_start = None;
-                    picture_suffix_has_ideographic_space = false;
+                    ideographic_space_start = None;
                 }
+                thin_space_suffix_width = if grapheme == "\u{2009}" {
+                    thin_space_suffix_width + space_width
+                } else {
+                    0.0
+                };
                 if paragraph_end_blank {
                     paragraph_end_space += space_width;
                     paragraph_end_space_start.get_or_insert(grapheme_start_abs);
@@ -13601,14 +13626,15 @@ fn measure_tab_segment<C: LineWrapContext>(
                 {
                     prefix.width = None;
                 } else if prefix.width.is_some()
-                    && (ideographic_word_boundary
+                    && (ideographic_word_boundary.is_some()
                         || grapheme == " " && state.prev_grapheme.as_deref() != Some(" "))
                     && prefix_end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
                 {
                     prefix.previous_width = prefix.width;
                     prefix.width = Some(prefix_end);
-                    prefix.ends_before_ideographic_space = ideographic_word_boundary;
-                    prefix.with_space = if ideographic_word_boundary {
+                    prefix.interior_ideographic_suffix_start =
+                        ideographic_word_boundary.map(|(start, _)| start);
+                    prefix.with_space = if ideographic_word_boundary.is_some() {
                         width
                     } else {
                         end
@@ -13651,11 +13677,11 @@ fn measure_tab_segment<C: LineWrapContext>(
     if let Some(prefix) =
         fitting_prefix.filter(|prefix| measured_object && prefix.trims_space_at_paragraph_end)
     {
-        prefix.end_spaces_contain_ideographic_space = picture_suffix_has_ideographic_space;
+        prefix.end_spaces_contain_ideographic_space = ideographic_space_start.is_some();
         (
             prefix.trailing_space_before_tab,
             prefix.paragraph_end_space_start,
-        ) = if picture_suffix_has_ideographic_space {
+        ) = if ideographic_space_start.is_some() {
             (picture_suffix_space, picture_suffix_space_start)
         } else {
             (paragraph_end_space, paragraph_end_space_start)
