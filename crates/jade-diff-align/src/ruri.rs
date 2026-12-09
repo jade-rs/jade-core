@@ -10,25 +10,36 @@ const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
 const MIN_SHARED_ACTION_OBJECT_COSINE: f64 = 0.89;
+const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
+const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 
 type Vector = [f32; DIMENSIONS];
-type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
-type EncodedAction = (String, Vec<f32>);
-type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<EncodedAction>);
+type EncodedFocus = (String, Vec<f32>);
+type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<EncodedFocus>);
+type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<EncodedFocus>);
 
 #[derive(Debug)]
 struct ClauseEmbeddings {
     condition: Vector,
     action: Vector,
     action_object: Option<Vector>,
+    condition_predicate: Option<FocusedPhrase>,
 }
 
 impl ClauseEmbeddings {
     fn action_similarity(&self, other: &Self) -> f64 {
         cosine(&self.action, &other.action)
+    }
+
+    fn same_subject_with_distinct_predicate(&self, other: &Self) -> bool {
+        matches!(
+            (&self.condition_predicate, &other.condition_predicate),
+            (Some(old), Some(new)) if old.prefix == new.prefix
+                && cosine(&old.phrase, &new.phrase) < MIN_CONDITION_PREDICATE_COSINE
+        )
     }
 
     fn action_object_disagrees(&self, other: &Self, minimum: f64) -> bool {
@@ -40,16 +51,26 @@ impl ClauseEmbeddings {
 }
 
 #[derive(Debug)]
-struct FocusedAction {
+struct FocusedPhrase {
     prefix: String,
     phrase: Vector,
+}
+
+impl FocusedPhrase {
+    fn decode(encoded: EncodedFocus) -> Result<Self> {
+        let (prefix, phrase) = encoded;
+        Ok(Self {
+            prefix,
+            phrase: validate_vector(phrase)?,
+        })
+    }
 }
 
 #[derive(Debug)]
 pub struct RuriEmbedding {
     full: Vector,
     clauses: Option<ClauseEmbeddings>,
-    focused_action: Option<FocusedAction>,
+    focused_action: Option<FocusedPhrase>,
 }
 
 impl RuriEmbedding {
@@ -76,12 +97,23 @@ impl RuriEmbedding {
         let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
             return false;
         };
-        old.condition != new.condition
-            && matches!(
+        if old.condition == new.condition
+            || !matches!(
                 (&self.focused_action, &other.focused_action),
                 (Some(old), Some(new)) if old.phrase == new.phrase
             )
-            && old.action_object_disagrees(new, MIN_SHARED_ACTION_OBJECT_COSINE)
+        {
+            return false;
+        }
+
+        let minimum = if old.same_subject_with_distinct_predicate(new)
+            && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE
+        {
+            MIN_DISTINCT_PREDICATE_OBJECT_COSINE
+        } else {
+            MIN_SHARED_ACTION_OBJECT_COSINE
+        };
+        old.action_object_disagrees(new, minimum)
     }
 
     fn rejects_weak_paragraph_match(&self, other: &Self) -> bool {
@@ -156,22 +188,20 @@ impl Ruri30m {
             .map(|(text, (full, clauses, focused_action))| {
                 let full = validate_vector(full)?;
                 let clauses = clauses
-                    .map(|(condition, action, action_object)| -> Result<_> {
-                        Ok(ClauseEmbeddings {
-                            condition: validate_vector(condition)?,
-                            action: validate_vector(action)?,
-                            action_object: action_object.map(validate_vector).transpose()?,
-                        })
-                    })
+                    .map(
+                        |(condition, action, action_object, condition_predicate)| -> Result<_> {
+                            Ok(ClauseEmbeddings {
+                                condition: validate_vector(condition)?,
+                                action: validate_vector(action)?,
+                                action_object: action_object.map(validate_vector).transpose()?,
+                                condition_predicate: condition_predicate
+                                    .map(FocusedPhrase::decode)
+                                    .transpose()?,
+                            })
+                        },
+                    )
                     .transpose()?;
-                let focused_action = focused_action
-                    .map(|(prefix, phrase)| -> Result<_> {
-                        Ok(FocusedAction {
-                            prefix,
-                            phrase: validate_vector(phrase)?,
-                        })
-                    })
-                    .transpose()?;
+                let focused_action = focused_action.map(FocusedPhrase::decode).transpose()?;
                 Ok((
                     text.clone(),
                     RuriEmbedding {
@@ -307,7 +337,7 @@ mod tests {
         action: f32,
         focused_action: Option<f32>,
     ) -> (RuriEmbedding, RuriEmbedding) {
-        let focus = |cosine| FocusedAction {
+        let focus = |cosine| FocusedPhrase {
             prefix: String::new(),
             phrase: vector_at_cosine(cosine),
         };
@@ -318,6 +348,7 @@ mod tests {
                 condition: vector_at_cosine(1.0),
                 action: vector_at_cosine(1.0),
                 action_object: None,
+                condition_predicate: None,
             }),
         };
         let new = RuriEmbedding {
@@ -327,6 +358,7 @@ mod tests {
                 condition: vector_at_cosine(condition),
                 action: vector_at_cosine(action),
                 action_object: None,
+                condition_predicate: None,
             }),
         };
         (old, new)
@@ -394,6 +426,36 @@ mod tests {
         new_clauses.action_object = Some(vector_at_cosine(0.88));
         new_clauses.condition = vector_at_cosine(1.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+    }
+
+    #[test]
+    fn distinct_predicates_for_the_same_subject_require_closer_object_agreement() {
+        let (mut old, mut new) = embeddings_with_clauses(0.95, 0.95, 0.95, Some(1.0));
+        let old_clauses = old.clauses.as_mut().unwrap();
+        old_clauses.action_object = Some(vector_at_cosine(1.0));
+        old_clauses.condition_predicate = Some(FocusedPhrase {
+            prefix: "銀行の窓口".into(),
+            phrase: vector_at_cosine(1.0),
+        });
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.action_object = Some(vector_at_cosine(0.92));
+        new_clauses.condition_predicate = Some(FocusedPhrase {
+            prefix: "銀行の窓口".into(),
+            phrase: vector_at_cosine(0.91),
+        });
+
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.condition = vector_at_cosine(0.97);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.condition = vector_at_cosine(0.95);
+        new_clauses.condition_predicate.as_mut().unwrap().phrase = vector_at_cosine(0.96);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }
 
     #[test]

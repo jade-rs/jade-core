@@ -211,6 +211,14 @@ REPEATED_ACTION_VALIDATION = [
 ]
 
 
+CONDITION_PREDICATE_VALIDATION = [
+    ("設備点検が終了した場合は管理員に点検結果を報告してください。", "設備点検が完了した際は、管理者に検査結果を報告してください。", "設備点検が延期された場合は管理員に延期理由を報告してください。"),
+    ("保守契約が満了した場合は窓口で終了確認書を受け取ってください。", "保守契約が終了した際は受付で契約終了の証明書を受け取ってください。", "保守契約が更新された場合は窓口で更新証明書を受け取ってください。"),
+    ("審査結果が承認になった場合は担当者に契約書を提出してください。", None, "審査結果が却下になった場合は担当者に異議申立書を提出してください。"),
+    ("搬入予定が確定した場合は管理室に搬入申請書を送付してください。", None, "搬入予定が中止になった場合は管理室に中止届を送付してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -226,6 +234,7 @@ EVALUATION_SETS = [
     ("conditional ending validation", CONDITIONAL_ENDING_VALIDATION),
     ("direct action edits", ACTION_EDIT_VALIDATION),
     ("repeated action validation", REPEATED_ACTION_VALIDATION),
+    ("condition predicate validation", CONDITION_PREDICATE_VALIDATION),
 ]
 
 
