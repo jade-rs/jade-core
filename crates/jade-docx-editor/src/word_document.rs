@@ -41404,24 +41404,19 @@ impl WordDocument {
             .map(|offset| surface_index + 1 + offset)
             .unwrap_or(self.paragraph_surfaces.len());
 
-        let mut updated = Vec::with_capacity(self.paragraph_surfaces.len() + 1);
-        updated.extend_from_slice(&self.paragraph_surfaces[..=surface_index]);
-
-        updated.extend(original_text_boxes);
-
-        updated.push(ParagraphSurface::Body {
-            path: new_path.clone(),
-        });
         let mut new_text_boxes = Vec::new();
         Self::enumerate_paragraph_text_boxes(new_paragraph, &new_path, &mut new_text_boxes);
-        updated.extend(new_text_boxes);
+        let replacements = original_text_boxes
+            .into_iter()
+            .chain(std::iter::once(ParagraphSurface::Body { path: new_path }))
+            .chain(new_text_boxes);
 
-        for mut surface in self.paragraph_surfaces[next_body_index..].iter().cloned() {
-            Self::bump_surface_path_after_insert(&mut surface, prefix, insert_index);
-            updated.push(surface);
+        let mut surfaces = std::mem::take(&mut self.paragraph_surfaces);
+        for surface in &mut surfaces[next_body_index..] {
+            Self::bump_surface_path_after_insert(surface, prefix, insert_index);
         }
-
-        self.set_paragraph_surfaces(updated);
+        drop(surfaces.splice(surface_index + 1..next_body_index, replacements));
+        self.set_paragraph_surfaces(surfaces);
         true
     }
 
