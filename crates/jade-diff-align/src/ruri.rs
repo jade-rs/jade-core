@@ -7,14 +7,17 @@ const DIMENSIONS: usize = 256;
 const MAX_TEXTS: usize = 2048;
 const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
+const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 
 type Vector = [f32; DIMENSIONS];
-type EncodedEmbedding = (Vec<f32>, Option<(Vec<f32>, Vec<f32>)>);
+type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
+type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>);
 
 #[derive(Debug)]
 struct ClauseEmbeddings {
     condition: Vector,
     action: Vector,
+    focused_action: Option<Vector>,
 }
 
 #[derive(Debug)]
@@ -80,10 +83,11 @@ impl Ruri30m {
             .map(|(text, (full, clauses))| {
                 let full = validate_vector(full)?;
                 let clauses = clauses
-                    .map(|(condition, action)| -> Result<_> {
+                    .map(|(condition, action, focused_action)| -> Result<_> {
                         Ok(ClauseEmbeddings {
                             condition: validate_vector(condition)?,
                             action: validate_vector(action)?,
+                            focused_action: focused_action.map(validate_vector).transpose()?,
                         })
                     })
                     .transpose()?;
@@ -121,6 +125,11 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
             let score =
                 (cosine(&old.condition, &new.condition) + cosine(&old.action, &new.action)) / 2.0;
             if score < MIN_CLAUSE_COSINE {
+                return 0.0;
+            }
+            if let (Some(old), Some(new)) = (&old.focused_action, &new.focused_action)
+                && cosine(old, new) < MIN_FOCUSED_ACTION_COSINE
+            {
                 return 0.0;
             }
             score
@@ -173,12 +182,18 @@ mod tests {
         vector
     }
 
-    fn score_with_clauses(full: f32, condition: f32, action: f32) -> f64 {
+    fn score_with_clauses(
+        full: f32,
+        condition: f32,
+        action: f32,
+        focused_action: Option<f32>,
+    ) -> f64 {
         let old = RuriEmbedding {
             full: vector_at_cosine(1.0),
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(1.0),
                 action: vector_at_cosine(1.0),
+                focused_action: Some(vector_at_cosine(1.0)),
             }),
         };
         let new = RuriEmbedding {
@@ -186,6 +201,7 @@ mod tests {
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(condition),
                 action: vector_at_cosine(action),
+                focused_action: focused_action.map(vector_at_cosine),
             }),
         };
         ruri_score(Some(&old), Some(&new))
@@ -193,13 +209,16 @@ mod tests {
 
     #[test]
     fn related_sentences_with_divergent_clauses_get_no_semantic_score() {
-        assert_eq!(score_with_clauses(0.95, 0.87, 0.90), 0.0);
-        assert_eq!(score_with_clauses(0.96, 0.89, 0.92), 0.0);
+        assert_eq!(score_with_clauses(0.95, 0.87, 0.90, None), 0.0);
+        assert_eq!(score_with_clauses(0.96, 0.89, 0.92, None), 0.0);
+        assert_eq!(score_with_clauses(0.94, 0.95, 0.93, Some(0.888)), 0.0);
+        assert_eq!(score_with_clauses(0.916, 0.927, 0.925, Some(0.892)), 0.0);
     }
 
     #[test]
     fn similar_clauses_can_support_a_rewritten_sentence() {
-        assert!(score_with_clauses(0.92, 0.94, 0.92) > 0.0);
-        assert!(score_with_clauses(0.95, 0.93, 0.908) > 0.0);
+        assert!(score_with_clauses(0.92, 0.94, 0.92, None) > 0.0);
+        assert!(score_with_clauses(0.95, 0.93, 0.908, None) > 0.0);
+        assert!(score_with_clauses(0.94, 0.91, 0.93, Some(0.937)) > 0.0);
     }
 }

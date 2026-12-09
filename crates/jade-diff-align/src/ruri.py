@@ -7,6 +7,16 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 CLAUSE_BOUNDARY = re.compile(r"(?:場合|とき|時|際)(?:は、?|、)|(?:たら|には)、?|は、")
+ACTION_PARTICLE = re.compile(r"を|(?<=[㐀-龯ァ-ヺー])[にでへ](?=[㐀-龯ァ-ヺお])")
+
+
+def focus_polite_action(action):
+    if not action.endswith(("てください", "でください")):
+        return None
+    parts = ACTION_PARTICLE.split(action.removesuffix("ください"))
+    if len(parts) > 1 and len(parts[-1]) >= 3:
+        return parts[-1]
+    return None
 
 
 def split_clauses(text):
@@ -17,13 +27,15 @@ def split_clauses(text):
     if len(parts) == 2:
         condition, action = (part.strip() for part in parts)
         if len(condition) >= 4 and len(action) >= 8:
-            return condition, action
+            return condition, action, focus_polite_action(action)
     return None
 
 
 texts = json.load(sys.stdin)
 clauses = [split_clauses(text) for text in texts]
-distinct_texts = list(dict.fromkeys(texts + [part for pair in clauses if pair for part in pair]))
+distinct_texts = list(dict.fromkeys(
+    texts + [part for parts in clauses if parts for part in parts if part is not None]
+))
 
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 model_dir = os.environ.get("JADE_RURI_MODEL_DIR")
@@ -42,8 +54,8 @@ vectors = model.encode(
 embeddings = dict(zip(distinct_texts, vectors.tolist()))
 json.dump(
     [
-        (embeddings[text], [embeddings[part] for part in pair] if pair else None)
-        for text, pair in zip(texts, clauses)
+        (embeddings[text], [embeddings.get(part) for part in parts] if parts else None)
+        for text, parts in zip(texts, clauses)
     ],
     sys.stdout,
     allow_nan=False,
