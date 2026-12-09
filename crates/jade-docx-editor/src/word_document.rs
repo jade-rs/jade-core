@@ -38801,19 +38801,35 @@ impl WordDocument {
     /// Clamps a renderer-produced position to the editable paragraph surface.
     /// Renderer text can include computed field content that is longer than the
     /// stored runs, while edit commands accept offsets in the stored model.
+    ///
+    /// The result stays a rendered position. Rendered text also holds note
+    /// numbers, reference marks and equation objects that no run holds, so
+    /// the character-boundary check runs on the model offset: checking the
+    /// rendered offset against model text moved a click after a footnote
+    /// reference in Japanese text one byte back, into a character, and the
+    /// next keystroke was rejected.
     pub fn clamp_rendered_text_position(&self, position: TextPosition) -> Option<TextPosition> {
         let paragraph = self.paragraph(position.paragraph)?;
-        let marker_len = self.rendered_note_marker_len(position.paragraph);
         let text_len = paragraph_text_len(paragraph);
-        let mut model_offset = position.offset.saturating_sub(marker_len).min(text_len);
-
-        while model_offset > 0 && !paragraph_text_is_char_boundary(paragraph, model_offset) {
-            model_offset -= 1;
+        let end = self
+            .model_to_rendered_text_position(TextPosition::new(position.paragraph, text_len))
+            .offset;
+        let rendered = position
+            .offset
+            .min(end)
+            .max(self.rendered_note_marker_len(position.paragraph));
+        let model = self
+            .rendered_to_model_text_position(TextPosition::new(position.paragraph, rendered))
+            .offset
+            .min(text_len);
+        let mut boundary = model;
+        while boundary > 0 && !paragraph_text_is_char_boundary(paragraph, boundary) {
+            boundary -= 1;
         }
-
+        // The bytes stepped back are one character, which renders as itself.
         Some(TextPosition::new(
             position.paragraph,
-            marker_len + model_offset,
+            rendered.saturating_sub(model - boundary),
         ))
     }
 
