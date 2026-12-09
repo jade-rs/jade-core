@@ -29,22 +29,24 @@ def focus_action(action):
     return None
 
 
-def split_clauses(text):
+def parse_sentence(text):
     sentence = text.rstrip("。！？")
     if any(mark in sentence for mark in "。！？\n"):
-        return None
+        return None, None
     parts = CLAUSE_BOUNDARY.split(sentence, maxsplit=1)
     if len(parts) == 2:
         condition, action = (part.strip() for part in parts)
         if len(condition) >= 4 and len(action) >= 8:
-            return condition, action, focus_action(action)
-    return None
+            return (condition, action), focus_action(action)
+    return None, focus_action(sentence)
 
 
 texts = json.load(sys.stdin)
-clauses = [split_clauses(text) for text in texts]
+sentences = [parse_sentence(text) for text in texts]
 distinct_texts = list(dict.fromkeys(
-    texts + [part for parts in clauses if parts for part in parts if part is not None]
+    texts
+    + [part for clauses, _ in sentences if clauses for part in clauses]
+    + [focus for _, focus in sentences if focus is not None]
 ))
 
 torch.set_num_threads(min(4, os.cpu_count() or 1))
@@ -64,8 +66,12 @@ vectors = model.encode(
 embeddings = dict(zip(distinct_texts, vectors.tolist()))
 json.dump(
     [
-        (embeddings[text], [embeddings.get(part) for part in parts] if parts else None)
-        for text, parts in zip(texts, clauses)
+        (
+            embeddings[text],
+            [embeddings[part] for part in clauses] if clauses else None,
+            embeddings.get(focus),
+        )
+        for text, (clauses, focus) in zip(texts, sentences)
     ],
     sys.stdout,
     allow_nan=False,
