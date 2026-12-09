@@ -36,7 +36,7 @@ make plugins-release              # sample decoration plugins -> $(PLUGIN_OUT_DI
 
 Pass `--ruri-30m` to let the native diff CLI use local embeddings to pair rewritten Japanese text. DOCX uses the score for paragraphs and tables, PPTX uses it for slides, shapes, and paragraphs, and XLSX uses it for worksheet rows.
 
-When both sentences have recognizable conditions, the score compares their conditions and actions as well as the complete sentences. The complete action must meet a similarity of 0.89. When the conditions differ and both actions have a recognizable object marked by `を`, the objects must meet a similarity of 0.86.
+When both sentences have recognizable conditions, the score compares their conditions and actions as well as the complete sentences. Recognized condition endings include `場合は`, `ときは`, `たら`, `であれば`, and `ならば`. The complete action must meet a similarity of 0.89. When the conditions differ and both actions have a recognizable object marked by `を`, the objects must meet a similarity of 0.86.
 
 The score also compares recognizable final action phrases when either sentence has a condition or when two standalone requests differ in the text before their final actions. Two standalone requests with identical preceding text can pair as an edit to the action. Recognized endings include `てください`, `お待ちください`, `ご提示ください`, `提出する`, and `提出します`.
 
@@ -61,15 +61,15 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The cases cover revisions and deletions with similar-topic insertions. They include changes to request endings, requests with similar conditions and different actions, and requests that share a verb and act on different objects. The standalone action set adds six revisions and six deletions where the original request has no explicit condition.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The cases cover revisions and deletions with similar-topic insertions, including standalone requests, requests whose conditions use different endings, and requests that share a verb and act on different objects.
 
-The 122 synthetic cases contain 63 revisions and 59 deletions. With the pinned model and the same inputs, comparing standalone actions reduced false pairs from 17 to 10 each for DOCX and PPTX and from 16 to 6 for XLSX compared with the previous opt-in scorer. Every previously correct pair was retained. DOCX and PPTX each recovered three more revisions, and XLSX recovered five.
+The 134 synthetic cases contain 69 revisions and 65 deletions. With the pinned model and identical inputs, recognizing `であれば` and `ならば` reduced false pairs from 20 to 14 each for DOCX and PPTX and from 10 to 9 for XLSX compared with the previous opt-in scorer. DOCX and PPTX each recovered two more revisions, and XLSX recovered three. All previously correct pairs were retained. XLSX dropped two false pairs and added one.
 
-| Format | Correct revision pairs out of 63 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 69 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 21 → 52 | 62 → 10 |
-| PPTX | 21 → 52 | 62 → 10 |
-| XLSX | 0 → 49 | 0 → 6 |
+| DOCX | 21 → 56 | 74 → 14 |
+| PPTX | 21 → 56 | 74 → 14 |
+| XLSX | 0 → 54 | 0 → 9 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
