@@ -1677,3 +1677,110 @@ fn no_endnote_leaves_document_end_endnotes_alone() {
         assert_eq!(plain_painter.ops(), flagged_painter.ops(), "{break_type}");
     }
 }
+
+/// A click after a footnote or endnote reference in Japanese text must leave
+/// a caret the next keystroke can type at. The painted mark ("1", "i") is
+/// selection text no run holds, so a caret after it sits that many bytes
+/// ahead of the model offset; the click's clamp has to round to a character
+/// boundary in model offsets, not in the rendered ones.
+#[test]
+fn click_after_note_reference_in_japanese_text_places_an_editable_caret() {
+    use crate::headless_api::apply_headless_commands_to_document;
+    use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
+    use jade_docx_reader::document::Note;
+    let paragraph = |runs: Vec<Run>| Paragraph {
+        runs,
+        properties: None,
+        node_id: None,
+        comment_ranges: Vec::new(),
+        comment_markers: Vec::new(),
+    };
+    for is_footnote in [true, false] {
+        let mut reference = plain_run("");
+        if is_footnote {
+            reference.footnote_reference_ids.push("1".into());
+        } else {
+            reference.endnote_reference_ids.push("1".into());
+        }
+        let mut document = Document {
+            body: Some(jade_docx_reader::document::Body {
+                elements: vec![BodyElement::from_paragraph(paragraph(vec![
+                    reference,
+                    plain_run("あいうえおかきくけこHello"),
+                ]))],
+            }),
+            ..Default::default()
+        };
+        let note = Note {
+            id: "1".into(),
+            body: vec![BodyElement::from_paragraph(paragraph(vec![plain_run(
+                "note",
+            )]))],
+            ..Default::default()
+        };
+        if is_footnote {
+            document.footnotes.insert("1".into(), note);
+        } else {
+            document.endnotes.insert("1".into(), note);
+        }
+        let mut model = WordDocument::from_document(document.clone());
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(RecordingHost {
+                painter: RecordingPainter::new(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        renderer
+            .render(&document, &Options::default())
+            .expect("render");
+        let mark_len = model.reference_marker_spans(0)[0].rendered_len;
+
+        // The point between "お" and "か", as the user clicks it.
+        let after_o = TextPosition::new(0, mark_len + "あいうえお".len());
+        let caret = renderer.caret_metrics_at(after_o).expect("caret after お");
+        let hit = renderer
+            .hit_test_position(caret.x, caret.absolute_top + caret.height / 2.0)
+            .expect("hit inside the line");
+        assert_eq!(hit, after_o, "footnote={is_footnote}: hit test");
+
+        // What pointer-down installs as the selection.
+        let clicked = model
+            .clamp_rendered_text_position(renderer.clamp_text_position(hit))
+            .expect("clamped");
+        assert_eq!(clicked, hit, "footnote={is_footnote}: clicked caret");
+        assert_eq!(
+            model.clamp_rendered_text_position(TextPosition::new(0, after_o.offset + 1)),
+            Some(after_o),
+            "footnote={is_footnote}: an offset inside か rounds to its start"
+        );
+        let rendered_end = mark_len + "あいうえおかきくけこHello".len();
+        assert_eq!(
+            model.clamp_rendered_text_position(TextPosition::new(0, rendered_end + 100)),
+            Some(TextPosition::new(0, rendered_end)),
+            "footnote={is_footnote}: a click past the line ends after its last character"
+        );
+
+        apply_headless_commands_to_document(
+            &mut model,
+            &HeadlessEditRequest {
+                commands: vec![HeadlessCommand::ReplaceRange {
+                    start_paragraph: 0,
+                    start_offset: clicked.offset,
+                    end_paragraph: 0,
+                    end_offset: clicked.offset,
+                    text: "X".into(),
+                }],
+            },
+        )
+        .unwrap_or_else(|error| panic!("footnote={is_footnote}: typing failed: {error}"));
+        let text: String = model
+            .paragraph(0)
+            .expect("paragraph")
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(text, "あいうえおXかきくけこHello", "footnote={is_footnote}");
+    }
+}
