@@ -57931,9 +57931,13 @@ mod tests {
         );
         if previous_page_visible {
             assert_eq!(renderer.seek_pass_record.borrow().from, 1);
-            assert!(pages[1].ops().iter().any(|op| {
-                matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "Earlier visible page")
-            }));
+            let repainted_lines = clipped_lines(&pages[1]);
+            assert!(
+                repainted_lines
+                    .iter()
+                    .any(|(text, _, _)| text == "Earlier visible page"),
+                "the earlier visible page must repaint its text: {repainted_lines:?}"
+            );
         }
     }
 
