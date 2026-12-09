@@ -16933,6 +16933,20 @@ impl OffscreenDocumentView {
 
     #[wasm_bindgen]
     pub fn delete_text(&self, direction: String) -> Result<JsValue, JsValue> {
+        self.delete_text_with_snapshot_policy(direction, false)
+    }
+
+    /// Report page damage for lazy hosts that fetch refreshed pixels separately.
+    #[wasm_bindgen(js_name = deleteTextLazy)]
+    pub fn delete_text_lazy(&self, direction: String) -> Result<JsValue, JsValue> {
+        self.delete_text_with_snapshot_policy(direction, true)
+    }
+
+    fn delete_text_with_snapshot_policy(
+        &self,
+        direction: String,
+        defer_snapshots: bool,
+    ) -> Result<JsValue, JsValue> {
         if self.state.borrow().preview_mode {
             return Ok(JsValue::NULL);
         }
@@ -17409,21 +17423,24 @@ impl OffscreenDocumentView {
 
         let caret_metrics = renderer.caret_metrics();
         let selection_after = renderer.selection_range();
-        // Lazy-mode paragraph merges are prone to downstream stale-page artifacts because the
-        // merge can pull content back from the next page while leaving no reliable dirty rects.
-        // For that specific case, return visible-page snapshots instead of relying only on
-        // incremental dirty regions.
+        // A merge can pull content back from the next page. Keep the snapshot
+        // capture plan for this case so a full repaint reports all painted
+        // visible pages, including when the host fetches their pixels lazily.
         let skip_snapshots = lazy_mode && (!merged_paragraphs || trailing_join);
+        let defer_merge_snapshots = lazy_mode && defer_snapshots && !skip_snapshots;
         let (snapshots, dirty_regions) = if skip_snapshots {
             let dirty_regions_js =
                 Self::dirty_regions_to_js(&self.lazy_payload_dirty_regions(&mut renderer)?);
             (None, dirty_regions_js)
         } else {
-            self.capture_paged_images(&mut renderer)?
+            self.capture_paged_images_with_policy(&mut renderer, defer_merge_snapshots)?
         };
         drop(renderer);
 
         self.store_paged_images(snapshots);
+        if defer_merge_snapshots {
+            self.clear_cached_pages();
+        }
         let (preview_mode, history_flags) = {
             let mut state_mut = self.state.borrow_mut();
             state_mut.selection = selection_after;
