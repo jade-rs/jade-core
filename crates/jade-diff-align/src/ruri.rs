@@ -7,6 +7,7 @@ const DIMENSIONS: usize = 256;
 const MAX_TEXTS: usize = 2048;
 const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
+const MIN_ACTION_COSINE: f64 = 0.89;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
@@ -19,6 +20,12 @@ type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<Vec<f32>>);
 struct ClauseEmbeddings {
     condition: Vector,
     action: Vector,
+}
+
+impl ClauseEmbeddings {
+    fn action_similarity(&self, other: &Self) -> f64 {
+        cosine(&self.action, &other.action)
+    }
 }
 
 #[derive(Debug)]
@@ -37,13 +44,17 @@ impl RuriEmbedding {
             )
     }
 
-    fn has_similar_condition(&self, other: &Self) -> bool {
-        self.clauses
-            .as_ref()
-            .zip(other.clauses.as_ref())
-            .is_some_and(|(old, new)| {
-                cosine(&old.condition, &new.condition) >= STRONG_CONDITION_COSINE
-            })
+    fn rejects_weak_paragraph_match(&self, other: &Self) -> bool {
+        let focused_disagreement = self.focused_action_disagrees(other);
+        match (&self.clauses, &other.clauses) {
+            (Some(old), Some(new)) => {
+                old.condition != new.condition
+                    && (old.action_similarity(new) < MIN_ACTION_COSINE
+                        || (focused_disagreement
+                            && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE))
+            }
+            _ => focused_disagreement,
+        }
     }
 }
 
@@ -150,9 +161,9 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
     }
     let clause_score = match (&old.clauses, &new.clauses) {
         (Some(old), Some(new)) => {
-            let score =
-                (cosine(&old.condition, &new.condition) + cosine(&old.action, &new.action)) / 2.0;
-            if score < MIN_CLAUSE_COSINE {
+            let action = old.action_similarity(new);
+            let score = (cosine(&old.condition, &new.condition) + action) / 2.0;
+            if action < MIN_ACTION_COSINE || score < MIN_CLAUSE_COSINE {
                 return 0.0;
             }
             score
@@ -167,8 +178,8 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
     0.45 + 0.13 * ((full - MIN_COSINE) / (1.0 - MIN_COSINE)).clamp(0.0, 1.0)
 }
 
-/// Preserve a weak paragraph match with different actions only when the
-/// conditions are highly similar.
+/// Use lexical evidence to preserve edits under the same condition. When the
+/// condition also changes, compare both the complete and final action.
 pub fn ruri_paragraph_score(
     old: Option<&RuriEmbedding>,
     new: Option<&RuriEmbedding>,
@@ -180,8 +191,7 @@ pub fn ruri_paragraph_score(
     }
 
     if let (Some(old), Some(new)) = (old, new)
-        && old.focused_action_disagrees(new)
-        && !old.has_similar_condition(new)
+        && old.rejects_weak_paragraph_match(new)
     {
         return 0.0;
     }
@@ -271,8 +281,17 @@ mod tests {
 
     #[test]
     fn paragraph_matching_preserves_an_action_edit_under_the_same_condition() {
-        let (old, new) = embeddings_with_clauses(0.94, 1.0, 0.91, Some(0.85));
+        let (old, new) = embeddings_with_clauses(0.94, 1.0, 0.86, Some(0.85));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.57), 0.57);
+    }
+
+    #[test]
+    fn related_conditions_cannot_compensate_for_different_actions() {
+        let (old, new) = embeddings_with_clauses(0.95, 0.974, 0.885, Some(0.909));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.57), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
     }
 
     #[test]
