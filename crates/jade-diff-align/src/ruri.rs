@@ -8,23 +8,32 @@ const MAX_TEXTS: usize = 2048;
 const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
+const MIN_ACTION_OBJECT_COSINE: f64 = 0.86;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 
 type Vector = [f32; DIMENSIONS];
-type EncodedClauses = (Vec<f32>, Vec<f32>);
+type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
 type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<Vec<f32>>);
 
 #[derive(Debug)]
 struct ClauseEmbeddings {
     condition: Vector,
     action: Vector,
+    action_object: Option<Vector>,
 }
 
 impl ClauseEmbeddings {
     fn action_similarity(&self, other: &Self) -> f64 {
         cosine(&self.action, &other.action)
+    }
+
+    fn action_object_disagrees(&self, other: &Self) -> bool {
+        matches!(
+            (&self.action_object, &other.action_object),
+            (Some(old), Some(new)) if cosine(old, new) < MIN_ACTION_OBJECT_COSINE
+        )
     }
 }
 
@@ -50,6 +59,7 @@ impl RuriEmbedding {
             (Some(old), Some(new)) => {
                 old.condition != new.condition
                     && (old.action_similarity(new) < MIN_ACTION_COSINE
+                        || old.action_object_disagrees(new)
                         || (focused_disagreement
                             && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE))
             }
@@ -115,10 +125,11 @@ impl Ruri30m {
             .map(|(text, (full, clauses, focused_action))| {
                 let full = validate_vector(full)?;
                 let clauses = clauses
-                    .map(|(condition, action)| -> Result<_> {
+                    .map(|(condition, action, action_object)| -> Result<_> {
                         Ok(ClauseEmbeddings {
                             condition: validate_vector(condition)?,
                             action: validate_vector(action)?,
+                            action_object: action_object.map(validate_vector).transpose()?,
                         })
                     })
                     .transpose()?;
@@ -163,7 +174,10 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
         (Some(old), Some(new)) => {
             let action = old.action_similarity(new);
             let score = (cosine(&old.condition, &new.condition) + action) / 2.0;
-            if action < MIN_ACTION_COSINE || score < MIN_CLAUSE_COSINE {
+            if action < MIN_ACTION_COSINE
+                || score < MIN_CLAUSE_COSINE
+                || (old.condition != new.condition && old.action_object_disagrees(new))
+            {
                 return 0.0;
             }
             score
@@ -179,7 +193,7 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
 }
 
 /// Use lexical evidence to preserve edits under the same condition. When the
-/// condition also changes, compare both the complete and final action.
+/// condition also changes, compare the complete action, its final phrase, and its object.
 pub fn ruri_paragraph_score(
     old: Option<&RuriEmbedding>,
     new: Option<&RuriEmbedding>,
@@ -248,6 +262,7 @@ mod tests {
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(1.0),
                 action: vector_at_cosine(1.0),
+                action_object: None,
             }),
         };
         let new = RuriEmbedding {
@@ -256,6 +271,7 @@ mod tests {
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(condition),
                 action: vector_at_cosine(action),
+                action_object: None,
             }),
         };
         (old, new)
@@ -292,6 +308,19 @@ mod tests {
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.57), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+    }
+
+    #[test]
+    fn matching_verbs_do_not_hide_different_action_objects() {
+        let (mut old, mut new) = embeddings_with_clauses(0.95, 0.96, 0.93, Some(1.0));
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.84));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.60), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+
+        new.clauses.as_mut().unwrap().condition = vector_at_cosine(1.0);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }
 
     #[test]

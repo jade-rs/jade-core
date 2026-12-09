@@ -29,6 +29,14 @@ def focus_action(action):
     return None
 
 
+def action_object(action):
+    if action.count("を") == 1:
+        object_phrase = ACTION_PARTICLE.split(action.split("を", 1)[0])[-1].strip()
+        if len(object_phrase) >= 2:
+            return object_phrase
+    return None
+
+
 def parse_sentence(text):
     sentence = text.rstrip("。！？")
     if any(mark in sentence for mark in "。！？\n"):
@@ -37,7 +45,8 @@ def parse_sentence(text):
     if len(parts) == 2:
         condition, action = (part.strip() for part in parts)
         if len(condition) >= 4 and len(action) >= 8:
-            return (condition, action), focus_action(action)
+            focus = focus_action(action)
+            return (condition, action, action_object(action) if focus else None), focus
     return None, focus_action(sentence)
 
 
@@ -45,7 +54,7 @@ texts = json.load(sys.stdin)
 sentences = [parse_sentence(text) for text in texts]
 distinct_texts = list(dict.fromkeys(
     texts
-    + [part for clauses, _ in sentences if clauses for part in clauses]
+    + [part for clauses, _ in sentences if clauses for part in clauses if part]
     + [focus for _, focus in sentences if focus is not None]
 ))
 
@@ -68,7 +77,7 @@ json.dump(
     [
         (
             embeddings[text],
-            [embeddings[part] for part in clauses] if clauses else None,
+            [embeddings.get(part) for part in clauses] if clauses else None,
             embeddings.get(focus),
         )
         for text, (clauses, focus) in zip(texts, sentences)
