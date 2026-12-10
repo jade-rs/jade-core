@@ -7,7 +7,7 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 CLAUSE_BOUNDARY = re.compile(r"(?:場合|とき|時|際)(?:は、?|、)|(?:であれば|ならば|たら|には)、?|は、")
-CONDITION_SUBJECT = re.compile(r"(?<=[㐀-龯ァ-ヺー])が(?=[㐀-龯ァ-ヺ])")
+CONDITION_PREDICATE_BOUNDARY = re.compile(r"(?<=[㐀-龯ァ-ヺー])[がを](?=[㐀-龯ぁ-ゖァ-ヺ])")
 ACTION_PARTICLE = re.compile(r"を|(?<=[㐀-龯ァ-ヺー])[にでへ](?=[㐀-龯ァ-ヺおご])")
 ACTION_OBJECT_PARTICLE = re.compile(
     ACTION_PARTICLE.pattern + r"|(?<=[㐀-龯ァ-ヺー])から(?=[㐀-龯ァ-ヺおご])"
@@ -45,9 +45,9 @@ def action_object(action):
 
 
 def focus_condition(condition):
-    parts = CONDITION_SUBJECT.split(condition, maxsplit=1)
-    if len(parts) == 2 and len(parts[1]) >= 2:
-        return tuple(parts)
+    boundary = CONDITION_PREDICATE_BOUNDARY.search(condition)
+    if boundary and len(condition) - boundary.end() >= 2:
+        return condition[:boundary.end()], condition[boundary.end():]
     return None
 
 

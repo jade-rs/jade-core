@@ -12,6 +12,7 @@ const MIN_REPHRASED_CONDITION_COSINE: f64 = 0.89;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
 const MIN_CONDITIONAL_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
+const MIN_WEAK_CONDITION_OBJECT_COSINE: f64 = 0.95;
 const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const MIN_SHARED_STANDALONE_CONTEXT_VERB_COSINE: f64 = 0.925;
@@ -43,7 +44,7 @@ impl ClauseEmbeddings {
         cosine(&self.action, &other.action)
     }
 
-    fn same_subject_with_distinct_predicate(&self, other: &Self) -> bool {
+    fn shares_condition_prefix_with_distinct_predicate(&self, other: &Self) -> bool {
         matches!(
             (&self.condition_predicate, &other.condition_predicate),
             (Some(old), Some(new)) if old.prefix == new.prefix
@@ -132,7 +133,7 @@ impl RuriEmbedding {
             .any(FocusedPhrase::has_multiple_object_markers)
             && cosine(&old.condition, &new.condition) >= MIN_COSINE
             && old.action_similarity(new) >= MIN_COSINE
-            && !old.same_subject_with_distinct_predicate(new)
+            && !old.shares_condition_prefix_with_distinct_predicate(new)
     }
 
     fn focused_action_disagrees(&self, other: &Self) -> bool {
@@ -228,12 +229,15 @@ impl RuriEmbedding {
                     || old.action_object_disagrees(new, MIN_CONDITIONAL_ACTION_OBJECT_COSINE));
         }
 
-        let minimum = if old.same_subject_with_distinct_predicate(new)
-            && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE
+        let condition = cosine(&old.condition, &new.condition);
+        let minimum = if !old.shares_condition_prefix_with_distinct_predicate(new)
+            || condition >= STRONG_CONDITION_COSINE
         {
-            MIN_DISTINCT_PREDICATE_OBJECT_COSINE
-        } else {
             MIN_CONDITIONAL_ACTION_OBJECT_COSINE
+        } else if condition < MIN_COSINE {
+            MIN_WEAK_CONDITION_OBJECT_COSINE
+        } else {
+            MIN_DISTINCT_PREDICATE_OBJECT_COSINE
         };
         old.action_object_disagrees(new, minimum)
     }
@@ -387,7 +391,7 @@ fn semantic_score(old: &RuriEmbedding, new: &RuriEmbedding) -> f64 {
                     && condition >= MIN_REPHRASED_CONDITION_COSINE
                     && action >= MIN_CLAUSE_COSINE
                     && old.same_final_verb_with_reworded_prefix(new)
-                    && !old_clauses.same_subject_with_distinct_predicate(new_clauses)
+                    && !old_clauses.shares_condition_prefix_with_distinct_predicate(new_clauses)
                     && matches!(
                         (&old_clauses.action_object, &new_clauses.action_object),
                         (Some(old), Some(new)) if cosine(old, new) >= MIN_COSINE
@@ -709,6 +713,26 @@ mod tests {
 
         let new_clauses = new.clauses.as_mut().unwrap();
         new_clauses.condition = vector_at_cosine(0.95);
+        new_clauses.condition_predicate.as_mut().unwrap().phrase = vector_at_cosine(0.96);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+    }
+
+    #[test]
+    fn repeated_final_verb_cannot_hide_a_changed_condition_and_object() {
+        let (mut old, mut new) = embeddings_with_clauses(0.95, 0.918, 0.952, Some(1.0));
+        for (embedding, object, predicate) in [(&mut old, 1.0, 1.0), (&mut new, 0.94, 0.87)] {
+            let clauses = embedding.clauses.as_mut().unwrap();
+            clauses.action_object = Some(vector_at_cosine(object));
+            clauses.condition_predicate = Some(FocusedPhrase {
+                prefix: "営業を".into(),
+                phrase: vector_at_cosine(predicate),
+            });
+        }
+
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
         new_clauses.condition_predicate.as_mut().unwrap().phrase = vector_at_cosine(0.96);
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }

@@ -293,6 +293,16 @@ STANDALONE_SHARED_PREFIX_VALIDATION = [
 ]
 
 
+CONDITION_TOPIC_VALIDATION = [
+    ("営業を取りやめる場合は窓口で許可証を返却してください。", None, "営業を再開するときは、受付で許可書を返却してください。"),
+    ("申請を取り消す場合は担当者へ受付番号を連絡してください。", None, "申請を再開するときは、窓口に申込番号を連絡してください。"),
+    ("書類がそろった場合は窓口で申請書を提出してください。", None, "書類がそろわないときは、受付で申込用紙を提出してください。"),
+    ("来館の予定を取りやめる場合は受付へ予約番号を連絡してください。", "訪問を中止するときは、窓口へ申し込みの番号を連絡してください。", "来訪を延期する場合は受付へ次の訪問日時を連絡してください。"),
+    ("来場の予約を取り消す場合は受付に予約番号を伝えてください。", "来場の予約をキャンセルするときは、窓口に受付番号を伝えてください。", "来場の予約を確定するときは、受付に同行者の氏名を伝えてください。"),
+    ("営業を取りやめる場合は窓口で営業許可証を返却してください。", "営業を終了するときは、受付で営業許可証を返却してください。", "営業を続ける場合は事務所で更新料を支払ってください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -318,6 +328,7 @@ EVALUATION_SETS = [
     ("shared action location validation", SHARED_ACTION_LOCATION_VALIDATION),
     ("standalone direction validation", STANDALONE_DIRECTION_VALIDATION),
     ("standalone shared prefix validation", STANDALONE_SHARED_PREFIX_VALIDATION),
+    ("condition topic validation", CONDITION_TOPIC_VALIDATION),
 ]
 
 

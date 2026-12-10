@@ -65,7 +65,7 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 186 synthetic cases include 96 revisions and 90 deletions with similar-topic insertions.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 192 synthetic cases include 99 revisions and 93 deletions with similar-topic insertions.
 
 In DOCX and PPTX paragraphs, a shared condition can support an edit to the action or its object. For weak text matches, the scorer rejects the pair when both the final action and its object have low similarity.
 
@@ -75,17 +75,19 @@ When standalone instructions share the wording before the final verb, including 
 
 Across all three formats, for instructions that share a condition and a location after the object, the scorer checks the objects and final verbs for disagreement. High similarity of both the object and complete action can support a revision even when the final verbs have low similarity.
 
+When two conditions share the wording up to a `が` or `を` particle, the scorer also compares the predicates that follow. If the predicates and full conditions have low similarity, the same final action must have a stronger object match. This helps distinguish instructions for stopping and resuming the same operation.
+
 When the condition changes, the opt-in scorer rejects a pair if both the final verb and its object have low similarity. If the wording before the final verb is identical, low similarity between the conditions and verbs can also rule out the pair.
 
 When two instructions share the wording before the final verb and that wording contains multiple `を` object markers, a changed final verb requires stronger agreement between the conditions. For example, this keeps instructions to open and close an entrance separate when they apply to different events.
 
-For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates over the same subject rule out this path.
+For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates after the same condition prefix rule out this path.
 
-| Format | Correct revision pairs out of 96 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 99 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 37 → 90 | 110 → 0 |
-| PPTX | 37 → 90 | 110 → 0 |
-| XLSX | 0 → 88 | 0 → 0 |
+| DOCX | 39 → 93 | 114 → 0 |
+| PPTX | 39 → 93 | 114 → 0 |
+| XLSX | 0 → 91 | 0 → 0 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
