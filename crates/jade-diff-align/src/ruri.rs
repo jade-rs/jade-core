@@ -11,8 +11,7 @@ const MIN_ACTION_COSINE: f64 = 0.89;
 const MIN_REPHRASED_CONDITION_COSINE: f64 = 0.89;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
 const MIN_CONDITIONAL_ACTION_OBJECT_COSINE: f64 = 0.89;
-const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
-const MIN_WEAK_CONDITION_OBJECT_COSINE: f64 = 0.95;
+const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.95;
 const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const MIN_SHARED_STANDALONE_CONTEXT_VERB_COSINE: f64 = 0.925;
@@ -229,15 +228,12 @@ impl RuriEmbedding {
                     || old.action_object_disagrees(new, MIN_CONDITIONAL_ACTION_OBJECT_COSINE));
         }
 
-        let condition = cosine(&old.condition, &new.condition);
-        let minimum = if !old.shares_condition_prefix_with_distinct_predicate(new)
-            || condition >= STRONG_CONDITION_COSINE
+        let minimum = if cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE
+            && old.shares_condition_prefix_with_distinct_predicate(new)
         {
-            MIN_CONDITIONAL_ACTION_OBJECT_COSINE
-        } else if condition < MIN_COSINE {
-            MIN_WEAK_CONDITION_OBJECT_COSINE
-        } else {
             MIN_DISTINCT_PREDICATE_OBJECT_COSINE
+        } else {
+            MIN_CONDITIONAL_ACTION_OBJECT_COSINE
         };
         old.action_object_disagrees(new, minimum)
     }
@@ -729,6 +725,10 @@ mod tests {
             });
         }
 
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        new.clauses.as_mut().unwrap().condition = vector_at_cosine(0.948);
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
 

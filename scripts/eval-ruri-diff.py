@@ -303,6 +303,18 @@ CONDITION_TOPIC_VALIDATION = [
 ]
 
 
+CONDITION_SUFFIX_VALIDATION = [
+    ("応募を辞退する場合には受付で受験票を返却してください。", "応募を辞退するときは、窓口で受験票をお返しください。", "応募を続けるときは、会場で身分証を提示してください。"),
+    ("利用を停止する際には担当部署へ登録番号をお知らせください。", "利用を停止する場合は、管理部門へ登録番号を連絡してください。", "利用を開始するときは、窓口で本人確認書類を提示してください。"),
+    ("イベントを延期するときには、参加者へ開催日を連絡してください。", "イベントを延期する際は、来場者へ開催日をお知らせください。", "イベントを中止する際には、参加者へ払い戻し方法を連絡してください。"),
+    ("端末を交換する時には保守室で旧端末を返却してください。", "端末を交換する場合は、サポート窓口で古い端末をお返しください。", "端末を廃棄する場合は、保守室で破棄証明を受け取ってください。"),
+    ("作業を中断する際に、監督者へ手順書を返却してください。", "作業を中断するときは、現場責任者に手順書をお返しください。", "作業を再開するときは、監督者から手順書を受け取ってください。"),
+    ("申請を取りやめる場合には担当者へ受付番号を連絡してください。", None, "申請を再開するときは、窓口に申込番号を連絡してください。"),
+    ("資料が見つかったときには窓口で識別番号を確認してください。", None, "資料が見つからない場合は、受付で管理番号を確認してください。"),
+    ("事業所を閉鎖する際には受付で入室許可証を返却してください。", None, "事業所を開設する場合は、窓口で入室許可書を受領してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -329,6 +341,7 @@ EVALUATION_SETS = [
     ("standalone direction validation", STANDALONE_DIRECTION_VALIDATION),
     ("standalone shared prefix validation", STANDALONE_SHARED_PREFIX_VALIDATION),
     ("condition topic validation", CONDITION_TOPIC_VALIDATION),
+    ("condition suffix validation", CONDITION_SUFFIX_VALIDATION),
 ]
 
 
