@@ -22,7 +22,12 @@ const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 type Vector = [f32; DIMENSIONS];
 type EncodedFocus = (String, Vec<f32>);
 type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<EncodedFocus>);
-type EncodedEmbedding = (Vec<f32>, Option<EncodedClauses>, Option<EncodedFocus>);
+type EncodedEmbedding = (
+    Vec<f32>,
+    Option<EncodedClauses>,
+    Option<EncodedFocus>,
+    Option<String>,
+);
 
 #[derive(Debug)]
 struct ClauseEmbeddings {
@@ -86,6 +91,7 @@ pub struct RuriEmbedding {
     full: Vector,
     clauses: Option<ClauseEmbeddings>,
     focused_action: Option<FocusedPhrase>,
+    source_prefix: Option<String>,
 }
 
 impl RuriEmbedding {
@@ -137,23 +143,44 @@ impl RuriEmbedding {
         )
     }
 
-    fn standalone_changes_destination_to_location(&self, other: &Self) -> bool {
+    fn standalone_action_roles_conflict(&self, other: &Self) -> bool {
         if self.clauses.is_some() || other.clauses.is_some() {
             return false;
         }
         let (Some(old), Some(new)) = (&self.focused_action, &other.focused_action) else {
             return false;
         };
-        [(old, new), (new, old)]
-            .into_iter()
-            .any(|(destination, location)| {
-                destination
-                    .prefix
-                    .strip_suffix(['に', 'へ'])
-                    .is_some_and(|context| {
-                        !context.is_empty() && location.prefix.strip_suffix('で') == Some(context)
-                    })
-            })
+        if old.phrase == new.phrase {
+            return false;
+        }
+        [
+            (old, new, other.source_prefix.as_deref()),
+            (new, old, self.source_prefix.as_deref()),
+        ]
+        .into_iter()
+        .any(|(destination, other, source_prefix)| {
+            let changes_source_to_destination = source_prefix.is_some_and(|prefix| {
+                prefix.match_indices("から").any(|(index, particle)| {
+                    let context = &prefix[..index];
+                    let remainder = &prefix[index + particle.len()..];
+                    !context.is_empty()
+                        && destination
+                            .prefix
+                            .strip_prefix(context)
+                            .and_then(|suffix| suffix.strip_prefix(['に', 'へ']))
+                            == Some(remainder)
+                })
+            });
+            let changes_destination_to_location = destination
+                .prefix
+                .strip_suffix(['に', 'へ'])
+                .is_some_and(|context| {
+                    !context.is_empty() && other.prefix.strip_suffix('で') == Some(context)
+                });
+            changes_source_to_destination
+                || (changes_destination_to_location
+                    && cosine(&old.phrase, &new.phrase) < MIN_FOCUSED_ACTION_COSINE)
+        })
     }
 
     fn conditional_conflict(&self, other: &Self) -> bool {
@@ -271,7 +298,7 @@ impl Ruri30m {
         let embeddings = texts
             .into_iter()
             .zip(vectors)
-            .map(|(text, (full, clauses, focused_action))| {
+            .map(|(text, (full, clauses, focused_action, source_prefix))| {
                 let full = validate_vector(full)?;
                 let clauses = clauses
                     .map(
@@ -294,6 +321,7 @@ impl Ruri30m {
                         full,
                         clauses,
                         focused_action,
+                        source_prefix,
                     },
                 ))
             })
@@ -320,7 +348,7 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
     let (Some(old), Some(new)) = (old, new) else {
         return 0.0;
     };
-    if old.conditional_conflict(new) {
+    if old.conditional_conflict(new) || old.standalone_action_roles_conflict(new) {
         return 0.0;
     }
     semantic_score(old, new)
@@ -382,10 +410,7 @@ pub fn ruri_paragraph_score(
     let (Some(old), Some(new)) = (old, new) else {
         return lexical;
     };
-    if old.conditional_conflict(new)
-        || (old.standalone_changes_destination_to_location(new)
-            && old.focused_action_disagrees(new))
-    {
+    if old.conditional_conflict(new) || old.standalone_action_roles_conflict(new) {
         return 0.0;
     }
 
@@ -449,6 +474,7 @@ mod tests {
         };
         let old = RuriEmbedding {
             full: vector_at_cosine(1.0),
+            source_prefix: None,
             focused_action: Some(focus(1.0)),
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(1.0),
@@ -459,6 +485,7 @@ mod tests {
         };
         let new = RuriEmbedding {
             full: vector_at_cosine(full),
+            source_prefix: None,
             focused_action: focused_action.map(focus),
             clauses: Some(ClauseEmbeddings {
                 condition: vector_at_cosine(condition),
@@ -755,6 +782,28 @@ mod tests {
 
         new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.92);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+    }
+
+    #[test]
+    fn standalone_actions_distinguish_a_source_from_a_destination() {
+        let (mut old, mut new) = embeddings_with_clauses(0.98, 1.0, 1.0, Some(0.95));
+        old.clauses = None;
+        new.clauses = None;
+        old.focused_action.as_mut().unwrap().prefix = "報告書を".into();
+        old.source_prefix = Some("報告書を会計担当から".into());
+        new.focused_action.as_mut().unwrap().prefix = "報告書を会計担当へ".into();
+
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.80), 0.0);
+
+        old.focused_action.as_mut().unwrap().prefix = "会計担当から報告書を".into();
+        old.source_prefix = Some("会計担当から報告書を".into());
+        new.focused_action.as_mut().unwrap().prefix = "会計担当に報告書を".into();
+        assert_eq!(ruri_score(Some(&new), Some(&old)), 0.0);
+
+        old.focused_action.as_mut().unwrap().prefix = "会計担当へ報告書を".into();
+        old.source_prefix = None;
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }
 
     #[test]

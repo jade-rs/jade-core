@@ -16,11 +16,11 @@ HONORIFIC_ACTION = re.compile(r"[おご]([㐀-龯ぁ-ゖァ-ヺー]{2,})")
 SURU_ENDING = re.compile(r"(?:する|します)$")
 
 
-def focus_action(action):
+def focus_action(action, particle=ACTION_PARTICLE):
     if action.endswith("ください"):
         phrase = action.removesuffix("ください")
         if not phrase.endswith(("て", "で")):
-            ending = ACTION_PARTICLE.split(phrase)[-1]
+            ending = particle.split(phrase)[-1]
             honorific = HONORIFIC_ACTION.fullmatch(ending)
             if honorific:
                 return phrase.removesuffix(ending), honorific[1] + "して"
@@ -30,7 +30,7 @@ def focus_action(action):
         if phrase == action:
             return None
 
-    parts = ACTION_PARTICLE.split(phrase)
+    parts = particle.split(phrase)
     if len(parts) > 1 and len(parts[-1]) >= 3:
         return phrase.removesuffix(parts[-1]), parts[-1]
     return None
@@ -105,12 +105,21 @@ def encode_clauses(clauses):
     return None
 
 
+def source_prefix(text, clauses, focus):
+    if clauses is None and focus is not None and "から" in text:
+        source = focus_action(text.rstrip("。！？"), ACTION_OBJECT_PARTICLE)
+        if source and "から" in source[0]:
+            return source[0]
+    return None
+
+
 json.dump(
     [
         (
             embeddings[text],
             encode_clauses(clauses),
             encode_focus(focus),
+            source_prefix(text, clauses, focus),
         )
         for text, (clauses, focus) in zip(texts, sentences)
     ],

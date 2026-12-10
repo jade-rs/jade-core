@@ -276,6 +276,14 @@ SHARED_ACTION_LOCATION_VALIDATION = [
 ]
 
 
+STANDALONE_DIRECTION_VALIDATION = [
+    ("当直責任者から夜間作業の実績を受領してください。", None, "当直責任者に夜間作業の実績を提出してください。"),
+    ("修理専用端末を設備管理室に搬入してください。", None, "修理専用端末を設備管理室から搬出してください。"),
+    ("納品の予定時刻を担当部署に連絡してください。", "納品の予定時刻を担当部署へお知らせください。", "納品の予定時刻を担当部署から確認してください。"),
+    ("月例報告書を会計担当から受け取ってください。", "月例レポートを経理担当者から受領してください。", "月例報告書を会計担当へ送付してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -299,6 +307,7 @@ EVALUATION_SETS = [
     ("multi-action validation", MULTI_ACTION_VALIDATION),
     ("shared multi-action validation", SHARED_MULTI_ACTION_VALIDATION),
     ("shared action location validation", SHARED_ACTION_LOCATION_VALIDATION),
+    ("standalone direction validation", STANDALONE_DIRECTION_VALIDATION),
 ]
 
 
