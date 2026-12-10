@@ -1984,13 +1984,17 @@ struct TableLayoutBounds {
     nested: bool,
 }
 
+struct TableLayoutCursor<'a> {
+    y: &'a mut f64,
+    page: &'a mut usize,
+}
+
 fn layout_table_lines<C: LineWrapContext>(
     layout_context: &LayoutInputContext<'_, C>,
     table: &Table,
     next_paragraph_index: &mut usize,
     lines: &mut Vec<LineInfo>,
-    current_y: &mut f64,
-    current_page_0: &mut usize,
+    cursor: TableLayoutCursor<'_>,
     bounds: &TableLayoutBounds,
     mut vertical_flow: Option<&mut VerticalTableFlow<'_>>,
 ) -> Result<(), C::Error> {
@@ -1998,6 +2002,10 @@ fn layout_table_lines<C: LineWrapContext>(
         return Ok(());
     }
 
+    let TableLayoutCursor {
+        y: current_y,
+        page: current_page_0,
+    } = cursor;
     let available_width = (bounds.content_right_x - bounds.content_left_x).max(1.0);
     let default_table_left = bounds.content_left_x + table_margin_left_px(table, available_width);
     let column_widths = table_column_widths_px(table, available_width);
@@ -2352,8 +2360,10 @@ fn layout_table_lines<C: LineWrapContext>(
                             nested,
                             next_paragraph_index,
                             lines,
-                            &mut nested_y,
-                            current_page_0,
+                            TableLayoutCursor {
+                                y: &mut nested_y,
+                                page: current_page_0,
+                            },
                             &TableLayoutBounds {
                                 content_left_x: cell_content_left,
                                 content_right_x: cell_content_right,
@@ -2695,8 +2705,10 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             table,
                             &mut next_paragraph_index,
                             &mut lines,
-                            &mut current_y,
-                            &mut current_page_0,
+                            TableLayoutCursor {
+                                y: &mut current_y,
+                                page: &mut current_page_0,
+                            },
                             &TableLayoutBounds {
                                 content_left_x,
                                 content_right_x,
