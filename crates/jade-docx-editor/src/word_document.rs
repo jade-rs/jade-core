@@ -15161,7 +15161,7 @@ impl WordDocument {
             // A target may name part of a run: cut the runs there, so the
             // decision takes exactly that part.
             let cuts = targets.map_or_else(Vec::new, |targets| targets.run_cuts(paragraph_index));
-            let mut paragraph_changed = !cuts.is_empty();
+            let mut paragraph_changed = false;
             let mut restyled_runs: Vec<XmlNodeId> = Vec::new();
             // The paragraph's own formatting change, decided whole.
             if let Some(change) = self.paragraph_format_change(paragraph_index) {
@@ -15215,7 +15215,7 @@ impl WordDocument {
                 None => self.zero_width_runs(paragraph_index),
             });
             if let Some(zero_width) = &zero_width {
-                self.split_runs_for_revision_review(
+                paragraph_changed |= self.split_runs_for_revision_review(
                     paragraph_index,
                     &cuts,
                     zero_width,
@@ -15562,14 +15562,16 @@ impl WordDocument {
         cuts: &[usize],
         zero_width: &ZeroWidthRuns,
         note_xml: Option<&mut NoteFieldEdit>,
-    ) {
+    ) -> bool {
         let mut body_xml = if self.is_note_paragraph_surface(index) {
             None
         } else {
             self.raw_document.take()
         };
         let mut raw = note_xml.map(|note| &mut note.raw).or(body_xml.as_mut());
-        if let Some(paragraph) = self.paragraph_mut(index) {
+        let changed = self.paragraph_mut(index).is_some_and(|paragraph| {
+            let mut split = false;
+            let original_len = paragraph.runs.len();
             for &cut in cuts.iter().rev() {
                 let tail = split_runs_at_preserving_source_with_binding(
                     &mut paragraph.runs,
@@ -15577,6 +15579,7 @@ impl WordDocument {
                     zero_width,
                     crate::document::DrawingAtSplit::After,
                     |left, right| {
+                        split = true;
                         if let Some(raw) = raw.as_deref_mut() {
                             Self::bind_split_revision_run(raw, left, right);
                         }
@@ -15584,10 +15587,12 @@ impl WordDocument {
                 );
                 paragraph.runs.extend(tail);
             }
-        }
+            split || paragraph.runs.len() != original_len
+        });
         if body_xml.is_some() {
             self.raw_document = body_xml;
         }
+        changed
     }
 
     /// A split fragment has no source run of its own. Give it one in the
