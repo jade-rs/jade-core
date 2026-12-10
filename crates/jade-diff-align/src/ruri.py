@@ -101,7 +101,7 @@ def encode_focus(focus):
 def encode_clauses(clauses):
     if clauses:
         condition, action, obj, predicate = clauses
-        return embeddings[condition], embeddings[action], embeddings.get(obj), encode_focus(predicate)
+        return embeddings[condition], embeddings[action], embeddings.get(obj), encode_focus(predicate), condition
     return None
 
 

@@ -9,6 +9,7 @@ const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
 const MIN_REPHRASED_CONDITION_COSINE: f64 = 0.89;
+const MIN_CONDITION_COSINE_WITH_SAME_MOVEMENT: f64 = 0.85;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
 const MIN_CONDITIONAL_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.95;
@@ -22,7 +23,13 @@ const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 
 type Vector = [f32; DIMENSIONS];
 type EncodedFocus = (String, Vec<f32>);
-type EncodedClauses = (Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<EncodedFocus>);
+type EncodedClauses = (
+    Vec<f32>,
+    Vec<f32>,
+    Option<Vec<f32>>,
+    Option<EncodedFocus>,
+    String,
+);
 type EncodedEmbedding = (
     Vec<f32>,
     Option<EncodedClauses>,
@@ -36,6 +43,41 @@ struct ClauseEmbeddings {
     action: Vector,
     action_object: Option<Vector>,
     condition_predicate: Option<FocusedPhrase>,
+    movement: Option<ConditionMovement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionMovement {
+    Enter,
+    Leave,
+}
+
+impl ConditionMovement {
+    fn from_predicate(condition: &str) -> Option<Self> {
+        let suru = condition
+            .strip_suffix("する")
+            .or_else(|| condition.strip_suffix("した"))
+            .unwrap_or("");
+        if ["入館", "入室", "入場"]
+            .iter()
+            .any(|verb| suru.ends_with(verb))
+            || ["に入る", "へ入る", "に入った", "へ入った"]
+                .iter()
+                .any(|verb| condition.ends_with(verb))
+        {
+            Some(Self::Enter)
+        } else if ["退館", "退出", "退室", "退場"]
+            .iter()
+            .any(|verb| suru.ends_with(verb))
+            || ["を出る", "から出る", "を出た", "から出た"]
+                .iter()
+                .any(|verb| condition.ends_with(verb))
+        {
+            Some(Self::Leave)
+        } else {
+            None
+        }
+    }
 }
 
 impl ClauseEmbeddings {
@@ -198,6 +240,14 @@ impl RuriEmbedding {
         let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
             return false;
         };
+        if self.same_final_verb_with_reworded_prefix(other)
+            && old
+                .movement
+                .zip(new.movement)
+                .is_some_and(|(old, new)| old != new)
+        {
+            return true;
+        }
         let (Some(old_focus), Some(new_focus)) = (&self.focused_action, &other.focused_action)
         else {
             return false;
@@ -312,7 +362,14 @@ impl Ruri30m {
                 let full = validate_vector(full)?;
                 let clauses = clauses
                     .map(
-                        |(condition, action, action_object, condition_predicate)| -> Result<_> {
+                        |(
+                            condition,
+                            action,
+                            action_object,
+                            condition_predicate,
+                            condition_text,
+                        )|
+                         -> Result<_> {
                             Ok(ClauseEmbeddings {
                                 condition: validate_vector(condition)?,
                                 action: validate_vector(action)?,
@@ -320,6 +377,7 @@ impl Ruri30m {
                                 condition_predicate: condition_predicate
                                     .map(FocusedPhrase::decode)
                                     .transpose()?,
+                                movement: ConditionMovement::from_predicate(&condition_text),
                             })
                         },
                     )
@@ -383,14 +441,26 @@ fn semantic_score(old: &RuriEmbedding, new: &RuriEmbedding) -> f64 {
             let score = (condition + action) / 2.0;
             let clauses_match = score >= MIN_CLAUSE_COSINE
                 || (full >= MIN_COSINE
-                    && condition >= MIN_REPHRASED_CONDITION_COSINE
-                    && action >= MIN_CLAUSE_COSINE
                     && old.same_final_verb_with_reworded_prefix(new)
                     && !old_clauses.shares_condition_prefix_with_distinct_predicate(new_clauses)
-                    && matches!(
-                        (&old_clauses.action_object, &new_clauses.action_object),
-                        (Some(old), Some(new)) if cosine(old, new) >= MIN_COSINE
-                    ));
+                    && old_clauses
+                        .action_object
+                        .as_ref()
+                        .zip(new_clauses.action_object.as_ref())
+                        .is_some_and(|(old, new)| {
+                            let object = cosine(old, new);
+                            let close_object = object >= MIN_COSINE
+                                && condition >= MIN_REPHRASED_CONDITION_COSINE
+                                && action >= MIN_CLAUSE_COSINE;
+                            let same_movement = old_clauses.movement.is_some()
+                                && old_clauses.movement == new_clauses.movement;
+                            let close_movement = same_movement
+                                && action >= MIN_COSINE
+                                && condition >= MIN_CONDITION_COSINE_WITH_SAME_MOVEMENT
+                                && object >= MIN_CONDITIONAL_ACTION_OBJECT_COSINE
+                                && (full + condition + action) / 3.0 >= MIN_CLAUSE_COSINE;
+                            close_object || close_movement
+                        }));
             if action < MIN_ACTION_COSINE
                 || !clauses_match
                 || (old_clauses.condition != new_clauses.condition
@@ -491,6 +561,7 @@ mod tests {
                 action: vector_at_cosine(1.0),
                 action_object: None,
                 condition_predicate: None,
+                movement: None,
             }),
         };
         let new = RuriEmbedding {
@@ -502,6 +573,7 @@ mod tests {
                 action: vector_at_cosine(action),
                 action_object: None,
                 condition_predicate: None,
+                movement: None,
             }),
         };
         (old, new)
@@ -546,6 +618,50 @@ mod tests {
             phrase: vector_at_cosine(1.0),
         });
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+    }
+
+    #[test]
+    fn matching_return_instruction_supports_a_reworded_condition() {
+        let (mut old, mut new) = embeddings_with_clauses(0.933, 0.860, 0.947, Some(1.0));
+        old.focused_action.as_mut().unwrap().prefix = "受付で入館証を".into();
+        new.focused_action.as_mut().unwrap().prefix = "窓口で通行証を".into();
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.905));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        old.clauses.as_mut().unwrap().movement = ConditionMovement::from_predicate("退館する");
+        new.clauses.as_mut().unwrap().movement = ConditionMovement::from_predicate("建物を出る");
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert!(ruri_paragraph_score(Some(&old), Some(&new), 0.0) > 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.88));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.905));
+        let clauses = new.clauses.as_mut().unwrap();
+        clauses.condition = vector_at_cosine(0.84);
+        clauses.action = vector_at_cosine(0.98);
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+    }
+
+    #[test]
+    fn rejects_a_reworded_return_instruction_with_opposite_movement() {
+        let (mut old, mut new) = embeddings_with_clauses(0.931, 0.874, 0.947, Some(1.0));
+        old.focused_action.as_mut().unwrap().prefix = "受付で入館証を".into();
+        new.focused_action.as_mut().unwrap().prefix = "窓口で通行証を".into();
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.905));
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+
+        old.clauses.as_mut().unwrap().movement = ConditionMovement::from_predicate("退館する");
+        new.clauses.as_mut().unwrap().movement =
+            ConditionMovement::from_predicate("別の建物へ入る");
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.8), 0.0);
+
+        new.clauses.as_mut().unwrap().movement =
+            ConditionMovement::from_predicate("別の建物へ入らない");
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }
 
     #[test]

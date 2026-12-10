@@ -83,11 +83,13 @@ When two instructions share the wording before the final verb and that wording c
 
 For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates after the same condition prefix rule out this path.
 
+When two conditions describe the same movement, such as `退館する` and `建物を出る`, strong action similarity can support a lower condition score. When the final verb matches but its surrounding wording changes, opposite movements such as leaving and entering keep the instructions separate.
+
 | Format | Correct revision pairs out of 104 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
 | DOCX | 42 → 98 | 119 → 0 |
 | PPTX | 42 → 98 | 119 → 0 |
-| XLSX | 0 → 96 | 0 → 0 |
+| XLSX | 0 → 97 | 0 → 0 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
