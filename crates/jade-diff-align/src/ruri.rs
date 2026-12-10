@@ -71,6 +71,14 @@ impl FocusedPhrase {
     fn has_multiple_object_markers(&self) -> bool {
         self.prefix.matches('を').nth(1).is_some()
     }
+
+    fn shares_location_after_object(&self, other: &Self) -> bool {
+        matches!(
+            (self.prefix.split_once('を'), other.prefix.split_once('を')),
+            (Some((_, old_location)), Some((_, new_location)))
+                if old_location == new_location && old_location.ends_with('で')
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -88,14 +96,23 @@ impl RuriEmbedding {
         )
     }
 
-    fn has_same_condition_and_object(&self, other: &Self) -> bool {
-        matches!(
-            (&self.clauses, &other.clauses),
-            (Some(old), Some(new))
-                if old.condition == new.condition
-                    && old.action_object.is_some()
-                    && old.action_object == new.action_object
-        )
+    fn has_same_condition_and_matching_object(&self, other: &Self) -> bool {
+        let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
+            return false;
+        };
+        if old.condition != new.condition {
+            return false;
+        }
+        let (Some(old_object), Some(new_object)) = (&old.action_object, &new.action_object) else {
+            return false;
+        };
+        old_object == new_object
+            || (cosine(old_object, new_object) >= MIN_CLAUSE_COSINE
+                && old.action_similarity(new) >= MIN_COSINE
+                && matches!(
+                    (&self.focused_action, &other.focused_action),
+                    (Some(old), Some(new)) if old.shares_location_after_object(new)
+                ))
     }
 
     fn has_strong_multi_object_action_match(&self, other: &Self) -> bool {
@@ -148,7 +165,10 @@ impl RuriEmbedding {
             return false;
         };
         if old.condition == new.condition {
-            return false;
+            return old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE)
+                && cosine(&old_focus.phrase, &new_focus.phrase)
+                    < MIN_CONDITIONAL_ACTION_VERB_COSINE
+                && old_focus.shares_location_after_object(new_focus);
         }
         if old_focus.phrase != new_focus.phrase {
             let condition_with_shared_prefix = (!old_focus.prefix.is_empty()
@@ -313,7 +333,7 @@ fn semantic_score(old: &RuriEmbedding, new: &RuriEmbedding) -> f64 {
     }
     if old.focused_action_disagrees(new)
         && !(full >= MIN_COSINE
-            && (old.has_same_condition_and_object(new)
+            && (old.has_same_condition_and_matching_object(new)
                 || old.has_strong_multi_object_action_match(new)))
     {
         return 0.0;
@@ -524,6 +544,24 @@ mod tests {
         let (old, new) = embeddings_with_clauses(0.95, 0.974, 0.885, Some(0.909));
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.57), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+    }
+
+    #[test]
+    fn a_shared_condition_and_location_still_require_action_evidence() {
+        let (mut old, mut new) = embeddings_with_clauses(0.968, 1.0, 0.929, Some(0.914));
+        old.focused_action.as_mut().unwrap().prefix = "変更届を窓口で".into();
+        new.focused_action.as_mut().unwrap().prefix = "本人確認書類を窓口で".into();
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.867));
+
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.929));
+        new.clauses.as_mut().unwrap().action = vector_at_cosine(0.96);
+        new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.89);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
     }
 

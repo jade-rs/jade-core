@@ -65,9 +65,11 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 173 synthetic cases include 89 revisions and 84 deletions with similar-topic insertions.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 177 synthetic cases include 91 revisions and 86 deletions with similar-topic insertions.
 
 In DOCX and PPTX paragraphs, a shared condition can support an edit to the action or its object. For weak text matches, the scorer rejects the pair when both the final action and its object have low similarity.
+
+Across all three formats, for instructions that share a condition and a location after the object, the scorer checks the objects and final verbs for disagreement. High similarity of both the object and complete action can support a revision even when the final verbs have low similarity.
 
 When the condition changes, the opt-in scorer rejects a pair if both the final verb and its object have low similarity. If the wording before the final verb is identical, low similarity between the conditions and verbs can also rule out the pair.
 
@@ -75,11 +77,11 @@ When two instructions share the wording before the final verb and that wording c
 
 For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates over the same subject rule out this path.
 
-| Format | Correct revision pairs out of 89 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 91 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 33 → 81 | 101 → 5 |
-| PPTX | 33 → 81 | 101 → 5 |
-| XLSX | 0 → 80 | 0 → 3 |
+| DOCX | 35 → 83 | 103 → 4 |
+| PPTX | 35 → 83 | 103 → 4 |
+| XLSX | 0 → 82 | 0 → 2 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl

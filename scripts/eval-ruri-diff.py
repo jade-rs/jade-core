@@ -268,6 +268,14 @@ SHARED_MULTI_ACTION_VALIDATION = [
 ]
 
 
+SHARED_ACTION_LOCATION_VALIDATION = [
+    ("合鍵を返した場合は返却票を管理室で受け取ってください。", None, "合鍵を返した場合は貸出証を管理室で提示してください。"),
+    ("会場の設営が終わった場合は配置図を受付で確認してください。", None, "会場の設営が終わった場合は誓約書を受付で提出してください。"),
+    ("最終便が到着した場合は乗車名簿を車庫で確認してください。", "最終便が到着した場合は乗客リストを車庫で照合してください。", "運行を取りやめた場合は欠便の理由を管制室に報告してください。"),
+    ("受診日が決まった場合は予約票を診療受付で発行してください。", "受診日が決まった場合は受診票を診療受付で受け取ってください。", "受診日を変更した場合は予診票を待合室で記入してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -290,6 +298,7 @@ EVALUATION_SETS = [
     ("standalone destination validation", STANDALONE_DESTINATION_VALIDATION),
     ("multi-action validation", MULTI_ACTION_VALIDATION),
     ("shared multi-action validation", SHARED_MULTI_ACTION_VALIDATION),
+    ("shared action location validation", SHARED_ACTION_LOCATION_VALIDATION),
 ]
 
 
