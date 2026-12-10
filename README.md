@@ -42,6 +42,8 @@ The score also compares recognizable final action phrases when either sentence h
 
 In DOCX and PPTX paragraphs, a weak character match can pair revisions under the same condition. When both conditions are recognizable and differ, a weak match must meet the complete-action minimum and the object minimum when both objects are available. Different final action phrases also require highly similar conditions. Strong character matches can support revisions that change the requested action. The diff reports edits in paired content.
 
+For standalone DOCX and PPTX paragraphs with the same wording before a destination or location particle, the final actions must also agree when the particle changes between `に` or `へ` and `で`. For example, this keeps an instruction to return equipment to a storage room separate from one to inspect it there.
+
 Use Python 3.12 to install the runtime dependencies and build the CLIs.
 
 ```sh
@@ -61,7 +63,7 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 162 synthetic cases include 83 revisions and 79 deletions with similar-topic insertions.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 165 synthetic cases include 85 revisions and 80 deletions with similar-topic insertions.
 
 In DOCX and PPTX paragraphs, a shared condition can support an edit to the action or its object. For weak text matches, the scorer rejects the pair when both the final action and its object have low similarity.
 
@@ -69,11 +71,11 @@ When the condition changes, the opt-in scorer rejects a pair if both the final v
 
 For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates over the same subject rule out this path.
 
-| Format | Correct revision pairs out of 83 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 85 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 29 → 72 | 94 → 7 |
-| PPTX | 29 → 72 | 94 → 7 |
-| XLSX | 0 → 73 | 0 → 3 |
+| DOCX | 31 → 76 | 95 → 5 |
+| PPTX | 31 → 76 | 95 → 5 |
+| XLSX | 0 → 75 | 0 → 3 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl

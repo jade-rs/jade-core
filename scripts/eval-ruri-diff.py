@@ -245,6 +245,13 @@ CONDITIONAL_ACTION_VALIDATION = [
 ]
 
 
+STANDALONE_DESTINATION_VALIDATION = [
+    ("資料を受付に届けてください。", "資料を受付で渡してください。", "申込書の控えを入口で受け取ってください。"),
+    ("日報を総務課に提出してください。", "日報を総務課で提出してください。", "週報の見本を掲示板で確認してください。"),
+    ("注文数を注文台帳に記録してください。", None, "注文数を注文台帳で確認してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -264,6 +271,7 @@ EVALUATION_SETS = [
     ("shared condition validation", SHARED_CONDITION_VALIDATION),
     ("shared action prefix validation", SHARED_ACTION_PREFIX_VALIDATION),
     ("conditional action validation", CONDITIONAL_ACTION_VALIDATION),
+    ("standalone destination validation", STANDALONE_DESTINATION_VALIDATION),
 ]
 
 

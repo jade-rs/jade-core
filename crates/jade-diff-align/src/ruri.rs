@@ -103,6 +103,25 @@ impl RuriEmbedding {
         )
     }
 
+    fn standalone_changes_destination_to_location(&self, other: &Self) -> bool {
+        if self.clauses.is_some() || other.clauses.is_some() {
+            return false;
+        }
+        let (Some(old), Some(new)) = (&self.focused_action, &other.focused_action) else {
+            return false;
+        };
+        [(old, new), (new, old)]
+            .into_iter()
+            .any(|(destination, location)| {
+                destination
+                    .prefix
+                    .strip_suffix(['に', 'へ'])
+                    .is_some_and(|context| {
+                        !context.is_empty() && location.prefix.strip_suffix('で') == Some(context)
+                    })
+            })
+    }
+
     fn conditional_conflict(&self, other: &Self) -> bool {
         let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
             return false;
@@ -311,7 +330,10 @@ pub fn ruri_paragraph_score(
     let (Some(old), Some(new)) = (old, new) else {
         return lexical;
     };
-    if old.conditional_conflict(new) {
+    if old.conditional_conflict(new)
+        || (old.standalone_changes_destination_to_location(new)
+            && old.focused_action_disagrees(new))
+    {
         return 0.0;
     }
 
@@ -634,6 +656,21 @@ mod tests {
 
         new.focused_action.as_mut().unwrap().prefix = "一覧表に".into();
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+    }
+
+    #[test]
+    fn standalone_paragraphs_distinguish_a_destination_from_an_action_location() {
+        let (mut old, mut new) = embeddings_with_clauses(0.97, 1.0, 1.0, Some(0.86));
+        old.clauses = None;
+        new.clauses = None;
+        old.focused_action.as_mut().unwrap().prefix = "機材を保管室に".into();
+        new.focused_action.as_mut().unwrap().prefix = "機材を保管室で".into();
+
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.80), 0.0);
+
+        new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.92);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
     }
 
     #[test]
