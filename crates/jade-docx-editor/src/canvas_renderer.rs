@@ -36590,6 +36590,7 @@ where
                             &context,
                             text,
                             &text_style,
+                            *start_x,
                             steps.iter().map(|step| step.x_offset),
                         )?;
                         let mut print_steps = steps.to_vec();
