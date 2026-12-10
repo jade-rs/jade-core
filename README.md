@@ -61,17 +61,17 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 158 synthetic cases include 81 revisions and 77 deletions with similar-topic insertions.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 162 synthetic cases include 83 revisions and 79 deletions with similar-topic insertions.
 
 In DOCX and PPTX paragraphs, a shared condition can support an edit to the action or its object. For weak text matches, the scorer rejects the pair when both the final action and its object have low similarity.
 
-When two conditional instructions share the same wording before their final verb, the opt-in scorer rejects the pair if both the conditions and the verbs have low similarity.
+When the condition changes, the opt-in scorer rejects a pair if both the final verb and its object have low similarity. If the wording before the final verb is identical, low similarity between the conditions and verbs can also rule out the pair.
 
-| Format | Correct revision pairs out of 81 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 83 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 29 → 70 | 90 → 8 |
-| PPTX | 29 → 70 | 90 → 8 |
-| XLSX | 0 → 70 | 0 → 4 |
+| DOCX | 29 → 72 | 94 → 7 |
+| PPTX | 29 → 72 | 94 → 7 |
+| XLSX | 0 → 72 | 0 → 3 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl

@@ -9,12 +9,12 @@ const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
-const MIN_SHARED_ACTION_OBJECT_COSINE: f64 = 0.89;
+const MIN_CONDITIONAL_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
 const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX: f64 = 0.94;
-const MIN_FOCUSED_ACTION_COSINE_WITH_SHARED_PREFIX: f64 = 0.925;
+const MIN_CONDITIONAL_ACTION_VERB_COSINE: f64 = 0.925;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 
@@ -107,12 +107,14 @@ impl RuriEmbedding {
             return false;
         }
         if old_focus.phrase != new_focus.phrase {
-            return !old_focus.prefix.is_empty()
+            let different_conditions_with_shared_prefix = !old_focus.prefix.is_empty()
                 && old_focus.prefix == new_focus.prefix
                 && cosine(&old.condition, &new.condition)
-                    < MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX
-                && cosine(&old_focus.phrase, &new_focus.phrase)
-                    < MIN_FOCUSED_ACTION_COSINE_WITH_SHARED_PREFIX;
+                    < MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX;
+            return cosine(&old_focus.phrase, &new_focus.phrase)
+                < MIN_CONDITIONAL_ACTION_VERB_COSINE
+                && (different_conditions_with_shared_prefix
+                    || old.action_object_disagrees(new, MIN_CONDITIONAL_ACTION_OBJECT_COSINE));
         }
 
         let minimum = if old.same_subject_with_distinct_predicate(new)
@@ -120,7 +122,7 @@ impl RuriEmbedding {
         {
             MIN_DISTINCT_PREDICATE_OBJECT_COSINE
         } else {
-            MIN_SHARED_ACTION_OBJECT_COSINE
+            MIN_CONDITIONAL_ACTION_OBJECT_COSINE
         };
         old.action_object_disagrees(new, minimum)
     }
@@ -465,6 +467,26 @@ mod tests {
         new.clauses.as_mut().unwrap().condition = vector_at_cosine(0.96);
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+    }
+
+    #[test]
+    fn changed_conditions_require_agreement_on_the_verb_or_object() {
+        let (mut old, mut new) = embeddings_with_clauses(0.962, 0.956, 0.926, Some(0.902));
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.876));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.95);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+
+        new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.902);
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.92));
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.876));
+        new.clauses.as_mut().unwrap().condition = vector_at_cosine(1.0);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
     }
 
     #[test]

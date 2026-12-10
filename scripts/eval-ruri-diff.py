@@ -237,6 +237,14 @@ SHARED_ACTION_PREFIX_VALIDATION = [
 ]
 
 
+CONDITIONAL_ACTION_VALIDATION = [
+    ("受付開始前に到着した場合はロビーで係員の指示をお待ちください。", "受付の開始前に着いた際は、玄関で職員の案内をお待ちください。", "受付開始前に出発する場合はロビーで開館時刻をお確かめください。"),
+    ("欠席の連絡を受けた場合は窓口から会場変更の案内を送付してください。", "欠席の知らせが届いた際は受付から部屋変更のお知らせを送ってください。", "出席の連絡を受けた場合は窓口から出欠確認票を受け取ってください。"),
+    ("受取予定日より早く到着した場合は搬入口で担当者の案内をお待ちください。", None, "受取予定日より早く発送する場合は搬入口で利用時間をお確かめください。"),
+    ("研修が始まる前に到着した場合は控室で担当者の指示をお待ちください。", None, "研修の終了前に退室する場合は控室で次回の日程をお確かめください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -255,6 +263,7 @@ EVALUATION_SETS = [
     ("condition predicate validation", CONDITION_PREDICATE_VALIDATION),
     ("shared condition validation", SHARED_CONDITION_VALIDATION),
     ("shared action prefix validation", SHARED_ACTION_PREFIX_VALIDATION),
+    ("conditional action validation", CONDITIONAL_ACTION_VALIDATION),
 ]
 
 
