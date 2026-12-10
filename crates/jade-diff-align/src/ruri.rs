@@ -14,6 +14,7 @@ const MIN_CONDITIONAL_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
 const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
+const MIN_SHARED_STANDALONE_CONTEXT_VERB_COSINE: f64 = 0.925;
 const MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX: f64 = 0.94;
 const MIN_CONDITIONAL_ACTION_VERB_COSINE: f64 = 0.925;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
@@ -143,7 +144,7 @@ impl RuriEmbedding {
         )
     }
 
-    fn standalone_action_roles_conflict(&self, other: &Self) -> bool {
+    fn standalone_action_conflict(&self, other: &Self) -> bool {
         if self.clauses.is_some() || other.clauses.is_some() {
             return false;
         }
@@ -152,6 +153,16 @@ impl RuriEmbedding {
         };
         if old.phrase == new.phrase {
             return false;
+        }
+        if old.prefix == new.prefix
+            && old.prefix.split_once('を').is_some_and(|(object, role)| {
+                !object.is_empty()
+                    && role
+                        .strip_suffix(['に', 'で', 'へ'])
+                        .is_some_and(|argument| !argument.is_empty())
+            })
+        {
+            return cosine(&old.phrase, &new.phrase) < MIN_SHARED_STANDALONE_CONTEXT_VERB_COSINE;
         }
         [
             (old, new, other.source_prefix.as_deref()),
@@ -348,7 +359,7 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
     let (Some(old), Some(new)) = (old, new) else {
         return 0.0;
     };
-    if old.conditional_conflict(new) || old.standalone_action_roles_conflict(new) {
+    if old.conditional_conflict(new) || old.standalone_action_conflict(new) {
         return 0.0;
     }
     semantic_score(old, new)
@@ -410,7 +421,7 @@ pub fn ruri_paragraph_score(
     let (Some(old), Some(new)) = (old, new) else {
         return lexical;
     };
-    if old.conditional_conflict(new) || old.standalone_action_roles_conflict(new) {
+    if old.conditional_conflict(new) || old.standalone_action_conflict(new) {
         return 0.0;
     }
 
@@ -782,6 +793,23 @@ mod tests {
 
         new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.92);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+    }
+
+    #[test]
+    fn standalone_actions_with_the_same_object_and_location_compare_the_verbs() {
+        let (mut old, mut new) = embeddings_with_clauses(0.98, 1.0, 1.0, Some(0.92));
+        old.clauses = None;
+        new.clauses = None;
+        let prefix = "点検記録を各部署で";
+        old.focused_action.as_mut().unwrap().prefix = prefix.into();
+        new.focused_action.as_mut().unwrap().prefix = prefix.into();
+
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.85), 0.0);
+
+        new.focused_action.as_mut().unwrap().phrase = vector_at_cosine(0.95);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&new), Some(&old), 0.85), 0.85);
     }
 
     #[test]

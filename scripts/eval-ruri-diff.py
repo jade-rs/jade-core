@@ -284,6 +284,15 @@ STANDALONE_DIRECTION_VALIDATION = [
 ]
 
 
+STANDALONE_SHARED_PREFIX_VALIDATION = [
+    ("古い申請書を文書管理室で保管してください。", "古い申請書を文書管理室で保存してください。", "古い申請書を文書管理室で廃棄してください。"),
+    ("来館時刻を警備員に知らせてください。", "来館時刻を警備員に伝えてください。", "来館時刻を警備員に確認してください。"),
+    ("受付票を総合窓口で発行してください。", "受付票は案内カウンターで交付してください。", "受付票を総合窓口で回収してください。"),
+    ("従業員の入館権限を管理画面で有効にしてください。", None, "従業員の入館権限を管理画面で無効にしてください。"),
+    ("予備電源を制御盤で起動してください。", None, "予備電源を制御盤で停止してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -308,6 +317,7 @@ EVALUATION_SETS = [
     ("shared multi-action validation", SHARED_MULTI_ACTION_VALIDATION),
     ("shared action location validation", SHARED_ACTION_LOCATION_VALIDATION),
     ("standalone direction validation", STANDALONE_DIRECTION_VALIDATION),
+    ("standalone shared prefix validation", STANDALONE_SHARED_PREFIX_VALIDATION),
 ]
 
 

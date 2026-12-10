@@ -65,11 +65,13 @@ The first eligible comparison downloads a pinned version of [ruri-v3-30m](https:
 
 ### Reproduce the pairing evaluation
 
-The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 181 synthetic cases include 93 revisions and 88 deletions with similar-topic insertions.
+The script generates Office files, runs all three CLIs with and without the flag, and counts correct and false pairs in their JSON output. The 186 synthetic cases include 96 revisions and 90 deletions with similar-topic insertions.
 
 In DOCX and PPTX paragraphs, a shared condition can support an edit to the action or its object. For weak text matches, the scorer rejects the pair when both the final action and its object have low similarity.
 
 For standalone instructions, the scorer compares source (`から`) and destination (`に` or `へ`) particles when the surrounding wording matches. A change in both direction and action keeps instructions such as sending and receiving separate.
+
+When standalone instructions share the wording before the final verb, including an object followed by a destination or location, the scorer requires closer agreement on the verb. This separates instructions such as keeping and discarding the same record.
 
 Across all three formats, for instructions that share a condition and a location after the object, the scorer checks the objects and final verbs for disagreement. High similarity of both the object and complete action can support a revision even when the final verbs have low similarity.
 
@@ -79,11 +81,11 @@ When two instructions share the wording before the final verb and that wording c
 
 For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates over the same subject rule out this path.
 
-| Format | Correct revision pairs out of 93 (default → opt-in) | False pairs (default → opt-in) |
+| Format | Correct revision pairs out of 96 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 35 → 86 | 107 → 2 |
-| PPTX | 35 → 86 | 107 → 2 |
-| XLSX | 0 → 84 | 0 → 2 |
+| DOCX | 37 → 90 | 110 → 0 |
+| PPTX | 37 → 90 | 110 → 0 |
+| XLSX | 0 → 88 | 0 → 0 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
