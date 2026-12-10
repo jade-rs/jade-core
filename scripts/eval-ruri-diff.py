@@ -219,6 +219,16 @@ CONDITION_PREDICATE_VALIDATION = [
 ]
 
 
+SHARED_CONDITION_VALIDATION = [
+    ("面談の日程が決まった場合は予定表を事務室で確認してください。", None, "面談の日程が決まった場合は参加同意書を事務室に提出してください。"),
+    ("端末の貸出が終了した場合は返却記録を受付で照合してください。", None, "端末の貸出が終了した場合は利用料金を受付で支払ってください。"),
+    ("注文内容を変更した場合は変更届を窓口で受け取ってください。", None, "注文内容を変更した場合は本人確認書類を窓口で提示してください。"),
+    ("停電が復旧した場合は再開予定を案内所で確認してください。", "停電が復旧した場合は再開予定を案内所でお知らせください。", "停電が復旧した場合は入館証を案内所で受け取ってください。"),
+    ("見学会が始まった場合は会場の見取り図を受付でお渡しください。", "見学会が始まった場合は館内の案内図を受付で配布してください。", "見学会が始まった場合は参加申込書を受付に提出してください。"),
+    ("返却期限が過ぎた場合は案内窓口で延滞料を確認してください。", "返却期限が過ぎた場合は案内窓口で返却先を確認してください。", "返却期限が過ぎた場合は案内窓口で本人確認書類を提示してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -235,6 +245,7 @@ EVALUATION_SETS = [
     ("direct action edits", ACTION_EDIT_VALIDATION),
     ("repeated action validation", REPEATED_ACTION_VALIDATION),
     ("condition predicate validation", CONDITION_PREDICATE_VALIDATION),
+    ("shared condition validation", SHARED_CONDITION_VALIDATION),
 ]
 
 

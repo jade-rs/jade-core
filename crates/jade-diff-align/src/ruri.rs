@@ -119,12 +119,14 @@ impl RuriEmbedding {
     fn rejects_weak_paragraph_match(&self, other: &Self) -> bool {
         let focused_disagreement = self.focused_action_disagrees(other);
         match (&self.clauses, &other.clauses) {
+            (Some(old), Some(new)) if old.condition == new.condition => {
+                focused_disagreement && old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE)
+            }
             (Some(old), Some(new)) => {
-                old.condition != new.condition
-                    && (old.action_similarity(new) < MIN_ACTION_COSINE
-                        || old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE)
-                        || (focused_disagreement
-                            && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE))
+                old.action_similarity(new) < MIN_ACTION_COSINE
+                    || old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE)
+                    || (focused_disagreement
+                        && cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE)
             }
             _ => focused_disagreement,
         }
@@ -387,6 +389,19 @@ mod tests {
         let (old, new) = embeddings_with_clauses(0.94, 1.0, 0.86, Some(0.85));
         assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.57), 0.57);
+    }
+
+    #[test]
+    fn a_shared_condition_cannot_rescue_an_unrelated_action_and_object() {
+        let (mut old, mut new) = embeddings_with_clauses(0.94, 1.0, 0.892, Some(0.876));
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.85));
+
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.68), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.80), 0.80);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.90));
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.68), 0.68);
     }
 
     #[test]
