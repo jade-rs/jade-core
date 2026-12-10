@@ -77,7 +77,7 @@ Across all three formats, for instructions that share a condition and a location
 
 When two conditions share the wording up to a `が` or `を` particle, the scorer also compares the predicates that follow. With distinct predicates and a full condition similarity below 0.96, an identical final verb requires an object similarity of at least 0.95. For example, this separates instructions to check different numbers depending on whether a document was found.
 
-When the condition changes, the opt-in scorer rejects a pair if both the final verb and its object have low similarity. If the wording before the final verb is identical, low similarity between the conditions and verbs can also rule out the pair.
+When the condition changes, the opt-in scorer rejects a pair if both the final verb and its object have low similarity. Low similarity between the conditions and the final verbs can also rule out a pair. This check applies when the wording before the final verb matches or when different predicates follow the same condition prefix.
 
 When two instructions share the wording before the final verb and that wording contains multiple `を` object markers, a changed final verb requires stronger agreement between the conditions. For example, this keeps instructions to open and close an entrance separate when they apply to different events.
 
@@ -85,9 +85,9 @@ For a reworded condition, a matching final verb and high similarity of the whole
 
 | Format | Correct revision pairs out of 104 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
-| DOCX | 42 → 98 | 119 → 1 |
-| PPTX | 42 → 98 | 119 → 1 |
-| XLSX | 0 → 96 | 0 → 1 |
+| DOCX | 42 → 98 | 119 → 0 |
+| PPTX | 42 → 98 | 119 → 0 |
+| XLSX | 0 → 96 | 0 → 0 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl

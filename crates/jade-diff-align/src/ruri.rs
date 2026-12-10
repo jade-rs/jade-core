@@ -15,7 +15,7 @@ const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.95;
 const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
 const MIN_SHARED_STANDALONE_CONTEXT_VERB_COSINE: f64 = 0.925;
-const MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX: f64 = 0.94;
+const MIN_CONDITION_COSINE_WITH_CHANGED_VERB: f64 = 0.94;
 const MIN_CONDITIONAL_ACTION_VERB_COSINE: f64 = 0.925;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
@@ -208,27 +208,26 @@ impl RuriEmbedding {
                     < MIN_CONDITIONAL_ACTION_VERB_COSINE
                 && old_focus.shares_location_after_object(new_focus);
         }
+        let condition = cosine(&old.condition, &new.condition);
         if old_focus.phrase != new_focus.phrase {
-            let condition_with_shared_prefix = (!old_focus.prefix.is_empty()
-                && old_focus.prefix == new_focus.prefix)
-                .then(|| cosine(&old.condition, &new.condition));
-            if condition_with_shared_prefix
-                .is_some_and(|similarity| similarity < STRONG_CONDITION_COSINE)
+            let shares_action_prefix =
+                !old_focus.prefix.is_empty() && old_focus.prefix == new_focus.prefix;
+            if shares_action_prefix
+                && condition < STRONG_CONDITION_COSINE
                 && old_focus.has_multiple_object_markers()
             {
                 return true;
             }
-            let different_conditions_with_shared_prefix =
-                condition_with_shared_prefix.is_some_and(|similarity| {
-                    similarity < MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX
-                });
+            let condition_disagrees = condition < MIN_CONDITION_COSINE_WITH_CHANGED_VERB
+                && (shares_action_prefix
+                    || old.shares_condition_prefix_with_distinct_predicate(new));
             return cosine(&old_focus.phrase, &new_focus.phrase)
                 < MIN_CONDITIONAL_ACTION_VERB_COSINE
-                && (different_conditions_with_shared_prefix
+                && (condition_disagrees
                     || old.action_object_disagrees(new, MIN_CONDITIONAL_ACTION_OBJECT_COSINE));
         }
 
-        let minimum = if cosine(&old.condition, &new.condition) < STRONG_CONDITION_COSINE
+        let minimum = if condition < STRONG_CONDITION_COSINE
             && old.shares_condition_prefix_with_distinct_predicate(new)
         {
             MIN_DISTINCT_PREDICATE_OBJECT_COSINE
@@ -645,6 +644,36 @@ mod tests {
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
 
         new.clauses.as_mut().unwrap().condition = vector_at_cosine(0.96);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+    }
+
+    #[test]
+    fn similar_objects_cannot_pair_changed_conditional_predicates_and_verbs() {
+        let (mut old, mut new) = embeddings_with_clauses(0.916, 0.910, 0.943, Some(0.924));
+        for (embedding, prefix, object, predicate) in [
+            (&mut old, "受付で入室許可証を", 1.0, 1.0),
+            (&mut new, "窓口で入室許可書を", 0.966, 0.867),
+        ] {
+            embedding.focused_action.as_mut().unwrap().prefix = prefix.into();
+            let clauses = embedding.clauses.as_mut().unwrap();
+            clauses.action_object = Some(vector_at_cosine(object));
+            clauses.condition_predicate = Some(FocusedPhrase {
+                prefix: "事業所を".into(),
+                phrase: vector_at_cosine(predicate),
+            });
+        }
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        let predicate = new
+            .clauses
+            .as_mut()
+            .unwrap()
+            .condition_predicate
+            .as_mut()
+            .unwrap();
+        predicate.phrase = vector_at_cosine(0.96);
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
     }
