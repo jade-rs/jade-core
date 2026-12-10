@@ -370,9 +370,9 @@ jobs:
         # GitHub runs explicit bash with -e -o pipefail. An earlier Python
         # assertion must fail the step even if a later command would pass.
         shell: bash
-    # All versioned originals are mandatory; the expanded corpus also runs
-    # border, print and editing gates after the four-plane font comparisons.
-    timeout-minutes: 105
+    # A cold hosted Windows run needs about two hours to build the
+    # renderer and compare the expanded original Word corpus.
+    timeout-minutes: 150
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-word-baselines
       RUSTUP_TOOLCHAIN: stable
