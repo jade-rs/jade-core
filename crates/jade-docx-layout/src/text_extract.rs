@@ -1989,11 +1989,11 @@ fn layout_table_lines<C: LineWrapContext>(
     table: &Table,
     next_paragraph_index: &mut usize,
     lines: &mut Vec<LineInfo>,
-    current_y: &mut f64,
-    current_page_0: &mut usize,
+    page_position: (&mut usize, &mut f64),
     bounds: &TableLayoutBounds,
     mut vertical_flow: Option<&mut VerticalTableFlow<'_>>,
 ) -> Result<(), C::Error> {
+    let (current_page_0, current_y) = page_position;
     if table.rows.is_empty() {
         return Ok(());
     }
@@ -2352,8 +2352,7 @@ fn layout_table_lines<C: LineWrapContext>(
                             nested,
                             next_paragraph_index,
                             lines,
-                            &mut nested_y,
-                            current_page_0,
+                            (current_page_0, &mut nested_y),
                             &TableLayoutBounds {
                                 content_left_x: cell_content_left,
                                 content_right_x: cell_content_right,
@@ -2695,8 +2694,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             table,
                             &mut next_paragraph_index,
                             &mut lines,
-                            &mut current_y,
-                            &mut current_page_0,
+                            (&mut current_page_0, &mut current_y),
                             &TableLayoutBounds {
                                 content_left_x,
                                 content_right_x,
