@@ -510,3 +510,95 @@ fn rewriting_a_table_with_an_empty_grid_keeps_the_required_grid() {
         }
     }
 }
+
+/// The first body paragraph with text, the byte offset of a character
+/// boundary near its middle, and the body paragraph after it.
+fn anchor(document: &WordDocument) -> (usize, usize, usize) {
+    let body = body(document);
+    let at = body
+        .iter()
+        .position(|&paragraph| text_len(document, paragraph) > 0)
+        .expect("a body paragraph with text");
+    let text: String = document
+        .paragraph(body[at])
+        .expect("paragraph")
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    let mut middle = text.len() / 2;
+    while !text.is_char_boundary(middle) {
+        middle += 1;
+    }
+    (body[at], middle, body[at + 1])
+}
+
+#[test]
+fn a_vml_text_box_filled_by_color_name_saves_a_hex_drawingml_fill() {
+    let mut document = load("word-windows-edge-textbox-autofit-vml-compat14.docx");
+    let (paragraph, middle, _) = anchor(&document);
+    apply(
+        &mut document,
+        json!([
+            { "type": "insert_footnote", "paragraph": paragraph, "offset": middle, "text": "note" },
+            { "type": "insert_endnote", "paragraph": paragraph, "offset": 0, "text": "note" }
+        ]),
+    );
+    let footnote = document.footnote_infos().remove(0).id;
+    let endnote = document.endnote_infos().remove(0).id;
+    apply(
+        &mut document,
+        json!([
+            { "type": "delete_footnote", "footnote_id": footnote },
+            { "type": "delete_endnote", "endnote_id": endnote }
+        ]),
+    );
+    let xml = part(&document, "word/document.xml");
+    let values: Vec<&str> = xml
+        .split("<a:srgbClr val=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap_or(""))
+        .collect();
+    assert!(!values.is_empty(), "the text box fill is not saved: {xml}");
+    for value in values {
+        assert!(
+            value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "a:srgbClr takes six hex digits, got {value:?}"
+        );
+    }
+}
+
+#[test]
+fn replacing_a_range_that_covers_an_alternate_content_block_leaves_no_block_without_a_choice() {
+    for fixture in [
+        "word-windows-run-alternate-fallback.docx",
+        "word-windows-paragraph-alternate-fallback.docx",
+    ] {
+        let mut document = load(fixture);
+        let (paragraph, middle, next) = anchor(&document);
+        let end = text_len(&document, next);
+        apply(
+            &mut document,
+            json!([{
+                "type": "insert_field",
+                "start_paragraph": paragraph,
+                "start_offset": middle,
+                "end_paragraph": next,
+                "end_offset": end,
+                "kind": "numPages",
+                "cached_text": "2"
+            }]),
+        );
+        let xml = part(&document, "word/document.xml");
+        for block in xml.split("<mc:AlternateContent").skip(1) {
+            let block = block
+                .split("</mc:AlternateContent>")
+                .next()
+                .unwrap_or(block);
+            assert!(
+                block.contains("<mc:Choice"),
+                "{fixture}: mc:AlternateContent without mc:Choice: {block}"
+            );
+        }
+    }
+}

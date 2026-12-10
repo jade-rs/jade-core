@@ -49927,8 +49927,9 @@ impl WordDocument {
             if let ChildToken::NonRun(mut node) = token {
                 match &mut node {
                     XmlNode::Element(element) if element.name == "mc:AlternateContent" => {
-                        Self::remove_deleted_runs_in_container(element, runs, &run_alternates);
-                        new_children.push(node);
+                        if Self::remove_deleted_runs_in_alternate(element, runs, &run_alternates) {
+                            new_children.push(node);
+                        }
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
@@ -51414,6 +51415,26 @@ impl WordDocument {
         ))
     }
 
+    /// Removes the deleted runs of an `mc:AlternateContent` and says whether
+    /// the block stays. One whose selected branch held runs and holds none now
+    /// goes whole: the branch not read would otherwise bring the deleted text
+    /// back in an application that selects it.
+    fn remove_deleted_runs_in_alternate(
+        alternate: &mut XmlElement,
+        runs: &[Run],
+        run_alternates: &HashMap<XmlNodeId, XmlNodeId>,
+    ) -> bool {
+        let holds_run = |alternate: &mut XmlElement| {
+            run_alternates
+                .get(&alternate.id)
+                .and_then(|id| Self::descendant_element_mut(alternate, *id))
+                .is_some_and(|branch| Self::element_contains_any_run(branch))
+        };
+        let held = holds_run(alternate);
+        Self::remove_deleted_runs_in_container(alternate, runs, run_alternates);
+        !held || holds_run(alternate)
+    }
+
     fn remove_deleted_runs_in_container(
         container: &mut XmlElement,
         runs: &[Run],
@@ -51447,8 +51468,7 @@ impl WordDocument {
                 return true;
             }
             if element.name == "mc:AlternateContent" {
-                Self::remove_deleted_runs_in_container(element, runs, run_alternates);
-                return true;
+                return Self::remove_deleted_runs_in_alternate(element, runs, run_alternates);
             }
             let maps_runs = element.name == "w:ins"
                 || element.name == "w:del"
