@@ -252,6 +252,13 @@ STANDALONE_DESTINATION_VALIDATION = [
 ]
 
 
+MULTI_ACTION_VALIDATION = [
+    ("油の漏れが見つかった場合はポンプを止めて連絡票を提出してください。", "油漏れを発見した際はポンプの運転を止めて報告書を提出してください。", "オイルを補充した場合はポンプを起動して点検表を提出してください。"),
+    ("入場が始まった場合は受付番号を読み上げて入口を開けてください。", None, "退場が始まった場合は受付番号を読み上げて入口を閉めてください。"),
+    ("監視端末が停止した場合は記録を保存して管理者を呼んでください。", None, "監視端末が止まったときは記録を削除して画面を撮影してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -272,6 +279,7 @@ EVALUATION_SETS = [
     ("shared action prefix validation", SHARED_ACTION_PREFIX_VALIDATION),
     ("conditional action validation", CONDITIONAL_ACTION_VALIDATION),
     ("standalone destination validation", STANDALONE_DESTINATION_VALIDATION),
+    ("multi-action validation", MULTI_ACTION_VALIDATION),
 ]
 
 

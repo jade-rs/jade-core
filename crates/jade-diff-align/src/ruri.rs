@@ -94,6 +94,19 @@ impl RuriEmbedding {
         )
     }
 
+    fn has_strong_multi_object_action_match(&self, other: &Self) -> bool {
+        let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
+            return false;
+        };
+        [&self.focused_action, &other.focused_action]
+            .into_iter()
+            .flatten()
+            .any(|focus| focus.prefix.matches('を').nth(1).is_some())
+            && cosine(&old.condition, &new.condition) >= MIN_COSINE
+            && old.action_similarity(new) >= MIN_COSINE
+            && !old.same_subject_with_distinct_predicate(new)
+    }
+
     fn focused_action_disagrees(&self, other: &Self) -> bool {
         matches!(
             (&self.focused_action, &other.focused_action),
@@ -282,8 +295,14 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
 
 fn semantic_score(old: &RuriEmbedding, new: &RuriEmbedding) -> f64 {
     let full = cosine(&old.full, &new.full);
-    let same_context_edit = full >= MIN_COSINE && old.has_same_condition_and_object(new);
-    if full < MIN_CLAUSE_COSINE || (old.focused_action_disagrees(new) && !same_context_edit) {
+    if full < MIN_CLAUSE_COSINE {
+        return 0.0;
+    }
+    if old.focused_action_disagrees(new)
+        && !(full >= MIN_COSINE
+            && (old.has_same_condition_and_object(new)
+                || old.has_strong_multi_object_action_match(new)))
+    {
         return 0.0;
     }
     let clause_score = match (&old.clauses, &new.clauses) {
@@ -679,6 +698,25 @@ mod tests {
         assert_eq!(score_with_clauses(0.96, 0.89, 0.92, None), 0.0);
         assert_eq!(score_with_clauses(0.94, 0.95, 0.93, Some(0.888)), 0.0);
         assert_eq!(score_with_clauses(0.916, 0.927, 0.925, Some(0.892)), 0.0);
+    }
+
+    #[test]
+    fn a_rewritten_multi_action_instruction_can_pair_when_its_final_verb_changes() {
+        let (mut old, mut new) = embeddings_with_clauses(0.947, 0.949, 0.938, Some(0.877));
+        old.focused_action.as_mut().unwrap().prefix = "電源を切って係員を".into();
+        new.focused_action.as_mut().unwrap().prefix = "装置を停止して担当者に".into();
+
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert!(ruri_paragraph_score(Some(&old), Some(&new), 0.0) > 0.0);
+
+        let action = &mut new.clauses.as_mut().unwrap().action;
+        *action = vector_at_cosine(0.912);
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        let clauses = new.clauses.as_mut().unwrap();
+        clauses.action = vector_at_cosine(0.938);
+        clauses.condition = vector_at_cosine(0.918);
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
     }
 
     #[test]
