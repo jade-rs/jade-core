@@ -259,6 +259,15 @@ MULTI_ACTION_VALIDATION = [
 ]
 
 
+SHARED_MULTI_ACTION_VALIDATION = [
+    ("搬入が始まった場合は伝票を確認して搬入口を開けてください。", "搬入を開始したときは伝票を確認して搬入口を開放してください。", "搬入が終わった場合は伝票を確認して搬入口を閉めてください。"),
+    ("会議の開始が決まった場合は議事録を作成して招待状を送信してください。", "会議の開始が確定したときは議事録を作成して招待状を配信してください。", "会議が中止になった場合は議事録を作成して招待状を削除してください。"),
+    ("予約を取り消した場合は控えを印刷して取消票を保管してください。", "予約を取り消した場合は控えを印刷して取消票を破棄してください。", "予約を確定した場合は控えを印刷して取消票を発行してください。"),
+    ("運転を開始した場合は日誌に時刻を記録して警告灯を点灯してください。", None, "運転を終了した場合は日誌に時刻を記録して警告灯を消灯してください。"),
+    ("配信が始まった場合は時刻を記録してマイクを入れてください。", None, "配信が終わった場合は時刻を記録してマイクを切ってください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -280,6 +289,7 @@ EVALUATION_SETS = [
     ("conditional action validation", CONDITIONAL_ACTION_VALIDATION),
     ("standalone destination validation", STANDALONE_DESTINATION_VALIDATION),
     ("multi-action validation", MULTI_ACTION_VALIDATION),
+    ("shared multi-action validation", SHARED_MULTI_ACTION_VALIDATION),
 ]
 
 

@@ -67,6 +67,10 @@ impl FocusedPhrase {
             phrase: validate_vector(phrase)?,
         })
     }
+
+    fn has_multiple_object_markers(&self) -> bool {
+        self.prefix.matches('を').nth(1).is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -101,7 +105,7 @@ impl RuriEmbedding {
         [&self.focused_action, &other.focused_action]
             .into_iter()
             .flatten()
-            .any(|focus| focus.prefix.matches('を').nth(1).is_some())
+            .any(FocusedPhrase::has_multiple_object_markers)
             && cosine(&old.condition, &new.condition) >= MIN_COSINE
             && old.action_similarity(new) >= MIN_COSINE
             && !old.same_subject_with_distinct_predicate(new)
@@ -147,10 +151,19 @@ impl RuriEmbedding {
             return false;
         }
         if old_focus.phrase != new_focus.phrase {
-            let different_conditions_with_shared_prefix = !old_focus.prefix.is_empty()
-                && old_focus.prefix == new_focus.prefix
-                && cosine(&old.condition, &new.condition)
-                    < MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX;
+            let condition_with_shared_prefix = (!old_focus.prefix.is_empty()
+                && old_focus.prefix == new_focus.prefix)
+                .then(|| cosine(&old.condition, &new.condition));
+            if condition_with_shared_prefix
+                .is_some_and(|similarity| similarity < STRONG_CONDITION_COSINE)
+                && old_focus.has_multiple_object_markers()
+            {
+                return true;
+            }
+            let different_conditions_with_shared_prefix =
+                condition_with_shared_prefix.is_some_and(|similarity| {
+                    similarity < MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX
+                });
             return cosine(&old_focus.phrase, &new_focus.phrase)
                 < MIN_CONDITIONAL_ACTION_VERB_COSINE
                 && (different_conditions_with_shared_prefix
@@ -556,6 +569,20 @@ mod tests {
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
 
         new.clauses.as_mut().unwrap().condition = vector_at_cosine(0.96);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+    }
+
+    #[test]
+    fn repeated_multi_action_prefix_requires_a_matching_condition_when_the_verb_changes() {
+        let (mut old, mut new) = embeddings_with_clauses(0.969, 0.947, 0.980, Some(0.927));
+        for embedding in [&mut old, &mut new] {
+            embedding.focused_action.as_mut().unwrap().prefix = "伝票を確認して搬入口を".into();
+        }
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        new.clauses.as_mut().unwrap().condition = vector_at_cosine(0.98);
         assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
     }
