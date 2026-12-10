@@ -8,6 +8,7 @@ const MAX_TEXTS: usize = 2048;
 const MIN_COSINE: f64 = 0.93;
 const MIN_CLAUSE_COSINE: f64 = 0.91;
 const MIN_ACTION_COSINE: f64 = 0.89;
+const MIN_REPHRASED_CONDITION_COSINE: f64 = 0.89;
 const MIN_ACTION_OBJECT_COSINE: f64 = 0.87;
 const MIN_CONDITIONAL_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
@@ -76,6 +77,13 @@ pub struct RuriEmbedding {
 }
 
 impl RuriEmbedding {
+    fn same_final_verb_with_reworded_prefix(&self, other: &Self) -> bool {
+        matches!(
+            (&self.focused_action, &other.focused_action),
+            (Some(old), Some(new)) if old.phrase == new.phrase && old.prefix != new.prefix
+        )
+    }
+
     fn has_same_condition_and_object(&self, other: &Self) -> bool {
         matches!(
             (&self.clauses, &other.clauses),
@@ -260,13 +268,24 @@ fn semantic_score(old: &RuriEmbedding, new: &RuriEmbedding) -> f64 {
         return 0.0;
     }
     let clause_score = match (&old.clauses, &new.clauses) {
-        (Some(old), Some(new)) => {
-            let action = old.action_similarity(new);
-            let score = (cosine(&old.condition, &new.condition) + action) / 2.0;
+        (Some(old_clauses), Some(new_clauses)) => {
+            let action = old_clauses.action_similarity(new_clauses);
+            let condition = cosine(&old_clauses.condition, &new_clauses.condition);
+            let score = (condition + action) / 2.0;
+            let clauses_match = score >= MIN_CLAUSE_COSINE
+                || (full >= MIN_COSINE
+                    && condition >= MIN_REPHRASED_CONDITION_COSINE
+                    && action >= MIN_CLAUSE_COSINE
+                    && old.same_final_verb_with_reworded_prefix(new)
+                    && !old_clauses.same_subject_with_distinct_predicate(new_clauses)
+                    && matches!(
+                        (&old_clauses.action_object, &new_clauses.action_object),
+                        (Some(old), Some(new)) if cosine(old, new) >= MIN_COSINE
+                    ));
             if action < MIN_ACTION_COSINE
-                || score < MIN_CLAUSE_COSINE
-                || (old.condition != new.condition
-                    && old.action_object_disagrees(new, MIN_ACTION_OBJECT_COSINE))
+                || !clauses_match
+                || (old_clauses.condition != new_clauses.condition
+                    && old_clauses.action_object_disagrees(new_clauses, MIN_ACTION_OBJECT_COSINE))
             {
                 return 0.0;
             }
@@ -385,6 +404,37 @@ mod tests {
     ) -> f64 {
         let (old, new) = embeddings_with_clauses(full, condition, action, focused_action);
         ruri_score(Some(&old), Some(&new))
+    }
+
+    #[test]
+    fn matches_reworded_condition_with_corroborated_action() {
+        let (mut old, mut new) = embeddings_with_clauses(0.933, 0.895, 0.923, Some(1.0));
+        old.focused_action.as_mut().unwrap().prefix = "管理画面で伝票番号を".into();
+        new.focused_action.as_mut().unwrap().prefix = "システムで送り状番号を".into();
+        old.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.934));
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
+        assert!(ruri_score(Some(&new), Some(&old)) > 0.0);
+
+        new.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(0.905));
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.action_object = Some(vector_at_cosine(0.934));
+        new_clauses.condition = vector_at_cosine(0.885);
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+
+        let new_clauses = new.clauses.as_mut().unwrap();
+        new_clauses.condition = vector_at_cosine(0.895);
+        new_clauses.condition_predicate = Some(FocusedPhrase {
+            prefix: "発送準備".into(),
+            phrase: vector_at_cosine(0.88),
+        });
+        old.clauses.as_mut().unwrap().condition_predicate = Some(FocusedPhrase {
+            prefix: "発送準備".into(),
+            phrase: vector_at_cosine(1.0),
+        });
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
     }
 
     #[test]

@@ -67,11 +67,13 @@ In DOCX and PPTX paragraphs, a shared condition can support an edit to the actio
 
 When the condition changes, the opt-in scorer rejects a pair if both the final verb and its object have low similarity. If the wording before the final verb is identical, low similarity between the conditions and verbs can also rule out the pair.
 
+For a reworded condition, a matching final verb and high similarity of the whole sentence, action, and object can support a pair even when the average clause score falls short. The condition still needs to meet its own similarity floor. Different predicates over the same subject rule out this path.
+
 | Format | Correct revision pairs out of 83 (default → opt-in) | False pairs (default → opt-in) |
 | --- | --- | --- |
 | DOCX | 29 → 72 | 94 → 7 |
 | PPTX | 29 → 72 | 94 → 7 |
-| XLSX | 0 → 72 | 0 → 3 |
+| XLSX | 0 → 73 | 0 → 3 |
 
 ```sh
 "$JADE_RURI_PYTHON" -m pip install python-docx python-pptx openpyxl
