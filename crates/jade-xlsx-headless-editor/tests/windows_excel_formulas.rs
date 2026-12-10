@@ -90,6 +90,10 @@ fn compare_imported_and_reauthored_formulas(bytes: &[u8]) {
 }
 
 fn compare_imported_formulas(bytes: &[u8]) {
+    compare_imported_formulas_with_relative_tolerance(bytes, RELATIVE_NUMBER_TOLERANCE);
+}
+
+fn compare_imported_formulas_with_relative_tolerance(bytes: &[u8], relative_tolerance: f64) {
     let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
     let rows = workbook.workbook().sheets[0].rows.len();
     let expected: Vec<_> = (2..=rows)
@@ -99,9 +103,7 @@ fn compare_imported_formulas(bytes: &[u8]) {
         .recalculate()
         .expect("recalculate imported Excel formulas");
     assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
-    compare_exported_formula_results(&workbook, &expected, 'B', RELATIVE_NUMBER_TOLERANCE, |_| {
-        0.0
-    });
+    compare_exported_formula_results(&workbook, &expected, 'B', relative_tolerance, |_| 0.0);
 }
 
 #[test]
@@ -1861,7 +1863,11 @@ fn windows_excel_cumulative_interest_total() {
     let bytes =
         include_bytes!("../../../public/fixtures/windows-excel-cumulative-interest-total.xlsx");
     compare_formulas_with_tolerance(bytes, false, |formula| {
-        if formula.starts_with("CUMIPMT(1E-") && !formula.contains('=') {
+        let rate = formula
+            .strip_prefix("CUMIPMT(")
+            .and_then(|args| args.split_once(','))
+            .and_then(|(rate, _)| rate.parse::<f64>().ok());
+        if rate.is_some_and(|rate| rate > 0.0 && rate <= 1e-6) && !formula.contains('=') {
             // These cases subtract payment and principal totals on a $1,000 loan.
             // The Boolean identity controls below the direct values remain exact.
             f64::EPSILON * 1_000.0
@@ -5849,9 +5855,13 @@ fn windows_excel_legacy_lookup_key_origins() {
 
 #[test]
 fn windows_excel_cumprinc_finite_principal() {
-    compare_imported_and_reauthored_formulas(include_bytes!(
-        "../../../public/fixtures/windows-excel-cumprinc-finite-principal.xlsx"
-    ));
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-cumprinc-finite-principal.xlsx");
+    // Discounting up to 120 periods compounds differences in logarithm and
+    // exponential rounding. A relative bound still checks tiny principal values.
+    let relative_tolerance = 256.0 * f64::EPSILON;
+    compare_formulas_with_number_tolerances(bytes, false, relative_tolerance, |_| 0.0);
+    compare_imported_formulas_with_relative_tolerance(bytes, relative_tolerance);
 }
 
 #[test]
