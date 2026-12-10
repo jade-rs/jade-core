@@ -4152,7 +4152,17 @@ fn windows_ascii_pair_adjustment(
         Some(
             metrics @ (crate::line_metrics::WordAsciiMetrics::YuMincho(..)
             | crate::line_metrics::WordAsciiMetrics::YuMinchoBold(..)),
-        ) if style.has_font_features => metrics.pair_kerning_px(left, right),
+        ) => {
+            if style.has_font_features {
+                metrics.pair_kerning_px(left, right)
+            } else {
+                // A pair measured in the substitute font cannot be compared
+                // with a nominal Yu Mincho width for the preceding glyph.
+                (paragraph.is_some_and(|p| p.oracle_advance_px_by_text_offset.is_none())
+                    && metrics.advance_px(left).is_some())
+                .then_some(0.0)
+            }
+        }
         _ => None,
     }
 }
@@ -18263,6 +18273,39 @@ mod tests {
             }
         }
         crate::line_metrics::set_word_layout_platform(previous_platform);
+    }
+
+    #[test]
+    fn windows_yu_mincho_nominal_width_ignores_substitute_pair_measurement() {
+        let descriptor = "10.50pt 'Yu Mincho', serif";
+        let style = ResolvedRunStyle::new(
+            descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, true, None,
+        );
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let ctx = CountingKerningContext::new(true);
+        let mut advances = Vec::new();
+        walk_text_advance_steps(
+            &ctx,
+            "EV",
+            &style,
+            Some(&paragraph),
+            &TextAdvanceState::default(),
+            None,
+            &mut FxHashMap::default(),
+            |step| {
+                advances.push(step.advance.kerning_adjustment);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Word's H-EVEN header uses Yu Mincho's nominal E width before V,
+        // whose width the renderer still measures with the available font.
+        assert_eq!(advances, [0.0, 0.0]);
+        assert_eq!(*ctx.pair_measurements.borrow(), 0);
     }
 
     #[test]
