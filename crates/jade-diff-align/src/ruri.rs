@@ -13,6 +13,8 @@ const MIN_SHARED_ACTION_OBJECT_COSINE: f64 = 0.89;
 const MIN_DISTINCT_PREDICATE_OBJECT_COSINE: f64 = 0.93;
 const MIN_CONDITION_PREDICATE_COSINE: f64 = 0.925;
 const MIN_FOCUSED_ACTION_COSINE: f64 = 0.90;
+const MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX: f64 = 0.94;
+const MIN_FOCUSED_ACTION_COSINE_WITH_SHARED_PREFIX: f64 = 0.925;
 const STRONG_CONDITION_COSINE: f64 = 0.96;
 const STRONG_PARAGRAPH_LEXICAL_SCORE: f64 = 0.75;
 
@@ -93,17 +95,24 @@ impl RuriEmbedding {
         )
     }
 
-    fn shared_action_conflicts(&self, other: &Self) -> bool {
+    fn conditional_conflict(&self, other: &Self) -> bool {
         let (Some(old), Some(new)) = (&self.clauses, &other.clauses) else {
             return false;
         };
-        if old.condition == new.condition
-            || !matches!(
-                (&self.focused_action, &other.focused_action),
-                (Some(old), Some(new)) if old.phrase == new.phrase
-            )
-        {
+        let (Some(old_focus), Some(new_focus)) = (&self.focused_action, &other.focused_action)
+        else {
             return false;
+        };
+        if old.condition == new.condition {
+            return false;
+        }
+        if old_focus.phrase != new_focus.phrase {
+            return !old_focus.prefix.is_empty()
+                && old_focus.prefix == new_focus.prefix
+                && cosine(&old.condition, &new.condition)
+                    < MIN_CONDITION_COSINE_WITH_SHARED_ACTION_PREFIX
+                && cosine(&old_focus.phrase, &new_focus.phrase)
+                    < MIN_FOCUSED_ACTION_COSINE_WITH_SHARED_PREFIX;
         }
 
         let minimum = if old.same_subject_with_distinct_predicate(new)
@@ -236,7 +245,7 @@ pub fn ruri_score(old: Option<&RuriEmbedding>, new: Option<&RuriEmbedding>) -> f
     let (Some(old), Some(new)) = (old, new) else {
         return 0.0;
     };
-    if old.shared_action_conflicts(new) {
+    if old.conditional_conflict(new) {
         return 0.0;
     }
     semantic_score(old, new)
@@ -281,7 +290,7 @@ pub fn ruri_paragraph_score(
     let (Some(old), Some(new)) = (old, new) else {
         return lexical;
     };
-    if old.shared_action_conflicts(new) {
+    if old.conditional_conflict(new) {
         return 0.0;
     }
 
@@ -440,6 +449,21 @@ mod tests {
         let new_clauses = new.clauses.as_mut().unwrap();
         new_clauses.action_object = Some(vector_at_cosine(0.88));
         new_clauses.condition = vector_at_cosine(1.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
+    }
+
+    #[test]
+    fn repeated_action_prefix_cannot_pair_different_conditions_and_verbs() {
+        let (mut old, mut new) = embeddings_with_clauses(0.968, 0.924, 0.969, Some(0.909));
+        for embedding in [&mut old, &mut new] {
+            embedding.focused_action.as_mut().unwrap().prefix = "会場の予約を".into();
+            embedding.clauses.as_mut().unwrap().action_object = Some(vector_at_cosine(1.0));
+        }
+        assert_eq!(ruri_score(Some(&old), Some(&new)), 0.0);
+        assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.0);
+
+        new.clauses.as_mut().unwrap().condition = vector_at_cosine(0.96);
+        assert!(ruri_score(Some(&old), Some(&new)) > 0.0);
         assert_eq!(ruri_paragraph_score(Some(&old), Some(&new), 0.77), 0.77);
     }
 

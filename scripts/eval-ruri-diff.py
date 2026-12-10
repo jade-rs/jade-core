@@ -229,6 +229,14 @@ SHARED_CONDITION_VALIDATION = [
 ]
 
 
+SHARED_ACTION_PREFIX_VALIDATION = [
+    ("講習の開始時刻が決まった場合は会場の予約を確定してください。", "講習の開始時刻が確定した際は会場の予約を変更してください。", "講習の開催が中止になった場合は会場の予約を取り消してください。"),
+    ("点検で異常が見つかった場合は対象機器の使用を中止してください。", "点検で異常が見つかった場合は対象機器の使用を制限してください。", "点検で安全性を確認した場合は対象機器の使用を再開してください。"),
+    ("懇親会の準備が遅れた場合は参加者に開場時刻をお知らせください。", None, "懇親会の申込みが締め切られた場合は参加者に開場時刻をお尋ねください。"),
+    ("上映会が延期された場合は会場の利用時間を変更してください。", None, "上映会の会場が決まった場合は会場の利用時間を確定してください。"),
+]
+
+
 EVALUATION_SETS = [
     ("calibration", CALIBRATION),
     ("validation", VALIDATION),
@@ -246,6 +254,7 @@ EVALUATION_SETS = [
     ("repeated action validation", REPEATED_ACTION_VALIDATION),
     ("condition predicate validation", CONDITION_PREDICATE_VALIDATION),
     ("shared condition validation", SHARED_CONDITION_VALIDATION),
+    ("shared action prefix validation", SHARED_ACTION_PREFIX_VALIDATION),
 ]
 
 
