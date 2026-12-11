@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use jade_docx_native_render::{FaceSpec, NativeDocument};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 /// The size `open` is *asked* for. The document's own page box wins — this
@@ -79,6 +80,44 @@ pub fn paragraph_on_first_page(document: &mut NativeDocument) -> usize {
         }
     }
     panic!("no paragraph with text on page 1");
+}
+
+/// Rewrites a package's `word/document.xml`.
+pub fn with_document(bytes: &[u8], edit: impl Fn(&str) -> String) -> Vec<u8> {
+    let mut source = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
+    let mut out = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+        let options = zip::write::SimpleFileOptions::default();
+        for index in 0..source.len() {
+            let mut file = source.by_index(index).expect("an entry");
+            let name = file.name().expect("an entry name").to_string();
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).expect("read entry");
+            if name == "word/document.xml" {
+                content = edit(std::str::from_utf8(&content).expect("utf-8")).into_bytes();
+            }
+            zip.start_file(name, options).expect("zip entry");
+            zip.write_all(&content).expect("zip write");
+        }
+        zip.finish().expect("zip");
+    }
+    out
+}
+
+/// The long, shaded Yokohama fixture with only its floating shape removed.
+/// Used for tests that require the plain-text redraw and pagination paths.
+pub fn yokohama_without_floating_shape() -> Vec<u8> {
+    let bytes = std::fs::read(repo_path("public/fixtures/yokohama.docx")).expect("read fixture");
+    with_document(&bytes, |xml| {
+        let (before, shape_and_rest) = xml
+            .split_once("<mc:AlternateContent>")
+            .expect("floating shape");
+        let (_, after) = shape_and_rest
+            .split_once("</mc:AlternateContent>")
+            .expect("shape end");
+        format!("{before}{after}")
+    })
 }
 
 /// Opens any fixture with the standard face set.

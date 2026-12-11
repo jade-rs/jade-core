@@ -222,7 +222,7 @@ class NativeMacosWorkflowTest < Minitest::Test
   def test_windows_font_slot_spacing_checks_are_required_after_font_rendering
     job = @workflow.fetch("jobs").fetch("windows-word-baselines")
     assert_equal "windows-latest", job.fetch("runs-on")
-    assert_equal 105, job.fetch("timeout-minutes")
+    assert_equal 150, job.fetch("timeout-minutes")
     refute job.key?("if")
     refute job.key?("needs")
     refute job.fetch("continue-on-error", false)

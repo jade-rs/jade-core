@@ -33246,10 +33246,12 @@ where
         // or the whole paragraph when it cannot split.
         let keep_next_property =
             self.current_paragraph_keep_next && !before_content && !keep_next_stopped_by_break;
+        // A measured group already accounts for the actual following line.
+        // Reserving another full picture line would advance the group again.
+        let next_line_covered_by_group =
+            wraps_authored_picture_field && self.active_keep_next_group_end.is_some();
         if keep_next_property
-            // A measured group already accounts for the actual following line.
-            // Reserving another full picture line would advance the group again.
-            && !(wraps_authored_picture_field && self.active_keep_next_group_end.is_some())
+            && !next_line_covered_by_group
             && !keep_lines_handled
             && !keep_next_handled
             && !self.pageless_mode
@@ -36588,6 +36590,7 @@ where
                             &context,
                             text,
                             &text_style,
+                            *start_x,
                             steps.iter().map(|step| step.x_offset),
                         )?;
                         let mut print_steps = steps.to_vec();

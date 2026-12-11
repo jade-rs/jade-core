@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use jade_docx_diff::{DiffOptions, Limits, diff_files, load_document};
+use jade_docx_diff::{DiffOptions, Limits, diff_files, diff_files_with_ruri, load_document};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,13 +19,21 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let [old, new] = args.as_slice() else {
-        eprintln!("usage: docx-diff <old.docx> <new.docx>");
-        eprintln!("       docx-diff --ir <doc.docx>");
-        std::process::exit(2);
+    let (old, new, ruri) = match args.as_slice() {
+        ["--ruri-30m", old, new] | [old, new, "--ruri-30m"] => (old, new, true),
+        [old, new] => (old, new, false),
+        _ => {
+            eprintln!("usage: docx-diff [--ruri-30m] <old.docx> <new.docx>");
+            eprintln!("       docx-diff --ir <file.docx>");
+            std::process::exit(2);
+        }
     };
-
-    let diff = diff_files(
+    let compare = if ruri {
+        diff_files_with_ruri
+    } else {
+        diff_files
+    };
+    let diff = compare(
         &PathBuf::from(old),
         &PathBuf::from(new),
         &Limits::default(),

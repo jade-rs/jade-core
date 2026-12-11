@@ -177,7 +177,7 @@ impl VerticalSectionFlow {
                 chunk_start = restart;
             }
             start = end + marker.len();
-            if !marker.is_empty() && !(section_consumes_final_break && start == input.text.len()) {
+            if !(marker.is_empty() || section_consumes_final_break && start == input.text.len()) {
                 self.advance_band(bands, marker.starts_with(PAGE_BREAK_CHAR), page, band, top);
             }
         }

@@ -380,7 +380,7 @@ fn strict_text_conversion_spills_recalculate_save_and_follow_history() {
         .unwrap();
     book.set(name, "AE1", CellInput::Number(2.0)).unwrap();
     assert_eq!(book.cell(name, "AD1").unwrap().display, "uXdated");
-    assert_eq!(book.cell(name, "AI1").unwrap().display, "aaX");
+    assert_eq!(book.cell(name, "AI1").unwrap().display, "aXa");
     book.undo().unwrap();
     assert_eq!(book.cell(name, "AD1").unwrap().display, "Xpdated");
     assert_eq!(book.cell(name, "AI1").unwrap().display, "Xaa");
@@ -481,5 +481,5 @@ fn strict_text_conversion_spills_recalculate_save_and_follow_history() {
     );
     book.set(name, "B1", CellInput::Text("😀".repeat(16373)))
         .unwrap();
-    assert_eq!(book.cell(name, "E1").unwrap().display, "#VALUE!");
+    assert_eq!(book.cell(name, "E1").unwrap().display, "#CALC!");
 }

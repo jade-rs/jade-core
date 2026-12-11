@@ -222,6 +222,10 @@ struct TextSegment<'a> {
 
 #[derive(Clone, Copy)]
 enum ClusterGlyph {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS constructs color glyphs")
+    )]
     Color(ColorGlyph),
     Variation(u16),
 }

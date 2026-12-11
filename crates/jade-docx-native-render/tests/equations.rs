@@ -81,7 +81,12 @@ fn mac_display_integral_uses_the_fallback_math_variant() {
     for (platform, bytes, faces, prepared) in [
         (WordLayoutPlatform::Mac, &display, &faces[..], 1),
         (WordLayoutPlatform::Mac, &inline, &faces[..], 0),
-        (WordLayoutPlatform::Mac, &display, &faces_with_authored[..], 0),
+        (
+            WordLayoutPlatform::Mac,
+            &display,
+            &faces_with_authored[..],
+            0,
+        ),
         (WordLayoutPlatform::Windows, &display, &faces[..], 0),
     ] {
         set_word_layout_platform(platform);

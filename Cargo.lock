@@ -1915,7 +1915,9 @@ dependencies = [
 name = "jade-diff-align"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -2541,6 +2543,7 @@ dependencies = [
  "criterion 0.7.0",
  "html-escape",
  "insta",
+ "jade-diff-align",
  "proptest",
  "quick-xml 0.39.2",
  "rust_xlsxwriter",
