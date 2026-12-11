@@ -1,9 +1,8 @@
 //! Canvas backing for [`Painter`].
 //!
-//! Every method forwards straight to `CanvasRenderingContext2d` with no added
-//! logic, so routing a renderer through [`Painter`] cannot change what the
-//! browser draws. A newtype is required because both the trait and the canvas
-//! type are foreign to this crate.
+//! The painter forwards drawing operations to `CanvasRenderingContext2d`
+//! and prepares font descriptors for the canvas API. A newtype is required
+//! because both the trait and the canvas type are foreign to this crate.
 //!
 //! The crate is format-neutral on purpose: it started inside
 //! `jade-docx-editor`, and moved out when `.xlsx` needed the same backend. Any
@@ -14,11 +13,26 @@ pub mod text_batch;
 
 use crate::text_batch::{fill_bmp_glyph_run_batch, fill_bmp_glyph_run_batch_single_font};
 use jade_painter::{ImageRect, ImageSource, Painter, TextMetrics, TextStrokeJoin};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::JsValue;
 use web_sys::{CanvasRenderingContext2d, ImageBitmap};
+
+/// Name the face macOS Chromium ordinarily finds for missing kana and formatting
+/// marks. Put it after the descriptor's own families, including the generic one.
+fn with_system_fallback(font: &str) -> Cow<'_, str> {
+    let font = font.trim_end();
+    if font.is_empty()
+        || font
+            .as_bytes()
+            .windows(b"Hiragino Sans".len())
+            .any(|family| family.eq_ignore_ascii_case(b"Hiragino Sans"))
+    {
+        return Cow::Borrowed(font);
+    }
+    Cow::Owned(format!("{font}, 'Hiragino Sans'"))
+}
 
 /// Converts a painter's error into the `JsValue` the renderer reports.
 ///
@@ -200,8 +214,8 @@ impl<C: Borrow<CanvasRenderingContext2d>, I: CanvasImages> Painter for Canvas2dP
     fn set_font(&self, value: &str) {
         // A canvas rejects the whole shorthand over a token it does not know,
         // so OpenType features are dropped here: the text is drawn plain.
-        self.ctx()
-            .set_font(&jade_painter::font_features::strip(value));
+        let plain = jade_painter::font_features::strip(value);
+        self.ctx().set_font(&with_system_fallback(&plain));
     }
 
     fn set_text_baseline(&self, value: &str) {
@@ -438,6 +452,27 @@ impl<C: Borrow<CanvasRenderingContext2d>, I: CanvasImages> Painter for Canvas2dP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appends_the_system_fallback_after_the_generic_family() {
+        assert_eq!(
+            with_system_fallback("11.00pt Century, serif"),
+            "11.00pt Century, serif, 'Hiragino Sans'"
+        );
+        assert_eq!(
+            with_system_fallback("bold 10.50pt 'MS Mincho', 'Hiragino Mincho ProN', serif"),
+            "bold 10.50pt 'MS Mincho', 'Hiragino Mincho ProN', serif, 'Hiragino Sans'"
+        );
+    }
+
+    #[test]
+    fn leaves_an_existing_fallback_family_and_empty_font_alone() {
+        assert_eq!(
+            with_system_fallback("12pt 'hiragino sans', sans-serif"),
+            "12pt 'hiragino sans', sans-serif"
+        );
+        assert_eq!(with_system_fallback(""), "");
+    }
 
     /// The bound `CanvasRenderHost::Painter` carries has to admit backends that
     /// cannot fail, not just the canvas.
