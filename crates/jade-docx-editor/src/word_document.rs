@@ -33424,7 +33424,15 @@ impl WordDocument {
             self.ensure_content_types_has_override(&path, content_type)?;
         }
 
-        if !self.parts.contains_key(&path) {
+        // Optional parts may still live only in the original ZIP. Creating a
+        // blank root over one would discard earlier comments' IDs and dates.
+        if !self.parts.contains_key(&path)
+            && self
+                .package
+                .as_ref()
+                .and_then(|package| package.get(&path))
+                .is_none()
+        {
             let default = format!(
                 "{}\n{empty_root}",
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#

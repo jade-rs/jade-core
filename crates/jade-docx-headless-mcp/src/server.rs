@@ -7522,6 +7522,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dated_replies_preserve_existing_comment_metadata_after_reopening() {
+        crate::use_local_revision_clock();
+        let mut server = test_server().with_automatic_review_dates();
+        let mut session = open_session(&mut server, COMMENT_DOCX);
+        let mut bytes = std::fs::read(COMMENT_DOCX).unwrap();
+        let values = |data: &[u8], part: &str, key: &str| {
+            attribute_values(&part_xml(data, &format!("word/{part}.xml")).unwrap(), key)
+        };
+        for _ in 0..3 {
+            let parent = comment_ids(&mut server, &session)[0].clone();
+            try_tool(
+                &mut server,
+                "reply_to_comment",
+                json!({
+                    "session_id": session, "comment_id": parent, "text":"note", "author":"AI"
+                }),
+            )
+            .unwrap();
+            let next = export_bytes(&mut server, &session);
+            for (part, key) in [
+                ("commentsIds", "paraId"),
+                ("commentsIds", "durableId"),
+                ("commentsExtensible", "durableId"),
+                ("commentsExtensible", "dateUtc"),
+            ] {
+                let before = values(&bytes, part, key);
+                let after = values(&next, part, key);
+                assert_eq!(after.len(), before.len() + 1, "{part} {key}");
+                assert!(after.starts_with(&before));
+            }
+            let ids = values(&next, "commentsIds", "durableId");
+            assert_eq!(
+                ids.last(),
+                values(&next, "commentsExtensible", "durableId").last()
+            );
+            assert!(!ids[..ids.len() - 1].contains(ids.last().unwrap()));
+            session = reopen(&mut server, &next);
+            bytes = next;
+        }
+        jade_docx_document_core::revision_clock::set_revision_clock(None);
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(32))]
         #[test]
