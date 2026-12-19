@@ -283,6 +283,18 @@ enum HfSegment {
     Right,
 }
 
+/// Which paragraphs `apply_inline_style_with_scope` repaints after its command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineEditScope {
+    /// The paragraphs the selection covers.
+    Selection,
+    /// From the first paragraph through the selection's last one, for package
+    /// edits that may insert blocks before the caret.
+    FullDocument,
+    /// One paragraph the caller names. The selection stays where it is.
+    Paragraph(usize),
+}
+
 /// Cursor state when editing a header or footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -9952,20 +9964,24 @@ impl OffscreenDocumentView {
         F: Fn(&mut InlineFormattingState),
         G: Fn(SelectionRange) -> Box<dyn Command>,
     {
-        self.apply_inline_style_with_scope(update_inline, command_factory, false)
+        self.apply_inline_style_with_scope(
+            update_inline,
+            command_factory,
+            InlineEditScope::Selection,
+        )
     }
 
     fn apply_inline_style_with_scope<F, G>(
         &self,
         update_inline: F,
         command_factory: G,
-        full_document: bool,
+        scope: InlineEditScope,
     ) -> Result<JsValue, JsValue>
     where
         F: Fn(&mut InlineFormattingState),
         G: Fn(SelectionRange) -> Box<dyn Command>,
     {
-        self.apply_inline_style_anchored(update_inline, command_factory, full_document, None)
+        self.apply_inline_style_anchored(update_inline, command_factory, scope, None)
     }
 
     /// [`Self::apply_inline_style_with_scope`] whose repaint keeps the page
@@ -9976,7 +9992,7 @@ impl OffscreenDocumentView {
         &self,
         update_inline: F,
         command_factory: G,
-        full_document: bool,
+        scope: InlineEditScope,
         anchor: Option<usize>,
     ) -> Result<JsValue, JsValue>
     where
@@ -9997,18 +10013,19 @@ impl OffscreenDocumentView {
                     .unwrap_or_else(|| SelectionRange::collapsed(TextPosition::default()))
             })
         };
-        let dirty_from = if full_document {
-            0
-        } else {
-            selection_before
-                .anchor
-                .paragraph
-                .min(selection_before.focus.paragraph)
-        };
-        let dirty_to = selection_before
+        let selection_from = selection_before
+            .anchor
+            .paragraph
+            .min(selection_before.focus.paragraph);
+        let selection_to = selection_before
             .anchor
             .paragraph
             .max(selection_before.focus.paragraph);
+        let (dirty_from, dirty_to) = match scope {
+            InlineEditScope::Selection => (selection_from, selection_to),
+            InlineEditScope::FullDocument => (0, selection_to),
+            InlineEditScope::Paragraph(paragraph) => (paragraph, paragraph),
+        };
 
         // Release the renderer's document Rc before the command mutates the
         // model, as the typing and history paths do: while the renderer holds
@@ -10147,7 +10164,7 @@ impl OffscreenDocumentView {
             let dirty_regions_js =
                 Self::dirty_regions_to_js(&self.lazy_payload_dirty_regions(&mut renderer)?);
             (None, dirty_regions_js)
-        } else if full_document {
+        } else if matches!(scope, InlineEditScope::FullDocument) {
             // Package imports can introduce uncached images. The async caller
             // waits for decoding before transferring these page canvases.
             (None, Array::new().into())
@@ -15924,6 +15941,25 @@ impl OffscreenDocumentView {
         )
     }
 
+    /// Creates bookmark `name` at body paragraph `paragraph` and leaves the
+    /// selection where it is.
+    ///
+    /// `createBookmark` marks the paragraph that holds the caret, so a host
+    /// that bookmarks another paragraph had to move the caret there and back
+    /// (LAWGUE does this for each article it saves). Text the user typed
+    /// while the caret was away landed in the other article (jlsi/jade#781).
+    /// This runs the same `CreateBookmarkCommand`, as one undo step, and
+    /// repaints only `paragraph`.
+    #[wasm_bindgen(js_name = createBookmarkAt)]
+    pub fn create_bookmark_at(&self, paragraph: u32, name: String) -> Result<JsValue, JsValue> {
+        let paragraph = paragraph as usize;
+        self.apply_inline_style_with_scope(
+            |_| {},
+            move |_| Box::new(CreateBookmarkCommand::new(paragraph, name.clone())),
+            InlineEditScope::Paragraph(paragraph),
+        )
+    }
+
     #[wasm_bindgen(js_name = deleteBookmark)]
     pub fn delete_bookmark(&self, name: String) -> Result<JsValue, JsValue> {
         self.apply_inline_style(
@@ -16376,7 +16412,7 @@ impl OffscreenDocumentView {
                         .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0))),
                 )
             },
-            true,
+            InlineEditScope::FullDocument,
         )?;
         self.wait_for_pending_images().await?;
         if !self.state.borrow().lazy_mode {
