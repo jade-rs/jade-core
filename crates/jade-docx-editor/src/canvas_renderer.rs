@@ -739,7 +739,26 @@ fn band_line_mark_ink(
 }
 
 fn segment_text_is_whitespace(text: &str) -> bool {
-    text.chars().all(char::is_whitespace)
+    !text_has_visible_char(text)
+}
+
+/// Whether `text` has a character that is not white space. Most text is
+/// ASCII or East Asian: neither needs the Unicode tables.
+#[inline]
+fn text_has_visible_char(text: &str) -> bool {
+    for &byte in text.as_bytes() {
+        if byte < 0x80 {
+            if byte != b' ' && !(0x09..=0x0d).contains(&byte) {
+                return true;
+            }
+        } else if byte >= 0xe4 {
+            // U+4000 and above has no white space.
+            return true;
+        } else {
+            return text.chars().any(|ch| !ch.is_whitespace());
+        }
+    }
+    false
 }
 
 fn segment_suppresses_line_height(
@@ -31218,6 +31237,7 @@ where
     /// is drawn at a size other than its box's (small capitals, ruby, 組み文字),
     /// or `line_height_px` is not the runs' tallest box times `multiple`:
     /// the paragraph's height then sizes every line.
+    #[inline]
     fn windows_auto_line_sizing(
         &self,
         layout_text: &str,
@@ -31225,28 +31245,43 @@ where
         multiple: f64,
         line_height_px: f64,
     ) -> Option<jade_docx_layout::line_wrap::WindowsAutoLineSizing> {
-        if run_styles.len() < 2 || !multiple.is_finite() || multiple <= 0.0 {
+        if run_styles.len() < 2 {
             return None;
         }
         // Visible runs of one formatting share one box: nothing is mixed, and
         // no style has to be resolved to know it.
         let mut shown: Option<Option<*const RunProperties>> = None;
-        let mut formats_differ = false;
         for run in run_styles {
-            let text = layout_text.get(run.start..run.end)?;
-            if text.chars().any(|ch| !ch.is_whitespace()) {
-                let properties = run.properties.as_ref().map(Rc::as_ptr);
-                match shown {
-                    None => shown = Some(properties),
-                    Some(first) if first != properties => {
-                        formats_differ = true;
-                        break;
-                    }
-                    Some(_) => {}
+            let properties = run.properties.as_ref().map(Rc::as_ptr);
+            if shown == Some(properties) {
+                continue;
+            }
+            if text_has_visible_char(layout_text.get(run.start..run.end)?) {
+                if shown.is_some() {
+                    return self.windows_mixed_line_sizing(
+                        layout_text,
+                        run_styles,
+                        multiple,
+                        line_height_px,
+                    );
                 }
+                shown = Some(properties);
             }
         }
-        if !formats_differ {
+        None
+    }
+
+    /// [`Self::windows_auto_line_sizing`] of a paragraph whose visible runs
+    /// differ in formatting.
+    #[inline(never)]
+    fn windows_mixed_line_sizing(
+        &self,
+        layout_text: &str,
+        run_styles: &[RunStyle],
+        multiple: f64,
+        line_height_px: f64,
+    ) -> Option<jade_docx_layout::line_wrap::WindowsAutoLineSizing> {
+        if !multiple.is_finite() || multiple <= 0.0 {
             return None;
         }
         let east_asian_faces_size_lines = word_sizes_east_asian_lines_from_faces(
@@ -31268,7 +31303,7 @@ where
                 return None;
             }
             let text = layout_text.get(run.start..run.end)?;
-            let visible = text.chars().any(|ch| !ch.is_whitespace());
+            let visible = text_has_visible_char(text);
             let extent = match previous_extent {
                 Some(extent)
                     if !visible

@@ -187,3 +187,20 @@ fn mac_lines_do_not_take_the_windows_positioned_box() {
         "{windows:?}"
     );
 }
+
+#[test]
+fn visible_text_scan_agrees_with_unicode_white_space() {
+    let mut samples: Vec<String> = (0u32..0x3100)
+        .chain(0xfe00..0xff10)
+        .filter_map(char::from_u32)
+        .flat_map(|ch| [ch.to_string(), format!(" {ch}"), format!("\u{3000}{ch}\t")])
+        .collect();
+    samples.extend(["", " \t\r\n", "\u{3000}\u{a0}", "漢", " 漢", "\u{2003}a"].map(String::from));
+    for text in samples {
+        assert_eq!(
+            super::text_has_visible_char(&text),
+            text.chars().any(|ch| !ch.is_whitespace()),
+            "{text:?}"
+        );
+    }
+}
