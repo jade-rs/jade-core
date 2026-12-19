@@ -55,7 +55,8 @@ use jade_docx_layout::line_wrap::{
 };
 use jade_docx_layout::note_area::{
     fitting_note_prefix_height, fitting_note_prefix_height_strict, note_area_top,
-    note_line_overflows, reserve_note_area, NoteAreaReserve, MIN_NOTE_LINE_PT,
+    note_line_overflows, note_paragraph_break_allowed, note_paragraph_lines_kept_together,
+    reserve_note_area, NoteAreaReserve, MIN_NOTE_LINE_PT,
 };
 use jade_docx_layout::section_columns::{resolve_section_columns, SectionColumnFrame};
 use jade_docx_layout::section_transition::{
@@ -22891,11 +22892,17 @@ where
     }
 
     /// Keeps the rendered and measured footnote areas on the same complete
-    /// line boundaries, including atomic display equation blocks.
-    fn record_placed_footnote_line(&mut self) {
+    /// line boundaries, including atomic display equation blocks. A measured
+    /// line the note may not break after (`break_allowed` false) ends no
+    /// fragment.
+    fn record_placed_footnote_line(&mut self, break_allowed: bool) {
         if self.note_area_bottom.is_some() {
             self.note_area_lines += 1;
-        } else if let Some(bottoms) = self.measured_note_line_bottoms.as_mut() {
+        } else if let Some(bottoms) = self
+            .measured_note_line_bottoms
+            .as_mut()
+            .filter(|_| break_allowed)
+        {
             if !bottoms.push(self.current_y) {
                 self.measured_note_line_bottoms = None;
             }
@@ -23110,7 +23117,7 @@ where
             after,
         ));
         if self.rendering_page_footnotes {
-            self.record_placed_footnote_line();
+            self.record_placed_footnote_line(true);
         }
     }
 
@@ -34095,6 +34102,21 @@ where
         }
 
         let lines_len = lines.len();
+        // Word for Windows applies a note paragraph's widow and orphan control
+        // where its note continues on the next page.
+        let note_widow_control = widow_control_enabled
+            && !keep_lines_enabled
+            && self.rendering_page_footnotes
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let continuing_note_paragraph = self
+            .note_resume_offset
+            .is_some_and(|(paragraph, offset)| paragraph == paragraph_index && offset > 0);
+        let body_note_widow_control = widow_control_enabled
+            && !keep_lines_enabled
+            && !self.rendering_page_footnotes
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
 
         struct PreparedSegment<'segment, 'arena> {
             segment: &'segment TextSegment,
@@ -35377,9 +35399,20 @@ where
                 // Filling a page's footnote area: a line past its bottom and
                 // everything after it continue on the next page.
                 if let Some(area_bottom) = self.note_area_bottom {
+                    // The lines widow and orphan control keeps with this one
+                    // have to fit with it.
+                    let kept_together = if note_widow_control {
+                        note_paragraph_lines_kept_together(
+                            line_index,
+                            lines_len,
+                            continuing_note_paragraph,
+                        )
+                    } else {
+                        1
+                    };
                     if note_line_overflows(
                         self.current_y,
-                        line_box_height,
+                        line_box_height * kept_together as f64,
                         area_bottom,
                         self.note_area_lines,
                     ) {
@@ -35394,16 +35427,35 @@ where
                     .map(|segment| segment.end)
                     .max()
                     .unwrap_or(line_start);
+                // Word for Windows keeps the lines widow and orphan control
+                // holds together on the page of their notes: the first of
+                // them takes the references of all, and moves with them when
+                // a note has no room.
+                let kept_together = if body_note_widow_control {
+                    note_paragraph_lines_kept_together(line_index, lines_len, false)
+                } else {
+                    1
+                };
+                let reference_end = lines[line_index..line_index + kept_together]
+                    .iter()
+                    .flat_map(|line| line.segments.iter())
+                    .map(|segment| segment.end)
+                    .fold(line_end, usize::max);
                 if self.place_line_footnote_references(
                     paragraph_index,
                     line_start,
-                    line_end,
-                    line_box_height,
+                    reference_end,
+                    line_box_height * kept_together as f64,
                 )? {
                     // The references on this line moved to a page that
                     // numbers them differently: the caller lays the rest of
                     // the paragraph out again from `line_start`.
                     break;
+                }
+                // A note placed since the paragraph began takes room its
+                // last lines were given: those kept together move together.
+                if kept_together > 1 && line_index > 0 && self.footnote_reserve_px > 0.0 {
+                    self.ensure_space(line_box_height * kept_together as f64)?;
                 }
                 placed_end = line_end;
             }
@@ -35693,7 +35745,14 @@ where
                 }
             }
             if self.rendering_page_footnotes {
-                self.record_placed_footnote_line();
+                self.record_placed_footnote_line(
+                    !note_widow_control
+                        || note_paragraph_break_allowed(
+                            line_index + 1,
+                            lines_len,
+                            continuing_note_paragraph,
+                        ),
+                );
             } else if self.tracks_footnote_placement() {
                 self.last_body_line_px = line_box_height;
             }
