@@ -262,6 +262,7 @@ where
         measurer.margin_right = self.margin_right;
         measurer.margin_top = self.margin_top;
         measurer.margin_bottom = self.margin_bottom;
+        measurer.fixed_page_margins = self.active_section_fixed_page_margins();
         measurer.current_page_number = self.current_page_number;
         measurer.page_offset_y = self.page_offset_y;
         measurer.column_layout = self.column_layout.clone();

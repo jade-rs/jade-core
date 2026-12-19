@@ -270,9 +270,11 @@ impl SectionLayoutGeometry {
             page_settings
                 .and_then(|settings| settings.margin_right)
                 .unwrap_or(DEFAULT_MARGIN_PT),
+            // A negative top or bottom margin is that distance, fixed.
             page_settings
                 .and_then(|settings| settings.margin_top)
-                .unwrap_or(DEFAULT_MARGIN_PT),
+                .unwrap_or(DEFAULT_MARGIN_PT)
+                .abs(),
             page_settings
                 .and_then(|settings| settings.gutter)
                 .unwrap_or(0.0),
@@ -282,7 +284,8 @@ impl SectionLayoutGeometry {
         );
         let margin_bottom_pt = page_settings
             .and_then(|settings| settings.margin_bottom)
-            .unwrap_or(DEFAULT_MARGIN_PT);
+            .unwrap_or(DEFAULT_MARGIN_PT)
+            .abs();
         let page_width = points_to_px(width_pt);
         let page_height = points_to_px(height_pt);
         let content_left_x = points_to_px(margins.left);
@@ -2516,7 +2519,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
             .unwrap_or(DEFAULT_MARGIN_PT),
         page_settings
             .and_then(|s| s.margin_top)
-            .unwrap_or(DEFAULT_MARGIN_PT),
+            .unwrap_or(DEFAULT_MARGIN_PT)
+            .abs(),
         page_settings.and_then(|s| s.gutter).unwrap_or(0.0),
         document.gutter_at_top,
         document.mirror_margins,

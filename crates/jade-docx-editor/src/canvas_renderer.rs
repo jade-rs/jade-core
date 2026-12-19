@@ -5529,6 +5529,13 @@ where
     /// `w:vAlign` resolved for each parsed body section. Empty for synthetic
     /// documents without section ranges, which use `section_vertical_align`.
     section_vertical_alignments: Vec<SectionVerticalAlign>,
+    /// Whether the top and the bottom page margin are fixed (a negative
+    /// `w:pgMar/@w:top` or `@w:bottom`, ECMA-376 Part 1 §17.6.11): the body
+    /// keeps that margin and a taller header or footer overlaps it instead
+    /// of moving it. The fallback for documents without parsed section ranges.
+    fixed_page_margins: (bool, bool),
+    /// The fixed top and bottom margins of each parsed body section.
+    section_fixed_page_margins: Vec<(bool, bool)>,
     /// Per-page vertical offset (px) applied to body content for section
     /// `w:vAlign`, indexed by `page_number - 1`. Computed at the end of a full
     /// repaint from [`Self::valign_used_heights`] and consumed by the *next*
@@ -12368,6 +12375,8 @@ where
             drawing_uncached_paragraph: false,
             section_vertical_align: SectionVerticalAlign::Top,
             section_vertical_alignments: Vec::new(),
+            fixed_page_margins: (false, false),
+            section_fixed_page_margins: Vec::new(),
             page_valign_offsets: Vec::new(),
             page_valign_gaps: HashMap::new(),
             valign_gaps_suspended: false,
@@ -23094,7 +23103,8 @@ where
                         .unwrap_or(DEFAULT_MARGIN_PT),
                     settings
                         .and_then(|s| s.margin_top)
-                        .unwrap_or(DEFAULT_MARGIN_PT),
+                        .unwrap_or(DEFAULT_MARGIN_PT)
+                        .abs(),
                     settings.and_then(|s| s.gutter).unwrap_or(0.0),
                     document.gutter_at_top,
                     document.mirror_margins || document.book_fold_printing,
@@ -23111,7 +23121,8 @@ where
                     margin_bottom: points_to_px(
                         settings
                             .and_then(|s| s.margin_bottom)
-                            .unwrap_or(DEFAULT_MARGIN_PT),
+                            .unwrap_or(DEFAULT_MARGIN_PT)
+                            .abs(),
                     ),
                     header_distance: points_to_px(
                         settings.and_then(|s| s.header_distance).unwrap_or(36.0),
@@ -23157,6 +23168,26 @@ where
                         .as_ref()
                         .and_then(|props| props.vertical_alignment.as_deref()),
                 )
+            })
+            .collect();
+        let fixed_margins = |settings: Option<&PageSettings>| {
+            settings.map_or((false, false), |settings| {
+                (
+                    settings.margin_top.is_some_and(|margin| margin < 0.0),
+                    settings.margin_bottom.is_some_and(|margin| margin < 0.0),
+                )
+            })
+        };
+        self.fixed_page_margins =
+            fixed_margins(Self::resolve_section_page_settings(None, document));
+        self.section_fixed_page_margins = document
+            .sections
+            .iter()
+            .map(|section| {
+                fixed_margins(Self::resolve_section_page_settings(
+                    section.properties.as_ref(),
+                    document,
+                ))
             })
             .collect();
         // Justified (`both`) bookkeeping runs only when some section uses it,
@@ -23381,11 +23412,12 @@ where
             if let Some(m) = settings.margin_right {
                 margin_right_pt = m;
             }
+            // A negative top or bottom margin is that distance, fixed.
             if let Some(m) = settings.margin_top {
-                margin_top_pt = m;
+                margin_top_pt = m.abs();
             }
             if let Some(m) = settings.margin_bottom {
-                margin_bottom_pt = m;
+                margin_bottom_pt = m.abs();
             }
             if let Some(distance) = settings.header_distance {
                 header_distance_pt = distance;
@@ -23666,11 +23698,12 @@ where
             if let Some(m) = settings.margin_right {
                 margin_right_pt = m;
             }
+            // A negative top or bottom margin is that distance, fixed.
             if let Some(m) = settings.margin_top {
-                margin_top_pt = m;
+                margin_top_pt = m.abs();
             }
             if let Some(m) = settings.margin_bottom {
-                margin_bottom_pt = m;
+                margin_bottom_pt = m.abs();
             }
             if let Some(distance) = settings.header_distance {
                 header_distance_pt = distance;
@@ -50242,6 +50275,7 @@ where
 
         measured_height
             .or_else(fallback_height)
+            .filter(|_| !self.active_section_fixed_page_margins().0)
             .map(|height| {
                 // The spare typing line belongs to header edit geometry;
                 // body flow starts at the measured story's content edge.
@@ -50352,7 +50386,7 @@ where
         }
         // Without a footer story the footer distance reserves nothing: the
         // body keeps its bottom margin, as the header side keeps its top.
-        let Some(footer_height) = self.current_page_footer_content_height().or_else(|| {
+        let footer_height = self.current_page_footer_content_height().or_else(|| {
             self.active_footer_lines()
                 .filter(|lines| !lines.is_empty())
                 .map(|lines| {
@@ -50361,7 +50395,10 @@ where
                         .map(Self::header_footer_line_height)
                         .sum::<f64>()
                 })
-        }) else {
+        });
+        let Some(footer_height) =
+            footer_height.filter(|_| !self.active_section_fixed_page_margins().1)
+        else {
             return margin_edge + self.valign_gap_bottom_allowance();
         };
         let footer_top = self.footer_edit_content_bottom() - footer_height;
@@ -50389,6 +50426,17 @@ where
                     .iter()
                     .any(|align| *align != SectionVerticalAlign::Top)
             }
+    }
+
+    /// Whether the active section's top and bottom page margins are fixed.
+    fn active_section_fixed_page_margins(&self) -> (bool, bool) {
+        if self.pageless_mode {
+            return (false, false);
+        }
+        self.section_fixed_page_margins
+            .get(self.active_section_index)
+            .copied()
+            .unwrap_or(self.fixed_page_margins)
     }
 
     fn active_section_vertical_align(&self) -> SectionVerticalAlign {
