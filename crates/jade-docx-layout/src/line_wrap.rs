@@ -11231,6 +11231,38 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         mac_punctuation_compression_enabled(paragraph_style),
                         starts_text_run,
                     );
+                let fits_with_windows_punctuation_squeeze = candidate_overflow
+                    > WRAP_FIT_TOLERANCE_PX
+                    && !fits_with_justified_space_shrink
+                    && !is_whitespace
+                    && current_line_tab_stops.is_empty()
+                    && windows_punctuation_squeeze_enabled(paragraph_style)
+                    // A paragraph's last line is not narrowed.
+                    && grapheme_end_abs < base_offset + text.len()
+                    && windows_squeeze_admits(
+                        &current_line_clusters,
+                        WindowsSqueezeMark {
+                            text: grapheme,
+                            script,
+                            glyph: computed.advance.adjusted_glyph_width,
+                            measured_glyph: computed.measured_glyph_width,
+                            width: candidate_width,
+                            hangs: overflow_punctuation_set.is_some_and(|set| {
+                                single_char(grapheme)
+                                    .is_some_and(|character| char_set_contains(set, character))
+                            }) && paragraph_style
+                                .allows_hanging_punctuation_at(LineBreakKind::Soft),
+                            is_whitespace: false,
+                            plain: true,
+                        },
+                        candidate_overflow,
+                        effective_available - current_width,
+                        paragraph_style.forbids_line_start(grapheme)
+                            || current_line_clusters
+                                .last()
+                                .is_some_and(|last| last.forbid_line_end),
+                        paragraph_style,
+                    );
                 // A character that may not start a line stays at this line's
                 // end when it can hang there (`w:overflowPunct`) or, in a
                 // justified compressPunctuation paragraph on Word for Mac,
@@ -11375,6 +11407,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || (mac_overflow && is_word_mac_join_control(grapheme)))
                     && !fits_with_justified_space_shrink
                     && !fits_with_mac_punctuation_squeeze
+                    && !fits_with_windows_punctuation_squeeze
                     && !keeps_line_start_forbidden_character
                     && !fits_with_windows_float_mark
                 {
@@ -12262,6 +12295,318 @@ fn mac_punctuation_compression_enabled(style: &ParagraphStyle) -> bool {
         && style.oracle_advance_px_by_text_offset.is_none()
 }
 
+/// Word for Windows 16.0 (compatibility mode 15) narrows the punctuation of a
+/// justified `compressPunctuation` paragraph to end a line at a later break.
+/// Measured with ＭＳ 明朝, whose marks keep their full cells until then; a
+/// face whose marks [`punctuation_compression_adjustment`] already narrows
+/// gives nothing more ([`windows_punctuation_blank`]).
+fn windows_punctuation_squeeze_enabled(style: &ParagraphStyle) -> bool {
+    style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && style.east_asian_rules.character_spacing_control.as_deref()
+            == Some("compressPunctuation")
+        && is_justified_alignment(&style.alignment)
+        && style.oracle_advance_px_by_text_offset.is_none()
+}
+
+/// One character of a line for [`WindowsSqueezeBudget`]: a cluster, or the
+/// character the wrap loop is about to place.
+#[derive(Clone, Copy)]
+struct WindowsSqueezeMark<'a> {
+    text: &'a str,
+    script: ScriptCategory,
+    /// The glyph's own advance, before pair kerning.
+    glyph: f64,
+    measured_glyph: f64,
+    width: f64,
+    /// `w:overflowPunct` lets this mark hang whole past the line end.
+    hangs: bool,
+    is_whitespace: bool,
+    plain: bool,
+}
+
+impl<'a> WindowsSqueezeMark<'a> {
+    fn of(cluster: &'a InlineCluster, hanging: bool) -> Self {
+        let layout = cluster.layout.as_ref();
+        Self {
+            text: cluster.text.as_str(),
+            script: layout.map_or(ScriptCategory::Latin, |layout| layout.script),
+            glyph: layout.map_or(0.0, |layout| layout.adjusted_glyph_width),
+            measured_glyph: layout.map_or(0.0, |layout| layout.measured_glyph_width),
+            width: cluster.width,
+            hangs: hanging && cluster.can_hang_line_end,
+            is_whitespace: cluster.is_whitespace,
+            plain: cluster.kind == InlineClusterKind::Grapheme,
+        }
+    }
+}
+
+/// The blank Word for Windows can take out of one mark, and how much of it
+/// trails the glyph. Half an em before an opening bracket and after a closing
+/// one, a comma or a full stop; a quarter on each side of `・：；`. `？ ！ ― …`
+/// and small kana give nothing. The blank before a mark that starts the line
+/// stays, and so does what pair kerning (`w:kern`) already took: of `。「`,
+/// `」、` or `）。「` one half-em is left, unkerned they give all of theirs.
+fn windows_punctuation_blank(mark: &WindowsSqueezeMark<'_>, first: bool) -> (f64, f64) {
+    let glyph = mark.glyph;
+    if !mark.plain
+        || mark.script != ScriptCategory::EastAsia
+        || !glyph.is_finite()
+        || glyph <= 0.0
+        // Already narrowed in place; not the full cells measured here.
+        || mark.measured_glyph - glyph > FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+    {
+        return (0.0, 0.0);
+    }
+    let (before, after) = if punctuation_blank_before(mark.text) {
+        (0.5, 0.0)
+    } else if punctuation_blank_after(mark.text) {
+        (0.0, 0.5)
+    } else if matches!(mark.text, "・" | "：" | "；") {
+        (0.25, 0.25)
+    } else {
+        return (0.0, 0.0);
+    };
+    let before = if first { 0.0 } else { before };
+    let kerned = (glyph - mark.width).max(0.0);
+    let total = ((before + after) * glyph - kerned).clamp(0.0, mark.width.max(0.0));
+    (total, (after * glyph).min(total))
+}
+
+/// What the punctuation of a Word for Windows line can give up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WindowsSqueezeBudget {
+    /// The blanks inside the line.
+    inner: f64,
+    /// The blank after the line's last mark, which Word drops whole.
+    final_blank: f64,
+    /// The rest of a last mark that may hang past the edge.
+    whole_hang: f64,
+    /// The widest East Asian glyph: the em the stretch is counted in.
+    east_asian_em: f64,
+}
+
+impl WindowsSqueezeBudget {
+    fn shrink(self) -> f64 {
+        self.inner + self.final_blank + self.whole_hang
+    }
+
+    fn of<'a>(marks: impl Iterator<Item = WindowsSqueezeMark<'a>>) -> Self {
+        let mut budget = Self::default();
+        let mut last = (0.0, 0.0, 0.0);
+        let mut first = true;
+        for mark in marks {
+            if mark.is_whitespace {
+                continue;
+            }
+            if mark.script == ScriptCategory::EastAsia && mark.glyph.is_finite() {
+                budget.east_asian_em = budget.east_asian_em.max(mark.glyph);
+            }
+            let (total, trailing) = windows_punctuation_blank(&mark, first);
+            first = false;
+            budget.inner += total;
+            last = (
+                total,
+                trailing,
+                if mark.hangs && trailing > 0.0 {
+                    (mark.width - trailing).max(0.0)
+                } else {
+                    0.0
+                },
+            );
+        }
+        budget.inner -= last.1;
+        budget.final_blank = last.1;
+        budget.whole_hang = last.2;
+        budget
+    }
+
+    fn of_line(line: &WrappedLine, style: &ParagraphStyle) -> Self {
+        let hanging = style.allows_hanging_punctuation_at(line.break_kind);
+        Self::of(
+            line.clusters
+                .iter()
+                .map(|cluster| WindowsSqueezeMark::of(cluster, hanging)),
+        )
+    }
+}
+
+/// What [`compress_windows_punctuation_on_completed_line`] can take out of
+/// `line`; nothing where it leaves the line alone.
+fn windows_squeeze_capacity(line: &WrappedLine, style: &ParagraphStyle) -> f64 {
+    if !line.tab_stops.is_empty()
+        || line
+            .clusters
+            .iter()
+            .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
+    {
+        return 0.0;
+    }
+    WindowsSqueezeBudget::of_line(line, style).shrink()
+}
+
+/// Whether Word for Windows keeps `candidate` on a justified
+/// `compressPunctuation` line it overflows by `overflow`; `slack` is the room
+/// left without it.
+///
+/// Word 16.0.19127 compares the two lines it could set: the longer one
+/// narrowed by `overflow` out of the blanks `S` its punctuation can give
+/// ([`WindowsSqueezeBudget`]), or the line broken at the last permitted place
+/// before the candidate and stretched by its slack `E` over `X`, a 64th of an
+/// em per gap between its characters. It narrows while `overflow <= S` and
+/// `overflow / S <= E / X`. Kinsoku only moves the earlier break: before `。`
+/// that may not start a line (`break_before_forbidden`) it is one character
+/// further back, so the line is narrowed much further than it otherwise would
+/// be (51 characters of the #2449 text without `w:kern`, 50 without kinsoku).
+///
+/// Sweeps of the column width in twips (10.5pt and 12pt ＭＳ 明朝, 50
+/// characters, `n` commas) put the largest narrowed overflow of a 240 twip
+/// 12pt cell at 96, 145, 160, 177, 185, 192 for `n` = 1..6; the rule gives 96,
+/// 137, 160, 174, 185, 192. Word's own values move in steps of a 30th of an
+/// em around it, which is not modelled.
+#[allow(clippy::too_many_arguments)]
+fn windows_squeeze_admits(
+    clusters: &[InlineCluster],
+    candidate: WindowsSqueezeMark<'_>,
+    overflow: f64,
+    slack: f64,
+    break_before_forbidden: bool,
+    style: &ParagraphStyle,
+) -> bool {
+    if !candidate.plain
+        || clusters
+            .iter()
+            .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
+    {
+        return false;
+    }
+    let trailing_whitespace = clusters
+        .iter()
+        .rev()
+        .take_while(|cluster| cluster.is_whitespace)
+        .count();
+    let mut characters = clusters.len() - trailing_whitespace;
+    // Pushed out, the candidate would leave the trailing spaces hanging and
+    // the line ending at its last character.
+    let mut slack = slack + trailing_whitespace_width(clusters);
+    if break_before_forbidden {
+        // The earlier line ends at the last break kinsoku permits.
+        loop {
+            if characters == 0 {
+                return false;
+            }
+            characters -= 1;
+            slack += clusters[characters].width;
+            if characters == 0
+                || !(clusters[characters].forbid_line_start
+                    || clusters[characters - 1].forbid_line_end)
+            {
+                break;
+            }
+        }
+    }
+    if characters == 0 || slack <= 0.0 {
+        return false;
+    }
+    let hanging = style.allows_hanging_punctuation_at(LineBreakKind::Soft);
+    let budget = WindowsSqueezeBudget::of(
+        clusters
+            .iter()
+            .map(|cluster| WindowsSqueezeMark::of(cluster, hanging))
+            .chain(std::iter::once(candidate)),
+    );
+    let shrink = budget.shrink();
+    if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
+        return false;
+    }
+    let stretch = (characters - 1) as f64 * budget.east_asian_em * MAC_INTER_CHARACTER_STRETCH_EM;
+    overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
+}
+
+/// Narrow the punctuation of a completed Word for Windows line to its width.
+/// No character is admitted and no break is moved.
+///
+/// Character positions in Word 16.0.19127 (10.5pt ＭＳ 明朝, four commas and a
+/// last `、` or `。`): an overflow the last mark's blank covers drops that
+/// blank whole and the line is then justified; a larger one is shared by the
+/// blanks inside the line, each giving the same part of its half-em, with the
+/// last mark left whole inside the edge. Only when those cannot take it does
+/// the last blank go too, and after that the mark hangs whole as it does
+/// without compression.
+fn compress_windows_punctuation_on_completed_line(
+    line: &mut WrappedLine,
+    style: &ParagraphStyle,
+    available: f64,
+    natural: f64,
+) {
+    if line.break_kind != LineBreakKind::Soft
+        || !line.tab_stops.is_empty()
+        || line
+            .clusters
+            .iter()
+            .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
+    {
+        return;
+    }
+    let overflow = natural - trailing_whitespace_width(&line.clusters) - available;
+    if !overflow.is_finite() || overflow <= WRAP_FIT_TOLERANCE_PX {
+        return;
+    }
+    let budget = WindowsSqueezeBudget::of_line(line, style);
+    let (terminal, inner) =
+        if budget.final_blank > 0.0 && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX {
+            (budget.final_blank, 0.0)
+        } else if overflow <= budget.inner + WRAP_FIT_TOLERANCE_PX {
+            (0.0, overflow)
+        } else if overflow <= budget.inner + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
+            (budget.final_blank, overflow - budget.final_blank)
+        } else if budget.whole_hang > 0.0 && overflow <= budget.shrink() + WRAP_FIT_TOLERANCE_PX {
+            // The whole mark hangs (`hanging_punctuation_width_px`); the blanks
+            // inside take what is left.
+            (
+                0.0,
+                (overflow - budget.final_blank - budget.whole_hang).max(0.0),
+            )
+        } else {
+            return;
+        };
+    let last = line
+        .clusters
+        .iter()
+        .rposition(|cluster| !cluster.is_whitespace);
+    let first = line
+        .clusters
+        .iter()
+        .position(|cluster| !cluster.is_whitespace);
+    let fraction = if budget.inner > f64::EPSILON {
+        (inner / budget.inner).min(1.0)
+    } else {
+        0.0
+    };
+    let hanging = style.allows_hanging_punctuation_at(line.break_kind);
+    for (index, cluster) in line.clusters.iter_mut().enumerate() {
+        if cluster.is_whitespace {
+            continue;
+        }
+        let (total, trailing) = windows_punctuation_blank(
+            &WindowsSqueezeMark::of(cluster, hanging),
+            Some(index) == first,
+        );
+        let (leading_cut, trailing_cut) = if Some(index) == last {
+            ((total - trailing) * fraction, terminal.min(trailing))
+        } else {
+            ((total - trailing) * fraction, trailing * fraction)
+        };
+        if leading_cut + trailing_cut <= 0.0 {
+            continue;
+        }
+        cluster.width = (cluster.width - leading_cut - trailing_cut).max(0.0);
+        if let Some(layout) = cluster.layout.as_mut() {
+            layout.leading_advance -= leading_cut;
+            layout.glyph_box_width = (layout.glyph_box_width - trailing_cut).max(0.0);
+        }
+    }
+}
+
 /// Update one completed line using the width from the existing space pass.
 /// No character is admitted and no break/range is moved.
 fn compress_mac_punctuation_on_completed_line(
@@ -12730,6 +13075,7 @@ fn compress_justified_word_spaces_to_available_width<
 
     let compress_punctuation = mac_squeeze_enabled(paragraph_style);
     let squeeze_punctuation = mac_punctuation_compression_enabled(paragraph_style);
+    let squeeze_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
     let base_available = column_right_edge - paragraph_style.right_indent - base_x;
     for (line_index, line) in lines.iter_mut().enumerate() {
         let available = paragraph_style
@@ -12831,6 +13177,14 @@ fn compress_justified_word_spaces_to_available_width<
             };
             shrink_tab_for_final_mark(line, paragraph_style, available, natural);
             compress_mac_punctuation_on_completed_line(line, paragraph_style, available, natural);
+        } else if overflow > f64::EPSILON && squeeze_windows_punctuation {
+            let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
+            compress_windows_punctuation_on_completed_line(
+                line,
+                paragraph_style,
+                available,
+                natural,
+            );
         }
     }
     Ok(())
@@ -14052,8 +14406,17 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                         - hang
                         <= effective_available + WRAP_FIT_TOLERANCE_PX
                 };
+            // So is a line Word for Windows narrows (`windows_squeeze_admits`).
+            let fits_with_windows_punctuation_squeeze = lines[line_index].break_kind
+                == LineBreakKind::Soft
+                && windows_punctuation_squeeze_enabled(paragraph_style)
+                && width
+                    - trailing_whitespace_width(&lines[line_index].clusters)
+                    - windows_squeeze_capacity(&lines[line_index], paragraph_style)
+                    <= effective_available + WRAP_FIT_TOLERANCE_PX;
             if fits_with_justified_space_shrink
                 || fits_with_mac_punctuation_squeeze
+                || fits_with_windows_punctuation_squeeze
                 || lines[line_index].hanging_windows_float_mark_width_px(
                     paragraph_style,
                     base_available,
@@ -18016,8 +18379,8 @@ mod tests {
             .take(128)
             .collect();
         let kanji = "漢".repeat(128);
-        // A justified compressPunctuation paragraph is left out: Word also
-        // narrows punctuation to admit more characters there (58 kerned).
+        // A justified compressPunctuation paragraph also narrows punctuation:
+        // `windows_justified_compress_punctuation_ends_lines_as_word_does`.
         let cases = [
             ("left", Some("compressPunctuation")),
             ("left", Some("doNotCompress")),
@@ -18056,6 +18419,189 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn windows_justified_compress_punctuation_ends_lines_as_word_does() {
+        // Word for Windows 16.0.19127, compatibility mode 15, 10.5pt ＭＳ 明朝,
+        // `JustificationMode` compress; line ends by
+        // wdFirstCharacterLineNumber and positions by
+        // wdHorizontalPositionRelativeToPage. Column widths are in twips.
+        use crate::line_metrics::WordLayoutPlatform;
+        let descriptor = "10.50pt 'MS Mincho', serif";
+        let wrap = |text: &str,
+                    kerning: bool,
+                    kinsoku: bool,
+                    control: &str,
+                    alignment: &str,
+                    column_twips: f64| {
+            let mut ctx = TestContext::new(14.0);
+            ctx.style = ResolvedRunStyle::new(
+                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, kerning, None,
+            );
+            let mut paragraph = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Windows,
+                enable_line_break_rules: true,
+                alignment: alignment.into(),
+                ..Default::default()
+            };
+            paragraph.east_asian_rules.use_east_asian_layout = true;
+            paragraph.east_asian_rules.kinsoku = Some(kinsoku);
+            paragraph.east_asian_rules.overflow_punctuation = Some(true);
+            paragraph.east_asian_rules.character_spacing_control = Some(control.into());
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    east_asia_language: Some(Rc::from("ja-JP")),
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            wrap_text_into_lines(&ctx, text, &[run], 0.0, &paragraph, 0, column_twips / 15.0)
+                .unwrap()
+        };
+        let first_line = |text: &str, kerning, kinsoku, control, alignment, column_twips| {
+            let lines = wrap(text, kerning, kinsoku, control, alignment, column_twips);
+            text[..lines[1].clusters[0].start].chars().count()
+        };
+        let squeezed = |text: &str, kerning, kinsoku, column_twips| {
+            first_line(
+                text,
+                kerning,
+                kinsoku,
+                "compressPunctuation",
+                "both",
+                column_twips,
+            )
+        };
+        let marks = |positions: &[usize], marks: &[&str]| {
+            let mut text = vec!["漢"; 128];
+            for (index, position) in positions.iter().enumerate() {
+                text[*position] = marks[index.min(marks.len() - 1)];
+            }
+            text.concat()
+        };
+
+        // #2449: the A4 column of 10467 twips.
+        let punctuation: String = "「実験」、句読点。（確認）。"
+            .repeat(13)
+            .chars()
+            .take(128)
+            .collect();
+        for (kerning, kinsoku, expected) in [
+            // 実 follows 「, which may not end the line; kerned pairs keep
+            // one blank each, so 2.2pt is a small part of what they give.
+            (true, true, 58),
+            (true, false, 58),
+            // 。 may not start the next line: 49 characters stretched 8.85pt
+            // or 51 narrowed 12.15pt, and Word narrows.
+            (false, true, 51),
+            // 点 may: 50 narrowed 1.65pt, not 51 narrowed 12.15pt.
+            (false, false, 50),
+        ] {
+            assert_eq!(
+                squeezed(&punctuation, kerning, kinsoku, 10467.0),
+                expected,
+                "{kerning} {kinsoku}"
+            );
+        }
+
+        // Fifty characters fill 10500 twips. Word keeps the fiftieth in a
+        // column down to 10417 twips with one comma on the line, 10381 with
+        // two, 10349 with four, 10325 with eight; never without one.
+        let one = marks(&[20], &["、"]);
+        let two = marks(&[10, 30], &["、"]);
+        let four = marks(&[10, 20, 30, 40], &["、"]);
+        let eight = marks(&[5, 10, 15, 20, 25, 30, 35, 40], &["、"]);
+        for (text, column, expected) in [
+            (&one, 10440.0, 50),
+            (&one, 10395.0, 49),
+            (&two, 10402.0, 50),
+            (&two, 10360.0, 49),
+            (&four, 10370.0, 50),
+            (&four, 10328.0, 49),
+            (&eight, 10346.0, 50),
+            (&eight, 10304.0, 49),
+            (&marks(&[], &[]), 10480.0, 49),
+            // No blank beside a full-width exclamation mark.
+            (&marks(&[20], &["！"]), 10480.0, 49),
+            // A closing bracket, a centred mark and an opening bracket give
+            // half an em like the comma.
+            (&marks(&[20], &["）"]), 10440.0, 50),
+            (&marks(&[20], &["・"]), 10440.0, 50),
+            (&marks(&[20], &["「"]), 10440.0, 50),
+            (&marks(&[20], &["「"]), 10395.0, 49),
+            // The blank before a bracket that starts the line stays.
+            (&marks(&[0], &["「"]), 10480.0, 49),
+        ] {
+            assert_eq!(
+                squeezed(text, false, false, column),
+                expected,
+                "{text} {column}"
+            );
+        }
+        // Only a justified compressPunctuation paragraph is narrowed.
+        for (control, alignment) in [("compressPunctuation", "left"), ("doNotCompress", "both")] {
+            assert_eq!(
+                first_line(&eight, false, false, control, alignment, 10480.0),
+                49,
+                "{control} {alignment}"
+            );
+        }
+
+        // Kinsoku and `w:overflowPunct` on. Four commas and a last 、 that may
+        // not start a line: Word keeps it while the commas can take the
+        // overflow (250 twips of their 420), but not 400 twips against the 20
+        // the 48 character line would be stretched by.
+        let closing = marks(&[10, 20, 30, 40, 49], &["、"]);
+        assert_eq!(squeezed(&closing, false, true, 10400.0), 50);
+        assert_eq!(squeezed(&closing, false, true, 10250.0), 50);
+        assert_eq!(squeezed(&closing, false, true, 10100.0), 48);
+        // The same with 。 after fifty characters.
+        let stop = marks(&[10, 20, 30, 40, 50], &["、", "、", "、", "、", "。"]);
+        for column in [10600.0, 10510.0, 10400.0] {
+            assert_eq!(squeezed(&stop, false, true, column), 51, "{column}");
+        }
+        // Without a comma the 。 hangs whole, as it does uncompressed.
+        let lone = marks(&[50], &["。"]);
+        for column in [10600.0, 10510.0] {
+            assert_eq!(squeezed(&lone, false, true, column), 51, "{column}");
+        }
+
+        // Positions: the commas share the overflow and the last mark keeps its
+        // cell inside the edge (10.5pt → 8.25pt commas in a 10510 twip column).
+        let width = |cluster: &InlineCluster| cluster.width;
+        let lines = wrap(&stop, false, true, "compressPunctuation", "both", 10510.0);
+        let line = &lines[0].clusters;
+        let natural: f64 = line.iter().map(width).sum();
+        assert!((natural - 10510.0 / 15.0).abs() < 0.01, "{natural}");
+        let cell = line[0].width;
+        for index in [10, 20, 30, 40] {
+            assert!(
+                (line[index].width - (cell - (51.0 * cell - 10510.0 / 15.0) / 4.0)).abs() < 0.01,
+                "{index} {}",
+                line[index].width
+            );
+        }
+        assert!((line[50].width - cell).abs() < 1e-9);
+        // An overflow the last mark's blank covers drops that blank whole
+        // (10400 twips: the commas keep 10.5pt, 、 starts 5.25pt from the edge).
+        // Checked 20 twips wider: this layout's 10.5pt cell is 0.1 twip over
+        // Word's 210, which puts 10400 just past the half-em.
+        let lines = wrap(
+            &closing,
+            false,
+            true,
+            "compressPunctuation",
+            "both",
+            10420.0,
+        );
+        let line = &lines[0].clusters;
+        assert!((line[10].width - cell).abs() < 1e-9);
+        assert!(
+            (line[49].width - cell * 0.5).abs() < 0.01,
+            "{}",
+            line[49].width
+        );
     }
 
     #[test]
