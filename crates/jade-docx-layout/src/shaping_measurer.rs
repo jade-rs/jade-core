@@ -501,12 +501,19 @@ impl ShapingMeasurer {
             == crate::line_metrics::WordLayoutPlatform::Windows
             && (face.family.eq_ignore_ascii_case("Aptos")
                 || face.family.eq_ignore_ascii_case("Aptos Display")
-                || face.family.eq_ignore_ascii_case("Arial"))
+                || face.family.eq_ignore_ascii_case("Arial")
+                || face.family.eq_ignore_ascii_case("Times New Roman")
+                || face.family.eq_ignore_ascii_case("Courier New"))
         {
             // The original Windows Word compatibility/style/number-spacing
             // controls and long Arial text use the requested size for these actual faces. The
             // 18.66px truncation at 14pt accumulates false narrowing. Base
             // this on the selected face, not a missing requested family.
+            // Word 16.0.19127.20936 draws Times New Roman and Courier New
+            // the same way: the device advances of an 8pt or 14pt line add
+            // up to within a 600dpi pixel of its advances at the exact size
+            // (66.67 and 116.67 pixels per em), two to three pixels more
+            // than at the truncated one.
             points_to_px(size_pt)
         } else {
             self.font_size_px(size_pt)
@@ -1108,6 +1115,24 @@ mod tests {
                 .measure_text("AV", &format!("14pt '{family}'"))
                 .unwrap();
             assert!((exact14 / normal12 - 14.0 / 12.0).abs() < 1e-12);
+        }
+        // Times New Roman and Courier New: 8pt is 10.6667px and 14pt is
+        // 18.6667px, neither truncated to two decimals.
+        for family in ["Times New Roman", "Courier New"] {
+            measurer
+                .register_font_path(
+                    family,
+                    400,
+                    RegisteredFontStyle::Normal,
+                    bundled_font_path("NotoSansJP-Regular.ttf"),
+                )
+                .unwrap();
+            for size in [8.0, 14.0] {
+                let exact = measurer
+                    .measure_text("AV", &format!("{size}pt '{family}'"))
+                    .unwrap();
+                assert!((exact / normal12 - size / 12.0).abs() < 1e-12, "{family} {size}");
+            }
         }
         set_word_layout_platform(WordLayoutPlatform::Mac);
         for family in ["Aptos", "Aptos Display", "Arial", "Noto Sans JP"] {
