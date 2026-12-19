@@ -8,7 +8,8 @@ use jade_docx_layout::line_metrics::{
     set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
 };
 
-const TIMES: &str = r#"<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>"#;
+const TIMES: &str =
+    r#"<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>"#;
 
 fn run(text: &str, properties: &str) -> String {
     format!(
@@ -40,7 +41,9 @@ fn build_docx(body: &str) -> Vec<u8> {
     let document_rels = format!(
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{RELS}/settings" Target="settings.xml"/></Relationships>"#
     );
-    let document = format!(r#"<w:document xmlns:w="{W}"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#);
+    let document = format!(
+        r#"<w:document xmlns:w="{W}"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+    );
     let settings = format!(
         r#"<w:settings xmlns:w="{W}"><w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#
     );
@@ -114,9 +117,15 @@ fn windows_auto_lines_take_the_fonts_set_on_them() {
         paragraph(240, &run("Plain", ""))
     );
     let heights = heights(&body);
-    assert!((heights[0] - (41.4 + 2.0 * 13.8)).abs() < 0.1, "{heights:?}");
+    assert!(
+        (heights[0] - (41.4 + 2.0 * 13.8)).abs() < 0.1,
+        "{heights:?}"
+    );
     assert!((heights[1] - 13.8).abs() < 0.1, "{heights:?}");
-    assert!((heights[2] - 1.5 * (41.4 + 2.0 * 13.8)).abs() < 0.1, "{heights:?}");
+    assert!(
+        (heights[2] - 1.5 * (41.4 + 2.0 * 13.8)).abs() < 0.1,
+        "{heights:?}"
+    );
 }
 
 /// `w:position` grows a line by what leaves the unshifted box, keeps the
@@ -131,7 +140,10 @@ fn windows_positioned_text_grows_the_line_outside_the_multiple() {
         "{plain}{}{}{}{}{plain}",
         paragraph(240, &run("Raised", raised)),
         paragraph(240, &run("Lowered", lowered)),
-        paragraph(480, &format!("{}{}", run("Raised ", raised), run("plain", ""))),
+        paragraph(
+            480,
+            &format!("{}{}", run("Raised ", raised), run("plain", ""))
+        ),
         paragraph(
             480,
             &format!("{}{}", run("Lowered ", lowered), run("plain", ""))
@@ -141,10 +153,19 @@ fn windows_positioned_text_grows_the_line_outside_the_multiple() {
     let single = heights[0];
     assert!((single - 13.8).abs() < 0.1, "{heights:?}");
     // Times New Roman 12pt: 11.2pt above the baseline, 2.6pt below.
-    assert!((heights[1] - (single + 12.0 - 2.6)).abs() < 0.15, "{heights:?}");
+    assert!(
+        (heights[1] - (single + 12.0 - 2.6)).abs() < 0.15,
+        "{heights:?}"
+    );
     assert!((heights[2] - (12.0 + 2.6)).abs() < 0.15, "{heights:?}");
-    assert!((heights[3] - (2.0 * single + 12.0)).abs() < 0.15, "{heights:?}");
-    assert!((heights[4] - (2.0 * single + 12.0)).abs() < 0.15, "{heights:?}");
+    assert!(
+        (heights[3] - (2.0 * single + 12.0)).abs() < 0.15,
+        "{heights:?}"
+    );
+    assert!(
+        (heights[4] - (2.0 * single + 12.0)).abs() < 0.15,
+        "{heights:?}"
+    );
 }
 
 /// Word for Mac keeps its own line box: the raised text adds its whole

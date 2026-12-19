@@ -732,7 +732,11 @@ mod tests {
             .into_iter()
             .filter_map(|(text, lines)| {
                 let (top, fragments) = lines.first()?.clone();
-                Some((text, top, fragments.first().map_or(0, |fragment| fragment.2)))
+                Some((
+                    text,
+                    top,
+                    fragments.first().map_or(0, |fragment| fragment.2),
+                ))
             })
             .collect()
     }
@@ -812,8 +816,9 @@ mod tests {
                 spaced("", "", &text_run("Next")),
             )
         };
-        let rendered_on_windows =
-            |middle: &str| with_platform(WordLayoutPlatform::Windows, || rendered(&document(middle)));
+        let rendered_on_windows = |middle: &str| {
+            with_platform(WordLayoutPlatform::Windows, || rendered(&document(middle)))
+        };
         let without = rendered_on_windows("");
         let hidden = rendered_on_windows(&spaced(
             r#"<w:spacing w:before="480" w:after="480"/>"#,

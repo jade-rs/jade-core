@@ -622,10 +622,10 @@ mod recording_host;
 mod run_style_key;
 #[cfg(test)]
 mod section_tests;
-#[cfg(test)]
-mod windows_line_box_tests;
 mod structure;
 mod table;
+#[cfg(test)]
+mod windows_line_box_tests;
 pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
 mod table_edit_reopen_layout_tests;
@@ -27426,12 +27426,8 @@ where
             if let Some(multiple) =
                 jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
             {
-                paragraph_style.windows_auto_line_sizing = self.windows_auto_line_sizing(
-                    &layout_text,
-                    &run_styles,
-                    multiple,
-                    line_height,
-                );
+                paragraph_style.windows_auto_line_sizing =
+                    self.windows_auto_line_sizing(&layout_text, &run_styles, multiple, line_height);
             }
         }
         // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
@@ -31193,7 +31189,8 @@ where
             let extent = match previous {
                 Some((properties, extent))
                     if !visible
-                        || properties.map(Rc::as_ptr) == run.properties.as_ref().map(Rc::as_ptr) =>
+                        || properties.map(Rc::as_ptr)
+                            == run.properties.as_ref().map(Rc::as_ptr) =>
                 {
                     extent
                 }
@@ -31216,10 +31213,7 @@ where
                         .word_run_faces(&style.resolved, east_asian_faces_size_lines)
                         .run_vertical_extent_pt(slots, word_run_border_extent_pt(properties))
                         .ok()??;
-                    (
-                        points_to_px(ascent),
-                        points_to_px(descent),
-                    )
+                    (points_to_px(ascent), points_to_px(descent))
                 }
             };
             if visible {
@@ -35005,8 +34999,7 @@ where
                 && prepared_segments.iter().any(|prepared| {
                     sizes_line(prepared)
                         && !segment_text_is_whitespace(&prepared.segment.text)
-                        && (prepared.style.baseline_shift_px - prepared.style.script_shift_px)
-                            .abs()
+                        && (prepared.style.baseline_shift_px - prepared.style.script_shift_px).abs()
                             > 1e-6
                 });
             if windows_positioned_text {
@@ -74266,8 +74259,8 @@ mod tests {
         let saved = word_layout_platform();
         set_word_layout_platform(WordLayoutPlatform::Windows);
         let sizes: Vec<f32> = [
-            4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 13.0, 14.0, 16.0, 18.0,
-            20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0,
+            4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 13.0, 14.0, 16.0,
+            18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0,
         ]
         .into_iter()
         .map(small_caps_font_size)
