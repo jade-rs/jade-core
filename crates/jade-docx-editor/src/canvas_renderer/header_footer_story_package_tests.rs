@@ -1119,6 +1119,56 @@ fn render_story_package(package: &[u8]) -> Recording {
     recording
 }
 
+/// Word for Windows ends the body above everything the footer story holds,
+/// a paragraph's space before included: with 30pt before a one-line footer
+/// 36pt above the page's end, the body stops short of its 72pt margin. Word
+/// for Mac keeps the per-line estimate, which leaves this body its margin.
+#[test]
+fn windows_body_ends_above_a_footer_paragraphs_space_before() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+    let paragraphs: String = (0..80)
+        .map(|index| format!("<w:p><w:r><w:t>Line {index}</w:t></w:r></w:p>"))
+        .collect();
+    let body = format!(
+        r#"{paragraphs}<w:sectPr>{STORY_REFERENCES}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#
+    );
+    let package = story_package(
+        &body,
+        "<w:p><w:r><w:t>Header</w:t></w:r></w:p>",
+        r#"<w:p><w:pPr><w:spacing w:before="600"/></w:pPr><w:r><w:t>Footer</w:t></w:r></w:p>"#,
+    );
+    let body_bottom = |platform| {
+        set_word_layout_platform(platform);
+        let recording = render_story_package(&package);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let renderer = &recording.renderer;
+        let bottom = renderer
+            .layout_debug_lines()
+            .iter()
+            .filter(|line| line.page == 0 && line.text.starts_with("Line"))
+            .map(|line| line.top + line.height)
+            .fold(0.0, f64::max);
+        let footer_height = renderer.header_footer_extent_for_page(0).1;
+        (bottom, footer_height, renderer.page_height)
+    };
+    let (windows_bottom, windows_footer, page_height) = body_bottom(WordLayoutPlatform::Windows);
+    let (mac_bottom, mac_footer, _) = body_bottom(WordLayoutPlatform::Mac);
+    let margin_edge = page_height - 96.0;
+    let footer_height = windows_footer.expect("the Windows footer is measured");
+    // 30pt before and one line.
+    assert!(footer_height > 40.0 + 12.0, "footer height {footer_height}");
+    let footer_top = page_height - 48.0 - footer_height;
+    assert!(footer_top < margin_edge);
+    assert!(
+        windows_bottom <= footer_top + 0.01,
+        "body ends at {windows_bottom}, footer story starts at {footer_top}"
+    );
+    assert!(windows_bottom > footer_top - 30.0);
+    assert_eq!(mac_footer, None);
+    assert!(mac_bottom > footer_top && mac_bottom <= margin_edge + 0.01);
+}
+
 /// A header linked from a section with narrower text ends its right tab at
 /// that section's right margin, as Word for Windows paints it: the stop the
 /// first section wrote (6.5in) lies beyond the second section's margin.

@@ -53058,6 +53058,11 @@ where
     /// cannot move the body (a two-line 7pt/10.5pt footer in
     /// `trust-beneficiary-sale-keep-next` is estimated 30pt but lays out 22pt
     /// and leaves the body its full bottom margin, as Word for Mac 16.113 does).
+    ///
+    /// Word for Windows is always measured: the estimate counts one line a
+    /// paragraph, and Word 16.0.19127 also ends the body above a footer
+    /// paragraph's wrapped lines and its space before and after (a 12pt line
+    /// with 30pt before ends the body 43.8pt above the footer distance).
     fn measure_page_footer(&mut self) -> Result<(), JsValue> {
         let estimate = self
             .active_footer_lines()
@@ -53081,7 +53086,9 @@ where
                 }
             });
         let margin_edge = self.page_height - self.margin_bottom;
-        if self.footer_edit_content_bottom() - estimate >= margin_edge {
+        let estimated_only = jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        if estimated_only && self.footer_edit_content_bottom() - estimate >= margin_edge {
             return Ok(());
         }
         let Some(body) = self
