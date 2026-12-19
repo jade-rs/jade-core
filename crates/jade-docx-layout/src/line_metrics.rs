@@ -597,7 +597,10 @@ const WINDOWS_ARIAL_SCRIPT_MOVES: [[[u8; 49]; 2]; 4] = [
 // Windows Word 16.0.19127.20936: independent 6–30pt sweeps, all four
 // weights/slants. Families: Century, Calibri, Yu Mincho, MS Mincho.
 // Sizes and moves are half points; never use these Windows traces on Mac.
-const WINDOWS_MEASURED_SCRIPT_SIZES: [[u8; 49]; 4] = [
+// Times New Roman and Courier New follow from the same build's 6–30pt
+// sweeps of ten capitals beside unshifted text: both draw at Century's
+// sizes, and 12pt Times New Roman rises 4.5pt and drops 1pt.
+const WINDOWS_MEASURED_SCRIPT_SIZES: [[u8; 49]; 6] = [
     [
         8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 21, 22,
         23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37,
@@ -617,9 +620,19 @@ const WINDOWS_MEASURED_SCRIPT_SIZES: [[u8; 49]; 4] = [
         7, 8, 8, 9, 10, 10, 11, 11, 12, 13, 13, 14, 14, 15, 16, 16, 17, 17, 18, 19, 19, 20, 20, 21,
         22, 22, 23, 23, 24, 25, 25, 26, 26, 27, 28, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35,
         35, 36,
+    ],
+    [
+        8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 21, 22,
+        23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37,
+        38, 38, 39,
+    ],
+    [
+        8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 21, 22,
+        23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37,
+        38, 38, 39,
     ],
 ];
-const WINDOWS_MEASURED_SCRIPT_MOVES: [[[[u8; 49]; 2]; 4]; 4] = [
+const WINDOWS_MEASURED_SCRIPT_MOVES: [[[[u8; 49]; 2]; 4]; 6] = [
     [
         [
             [
@@ -801,6 +814,98 @@ const WINDOWS_MEASURED_SCRIPT_MOVES: [[[[u8; 49]; 2]; 4]; 4] = [
             [
                 2, 2, 2, 1, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 2, 3, 3, 3, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4,
                 5, 5, 5, 5, 6, 5, 5, 6, 6, 6, 5, 6, 6, 6, 7, 6, 6, 7, 7, 7, 7,
+            ],
+        ],
+    ],
+    [
+        [
+            [
+                4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13,
+                13, 14, 15, 15, 14, 15, 15, 15, 16, 16, 16, 17, 17, 18, 18, 19, 20, 20, 20, 21, 21,
+                20, 21, 21,
+            ],
+            [
+                1, 1, 1, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 2, 3, 2, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 4, 4, 3, 3, 4, 4, 4, 4, 3, 4, 5, 4, 4, 4,
+            ],
+        ],
+        [
+            [
+                5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 11, 12, 12, 13, 12, 12, 13,
+                14, 13, 14, 14, 14, 15, 15, 16, 17, 17, 17, 18, 18, 19, 19, 19, 20, 20, 20, 21, 20,
+                20, 21, 21,
+            ],
+            [
+                1, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 4, 4, 4, 3, 3, 4, 4, 4, 4, 5, 4, 4, 4, 4, 5, 5, 5,
+            ],
+        ],
+        [
+            [
+                4, 5, 5, 5, 6, 6, 6, 7, 7, 8, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13,
+                13, 14, 15, 15, 14, 15, 15, 15, 16, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20,
+                20, 21, 21,
+            ],
+            [
+                1, 1, 1, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 2, 3, 2, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 4, 4, 3, 3, 5, 3, 4, 4,
+            ],
+        ],
+        [
+            [
+                5, 5, 4, 5, 6, 6, 6, 7, 7, 8, 9, 8, 8, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 12,
+                13, 13, 13, 14, 15, 15, 15, 16, 15, 17, 16, 16, 17, 17, 18, 18, 18, 19, 20, 20, 21,
+                21, 20, 22, 22,
+            ],
+            [
+                1, 1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 4, 4, 4, 3, 3, 4, 4, 4, 4, 5, 4, 4, 4, 4, 4, 5, 5,
+            ],
+        ],
+    ],
+    [
+        [
+            [
+                3, 5, 4, 4, 5, 5, 5, 6, 5, 6, 7, 6, 6, 7, 7, 7, 8, 8, 9, 9, 9, 9, 9, 10, 10, 11,
+                10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 13, 14, 15, 14, 15, 15, 16, 17, 16, 16,
+                17, 17,
+            ],
+            [
+                1, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 3, 3, 3, 2, 3, 3, 3, 4, 4, 4, 3, 4,
+                4, 4, 5, 4, 4, 4, 5, 5, 5, 4, 5, 5, 5, 6, 5, 5, 5, 6, 6, 6, 5,
+            ],
+        ],
+        [
+            [
+                4, 5, 3, 4, 4, 5, 5, 6, 5, 7, 7, 6, 7, 8, 8, 8, 9, 8, 9, 10, 8, 10, 11, 11, 11, 11,
+                11, 12, 12, 11, 12, 12, 12, 14, 14, 14, 14, 15, 16, 15, 15, 15, 15, 16, 17, 17, 17,
+                18, 17,
+            ],
+            [
+                2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 3, 3, 3, 4, 4, 3, 4, 4, 4, 4, 5,
+                4, 4, 5, 5, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 5, 6, 6, 6, 7, 7, 6,
+            ],
+        ],
+        [
+            [
+                4, 5, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7, 8, 7, 8, 8, 8, 8, 8, 9, 10, 10, 10, 10,
+                10, 11, 10, 11, 12, 12, 11, 13, 13, 13, 14, 14, 14, 14, 14, 15, 15, 15, 16, 16, 16,
+                17, 16,
+            ],
+            [
+                1, 2, 1, 1, 2, 2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 3, 4,
+                4, 4, 5, 4, 4, 4, 5, 5, 5, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 5,
+            ],
+        ],
+        [
+            [
+                3, 4, 4, 4, 5, 6, 5, 6, 6, 6, 7, 8, 6, 7, 7, 8, 9, 8, 9, 9, 9, 10, 10, 10, 10, 11,
+                11, 12, 12, 12, 13, 12, 13, 14, 14, 14, 15, 14, 15, 15, 15, 16, 16, 16, 17, 17, 17,
+                18, 18,
+            ],
+            [
+                2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 3, 3, 3, 4, 4, 3, 4, 4, 4, 4, 5,
+                4, 4, 5, 5, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 5, 6, 6, 6, 7, 7, 6,
             ],
         ],
     ],
@@ -819,6 +924,8 @@ fn windows_measured_script_face(stack: &str) -> Option<usize> {
         "calibri" => Some(1),
         "yu mincho" | "yumincho" | "游明朝" => Some(2),
         "ms mincho" | "ＭＳ 明朝" | "ＭＳ明朝" | "ms 明朝" => Some(3),
+        "times new roman" => Some(4),
+        "courier new" => Some(5),
         _ => None,
     }
 }
@@ -853,7 +960,8 @@ fn is_windows_arial_script(latin_ascii_stack: &str) -> bool {
 
 /// Windows Arial and the four-family 16.0.19127.20936 sweeps retain normal
 /// line pitch for raised/lowered text. All 1,568 script rows have exactly
-/// the same baseline/page as their controls. Explicit `w:position` still
+/// the same baseline/page as their controls. The Times New Roman and
+/// Courier New sweeps (784 more rows) agree. Explicit `w:position` still
 /// contributes to line height; the established Mac policy is unchanged.
 pub fn word_ignores_script_shift_for_line_height(latin_ascii_stack: &str) -> bool {
     word_layout_platform() == WordLayoutPlatform::Mac
@@ -6047,6 +6155,75 @@ mod tests {
         assert_eq!(
             word_shifted_script_size_pt(20.0, "Unknown Test Face"),
             20.0 * 0.66
+        );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_times_and_courier_scripts_follow_their_word_sweeps() {
+        use super::*;
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // (family, size, bold, italic, script size, raise, drop) in points.
+        for (family, size, bold, italic, script, raise, drop) in [
+            (
+                "Times New Roman",
+                12.0_f32,
+                false,
+                false,
+                8.0_f32,
+                4.5_f32,
+                1.0_f32,
+            ),
+            (
+                "'Times New Roman', serif",
+                12.0,
+                false,
+                false,
+                8.0,
+                4.5,
+                1.0,
+            ),
+            ("Times New Roman", 6.0, false, false, 4.0, 2.0, 0.5),
+            ("Times New Roman", 10.0, false, false, 6.5, 3.5, 1.0),
+            ("Times New Roman", 12.0, true, false, 8.0, 4.0, 0.5),
+            ("Times New Roman", 11.0, false, true, 7.0, 4.5, 1.0),
+            ("Times New Roman", 30.0, true, true, 19.5, 11.0, 2.5),
+            ("Courier New", 12.0, false, false, 8.0, 3.0, 1.0),
+            ("Courier New", 10.0, true, false, 6.5, 2.5, 1.0),
+            ("Courier New", 30.0, false, true, 19.5, 8.0, 2.5),
+        ] {
+            assert_eq!(
+                word_shifted_script_size_pt(size, family),
+                script,
+                "{family} {size}"
+            );
+            for (superscript, expected) in [(true, raise), (false, drop)] {
+                assert_eq!(
+                    word_script_baseline_offset_for_style_pt(
+                        size,
+                        family,
+                        superscript,
+                        bold,
+                        italic
+                    ),
+                    expected,
+                    "{family} {size} bold {bold} italic {italic} superscript {superscript}"
+                );
+            }
+            assert!(word_ignores_script_shift_for_line_height(family));
+        }
+        // Outside the sweep the Windows fallback remains.
+        assert_eq!(
+            word_shifted_script_size_pt(40.0, "Times New Roman"),
+            40.0 * 0.66
+        );
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(word_shifted_script_size_pt(12.0, "Times New Roman"), 8.0);
+        assert_eq!(
+            word_script_baseline_offset_pt(12.0, "Times New Roman", true),
+            ((12.0_f64 * f64::from(WINDOWS_SUPERSCRIPT_RAISE_EM) * 2.0 + 1e-6).round() / 2.0)
+                as f32
         );
         set_word_layout_platform(previous);
     }
