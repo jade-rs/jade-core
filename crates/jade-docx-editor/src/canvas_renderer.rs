@@ -31179,17 +31179,19 @@ where
         let mut runs = Vec::with_capacity(run_styles.len());
         let mut tallest = (0.0_f64, 0.0_f64);
         let mut mixed = false;
-        let mut previous: Option<(Option<&Rc<RunProperties>>, (f64, f64))> = None;
+        // The properties and box of the last run that showed text.
+        let mut previous_properties: Option<&Rc<RunProperties>> = None;
+        let mut previous_extent: Option<(f64, f64)> = None;
         for run in run_styles {
             if run.inline_object.is_some() {
                 return None;
             }
             let text = layout_text.get(run.start..run.end)?;
             let visible = text.chars().any(|ch| !ch.is_whitespace());
-            let extent = match previous {
-                Some((properties, extent))
+            let extent = match previous_extent {
+                Some(extent)
                     if !visible
-                        || properties.map(Rc::as_ptr)
+                        || previous_properties.map(Rc::as_ptr)
                             == run.properties.as_ref().map(Rc::as_ptr) =>
                 {
                     extent
@@ -31217,8 +31219,9 @@ where
                 }
             };
             if visible {
-                mixed |= previous.is_some_and(|(_, earlier)| earlier != extent);
-                previous = Some((run.properties.as_ref(), extent));
+                mixed |= previous_extent.is_some_and(|earlier| earlier != extent);
+                previous_properties = run.properties.as_ref();
+                previous_extent = Some(extent);
                 tallest = (tallest.0.max(extent.0), tallest.1.max(extent.1));
             }
             runs.push(jade_docx_layout::line_wrap::WindowsAutoLineRun {
