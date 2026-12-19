@@ -6895,14 +6895,18 @@ where
         if self.spacing_scan_from_story {
             return self.contextual_suppress_before.contains(&index);
         }
-        index.checked_sub(1).is_some_and(|upper| {
-            contextual_spacing_suppression_at(
+        let Some(upper) = index.checked_sub(1) else {
+            return story_opens_without_auto_space_before(
                 self.spacing_scan_body_elements(),
-                upper,
                 self.document_html_auto_spacing,
-            )
-            .0
-        })
+            );
+        };
+        contextual_spacing_suppression_at(
+            self.spacing_scan_body_elements(),
+            upper,
+            self.document_html_auto_spacing,
+        )
+        .0
     }
 
     /// Whether the paragraph at `index` drops its space after
@@ -56945,12 +56949,30 @@ fn html_auto_spacing_suppression(upper: &Paragraph, lower: &Paragraph) -> (bool,
     )
 }
 
+/// Whether the paragraph that opens a story drops its auto space before.
+/// With HTML auto spacing the top margin of the first block collapses into
+/// the top of the story, as it does into an HTML body: Word for Windows
+/// 16.0.19127.20936 starts a document or a header whose first paragraph has
+/// `w:beforeAutospacing` right at the top of its area, 14pt above where the
+/// same paragraph with an explicit 14pt `w:before` starts. A paragraph that
+/// follows an empty one, or that begins a later next-page section, keeps it.
+fn story_opens_without_auto_space_before(elements: &[BodyElement], html_auto_spacing: bool) -> bool {
+    html_auto_spacing
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && matches!(elements.first(), Some(BodyElement::Paragraph(first))
+            if paragraph_spacing(first).is_some_and(|spacing| spacing.before_auto))
+}
+
 fn compute_contextual_spacing_suppression(
     elements: &[BodyElement],
     html_auto_spacing: bool,
 ) -> (ElementIndexSet, ElementIndexSet) {
     let mut suppress_before = ElementIndexSet::default();
     let mut suppress_after = ElementIndexSet::default();
+    if story_opens_without_auto_space_before(elements, html_auto_spacing) {
+        suppress_before.insert(0);
+    }
     for index in 1..elements.len() {
         let (before, after) =
             contextual_spacing_suppression_at(elements, index - 1, html_auto_spacing);
@@ -90111,6 +90133,59 @@ mod tests {
         let (before, after) = compute_contextual_spacing_suppression(&plain, true);
         assert!(before.is_empty());
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn windows_story_opening_paragraph_drops_its_auto_space_before() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        fn para(before_auto: bool) -> BodyElement {
+            BodyElement::Paragraph(Box::new(Paragraph {
+                runs: Vec::new(),
+                properties: Some(ParagraphProperties {
+                    spacing: Some(jade_docx_reader::Spacing {
+                        before: Some(14.0),
+                        before_auto,
+                        ..Default::default()
+                    }),
+                    ..ParagraphProperties::default()
+                }),
+                node_id: None,
+                comment_ranges: Vec::new(),
+                comment_markers: Vec::new(),
+            }))
+        }
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let auto_first = vec![para(true), para(true)];
+        let (before, _) = compute_contextual_spacing_suppression(&auto_first, true);
+        assert!(before.contains(&0), "the opening auto space collapses");
+        assert!(!before.contains(&1), "a later paragraph keeps its own");
+        let (mut renderer, _) = recording_renderer();
+        renderer.last_document = Some(Rc::new(Document {
+            body: Some(Body {
+                elements: auto_first.clone(),
+            }),
+            ..Document::default()
+        }));
+        renderer.spacing_scan_from_story = false;
+        assert!(renderer.contextual_suppresses_spacing_before(0));
+        assert!(!renderer.contextual_suppresses_spacing_before(1));
+        // An explicit space before stays, and so does everything when the
+        // document turns HTML auto spacing off.
+        let explicit_first = vec![para(false), para(true)];
+        assert!(compute_contextual_spacing_suppression(&explicit_first, true)
+            .0
+            .is_empty());
+        assert!(compute_contextual_spacing_suppression(&auto_first, false)
+            .0
+            .is_empty());
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert!(compute_contextual_spacing_suppression(&auto_first, true)
+            .0
+            .is_empty());
+        set_word_layout_platform(saved);
     }
 
     #[test]
