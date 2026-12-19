@@ -33722,7 +33722,8 @@ where
         let distribute_justification_to_whitespace =
             |prepared_segments: &mut [PreparedSegment<'_, '_>],
              extra_total: f64,
-             soft_break: bool|
+             soft_break: bool,
+             from_offset: usize|
              -> f64 {
                 if extra_total <= 0.0 {
                     return 0.0;
@@ -33730,6 +33731,9 @@ where
 
                 let mut opportunities = BumpVec::new_in(&render_pass_arena);
                 for (segment_index, prepared) in prepared_segments.iter().enumerate() {
+                    if prepared.segment.start < from_offset {
+                        continue;
+                    }
                     for (glyph_index, step) in prepared.glyph_steps.iter().enumerate() {
                         if jade_docx_layout::line_wrap::is_justification_space(
                             step.text(&prepared.segment.text),
@@ -36103,6 +36107,15 @@ where
                 } else {
                     0.0
                 };
+                // Windows Word spreads only the words after the line's last
+                // tab; the text before it keeps its natural widths.
+                let justification_start = if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    wrapped_line.windows_justification_start()
+                } else {
+                    0
+                };
                 let distributed_space_extra = if justify && extra_total > 0.0 {
                     // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
                     // expands the spaces inside a single Latin run for two-column
@@ -36134,6 +36147,7 @@ where
                             prepared_segments.as_mut_slice(),
                             extra_total,
                             matches!(break_kind, LineBreakKind::Soft),
+                            justification_start,
                         )
                     })
                 } else {
@@ -36151,7 +36165,7 @@ where
                     };
                 let remaining_extra =
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
-                let extra_per_gap = if justify && segment_count > 1 {
+                let extra_per_gap = if justify && segment_count > 1 && justification_start == 0 {
                     remaining_extra / (segment_count - 1) as f64
                 } else {
                     0.0

@@ -5859,6 +5859,12 @@ impl WrappedLine {
         }
     }
 
+    /// Source offset from which Word for Windows justifies this line: the
+    /// text up to the last tab keeps its natural widths.
+    pub fn windows_justification_start(&self) -> usize {
+        self.tab_stops.last().map_or(0, |tab| tab.end_offset)
+    }
+
     /// Extra advance for a distributed line. A soft line's trailing separator
     /// and hanging punctuation sit outside its content edge. Natural advance
     /// comes from this line's shared plan.
@@ -12464,6 +12470,19 @@ fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
     cluster.kind == InlineClusterKind::Grapheme && cluster.text.as_str() == " "
 }
 
+/// First cluster Word for Windows adjusts when it justifies a line. Text up
+/// to the line's last tab keeps its natural widths; only the words after that
+/// tab are spread or drawn together.
+fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &ParagraphStyle) -> usize {
+    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
+        return 0;
+    }
+    clusters
+        .iter()
+        .rposition(|cluster| cluster.kind == InlineClusterKind::Tab)
+        .map_or(0, |index| index + 1)
+}
+
 fn justified_word_space_shrink_capacity(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
@@ -12474,7 +12493,7 @@ fn justified_word_space_shrink_capacity(
         .rposition(|cluster| !cluster.is_whitespace)
         .map_or(0, |index| index + 1);
     clusters
-        .get(..interior_end)
+        .get(justified_space_start(clusters, paragraph_style)..interior_end)
         .unwrap_or_default()
         .iter()
         .filter(|cluster| is_shrinkable_word_space(cluster))
@@ -12796,7 +12815,8 @@ fn compress_justified_word_spaces_to_available_width<
                 .iter()
                 .rposition(|cluster| !cluster.is_whitespace)
                 .map_or(0, |index| index + 1);
-            for cluster in line.clusters.iter_mut().take(interior_end) {
+            let start = justified_space_start(&line.clusters, paragraph_style);
+            for cluster in line.clusters.iter_mut().take(interior_end).skip(start) {
                 if !is_shrinkable_word_space(cluster) {
                     continue;
                 }
@@ -26093,6 +26113,40 @@ mod tests {
         assert_eq!(lines[0].segments[0].text, "1．");
         assert_eq!(lines[0].segments[1].text, "本文");
         assert!((lines[0].segments[1].leading_width - (points_to_px(31.45) - 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn windows_justified_line_draws_together_only_the_spaces_after_its_last_tab() {
+        let ctx = TestContext::new(10.0);
+        let style = |word_platform| ParagraphStyle {
+            alignment: "both".into(),
+            word_platform,
+            default_tab_width: 60.0,
+            ..ParagraphStyle::default()
+        };
+        // "cc" overflows the 196px line by 4px: four spaces could give that
+        // up, the single space after the tab cannot.
+        let text = "a a a a\tbbbbb cc dd dd dd dd dd dd dd dd dd dd dd dd";
+        let runs = [make_run(text)];
+        let first_line = |word_platform| {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &runs, 0.0, &style(word_platform), 0, 196.0)
+                    .unwrap();
+            collect_line_infos(&lines)[0].text.trim_end().to_string()
+        };
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        assert_eq!(first_line(Windows), "a a a abbbbb");
+        assert_eq!(first_line(Mac), "a a a abbbbb cc");
+
+        let tab = InlineCluster::tab(1, 2, 20.0);
+        let space = |start| InlineCluster::grapheme(start, start + 1, 10.0, " ", true, false, false);
+        let word = |start| InlineCluster::grapheme(start, start + 1, 10.0, "a", false, false, false);
+        let clusters = [word(0), space(1), word(2), tab, word(4), space(5), word(6)];
+        assert_eq!(justified_space_start(&clusters, &style(Windows)), 4);
+        assert_eq!(justified_space_start(&clusters, &style(Mac)), 0);
+        let ratio = justified_word_space_shrink_ratio(&style(Windows));
+        let capacity = justified_word_space_shrink_capacity(&clusters, &style(Windows));
+        assert!((capacity - 10.0 * ratio).abs() < 1e-9);
     }
 
     #[test]
