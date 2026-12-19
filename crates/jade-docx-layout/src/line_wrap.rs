@@ -14616,6 +14616,25 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                                     && (is_ascii_opening_bracket(&cluster.text)
                                         || is_ascii_closing_punctuation(&cluster.text))))
                     });
+                // The repair of an over-long word hands the letters that no
+                // longer fit down from line to line. Word keeps wrapping the
+                // word when its last line receives more than it holds.
+                let continues_windows_split_word = windows_left_to_right
+                    && paragraph_style.allows_mid_word_break()
+                    && line.break_kind == LineBreakKind::ParagraphEnd
+                    && line_index.checked_sub(1).is_some_and(|previous| {
+                        let previous = &lines[previous];
+                        previous.break_kind == LineBreakKind::Soft
+                            && previous
+                                .clusters
+                                .iter()
+                                .chain(&line.clusters)
+                                .all(|cluster| {
+                                    cluster.kind == InlineClusterKind::Grapheme
+                                        && (is_latin_word_grapheme(&cluster.text)
+                                            || is_ascii_digit_grapheme(&cluster.text))
+                                })
+                    });
                 let windows_expanded_single_cluster = initially_single_cluster
                     .as_ref()
                     .and_then(|original| original.get(line_index))
@@ -14632,6 +14651,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                     && !has_word_break_opportunity
                     && !follows_arabic_separator
                     && !follows_windows_word_break
+                    && !continues_windows_split_word
                 {
                     break;
                 }
@@ -28953,7 +28973,8 @@ mod tests {
         .expect("refit overfull line");
 
         assert!(
-            ctx.recorded_measurements().len() < 500,
+            // Ten lines of a wrapped word, each measured at most twice.
+            ctx.recorded_measurements().len() <= 1100,
             "refit should measure each line once, not once per moved cluster"
         );
     }
@@ -30039,6 +30060,31 @@ mod tests {
                     <= 45.0
             }));
         }
+    }
+
+    #[test]
+    fn windows_over_long_word_after_a_lead_wraps_on_every_line() {
+        let ctx = TestContext::new(10.0);
+        let text = format!("lead {}", "X".repeat(25));
+        let texts = |word_platform| {
+            let paragraph = ParagraphStyle {
+                word_platform,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &paragraph, 0, 80.0)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // The word moves below its lead whole; the three letters that began
+        // on the lead's line must not overfill the last line.
+        assert_eq!(
+            texts(crate::line_metrics::WordLayoutPlatform::Windows),
+            ["lead ", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX", "X"]
+        );
     }
 
     #[test]
@@ -33040,7 +33086,9 @@ mod tests {
 
         let infos = collect_line_infos(&lines);
         assert_eq!(infos[0].text, "abc");
-        assert_eq!(infos[1].text, "Xdef");
+        // Word for Windows keeps wrapping the word on its last line.
+        assert_eq!(infos[1].text, "Xde");
+        assert_eq!(infos[2].text, "f");
     }
 
     #[test]
@@ -33421,7 +33469,9 @@ mod tests {
 
         let infos = collect_line_infos(&lines);
         assert_eq!(infos[0].text, "abc");
-        assert_eq!(infos[1].text, "Xdef");
+        // Word for Windows keeps wrapping the word on its last line.
+        assert_eq!(infos[1].text, "Xde");
+        assert_eq!(infos[2].text, "f");
     }
 
     #[test]
