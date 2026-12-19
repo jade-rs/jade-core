@@ -1,0 +1,181 @@
+//! Page and section flow rules measured in Windows Word 16.0.19127.20936
+//! (Print Layout EMF glyph origins of generated probe documents).
+//!
+//! Every body line is exactly 12pt high, so a Letter page with one-inch
+//! margins holds 54 of them and the assertions do not depend on a font.
+mod common;
+
+use common::{open_bytes, Doc};
+use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+use std::io::Write;
+
+const LINE_PX: f64 = 16.0;
+const LINES_PER_PAGE: usize = 54;
+const MARGINS: &str = r#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#;
+
+fn section(properties: &str, margins: &str) -> String {
+    let (kind, rest) = match properties.strip_prefix("<w:type ") {
+        Some(tail) => {
+            let end = tail.find("/>").unwrap() + "<w:type ".len() + 2;
+            properties.split_at(end)
+        }
+        None => ("", properties),
+    };
+    format!(r#"<w:sectPr>{kind}<w:pgSz w:w="12240" w:h="15840"/>{margins}{rest}</w:sectPr>"#)
+}
+
+fn para(properties: &str, content: &str) -> String {
+    format!("<w:p><w:pPr>{properties}</w:pPr>{content}</w:p>")
+}
+
+fn text(value: &str) -> String {
+    format!(r#"<w:r><w:t xml:space="preserve">{value}</w:t></w:r>"#)
+}
+
+fn lines(count: usize) -> String {
+    (0..count).map(|_| para("", &text("Line"))).collect()
+}
+
+fn docx(body: &str, final_section: &str, compatibility_mode: u32) -> Vec<u8> {
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const CONTENT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let parts = [
+        (
+            "[Content_Types].xml",
+            format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{CONTENT}.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="{CONTENT}.styles+xml"/><Override PartName="/word/settings.xml" ContentType="{CONTENT}.settings+xml"/></Types>"#
+            ),
+        ),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="{REL}/styles" Target="styles.xml"/><Relationship Id="rIdSettings" Type="{REL}/settings" Target="settings.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "word/styles.xml",
+            format!(
+                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+            ),
+        ),
+        (
+            "word/settings.xml",
+            format!(
+                r#"<w:settings xmlns:w="{W}"><w:defaultTabStop w:val="720"/><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{compatibility_mode}"/></w:compat></w:settings>"#
+            ),
+        ),
+        (
+            "word/document.xml",
+            format!(
+                r#"<w:document xmlns:w="{W}"><w:body>{body}{final_section}</w:body></w:document>"#
+            ),
+        ),
+    ];
+    let mut out = Vec::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+    for (name, content) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    out
+}
+
+fn open(body: &str, final_section: &str) -> Doc {
+    set_word_layout_platform(WordLayoutPlatform::Windows);
+    open_bytes(&docx(body, final_section, 15))
+}
+
+/// Zero-based page and the caret's distance below that page's top edge, for
+/// a caret at the end of `paragraph`.
+fn end_of(document: &mut Doc, paragraph: usize) -> (usize, f64) {
+    let offset = document
+        .caret_text(paragraph)
+        .unwrap_or_else(|| panic!("paragraph {paragraph}"))
+        .chars()
+        .count();
+    let caret = document.place_caret(paragraph, offset).expect("a caret");
+    document.page_and_offset(caret.document_y)
+}
+
+fn assert_at(actual: (usize, f64), page: usize, y: f64, what: &str) {
+    assert!(
+        actual.0 == page && (actual.1 - y).abs() < 0.5,
+        "{what}: page {} y {}, expected page {page} y {y}",
+        actual.0,
+        actual.1
+    );
+}
+
+const SPACED: &str = r#"<w:spacing w:before="480" w:after="480"/>"#;
+const PAGE_BREAK: &str = r#"<w:r><w:br w:type="page"/></w:r>"#;
+
+#[test]
+fn before_spacing_is_omitted_at_the_top_of_a_page_the_flow_reaches() {
+    // word-windows-feature-pagination-space-before-after-46: the paragraph
+    // after a full page starts page 2 at the top margin, and its after
+    // spacing still separates it from the next one.
+    let body =
+        lines(LINES_PER_PAGE) + &para(SPACED, &text("Spaced")) + &para("", &text("After"));
+    let mut document = open(&body, &section("", MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(end_of(&mut document, LINES_PER_PAGE - 1), 0, top + 53.0 * LINE_PX, "last line");
+    assert_at(end_of(&mut document, LINES_PER_PAGE), 1, top, "spaced paragraph");
+    assert_at(
+        end_of(&mut document, LINES_PER_PAGE + 1),
+        1,
+        top + LINE_PX + 32.0,
+        "following paragraph",
+    );
+}
+
+#[test]
+fn before_spacing_is_omitted_when_the_gap_itself_overflows_the_page() {
+    // A 36pt gap below 53 lines does not fit the 12pt left on the page: the
+    // paragraph moves to page 2 and drops the gap there.
+    let body = lines(LINES_PER_PAGE - 1)
+        + &para(r#"<w:spacing w:before="720"/>"#, &text("Spaced"));
+    let mut document = open(&body, &section("", MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(end_of(&mut document, LINES_PER_PAGE - 1), 1, top, "spaced paragraph");
+}
+
+#[test]
+fn before_spacing_follows_a_paragraphs_leading_page_break() {
+    // word-windows-feature-pagination-space-before-manual-break: the text
+    // after the break sits 24pt below the top margin of page 2.
+    let body = lines(3)
+        + &para(SPACED, &format!("{PAGE_BREAK}{}", text("After the break")))
+        + &para("", &text("After"));
+    let mut document = open(&body, &section("", MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(end_of(&mut document, 3), 1, top + 32.0, "text after the break");
+    assert_at(
+        end_of(&mut document, 4),
+        1,
+        top + 32.0 + LINE_PX + 32.0,
+        "following paragraph",
+    );
+}
+
+#[test]
+fn before_spacing_is_omitted_after_a_break_inside_the_paragraph() {
+    // `Head<br/>Tail`: the head takes the spacing on page 1 and the tail
+    // starts page 2 at the top margin.
+    let body = lines(3)
+        + &para(
+            SPACED,
+            &format!("{}{PAGE_BREAK}{}", text("Head"), text("Tail")),
+        );
+    let mut document = open(&body, &section("", MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(end_of(&mut document, 3), 1, top, "tail");
+}

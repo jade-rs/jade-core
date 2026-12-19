@@ -27968,15 +27968,9 @@ where
         {
             paragraph_style.set_leading_page_breaks(&layout_text);
         }
-        // Section-leading paragraphs retain their spacing on the first text
-        // page. Ordinary leading breaks drop it when the break fits.
-        let starts_section = paragraph_style.leading_page_breaks != 0
-            && self
-                .last_document
-                .as_deref()
-                .and_then(|document| document.sections.get(section_index))
-                .map_or(0, |section| section.start)
-                == body_element_index;
+        // The text after a paragraph's leading manual breaks takes its before
+        // spacing on the page it lands on.
+        let opens_with_page_break = paragraph_style.leading_page_breaks != 0;
         let section_consumes_final_break = layout_text.ends_with(PAGE_BREAK_CHAR)
             && !self.pageless_mode
             && !self.measuring_keep_next
@@ -29188,7 +29182,7 @@ where
                     } else {
                         applied_spacing_before
                     },
-                    starts_section && !continuing_in_column,
+                    opens_with_page_break && !continuing_in_column,
                     spacing_advanced_page && !continuing_in_column,
                     first_line_positioned,
                     section_consumes_final_break,
@@ -32495,7 +32489,7 @@ where
         top_leading_share: f64,
         exact_line_baseline_share: Option<f64>,
         spacing_before: f64,
-        starts_section: bool,
+        opens_with_page_break: bool,
         spacing_advanced_page: bool,
         first_line_positioned: bool,
         section_consumes_final_break: bool,
@@ -32697,7 +32691,7 @@ where
         let bounded_prefix = if automatic_column_widths.is_none()
             && can_measure_column_flow
             && self.footnote_carry.is_none()
-            && !starts_section
+            && !opens_with_page_break
             && !paragraph_style.bidi
             && line_height_neutral_ranges.is_empty()
             && paragraph_style.hyphenation.is_none()
@@ -34412,7 +34406,7 @@ where
                         .last()
                         .is_some_and(|cluster| cluster.text == "\u{ad}")
             });
-        let mut spacing_after_leading_breaks = if starts_section { spacing_before } else { 0.0 };
+        let mut spacing_after_leading_breaks = if opens_with_page_break { spacing_before } else { 0.0 };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
             if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
@@ -50377,32 +50371,21 @@ where
                 .as_ref()
                 .is_some_and(|properties| properties.page_break_before == Some(true));
             // Word 2013+ omits before spacing for pageBreakBefore. Legacy
-            // compatibility modes retain it, as do section starts. Read the
-            // declared mode: the East Asian shaping fallback is mode 12
-            // even for modern, minimal documents with no compatSetting.
-            if at_flow_start
-                && body_element_index != section_start
-                && !paragraph
-                    .runs
-                    .iter()
-                    .any(|run| run.text.contains(PAGE_BREAK_CHAR))
-                && ((page_break_before
-                    && self.last_document.as_deref().is_none_or(|document| {
-                        !jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before(
-                            document,
-                        )
-                    }))
-                    || (!page_break_before
-                        && self.last_document.as_deref().is_some_and(|document| {
-                            jade_docx_layout::text_extract::body_follows_manual_page_break(
-                                document,
-                                body_element_index,
-                            )
-                        })))
-            {
-                return 0.0;
-            }
-            return collapsed_spacing_before(before, preceding_after);
+            // compatibility modes retain it. Read the declared mode: the
+            // East Asian shaping fallback is mode 12 even for modern,
+            // minimal documents with no compatSetting.
+            let legacy_page_break_before = page_break_before
+                && self.last_document.as_deref().is_some_and(
+                    jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before,
+                );
+            return jade_docx_layout::line_metrics::resolve_windows_body_paragraph_spacing_before(
+                before,
+                preceding_after,
+                at_flow_start,
+                body_element_index == section_start
+                    || legacy_page_break_before
+                    || jade_docx_layout::text_extract::paragraph_opens_with_page_break(paragraph),
+            );
         }
         jade_docx_layout::line_metrics::resolve_body_paragraph_spacing_before(
             before,
