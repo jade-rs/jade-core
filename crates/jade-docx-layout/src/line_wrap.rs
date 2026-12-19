@@ -2321,14 +2321,27 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     };
     let adjusted_glyph_width =
         (glyph_width + punctuation_adjustment + top_line_adjustment).max(0.0);
+    // Word for Windows 16.0.19127.20936 adds the whole `w:charSpace` to every
+    // character of a `linesAndChars` grid, whatever its script, size or
+    // width: with 0.5pt its device advances for Times New Roman, Arial and
+    // Courier New text, spaces included, and for MS Mincho kana all grow by
+    // 0.5pt on average. Word for Mac gives a half-width character half of it.
     let grid_spacing = if measured_width_is_oracle {
         0.0
     } else {
         paragraph_style
             .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
-            .and_then(|style| style.doc_grid_char_space_px)
+            .and_then(|style| {
+                let share = if full_grid_cell
+                    || style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                {
+                    1.0
+                } else {
+                    0.5
+                };
+                style.doc_grid_char_space_px.map(|space| space * share)
+            })
             .unwrap_or(0.0)
-            * if full_grid_cell { 1.0 } else { 0.5 }
     };
     // In Word for Mac's East Asian loose character grid, tracking is per
     // half-cell: a full-width character consumes two tracking intervals.
@@ -32437,7 +32450,7 @@ mod tests {
     }
 
     #[test]
-    fn lines_and_chars_keeps_proportional_latin_advances_with_half_grid_spacing() {
+    fn lines_and_chars_keeps_proportional_latin_advances_with_grid_spacing() {
         use crate::line_metrics::WordLayoutPlatform;
         for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
             let mut ctx = VariableWidthContext::new(6.0, 10.0);
@@ -32452,8 +32465,15 @@ mod tests {
                 .expect("wrap grid text");
             let clusters = &lines[0].clusters;
             assert_eq!(clusters.len(), 4);
-            assert!((clusters[0].width - 6.5).abs() < 0.01);
-            assert!((clusters[1].width - 6.5).abs() < 0.01);
+            // Word for Windows gives a Latin character the whole character
+            // pitch, Word for Mac half of it.
+            let latin = if platform == WordLayoutPlatform::Windows {
+                7.5
+            } else {
+                6.5
+            };
+            assert!((clusters[0].width - latin).abs() < 0.01, "{platform:?}");
+            assert!((clusters[1].width - latin).abs() < 0.01, "{platform:?}");
             assert!(
                 (clusters[2].width - (10.0 * EAST_ASIA_ADVANCE_SCALE + 1.5)).abs() < 0.01,
                 "{platform:?}: clusters={clusters:?}"

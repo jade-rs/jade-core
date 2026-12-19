@@ -26177,10 +26177,18 @@ where
         let (line_height_points, proportional_sizing) =
             self.resolve_paragraph_line_height_plan(paragraph)?;
         paragraph_style.word_proportional_line_sizing = proportional_sizing;
+        // A Windows paragraph's own `w:snapToGrid="0"` takes its lines off
+        // the line pitch only: Word 16.0.19127.20936 still adds the
+        // `linesAndChars` character pitch to its characters, which a run
+        // leaves with its own `w:snapToGrid`.
+        let snap_characters_to_grid = snap_to_grid
+            || (jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && self.current_doc_grid_char_spacing_px.is_some());
         Self::apply_doc_grid_style_to_paragraph(
             &mut paragraph_style,
             self.current_doc_grid.as_ref(),
-            snap_to_grid,
+            snap_characters_to_grid,
         );
         paragraph_style.word_grid_line_sizing =
             jade_docx_layout::line_metrics::WordGridLineSizing::new(
