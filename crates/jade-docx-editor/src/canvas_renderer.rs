@@ -915,7 +915,14 @@ const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
 /// `w:smallCaps` (ECMA-376 Part 1 §17.3.2.33). Word renders small capitals at
 /// roughly the cap-height of the surrounding lowercase text.
 // ECMA-376 smallCaps uses two points less, down to the minimum half-point size.
+// Word for Windows instead sets them at four fifths of the size, rounded to a
+// half point: 9.5pt in 12pt text, 5.5pt in 7pt, 21pt in 26pt.
 fn small_caps_font_size(size: f32) -> f32 {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return ((size * 1.6).round() / 2.0).max(0.5);
+    }
     (size - 2.0).max(0.5)
 }
 const CONTROL_MARK_COLOR: &str = "#0070C0";
@@ -43936,12 +43943,17 @@ where
     /// punctuation keep their full size (`scaled == false`). Adjacent
     /// same-category characters are coalesced to minimize sub-run count.
     fn split_small_caps_segments(text: &str) -> Vec<(String, bool)> {
+        // Word for Windows sets the spaces of small-caps text at the reduced
+        // size too, between capitals and digits as well; digits and
+        // punctuation keep the full size.
+        let small_spaces = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let mut chunks: Vec<(String, bool)> = Vec::new();
         for ch in text.chars() {
             let (display, scaled) = if ch.is_lowercase() {
                 (ch.to_uppercase().collect::<String>(), true)
             } else {
-                (ch.to_string(), false)
+                (ch.to_string(), small_spaces && ch == ' ')
             };
             match chunks.last_mut() {
                 Some(last) if last.1 == scaled => last.0.push_str(&display),
@@ -63684,6 +63696,8 @@ mod tests {
 
     #[test]
     fn numbering_small_caps_measure_and_paint_mixed_sizes_with_cached_replay() {
+        // Word for Mac: two points smaller, spaces at full size.
+        let _platform = RestoreWordPlatform::mac();
         use jade_painter::recording::Op;
         for size in [0.5, 2.0, 8.0, 12.0, 24.0] {
             for (property, enabled, caps) in [
@@ -64145,6 +64159,8 @@ mod tests {
 
     #[test]
     fn numbering_small_caps_empty_line_metrics_use_reduced_font() {
+        // Word for Mac: two points smaller, spaces at full size.
+        let _platform = RestoreWordPlatform::mac();
         let (mut renderer, _) = recording_renderer();
         let pending = PendingNumberingRender {
             paragraph_index: 0,
@@ -69294,6 +69310,8 @@ mod tests {
 
     #[test]
     fn small_caps_render_keeps_full_sized_chunks_and_plain_neighbors() {
+        // Word for Mac: two points smaller, spaces at full size.
+        let _platform = RestoreWordPlatform::mac();
         use jade_painter::recording::Op;
         let (mut renderer, painter) = recording_renderer();
         let mut document = doc_with_paragraph_texts(&[""]);
@@ -74079,6 +74097,8 @@ mod tests {
     /// same-category characters coalesce into one chunk. ECMA-376 §17.3.2.33.
     #[test]
     fn split_small_caps_segments_scales_only_lowercase_runs() {
+        // Word for Mac: two points smaller, spaces at full size.
+        let _platform = RestoreWordPlatform::mac();
         // "Abc 12" => "A"(full) + "BC"(scaled) + " 12"(full).
         let chunks = <CanvasRenderer>::split_small_caps_segments("Abc 12");
         assert_eq!(
@@ -74104,6 +74124,56 @@ mod tests {
 
         // Empty input yields no chunks.
         assert!(<CanvasRenderer>::split_small_caps_segments("").is_empty());
+    }
+
+    /// Word 16.0.19127.20936 for Windows sets small capitals at four fifths
+    /// of the run's size rounded to a half point (Times New Roman and Arial
+    /// `L` advances at 4pt to 72pt), and the spaces of the run with them.
+    #[test]
+    fn windows_small_caps_take_four_fifths_rounded_to_a_half_point_and_small_spaces() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let sizes: Vec<f32> = [
+            4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 13.0, 14.0, 16.0, 18.0,
+            20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0,
+        ]
+        .into_iter()
+        .map(small_caps_font_size)
+        .collect();
+        let chunks = <CanvasRenderer>::split_small_caps_segments("Ab C 12");
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac_size = small_caps_font_size(12.0);
+        let mac_chunks = <CanvasRenderer>::split_small_caps_segments("Ab C 12");
+        set_word_layout_platform(saved);
+        assert_eq!(
+            sizes,
+            [
+                3.0, 4.0, 5.0, 5.5, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.0, 9.5, 10.5, 11.0, 13.0, 14.5,
+                16.0, 17.5, 19.0, 21.0, 22.5, 29.0, 38.5, 57.5
+            ]
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                ("A".to_string(), false),
+                ("B ".to_string(), true),
+                ("C".to_string(), false),
+                (" ".to_string(), true),
+                ("12".to_string(), false),
+            ],
+        );
+        assert_eq!(mac_size, 10.0);
+        assert_eq!(
+            mac_chunks,
+            vec![
+                ("A".to_string(), false),
+                ("B".to_string(), true),
+                (" C 12".to_string(), false),
+            ],
+        );
     }
 
     /// Builds a run carrying the given tracked-change revision kind.
