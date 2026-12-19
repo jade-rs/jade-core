@@ -8508,7 +8508,32 @@ impl DocumentParser {
 
     /// Normalises colour strings from DrawingML / VML into canonical `#RRGGBB`
     /// representation where possible.
+    /// A VML color as `#RRGGBB` when it is a hex value or one of the sixteen
+    /// names VML defines. Writers put the result in `a:srgbClr/@val`, which
+    /// takes hex only, so a name left as it is saves an invalid package.
     fn normalize_color_string(raw: &str) -> String {
+        let named = match raw.trim().to_ascii_lowercase().as_str() {
+            "black" => Some("000000"),
+            "silver" => Some("C0C0C0"),
+            "gray" | "grey" => Some("808080"),
+            "white" => Some("FFFFFF"),
+            "maroon" => Some("800000"),
+            "red" => Some("FF0000"),
+            "purple" => Some("800080"),
+            "fuchsia" => Some("FF00FF"),
+            "green" => Some("008000"),
+            "lime" => Some("00FF00"),
+            "olive" => Some("808000"),
+            "yellow" => Some("FFFF00"),
+            "navy" => Some("000080"),
+            "blue" => Some("0000FF"),
+            "teal" => Some("008080"),
+            "aqua" => Some("00FFFF"),
+            _ => None,
+        };
+        if let Some(hex) = named {
+            return format!("#{hex}");
+        }
         let trimmed = raw.trim().trim_start_matches('#');
         if trimmed.len() == 6 {
             format!("#{}", trimmed.to_uppercase())
