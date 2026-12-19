@@ -2579,11 +2579,12 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     target_section.properties.as_ref(),
                     current_page_0 + 1,
                 );
-                let section_type = SectionBreakType::from_word_value(
+                let section_type = SectionBreakType::for_document(
                     target_section
                         .properties
                         .as_ref()
                         .and_then(|properties| properties.section_type.as_deref()),
+                    document,
                 );
                 let section_type = if std::mem::take(&mut deferred_section_page_break) {
                     section_type.after_manual_page_break()

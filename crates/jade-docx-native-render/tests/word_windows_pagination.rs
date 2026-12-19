@@ -284,3 +284,25 @@ fn balanced_columns_do_not_count_the_section_break_paragraph() {
         "tail below the balanced columns",
     );
 }
+
+#[test]
+fn a_next_column_section_starts_a_page_from_compatibility_mode_15() {
+    // word-windows-feature-section-next-column and its mode probes: three
+    // lines in column one of two, then a nextColumn section with the same
+    // columns. Modes up to 14 continue at the top of column two; mode 15
+    // starts page 2.
+    let next_column = format!(r#"<w:type w:val="nextColumn"/>{TWO_COLUMNS}"#);
+    let body = lines(3)
+        + &para(&section(TWO_COLUMNS, MARGINS), &text("Left"))
+        + &para("", &text("Right"));
+    for mode in [12, 14] {
+        let mut document = open_in_mode(&body, &section(&next_column, MARGINS), mode);
+        let (_, top) = end_of(&mut document, 0);
+        assert_at(end_of(&mut document, 4), 0, top, &format!("mode {mode}"));
+        assert!(x_of(&mut document, 4) > x_of(&mut document, 3) + 200.0, "mode {mode}");
+    }
+    let mut document = open_in_mode(&body, &section(&next_column, MARGINS), 15);
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(end_of(&mut document, 4), 1, top, "mode 15");
+    assert!(x_of(&mut document, 4) < x_of(&mut document, 0) + 100.0);
+}

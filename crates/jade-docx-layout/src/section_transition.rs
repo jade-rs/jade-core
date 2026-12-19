@@ -119,6 +119,30 @@ impl SectionBreakType {
         }
     }
 
+    /// The break a section's `w:type` makes in `document`.
+    ///
+    /// Word for Windows honors `nextColumn` only in its legacy layouts. A
+    /// document that declares compatibility mode 15 or later starts such a
+    /// section on a new page, whatever columns the page has left; one that
+    /// declares an earlier mode, or none, continues in the next column.
+    pub fn for_document(value: Option<&str>, document: &jade_docx_reader::Document) -> Self {
+        Self::from_word_value(value).in_windows_compatibility_mode(
+            (crate::line_metrics::word_layout_platform()
+                == crate::line_metrics::WordLayoutPlatform::Windows)
+                .then(|| document.compat.setting("compatibilityMode")?.parse().ok())
+                .flatten(),
+        )
+    }
+
+    /// See [`Self::for_document`]: `mode` is the compatibility mode a
+    /// document laid out as Word for Windows declares.
+    pub fn in_windows_compatibility_mode(self, mode: Option<u32>) -> Self {
+        match self {
+            Self::NextColumn if mode.is_some_and(|mode| mode >= 15) => Self::NextPage,
+            other => other,
+        }
+    }
+
     /// A visible terminal manual break advances continuous and next-column
     /// sections to column one of the next page.
     pub fn after_manual_page_break(self) -> Self {
@@ -259,6 +283,19 @@ mod tests {
             resolve_section_transition(SectionBreakType::NextColumn, 1, false, false),
             SectionTransition::NextPage { page_advances: 1 }
         );
+    }
+
+    #[test]
+    fn windows_next_column_starts_a_page_from_compatibility_mode_15() {
+        // Word 16.0.19127.20936: ten lines in column one of two, then a
+        // nextColumn section. Modes 11, 12 and 14 and a document without a
+        // mode continue in column two; mode 15 starts page 2.
+        use SectionBreakType::{Continuous, NextColumn, NextPage};
+        for mode in [None, Some(11), Some(12), Some(14)] {
+            assert_eq!(NextColumn.in_windows_compatibility_mode(mode), NextColumn);
+        }
+        assert_eq!(NextColumn.in_windows_compatibility_mode(Some(15)), NextPage);
+        assert_eq!(Continuous.in_windows_compatibility_mode(Some(15)), Continuous);
     }
 
     #[test]

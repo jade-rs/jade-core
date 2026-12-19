@@ -21497,11 +21497,12 @@ where
                             self.valign_section_mark_surfaces
                                 .push(self.paragraph_counter);
                         }
-                        let next_break = SectionBreakType::from_word_value(
+                        let next_break = SectionBreakType::for_document(
                             sections[index + 1]
                                 .properties
                                 .as_ref()
                                 .and_then(|props| props.section_type.as_deref()),
+                            document,
                         );
                         let next_column = self.column_index + 1 < self.column_layout.count();
                         if matches!(
@@ -23848,7 +23849,7 @@ where
             && (new_header_distance - self.header_distance).abs() < EPS
             && (new_footer_distance - self.footer_distance).abs() < EPS;
 
-        let section_break = SectionBreakType::from_word_value(section_break_type);
+        let section_break = SectionBreakType::for_document(section_break_type, document);
         let section_break = if std::mem::take(&mut self.deferred_section_page_break) {
             section_break.after_manual_page_break()
         } else {
