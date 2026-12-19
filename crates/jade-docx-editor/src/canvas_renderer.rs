@@ -26009,8 +26009,10 @@ where
             paragraph_style.default_tab_width = default_tab_width;
         }
         paragraph_style.use_hanging_indent_tab_stop = !self.document_no_tab_hanging_indent;
+        // A header or footer story ends its right tabs at the margin of the
+        // section it is painted in, which a linked story does not share
+        // with the section that wrote its stops.
         paragraph_style.right_tabs_end_at_column_edge = !self.pageless_mode
-            && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none()
             && self.column_layout.count() == 1
