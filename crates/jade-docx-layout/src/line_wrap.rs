@@ -328,6 +328,10 @@ pub struct ParagraphStyle {
     pub enable_line_break_rules: bool,
     pub doc_grid_snap_to_chars: bool,
     pub doc_grid_char_space_px: Option<f64>,
+    /// A numbering marker of a `w:balanceSingleByteDoubleByteWidth`
+    /// document: its digits are not widened, but on a `linesAndChars` grid
+    /// they still take half the character space like the body's.
+    pub doc_grid_balanced_numbering_marker: bool,
     /// The character pitch of a Word for Windows `snapToChars` grid: the
     /// text width shared evenly by the whole characters of the default size
     /// plus `w:charSpace` that fit it ([`windows_char_grid_pitch_pt`]). Its
@@ -525,6 +529,7 @@ impl Default for ParagraphStyle {
             enable_line_break_rules: false,
             doc_grid_snap_to_chars: false,
             doc_grid_char_space_px: None,
+            doc_grid_balanced_numbering_marker: false,
             doc_grid_char_pitch_px: None,
             oracle_advance_px_by_text_offset: None,
             automatic_note_separator_offset: None,
@@ -630,6 +635,7 @@ impl ParagraphStyle {
         marker
             .east_asian_rules
             .balance_single_byte_double_byte_width = false;
+        marker.doc_grid_balanced_numbering_marker = true;
         Cow::Owned(marker)
     }
 
@@ -2442,7 +2448,10 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // character of a `linesAndChars` grid, whatever its script, size or
     // width: with 0.5pt its device advances for Times New Roman, Arial and
     // Courier New text, spaces included, and for MS Mincho kana all grow by
-    // 0.5pt on average. Word for Mac gives a half-width character half of it.
+    // 0.5pt on average. With `w:balanceSingleByteDoubleByteWidth` a
+    // half-width character takes half of it instead (3pt: Times New Roman
+    // and Arial letters, digits and spaces grow by 1.5pt, kana by 3pt), as
+    // every half-width character does in Word for Mac.
     let grid_spacing = if measured_width_is_oracle {
         0.0
     } else {
@@ -2450,7 +2459,9 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
             .and_then(|style| {
                 let share = if full_grid_cell
-                    || style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                    || (style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                        && !style.east_asian_rules.balance_single_byte_double_byte_width
+                        && !style.doc_grid_balanced_numbering_marker)
                 {
                     1.0
                 } else {
@@ -33086,6 +33097,73 @@ mod tests {
             // character still receives the section's full character pitch.
             assert!((clusters[3].width - (10.0 * EAST_ASIA_ADVANCE_SCALE + 2.0)).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn windows_balanced_single_byte_text_takes_half_the_lines_and_chars_pitch() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let ctx = VariableWidthContext::new(6.0, 10.0);
+        let text = "Aaああ";
+        let widths = |balance: bool, char_space: Option<f64>| {
+            let mut style = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Windows,
+                doc_grid_char_space_px: char_space,
+                ..ParagraphStyle::default()
+            };
+            style
+                .east_asian_rules
+                .balance_single_byte_double_byte_width = balance;
+            let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 400.0)
+                .expect("wrap grid text");
+            lines[0]
+                .clusters
+                .iter()
+                .map(|cluster| cluster.width)
+                .collect::<Vec<_>>()
+        };
+        for (balance, latin) in [(false, 4.0), (true, 2.0)] {
+            let plain = widths(balance, None);
+            let grid = widths(balance, Some(4.0));
+            assert_eq!(grid.len(), 4);
+            for index in 0..2 {
+                assert!(
+                    (grid[index] - plain[index] - latin).abs() < 0.01,
+                    "balance={balance}: Latin {index} grew by {}",
+                    grid[index] - plain[index]
+                );
+            }
+            assert!(
+                (grid[3] - plain[3] - 4.0).abs() < 0.01,
+                "balance={balance}: kana grew by {}",
+                grid[3] - plain[3]
+            );
+        }
+        // A numbering marker drops the balanced widening, not its share of
+        // the character space.
+        let mut style = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            enable_line_break_rules: true,
+            doc_grid_char_space_px: Some(4.0),
+            ..ParagraphStyle::default()
+        };
+        style
+            .east_asian_rules
+            .balance_single_byte_double_byte_width = true;
+        let marker = style.for_numbering_marker().into_owned();
+        assert!(
+            !marker
+                .east_asian_rules
+                .balance_single_byte_double_byte_width
+        );
+        let width = |style: &ParagraphStyle| {
+            wrap_text_into_lines(&ctx, "1.", &[make_run("1.")], 0.0, style, 0, 400.0)
+                .expect("wrap marker")[0]
+                .clusters[0]
+                .width
+        };
+        let mut off_grid = marker.clone();
+        off_grid.doc_grid_char_space_px = None;
+        assert!((width(&marker) - width(&off_grid) - 2.0).abs() < 0.01);
     }
 
     #[test]

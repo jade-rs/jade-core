@@ -14089,6 +14089,9 @@ where
         paragraph_style.enable_line_break_rules.hash(&mut hasher);
         paragraph_style.doc_grid_snap_to_chars.hash(&mut hasher);
         paragraph_style
+            .doc_grid_balanced_numbering_marker
+            .hash(&mut hasher);
+        paragraph_style
             .doc_grid_char_pitch_px
             .map(f64::to_bits)
             .hash(&mut hasher);
@@ -64828,7 +64831,15 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(balanced, regular, "generated label {label}");
+            // The label is not widened. On the `linesAndChars` grid its
+            // half-width characters take half the character space with the
+            // setting where they take all of it without (Word 16.0.19127.20936:
+            // "1." of a 3pt grid is 5.52pt apart with it, 7.08pt without).
+            let half_width = label.chars().filter(char::is_ascii).count() as f64;
+            assert!(
+                (regular - balanced - 0.25 * half_width).abs() < 1e-9,
+                "generated label {label}: {regular} {balanced}"
+            );
             paragraph_style
                 .east_asian_rules
                 .balance_single_byte_double_byte_width = false;
