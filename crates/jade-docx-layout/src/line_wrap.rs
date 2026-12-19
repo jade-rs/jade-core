@@ -85,9 +85,9 @@ pub fn is_justified_alignment(alignment: &str) -> bool {
     .any(|justified| alignment.eq_ignore_ascii_case(justified))
 }
 
-/// Maximum fraction of an ordinary word space that Word may remove while
-/// choosing a line for justified Latin text.
-const JUSTIFIED_WORD_SPACE_SHRINK_RATIO: f64 = 1.0 / 6.0;
+/// Maximum fraction of an ordinary word space that Word for Windows may
+/// remove while choosing a line for justified Latin text.
+const JUSTIFIED_WORD_SPACE_SHRINK_RATIO: f64 = 0.25;
 
 fn justified_word_space_shrink_ratio(style: &ParagraphStyle) -> f64 {
     if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
@@ -11202,7 +11202,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         &current_line_clusters,
                         paragraph_style,
                     ) + f64::EPSILON
-                        >= candidate_overflow;
+                        >= candidate_overflow
+                    && windows_space_shrink_beats_expansion(
+                        &current_line_clusters,
+                        paragraph_style,
+                        current_width,
+                        effective_available,
+                        candidate_overflow,
+                    );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
                 let fits_with_mac_punctuation_squeeze = candidate_overflow > WRAP_FIT_TOLERANCE_PX
@@ -12481,6 +12488,46 @@ fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &Paragraph
         .iter()
         .rposition(|cluster| cluster.kind == InlineClusterKind::Tab)
         .map_or(0, |index| index + 1)
+}
+
+/// Word for Windows draws a justified line together to admit one more word
+/// only while each space gives up at most half the share it would gain were
+/// that word left for the next line. `overflow` is the excess of the line
+/// with the word, `line_width` the advance of `clusters`.
+fn windows_space_shrink_beats_expansion(
+    clusters: &[InlineCluster],
+    paragraph_style: &ParagraphStyle,
+    line_width: f64,
+    available: f64,
+    overflow: f64,
+) -> bool {
+    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
+        return true;
+    }
+    let start = justified_space_start(clusters, paragraph_style);
+    let Some(last_space) = clusters
+        .iter()
+        .rposition(is_shrinkable_word_space)
+        .filter(|&index| index >= start)
+    else {
+        return true;
+    };
+    let spaces: f64 = clusters[start..]
+        .iter()
+        .filter(|cluster| is_shrinkable_word_space(cluster))
+        .map(|cluster| cluster.width)
+        .sum();
+    // The line without the word ends before the space that precedes it.
+    let earlier_spaces = spaces - clusters[last_space].width;
+    if earlier_spaces <= f64::EPSILON {
+        return true;
+    }
+    let tail: f64 = clusters[last_space..]
+        .iter()
+        .map(|cluster| cluster.width)
+        .sum();
+    let slack = available - (line_width - tail);
+    2.0 * overflow * earlier_spaces <= slack * spaces + WRAP_FIT_TOLERANCE_PX
 }
 
 fn justified_word_space_shrink_capacity(
@@ -22142,7 +22189,7 @@ mod tests {
             ..ParagraphStyle::default()
         };
         let lines =
-            wrap_text_into_lines(&ctx, text, &[run], 0.0, &paragraph, 0, 165.0).expect("wrap");
+            wrap_text_into_lines(&ctx, text, &[run], 0.0, &paragraph, 0, 164.0).expect("wrap");
         let infos = collect_line_infos(&lines);
 
         // `tests/word-oracle/2col/word-trace.json` keeps justified Latin lines
@@ -23537,7 +23584,7 @@ mod tests {
         }
         for (width, platform) in [
             (67.9, crate::line_metrics::WordLayoutPlatform::Mac),
-            (68.2, crate::line_metrics::WordLayoutPlatform::Windows),
+            (67.4, crate::line_metrics::WordLayoutPlatform::Windows),
         ] {
             let bounded = wrap_text_into_lines(
                 &ctx,
@@ -26113,6 +26160,42 @@ mod tests {
         assert_eq!(lines[0].segments[0].text, "1．");
         assert_eq!(lines[0].segments[1].text, "本文");
         assert!((lines[0].segments[1].leading_width - (points_to_px(31.45) - 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn windows_justified_line_admits_a_word_by_shrink_and_expansion_shares() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let ctx = TestContext::new(10.0);
+        let style = |word_platform| ParagraphStyle {
+            alignment: "both".into(),
+            word_platform,
+            ..ParagraphStyle::default()
+        };
+        let first_line = |text: &str, word_platform, available: f64| {
+            let lines = wrap_text_into_lines(
+                &ctx,
+                text,
+                &[make_run(text)],
+                0.0,
+                &style(word_platform),
+                0,
+                available,
+            )
+            .unwrap();
+            collect_line_infos(&lines)[0].text.trim_end().to_string()
+        };
+        // Four 10px spaces before "eeeee": each may give up a quarter.
+        let long = "aa bb cc dd eeeee ff";
+        assert_eq!(first_line(long, Windows, 170.0), "aa bb cc dd eeeee");
+        assert_eq!(first_line(long, Windows, 160.0), "aa bb cc dd eeeee");
+        assert_eq!(first_line(long, Windows, 159.0), "aa bb cc dd");
+        // On the 152px line "e" takes 1.6px from each of five spaces, while
+        // leaving it out gives the four earlier spaces 3px each: more than
+        // half. On the 153px line the shares are 1.4px against 3.25px.
+        let short = "aa bb cc dd ee e ff";
+        assert_eq!(first_line(short, Windows, 153.0), "aa bb cc dd ee e");
+        assert_eq!(first_line(short, Windows, 152.0), "aa bb cc dd ee");
+        assert_eq!(first_line(short, Mac, 152.0), "aa bb cc dd ee e");
     }
 
     #[test]
