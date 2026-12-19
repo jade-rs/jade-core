@@ -156,6 +156,74 @@ CAPTURES = {
             'character-scale-200',
         },
     ),
+    'feature-doc-grid': (
+        'feature-doc-grid',
+        'ae175e322659636b008f74053b6dfaaab97231c0643cf5d2705d4168a9981a5f',
+        {
+            'grid-fill-page-350',
+            'grid-fill-page-360',
+            'grid-lines-240',
+            'grid-lines-312',
+            'grid-lines-360',
+            'grid-lines-480',
+        },
+    ),
+    'feature-line-spacing': (
+        'feature-line-spacing',
+        '008d804213c57fe76a896b9f0ab0896d816d7e019c80a2f7102b1a3904f73492',
+        {
+            'line-spacing-auto-arial',
+            'line-spacing-auto-courier',
+            'line-spacing-before-after',
+            'line-spacing-contextual',
+        },
+    ),
+    'feature-header-footer': (
+        'feature-header-footer',
+        '5d5b4ea4467c71838c7061fa0a22eaebfe2e5ecd310d3cf34807ee9d30ca8eeb',
+        {
+            'header-footer-even-ignored',
+            'header-footer-first-page-empty',
+            'header-footer-header-large-font',
+            'header-footer-header-table',
+            'header-footer-odd-even',
+        },
+    ),
+    'feature-table-pagination': (
+        'feature-table-pagination',
+        'cd89348ee51891c54807788164b72ce1f1a0af2f0e18df7f278021cc10b201ce',
+        {
+            'table-at-least-rows',
+            'table-exact-rows',
+            'table-header-row',
+            'table-keep-next-table-0',
+            'table-keep-next-table-1',
+            'table-keep-next-table-2',
+            'table-plain',
+            'table-tall-rows-cant-split',
+            'table-tall-rows-split',
+            'table-two-header-rows',
+        },
+    ),
+    'feature-break-text': (
+        'feature-break-text',
+        'ca2fa8be2935215511d99d502a71fe83bddd3539ccc71148f472533e8fdcb0b2',
+        {
+            'text-unbreakable-narrow',
+        },
+    ),
+    'feature-indents': (
+        'feature-indents',
+        '02e1753b333ede78ba08bb2a628a57cd3f11d8d685f2d6de7457ba9ca7b41aef',
+        {
+            'indent-aligned-center',
+            'indent-aligned-right',
+            'indent-columns',
+            'indent-mirror-indents',
+            'indent-mirror-indents-margins',
+            'indent-variants',
+        },
+    ),
 }
 
 
