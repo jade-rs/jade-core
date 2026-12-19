@@ -27389,6 +27389,8 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.drop_cap)
+            // Inside its own frame the paragraph is the drop cap already.
+            .filter(|_| self.paragraph_frame_column.is_none())
             .filter(|_| {
                 !matches!(
                     self.current_text_direction,
@@ -30294,9 +30296,31 @@ where
         }
         let props = paragraph.properties.as_ref()?;
         if props.drop_cap.is_some() {
-            return None;
+            return Self::word_drop_cap_frame(props);
         }
         props.frame
+    }
+
+    /// The frame of a drop cap as Word for Windows writes one: a paragraph of
+    /// its own that holds the enlarged letters on a line of exact height. A
+    /// drop cap set on a paragraph of running text keeps the in-flow path,
+    /// which enlarges that paragraph's first letter.
+    fn word_drop_cap_frame(props: &ParagraphProperties) -> Option<ParagraphFrame> {
+        let exact_line = props.spacing.as_ref().is_some_and(|spacing| {
+            spacing.line.is_some()
+                && spacing
+                    .line_rule
+                    .as_deref()
+                    .is_some_and(|rule| rule.eq_ignore_ascii_case("exact"))
+        });
+        (exact_line
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+            .then(|| {
+                jade_docx_layout::paragraph_frame::drop_cap_paragraph_frame(
+                    props.drop_cap_frame.as_ref(),
+                )
+            })
     }
 
     /// Seek snapshots restore the flow cursor but not float exclusions, so
@@ -30427,11 +30451,17 @@ where
         section_index: usize,
     ) -> Result<(), JsValue> {
         use jade_docx_layout::paragraph_frame::{
-            paragraph_frame_clips_content, paragraph_frame_wrap_exclusion,
+            drop_cap_frame_wrap_exclusion, paragraph_frame_clips_content,
+            paragraph_frame_wrap_exclusion, resolve_drop_cap_frame_rect, resolve_frame_text_width,
             resolve_paragraph_frame_height, resolve_paragraph_frame_rect,
             resolve_paragraph_frame_width, FrameReferenceBoxes, ParagraphFrameRect,
         };
 
+        // A drop cap frame holds its own paragraph only.
+        let drop_cap = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.drop_cap);
         let continuing = self.paragraph_frame.as_ref().is_some_and(|active| {
             active.frame == frame
                 && active.page_number == self.current_page_number
@@ -30440,7 +30470,11 @@ where
         let mut active = match self.paragraph_frame.take().filter(|_| continuing) {
             Some(active) => active,
             None => {
-                let group = self.paragraph_frame_group(&frame, body_element_index);
+                let group = if drop_cap.is_some() {
+                    vec![paragraph.clone()]
+                } else {
+                    self.paragraph_frame_group(&frame, body_element_index)
+                };
                 let group_len = group.len().max(1);
                 let column_left = self.column_layout.start_x(self.column_index);
                 let column_width = self.column_layout.width(self.column_index).max(1.0);
@@ -30449,7 +30483,11 @@ where
                 } else {
                     0.0
                 };
-                let width = resolve_paragraph_frame_width(&frame, column_width, natural_width);
+                let width = if drop_cap.is_some() {
+                    resolve_frame_text_width(column_width, natural_width)
+                } else {
+                    resolve_paragraph_frame_width(&frame, column_width, natural_width)
+                };
                 // Only center/bottom alignment needs the height up front; the
                 // wrap region always uses the laid-out height.
                 let needs_height = frame
@@ -30483,7 +30521,16 @@ where
                     anchor_top: self.current_y,
                     page_number: self.facing_layout_page_number(),
                 };
-                let rect = resolve_paragraph_frame_rect(&frame, &boxes, width, estimated_height);
+                let rect = match drop_cap {
+                    Some(drop_cap) => resolve_drop_cap_frame_rect(
+                        drop_cap.kind,
+                        &frame,
+                        &boxes,
+                        width,
+                        estimated_height,
+                    ),
+                    None => resolve_paragraph_frame_rect(&frame, &boxes, width, estimated_height),
+                };
                 ActiveParagraphFrame {
                     frame,
                     page_number: self.current_page_number,
@@ -30573,7 +30620,12 @@ where
                 width: active.width,
                 height,
             };
-            if let Some(bounds) = paragraph_frame_wrap_exclusion(&active.frame, &rect) {
+            let exclusion = if drop_cap.is_some() {
+                drop_cap_frame_wrap_exclusion(&active.frame, &rect)
+            } else {
+                paragraph_frame_wrap_exclusion(&active.frame, &rect)
+            };
+            if let Some(bounds) = exclusion {
                 self.paragraph_frame_wrap_guard = Some((active.page_number, bounds.bottom));
                 self.active_float_exclusions.push(PageFloatExclusion {
                     is_table: false,
