@@ -1120,7 +1120,8 @@ impl ParagraphStyle {
     fn is_authored_tab_target(&self, base_x: f64, target: f64) -> bool {
         let origin = base_x + self.tab_origin_offset;
         self.tab_stops.iter().any(|stop| {
-            (origin + points_to_px(stop.position_pt) - target).abs() <= WRAP_FIT_TOLERANCE_PX
+            stop.alignment != TabAlignment::Bar
+                && (origin + points_to_px(stop.position_pt) - target).abs() <= WRAP_FIT_TOLERANCE_PX
         })
     }
 
@@ -13027,7 +13028,12 @@ fn find_next_tab_stop(
         && base_x > cursor_x + 0.5)
         .then_some((base_x, TabAlignment::Left, TabLeader::None));
     let tab_origin_x = base_x + paragraph_style.tab_origin_offset;
-    for stop in tab_stops {
+    // A bar tab only draws a vertical line at its position (ECMA-376
+    // §17.18.84); a tab character never stops there.
+    for stop in tab_stops
+        .iter()
+        .filter(|stop| stop.alignment != TabAlignment::Bar)
+    {
         let position_px = tab_origin_x + points_to_px(stop.position_pt);
         if position_px > cursor_x + 0.5 {
             return match hanging_stop {
@@ -26087,6 +26093,42 @@ mod tests {
         assert_eq!(lines[0].segments[0].text, "1．");
         assert_eq!(lines[0].segments[1].text, "本文");
         assert!((lines[0].segments[1].leading_width - (points_to_px(31.45) - 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bar_tab_is_not_a_tab_stop() {
+        let tabs = |kinds: &[(&str, f32)]| {
+            resolve_tab_stops(
+                &kinds
+                    .iter()
+                    .map(|&(kind, position)| TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(position),
+                        leader: None,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let style = ParagraphStyle {
+            default_tab_width: points_to_px(36.0),
+            ..ParagraphStyle::default()
+        };
+        // The tab passes the bar at 50pt and stops at the left stop at 125pt.
+        let (position, alignment, _) =
+            find_next_tab_stop(&style, 0.0, 10.0, &tabs(&[("bar", 50.0), ("left", 125.0)]));
+        assert!((position - points_to_px(125.0)).abs() < 1e-9);
+        assert_eq!(alignment, TabAlignment::Left);
+        // With only a bar ahead, the default grid applies.
+        let (position, alignment, _) =
+            find_next_tab_stop(&style, 0.0, 10.0, &tabs(&[("bar", 50.0)]));
+        assert!((position - points_to_px(36.0)).abs() < 1e-9);
+        assert_eq!(alignment, TabAlignment::Left);
+        let style = ParagraphStyle {
+            tab_stops: tabs(&[("bar", 50.0), ("left", 125.0)]),
+            ..style
+        };
+        assert!(!style.is_authored_tab_target(0.0, points_to_px(50.0)));
+        assert!(style.is_authored_tab_target(0.0, points_to_px(125.0)));
     }
 
     #[test]
