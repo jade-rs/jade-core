@@ -1,6 +1,8 @@
 use super::paragraph_property_sync::sync_paragraph_drop_cap_xml;
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::document::{DropCap, DropCapKind, ParagraphProperties};
+use crate::document::{
+    DropCap, DropCapKind, FrameAnchor, FrameWrap, ParagraphFrame, ParagraphProperties,
+};
 use jade_docx_layout::selection::SelectionRange;
 
 /// Applies or removes a Word drop cap on a contiguous range of top-level body
@@ -111,10 +113,15 @@ impl Command for SetDropCapCommand {
                 .document
                 .paragraph_mut(paragraph_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            paragraph
-                .properties
-                .get_or_insert_with(Default::default)
-                .drop_cap = requested;
+            let properties = paragraph.properties.get_or_insert_with(Default::default);
+            properties.drop_cap = requested;
+            // The geometry `sync_paragraph_drop_cap_xml` writes beside it.
+            properties.drop_cap_frame = requested.map(|_| ParagraphFrame {
+                wrap: Some(FrameWrap::Around),
+                v_anchor: Some(FrameAnchor::Text),
+                h_anchor: Some(FrameAnchor::Text),
+                ..ParagraphFrame::default()
+            });
             sync_paragraph_drop_cap_xml(ctx.document, paragraph_index, requested);
         }
         Ok(())

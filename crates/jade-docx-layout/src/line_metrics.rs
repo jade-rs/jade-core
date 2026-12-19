@@ -354,6 +354,27 @@ pub fn resolve_body_paragraph_spacing_before(
     }
 }
 
+/// Windows Word omits a body paragraph's before spacing at the top of a
+/// page or column, whether a full page, keepNext, a table or a manual break
+/// ending an earlier paragraph put the paragraph there. The first block of
+/// a section retains it, and so does a paragraph that opens with its own
+/// manual break: the text after that break takes the spacing. Legacy
+/// compatibility modes also retain it for pageBreakBefore.
+///
+/// `retained_at_flow_start` names those three exceptions.
+pub fn resolve_windows_body_paragraph_spacing_before(
+    before: f64,
+    preceding_after: f64,
+    at_flow_start: bool,
+    retained_at_flow_start: bool,
+) -> f64 {
+    if at_flow_start && !retained_at_flow_start {
+        0.0
+    } else {
+        collapsed_spacing_before(before, preceding_after)
+    }
+}
+
 pub use jade_docx_reader::word_platform::{
     set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
 };
@@ -6861,6 +6882,27 @@ mod tests {
         assert_eq!(word_mac_cjk_pair_kerning_px(font, "メ", "ー"), Some(0.0));
         assert_eq!(word_mac_cjk_pair_kerning_px(font, "ー", "ル"), Some(0.0));
         assert_eq!(word_mac_cjk_pair_kerning_px(font, "る", "。"), None);
+    }
+
+    #[test]
+    fn windows_body_before_spacing_is_omitted_at_a_flow_start_unless_retained() {
+        // Word 16.0.19127.20936: a 24pt-before paragraph that a full page
+        // moves to page 2 sits at the top margin; the first paragraph of a
+        // section and the text after a paragraph's own leading page break
+        // sit 24pt below it.
+        assert_eq!(
+            resolve_windows_body_paragraph_spacing_before(32.0, 0.0, true, false),
+            0.0
+        );
+        assert_eq!(
+            resolve_windows_body_paragraph_spacing_before(32.0, 0.0, true, true),
+            32.0
+        );
+        // Below other content the gap collapses against the preceding after.
+        assert_eq!(
+            resolve_windows_body_paragraph_spacing_before(32.0, 8.0, false, false),
+            24.0
+        );
     }
 
     #[test]

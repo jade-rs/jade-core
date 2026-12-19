@@ -10508,6 +10508,7 @@ where
         let previous_page_height = self.page_height;
         self.advance_page_offset(previous_page_height);
         let next_page = self.current_page_number + 1;
+        self.apply_deferred_vertical_margins();
         if windows_body_frame && !self.rendering_note_story {
             self.apply_mirrored_margins_for_page(next_page, None);
         }

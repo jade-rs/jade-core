@@ -224,6 +224,96 @@ CAPTURES = {
             'indent-variants',
         },
     ),
+    'feature-break-text-fixed-1': (
+        'feature-break-text',
+        '7c5c3eebc10a40bcb2e62dd776e3d1cfc9e2972356b70dc79ed4b5979ca37468',
+        {
+            'text-line-breaks',
+        },
+    ),
+    'feature-columns-fixed-1': (
+        'feature-columns',
+        '3b7eee206b6b48e0833522e77e2f44164f1301b5846de736b40f6ce77f56194f',
+        {
+            'columns-two-narrow-gap',
+            'columns-two-unequal',
+        },
+    ),
+    'feature-default-tabs-fixed-1': (
+        'feature-default-tabs',
+        'a929d1132b34faee01dd3b71a7006905af69bf54160cd25f533b9bdb8b1c90b6',
+        {
+            'default-tab-stop-1134',
+            'default-tab-stop-2000',
+            'default-tab-stop-360',
+            'default-tab-stop-720',
+        },
+    ),
+    'feature-frames-fixed-1': (
+        'feature-frames',
+        '13b577b3ef641b1a2149959200cbb4d5c8f674bef3f4eafd3992689bc4c7fbc8',
+        {
+            'frame-drop-cap-distance',
+            'frame-drop-cap-margin',
+            'frame-drop-cap-three-lines',
+        },
+    ),
+    'feature-indents-fixed-1': (
+        'feature-indents',
+        '652a7d3010a21eb73c676de79ae7d3dad225c63d9fc3cc5d57e521851266f83f',
+        {
+            'indent-aligned-both',
+        },
+    ),
+    'feature-line-numbering-fixed-1': (
+        'feature-line-numbering',
+        'b54be2c2e303d00f81ffdc8e34eb534982d636c8129d30fb02a512d8d0ec5da6',
+        {
+            'line-numbers-sections-continuous',
+            'line-numbers-sections-newsection',
+            'line-numbers-two-columns',
+        },
+    ),
+    'feature-lists-fixed-1': (
+        'feature-lists',
+        '966bd93c1c2ff57e125d61076b7c7a36356ed511991ed750635f92ba76b4ffec',
+        {
+            'list-start-values',
+        },
+    ),
+    'feature-page-setup-fixed-1': (
+        'feature-page-setup',
+        '7dd5b71cd06a71079436eebf142f04626e7811aee5b314cd15cb21319c9bbbdb',
+        {
+            'page-setup-footer-fixed-bottom',
+            'page-setup-header-fixed-top',
+        },
+    ),
+    'feature-pagination-fixed-1': (
+        'feature-pagination',
+        'fbf62c25bb28461b5c12813d509cd9d8369b912103581e83ff4a1082ca4ff361',
+        {
+            'pagination-space-before-after-46',
+            'pagination-space-before-manual-break',
+        },
+    ),
+    'feature-section-breaks-fixed-1': (
+        'feature-section-breaks',
+        'e1e7768779ad12e50d8a2017833b7b45f64791bfc666719b1c4d25d48a07dc97',
+        {
+            'section-continuous-columns-overflow',
+            'section-continuous-margins',
+            'section-next-column',
+            'section-type-continuous',
+        },
+    ),
+    'feature-styles-fixed-1': (
+        'feature-styles',
+        'f6ddc2695114e0c5e499ba6a62619c2f1e99818b8695b46aada8fa116b41ab22',
+        {
+            'style-heading-body',
+        },
+    ),
 }
 
 

@@ -85,9 +85,9 @@ pub fn is_justified_alignment(alignment: &str) -> bool {
     .any(|justified| alignment.eq_ignore_ascii_case(justified))
 }
 
-/// Maximum fraction of an ordinary word space that Word may remove while
-/// choosing a line for justified Latin text.
-const JUSTIFIED_WORD_SPACE_SHRINK_RATIO: f64 = 1.0 / 6.0;
+/// Maximum fraction of an ordinary word space that Word for Windows may
+/// remove while choosing a line for justified Latin text.
+const JUSTIFIED_WORD_SPACE_SHRINK_RATIO: f64 = 0.25;
 
 fn justified_word_space_shrink_ratio(style: &ParagraphStyle) -> f64 {
     if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
@@ -248,6 +248,10 @@ pub struct ParagraphStyle {
     /// Whether a negative first-line indent contributes the implicit custom
     /// tab stop required by OOXML `w:ind/@w:hanging`.
     pub use_hanging_indent_tab_stop: bool,
+    /// The column's right edge is the section's right text margin: the body
+    /// of a single-column section. Word for Windows aligns the text of a
+    /// right or decimal tab at that margin when its stop lies beyond it.
+    pub right_tabs_end_at_column_edge: bool,
     /// A justified line that ends in a manual line break is spread like any
     /// other: Word does so unless the document sets `doNotExpandShiftReturn`.
     pub expand_lines_ending_in_breaks: bool,
@@ -437,6 +441,7 @@ impl Default for ParagraphStyle {
             default_tab_width: points_to_px(DEFAULT_TAB_WIDTH_PT),
             tab_origin_offset: 0.0,
             use_hanging_indent_tab_stop: true,
+            right_tabs_end_at_column_edge: false,
             expand_lines_ending_in_breaks: false,
             east_asian_rules: EastAsianLineBreakingRules::default(),
             enable_line_break_rules: false,
@@ -1120,7 +1125,8 @@ impl ParagraphStyle {
     fn is_authored_tab_target(&self, base_x: f64, target: f64) -> bool {
         let origin = base_x + self.tab_origin_offset;
         self.tab_stops.iter().any(|stop| {
-            (origin + points_to_px(stop.position_pt) - target).abs() <= WRAP_FIT_TOLERANCE_PX
+            stop.alignment != TabAlignment::Bar
+                && (origin + points_to_px(stop.position_pt) - target).abs() <= WRAP_FIT_TOLERANCE_PX
         })
     }
 
@@ -5858,6 +5864,12 @@ impl WrappedLine {
         }
     }
 
+    /// Source offset from which Word for Windows justifies this line: the
+    /// text up to the last tab keeps its natural widths.
+    pub fn windows_justification_start(&self) -> usize {
+        self.tab_stops.last().map_or(0, |tab| tab.end_offset)
+    }
+
     /// Extra advance for a distributed line. A soft line's trailing separator
     /// and hanging punctuation sit outside its content edge. Natural advance
     /// comes from this line's shared plan.
@@ -10215,6 +10227,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     positional.and_then(|stop| positional_tab_at(stop.ordinal + 1));
                 let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
+                // A right or decimal stop beyond the section's text margin
+                // aligns its text at the margin instead.
+                let ends_at_margin = |target: f64, alignment: TabAlignment| {
+                    windows_authored_tabs
+                        && !legacy_tabs
+                        && paragraph_style.right_tabs_end_at_column_edge
+                        && matches!(alignment, TabAlignment::Right | TabAlignment::Decimal)
+                        && target > frame_right_edge + WRAP_FIT_TOLERANCE_PX
+                };
+                let stop_beyond_margin = ends_at_margin(target_x, alignment);
+                if stop_beyond_margin {
+                    target_x = frame_right_edge;
+                }
                 let normal_windows_tabs = windows_tabs
                     && (windows_authored_tabs || positional.is_some())
                     && paragraph_style.float_line_segments.is_empty();
@@ -10545,6 +10570,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     alignment,
                     aligned_width,
                 );
+                // Text that has no room before the margin moves, with its
+                // tab, to the next line.
+                if stop_beyond_margin {
+                    authored_field_end_x = None;
+                }
 
                 // Word keeps the text following a tab together when the
                 // complete tabbed segment does not fit on the current line but
@@ -10603,8 +10633,20 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     let next_line_origin = paragraph_style
                         .line_base_x(frame_base_x, next_line_index)
                         + next_line_indent;
-                    let (next_target_x, next_alignment, next_leader_kind) =
+                    let (mut next_target_x, next_alignment, next_leader_kind) =
                         tab_target(next_line_origin, next_line_origin, next_line_index);
+                    if ends_at_margin(next_target_x, next_alignment) {
+                        next_target_x = frame_right_edge;
+                    }
+                    // A justified line drawn together to take its last word
+                    // is full: a tab to the default grid starts the next line.
+                    let follows_full_justified_line = windows_tabs
+                        && positional.is_none()
+                        && !authored_stop
+                        && !stop_beyond_margin
+                        && alignment == TabAlignment::Left
+                        && is_justified_alignment(&paragraph_style.alignment)
+                        && current_width > effective_available + WRAP_FIT_TOLERANCE_PX;
                     let (mut next_desired_width, next_authored_field_end_x) = aligned_tab_start(
                         next_target_x,
                         next_line_origin,
@@ -10667,6 +10709,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
                         || at_float_edge
                         || move_tab_to_own_line
+                        || follows_full_justified_line
                     {
                         wraps_authored_picture_field = follows_split_picture_field
                             && move_left_position_tab
@@ -11195,7 +11238,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         &current_line_clusters,
                         paragraph_style,
                     ) + f64::EPSILON
-                        >= candidate_overflow;
+                        >= candidate_overflow
+                    && windows_space_shrink_beats_expansion(
+                        &current_line_clusters,
+                        paragraph_style,
+                        current_width,
+                        effective_available,
+                        candidate_overflow,
+                    );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
                 let fits_with_mac_punctuation_squeeze = candidate_overflow > WRAP_FIT_TOLERANCE_PX
@@ -12463,6 +12513,59 @@ fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
     cluster.kind == InlineClusterKind::Grapheme && cluster.text.as_str() == " "
 }
 
+/// First cluster Word for Windows adjusts when it justifies a line. Text up
+/// to the line's last tab keeps its natural widths; only the words after that
+/// tab are spread or drawn together.
+fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &ParagraphStyle) -> usize {
+    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
+        return 0;
+    }
+    clusters
+        .iter()
+        .rposition(|cluster| cluster.kind == InlineClusterKind::Tab)
+        .map_or(0, |index| index + 1)
+}
+
+/// Word for Windows draws a justified line together to admit one more word
+/// only while each space gives up at most half the share it would gain were
+/// that word left for the next line. `overflow` is the excess of the line
+/// with the word, `line_width` the advance of `clusters`.
+fn windows_space_shrink_beats_expansion(
+    clusters: &[InlineCluster],
+    paragraph_style: &ParagraphStyle,
+    line_width: f64,
+    available: f64,
+    overflow: f64,
+) -> bool {
+    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
+        return true;
+    }
+    let start = justified_space_start(clusters, paragraph_style);
+    let Some(last_space) = clusters
+        .iter()
+        .rposition(is_shrinkable_word_space)
+        .filter(|&index| index >= start)
+    else {
+        return true;
+    };
+    let spaces: f64 = clusters[start..]
+        .iter()
+        .filter(|cluster| is_shrinkable_word_space(cluster))
+        .map(|cluster| cluster.width)
+        .sum();
+    // The line without the word ends before the space that precedes it.
+    let earlier_spaces = spaces - clusters[last_space].width;
+    if earlier_spaces <= f64::EPSILON {
+        return true;
+    }
+    let tail: f64 = clusters[last_space..]
+        .iter()
+        .map(|cluster| cluster.width)
+        .sum();
+    let slack = available - (line_width - tail);
+    2.0 * overflow * earlier_spaces <= slack * spaces + WRAP_FIT_TOLERANCE_PX
+}
+
 fn justified_word_space_shrink_capacity(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
@@ -12473,7 +12576,7 @@ fn justified_word_space_shrink_capacity(
         .rposition(|cluster| !cluster.is_whitespace)
         .map_or(0, |index| index + 1);
     clusters
-        .get(..interior_end)
+        .get(justified_space_start(clusters, paragraph_style)..interior_end)
         .unwrap_or_default()
         .iter()
         .filter(|cluster| is_shrinkable_word_space(cluster))
@@ -12795,7 +12898,8 @@ fn compress_justified_word_spaces_to_available_width<
                 .iter()
                 .rposition(|cluster| !cluster.is_whitespace)
                 .map_or(0, |index| index + 1);
-            for cluster in line.clusters.iter_mut().take(interior_end) {
+            let start = justified_space_start(&line.clusters, paragraph_style);
+            for cluster in line.clusters.iter_mut().take(interior_end).skip(start) {
                 if !is_shrinkable_word_space(cluster) {
                     continue;
                 }
@@ -13027,7 +13131,12 @@ fn find_next_tab_stop(
         && base_x > cursor_x + 0.5)
         .then_some((base_x, TabAlignment::Left, TabLeader::None));
     let tab_origin_x = base_x + paragraph_style.tab_origin_offset;
-    for stop in tab_stops {
+    // A bar tab only draws a vertical line at its position (ECMA-376
+    // §17.18.84); a tab character never stops there.
+    for stop in tab_stops
+        .iter()
+        .filter(|stop| stop.alignment != TabAlignment::Bar)
+    {
         let position_px = tab_origin_x + points_to_px(stop.position_pt);
         if position_px > cursor_x + 0.5 {
             return match hanging_stop {
@@ -22116,7 +22225,7 @@ mod tests {
             ..ParagraphStyle::default()
         };
         let lines =
-            wrap_text_into_lines(&ctx, text, &[run], 0.0, &paragraph, 0, 165.0).expect("wrap");
+            wrap_text_into_lines(&ctx, text, &[run], 0.0, &paragraph, 0, 164.0).expect("wrap");
         let infos = collect_line_infos(&lines);
 
         // `tests/word-oracle/2col/word-trace.json` keeps justified Latin lines
@@ -23511,7 +23620,7 @@ mod tests {
         }
         for (width, platform) in [
             (67.9, crate::line_metrics::WordLayoutPlatform::Mac),
-            (68.2, crate::line_metrics::WordLayoutPlatform::Windows),
+            (67.4, crate::line_metrics::WordLayoutPlatform::Windows),
         ] {
             let bounded = wrap_text_into_lines(
                 &ctx,
@@ -25676,6 +25785,56 @@ mod tests {
     }
 
     #[test]
+    fn windows_right_tab_beyond_the_text_margin_aligns_at_the_margin() {
+        let ctx = TestContext::new(10.0);
+        let style = |stops: &[f32], at_margin| ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            tab_stops: resolve_tab_stops(
+                &stops
+                    .iter()
+                    .map(|&position| TabStop {
+                        kind: Some("right".into()),
+                        position: Some(position),
+                        leader: None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            right_tabs_end_at_column_edge: at_margin,
+            ..ParagraphStyle::default()
+        };
+        let wrap = |text: &str, style: &ParagraphStyle| {
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, style, 0, 200.0).unwrap()
+        };
+        // The 200px line ends at the margin; 150pt is that margin, 180pt
+        // (240px) lies beyond it.
+        // One tab: the text ends at the margin, not at the stop.
+        let lines = wrap("A\tone", &style(&[180.0], true));
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].tab_stops[0].end_x - 170.0).abs() < 0.001);
+        // In a column that is not the text margin the stop is kept.
+        let lines = wrap("A\tone", &style(&[180.0], false));
+        assert!((lines[0].tab_stops[0].end_x - 210.0).abs() < 0.001);
+        // "one" ends at the margin, so "two" has no room there: its tab
+        // starts the next line and takes the first stop again.
+        let lines = wrap("A\tone\ttwo", &style(&[150.0, 180.0], true));
+        let infos = collect_line_infos(&lines);
+        assert_eq!(infos[0].text, "Aone");
+        assert_eq!(infos[1].text, "two");
+        assert!((lines[0].tab_stops[0].end_x - 170.0).abs() < 0.001);
+        assert_eq!(lines[1].tab_stops.len(), 1);
+        assert!((lines[1].tab_stops[0].end_x - 170.0).abs() < 0.001);
+        // With room before the margin the text stays on the line.
+        let lines = wrap("A\tone\ttwo", &style(&[75.0, 180.0], true));
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].tab_stops[0].end_x - 70.0).abs() < 0.001);
+        assert!((lines[0].tab_stops[1].end_x - 170.0).abs() < 0.001);
+    }
+
+    #[test]
     fn windows_decimal_tab_uses_the_words_that_fit_before_wrapping() {
         let ctx = TestContext::new(10.0);
         for compatibility_mode in [12, 14, 15] {
@@ -26087,6 +26246,134 @@ mod tests {
         assert_eq!(lines[0].segments[0].text, "1．");
         assert_eq!(lines[0].segments[1].text, "本文");
         assert!((lines[0].segments[1].leading_width - (points_to_px(31.45) - 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn windows_justified_line_admits_a_word_by_shrink_and_expansion_shares() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let ctx = TestContext::new(10.0);
+        let style = |word_platform| ParagraphStyle {
+            alignment: "both".into(),
+            word_platform,
+            ..ParagraphStyle::default()
+        };
+        let first_line = |text: &str, word_platform, available: f64| {
+            let lines = wrap_text_into_lines(
+                &ctx,
+                text,
+                &[make_run(text)],
+                0.0,
+                &style(word_platform),
+                0,
+                available,
+            )
+            .unwrap();
+            collect_line_infos(&lines)[0].text.trim_end().to_string()
+        };
+        // Four 10px spaces before "eeeee": each may give up a quarter.
+        let long = "aa bb cc dd eeeee ff";
+        assert_eq!(first_line(long, Windows, 170.0), "aa bb cc dd eeeee");
+        assert_eq!(first_line(long, Windows, 160.0), "aa bb cc dd eeeee");
+        assert_eq!(first_line(long, Windows, 159.0), "aa bb cc dd");
+        // On the 152px line "e" takes 1.6px from each of five spaces, while
+        // leaving it out gives the four earlier spaces 3px each: more than
+        // half. On the 153px line the shares are 1.4px against 3.25px.
+        let short = "aa bb cc dd ee e ff";
+        assert_eq!(first_line(short, Windows, 153.0), "aa bb cc dd ee e");
+        assert_eq!(first_line(short, Windows, 152.0), "aa bb cc dd ee");
+        assert_eq!(first_line(short, Mac, 152.0), "aa bb cc dd ee e");
+    }
+
+    #[test]
+    fn windows_default_tab_after_a_full_justified_line_starts_the_next_line() {
+        let ctx = TestContext::new(10.0);
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        // "eeeee" is taken onto the 160px line by drawing its spaces together.
+        let text = "aa bb cc dd eeeee\tff gg hh ii jj kk ll mm nn oo pp qq";
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 160.0).unwrap();
+        assert_eq!(collect_line_infos(&lines)[0].text, "aa bb cc dd eeeee");
+        assert!(lines[0].tab_stops.is_empty());
+        assert_eq!(lines[1].tab_stops.len(), 1);
+        assert!((lines[1].tab_stops[0].end_x - 48.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn windows_justified_line_draws_together_only_the_spaces_after_its_last_tab() {
+        let ctx = TestContext::new(10.0);
+        let style = |word_platform| ParagraphStyle {
+            alignment: "both".into(),
+            word_platform,
+            default_tab_width: 60.0,
+            ..ParagraphStyle::default()
+        };
+        // "cc" overflows the 196px line by 4px: four spaces could give that
+        // up, the single space after the tab cannot.
+        let text = "a a a a\tbbbbb cc dd dd dd dd dd dd dd dd dd dd dd dd";
+        let runs = [make_run(text)];
+        let first_line = |word_platform| {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &runs, 0.0, &style(word_platform), 0, 196.0)
+                    .unwrap();
+            collect_line_infos(&lines)[0].text.trim_end().to_string()
+        };
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        assert_eq!(first_line(Windows), "a a a abbbbb");
+        assert_eq!(first_line(Mac), "a a a abbbbb cc");
+
+        let tab = InlineCluster::tab(1, 2, 20.0);
+        let space = |start| InlineCluster::grapheme(start, start + 1, 10.0, " ", true, false, false);
+        let word = |start| InlineCluster::grapheme(start, start + 1, 10.0, "a", false, false, false);
+        let clusters = [word(0), space(1), word(2), tab, word(4), space(5), word(6)];
+        assert_eq!(justified_space_start(&clusters, &style(Windows)), 4);
+        assert_eq!(justified_space_start(&clusters, &style(Mac)), 0);
+        let ratio = justified_word_space_shrink_ratio(&style(Windows));
+        let capacity = justified_word_space_shrink_capacity(&clusters, &style(Windows));
+        assert!((capacity - 10.0 * ratio).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bar_tab_is_not_a_tab_stop() {
+        let tabs = |kinds: &[(&str, f32)]| {
+            resolve_tab_stops(
+                &kinds
+                    .iter()
+                    .map(|&(kind, position)| TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(position),
+                        leader: None,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let style = ParagraphStyle {
+            default_tab_width: points_to_px(36.0),
+            ..ParagraphStyle::default()
+        };
+        // The tab passes the bar at 50pt and stops at the left stop at 125pt.
+        let (position, alignment, _) =
+            find_next_tab_stop(&style, 0.0, 10.0, &tabs(&[("bar", 50.0), ("left", 125.0)]));
+        assert!((position - points_to_px(125.0)).abs() < 1e-9);
+        assert_eq!(alignment, TabAlignment::Left);
+        // With only a bar ahead, the default grid applies.
+        let (position, alignment, _) =
+            find_next_tab_stop(&style, 0.0, 10.0, &tabs(&[("bar", 50.0)]));
+        assert!((position - points_to_px(36.0)).abs() < 1e-9);
+        assert_eq!(alignment, TabAlignment::Left);
+        let style = ParagraphStyle {
+            tab_stops: tabs(&[("bar", 50.0), ("left", 125.0)]),
+            ..style
+        };
+        assert!(!style.is_authored_tab_target(0.0, points_to_px(50.0)));
+        assert!(style.is_authored_tab_target(0.0, points_to_px(125.0)));
     }
 
     #[test]

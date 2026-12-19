@@ -267,6 +267,15 @@ struct SectionSeekGeometry {
     footer_distance: f64,
 }
 
+/// See `CanvasRenderer::deferred_vertical_margins`. Lengths in px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DeferredVerticalMargins {
+    margin_top: f64,
+    margin_bottom: f64,
+    header_distance: f64,
+    footer_distance: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TrailingParagraphSpacing {
     flow: (usize, usize),
@@ -1058,6 +1067,28 @@ enum SectionVerticalAlign {
     Both,
     /// `bottom`: content is pushed down so it ends at the bottom margin.
     Bottom,
+}
+
+/// Whether `elements[index]`, the last block of a section starting at
+/// `section_start`, is a section-break paragraph without a line of its own
+/// in Word for Windows: an empty paragraph that only carries the section
+/// properties and follows another paragraph of its section. Word sets the
+/// next section's first line, or the columns it balances, directly below
+/// that paragraph. As the section's first block or below a table the mark
+/// keeps its line.
+fn windows_section_mark_collapses(
+    elements: &[BodyElement],
+    section_start: usize,
+    index: usize,
+) -> bool {
+    jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && index > section_start
+        && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
+            if paragraph.runs.is_empty()
+                && paragraph.properties.as_ref().is_some_and(|props|
+                    props.section.is_some() && props.numbering.is_none()))
+        && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
 }
 
 /// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
@@ -4518,6 +4549,27 @@ struct ResolvedLineNumbering {
     restart: LineNumberRestart,
     /// Gap (in px) between the text margin and the line number.
     distance_px: f64,
+    /// `w:distance` is absent, so Word chooses the gap itself.
+    automatic_distance: bool,
+}
+
+impl ResolvedLineNumbering {
+    /// The gap in a section of `column_count` columns. Word for Windows
+    /// halves its automatic gap, to 9pt, when the section has several columns.
+    fn distance_px(
+        &self,
+        column_count: usize,
+        platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+    ) -> f64 {
+        if self.automatic_distance
+            && column_count > 1
+            && platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.distance_px / 2.0
+        } else {
+            self.distance_px
+        }
+    }
 }
 
 /// Default gap (points) between the left text margin and the line number when
@@ -4546,6 +4598,7 @@ fn resolve_line_numbering(ln: &jade_docx_reader::document::LineNumbering) -> Res
         start: ln.start.unwrap_or(0).min(32767) + 1,
         restart,
         distance_px,
+        automatic_distance: ln.distance.is_none(),
     }
 }
 
@@ -5507,6 +5560,13 @@ where
     /// `w:vAlign` resolved for each parsed body section. Empty for synthetic
     /// documents without section ranges, which use `section_vertical_align`.
     section_vertical_alignments: Vec<SectionVerticalAlign>,
+    /// Whether the top and the bottom page margin are fixed (a negative
+    /// `w:pgMar/@w:top` or `@w:bottom`, ECMA-376 Part 1 §17.6.11): the body
+    /// keeps that margin and a taller header or footer overlaps it instead
+    /// of moving it. The fallback for documents without parsed section ranges.
+    fixed_page_margins: (bool, bool),
+    /// The fixed top and bottom margins of each parsed body section.
+    section_fixed_page_margins: Vec<(bool, bool)>,
     /// Per-page vertical offset (px) applied to body content for section
     /// `w:vAlign`, indexed by `page_number - 1`. Computed at the end of a full
     /// repaint from [`Self::valign_used_heights`] and consumed by the *next*
@@ -5545,8 +5605,10 @@ where
     /// Set where a seek snapshot is restored: the next top-level element
     /// hook resumes from a position a painted pass already shifted.
     valign_seek_resume: bool,
-    /// Paragraph surfaces laid out as Word for Mac's empty section mark,
-    /// which stays out of page vAlign (diagnostics for the overflow checks).
+    /// Paragraph surfaces laid out as an empty section mark that stays out
+    /// of page vAlign: Word for Mac's, and the mark Word for Windows gives no
+    /// line, which hangs below the section's last line (diagnostics for the
+    /// overflow checks).
     valign_section_mark_surfaces: Vec<usize>,
     /// `(page offset y, real body bottom)` of each page measured in the last
     /// full repaint (diagnostics for the overflow checks).
@@ -5561,7 +5623,14 @@ where
     /// Page whose empty section mark uses the unaligned cursor for pagination.
     section_mark_flow_page: Option<usize>,
     /// Word's empty boundary for a section-end note stays out of body flow.
-    rendering_endnote_section_mark: bool,
+    rendering_collapsed_section_mark: bool,
+    /// The paragraph being laid out is an empty section-break paragraph that
+    /// Word for Windows never moves to a new page for want of room.
+    rendering_hanging_section_mark: bool,
+    /// Top and bottom margins and header and footer distances of a
+    /// continuous section that began below the top of the current page.
+    /// Word for Windows keeps the page's own until the next page starts.
+    deferred_vertical_margins: Option<DeferredVerticalMargins>,
     deferred_section_page_break: bool,
     /// Natural per-page used body-content heights recorded during the current
     /// full repaint (index = `page_number - 1`). Fed into
@@ -7543,6 +7612,12 @@ where
             && !self.mirror_margins
     }
 
+    /// A seek restores a section's own margins, which the current page does
+    /// not have while [`Self::deferred_vertical_margins`] is pending.
+    fn page_keeps_earlier_vertical_margins(&self) -> bool {
+        self.deferred_vertical_margins.is_some()
+    }
+
     fn record_page_start_seek_snapshot(
         &self,
         paragraph_index: usize,
@@ -7569,7 +7644,8 @@ where
         if (self.current_y - self.effective_body_top()).abs() > EPS {
             return;
         }
-        let Some(notes) = self.note_seek_state() else {
+        let Some(notes) = self.note_seek_state().filter(|_| !self.page_keeps_earlier_vertical_margins())
+        else {
             self.forget_seek_snapshots_of(paragraph_index);
             return;
         };
@@ -7826,7 +7902,8 @@ where
         if body_element_index == usize::MAX || section_index == usize::MAX {
             return;
         }
-        let Some(notes) = self.note_seek_state() else {
+        let Some(notes) = self.note_seek_state().filter(|_| !self.page_keeps_earlier_vertical_margins())
+        else {
             self.forget_seek_snapshots_of(paragraph_index);
             return;
         };
@@ -8762,12 +8839,25 @@ where
                         - self.current_page_valign_offset())
                     .abs()
                         <= 1e-3
-                    && !paragraph
+                    && (!paragraph
                         .runs
                         .iter()
                         .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+                        || Self::windows_text_after_leading_break_collapses(paragraph))
             },
         )
+    }
+
+    /// In Word for Windows the text after a paragraph's leading page break
+    /// takes the before spacing left once the preceding paragraph's after
+    /// spacing is collapsed into it, whatever page boundary (a full page, a
+    /// manual break, pageBreakBefore, a section start) separates the two
+    /// paragraphs. Measured with Word 16.0.19127.20936, compatibility
+    /// modes 12-15.
+    fn windows_text_after_leading_break_collapses(paragraph: &Paragraph) -> bool {
+        jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && jade_docx_layout::text_extract::paragraph_opens_with_page_break(paragraph)
     }
 
     /// Returns cached paragraph height (end_y - start_y) if present.
@@ -11659,6 +11749,15 @@ where
         let top = self.current_column_top();
         let used = (self.current_y - top).max(0.0);
         let room = (self.effective_body_bottom() - top).max(0.0) * columns as f64;
+        let past = room - used;
+        // Word for Windows shares out every line of a wrapped paragraph.
+        let measure = if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            keep_next::Measure::EveryLine { past }
+        } else {
+            keep_next::Measure::Whole { past }
+        };
         let height = self.measure_elements_height(
             rest,
             options,
@@ -11667,7 +11766,7 @@ where
             deleted,
             first_element,
             section,
-            keep_next::Measure::Whole { past: room - used },
+            measure,
         )?;
         let total = used + height;
         if total <= room {
@@ -12346,6 +12445,8 @@ where
             drawing_uncached_paragraph: false,
             section_vertical_align: SectionVerticalAlign::Top,
             section_vertical_alignments: Vec::new(),
+            fixed_page_margins: (false, false),
+            section_fixed_page_margins: Vec::new(),
             page_valign_offsets: Vec::new(),
             page_valign_gaps: HashMap::new(),
             valign_gaps_suspended: false,
@@ -12362,7 +12463,9 @@ where
             valign_pending_gap_slot: None,
             valign_gap_applied: (0, 0.0),
             section_mark_flow_page: None,
-            rendering_endnote_section_mark: false,
+            rendering_collapsed_section_mark: false,
+            rendering_hanging_section_mark: false,
+            deferred_vertical_margins: None,
             deferred_section_page_break: false,
             valign_used_heights: Vec::new(),
             valign_available_heights: Vec::new(),
@@ -14012,6 +14115,9 @@ where
         }
         ((paragraph_style.default_tab_width * 100.0) as i64).hash(&mut hasher);
         ((paragraph_style.tab_origin_offset * 100.0) as i64).hash(&mut hasher);
+        paragraph_style
+            .right_tabs_end_at_column_edge
+            .hash(&mut hasher);
 
         for stop in &paragraph_style.tab_stops {
             ((stop.position_pt as f64 * 100.0) as i64).hash(&mut hasher);
@@ -15695,6 +15801,7 @@ where
             ln.start.hash(&mut hasher);
             (ln.restart as u8).hash(&mut hasher);
             ln.distance_px.to_bits().hash(&mut hasher);
+            ln.automatic_distance.hash(&mut hasher);
             // `w:suppressLineNumbers` (§17.3.1.35) excludes this paragraph from
             // numbering, which changes its draw commands relative to a numbered
             // paragraph — fold it in so a toggle invalidates the cache.
@@ -20946,6 +21053,7 @@ where
                 // before them is drawn (`note_seek_state`).
                 self.rendered_footnote_count = self.footnote_order.len();
                 self.last_body_line_px = seek.notes.last_body_line_px;
+                self.deferred_vertical_margins = None;
                 self.page_width = seek.page_width;
                 self.page_height = seek.page_height;
                 self.margin_top = seek.margin_top;
@@ -21240,8 +21348,18 @@ where
                         self.active_keep_next_group_end = None;
                     }
                     if balances_columns {
+                        // A section mark without a line adds no height.
+                        let balanced_end = if windows_section_mark_collapses(
+                            &body.elements,
+                            start,
+                            end - 1,
+                        ) {
+                            (end - 1).max(body_element_index)
+                        } else {
+                            end
+                        };
                         self.balance_columns_from(
-                            &body.elements[body_element_index..end],
+                            &body.elements[body_element_index..balanced_end],
                             options,
                             numbering_part,
                             &numbering_counter,
@@ -21396,6 +21514,16 @@ where
                     // continuous section ignore its height.
                     let endnote_section_mark =
                         empty_boundary && windows_section_endnotes && next_section.is_some();
+                    let hanging_section_mark = empty_boundary
+                        && next_section.is_some()
+                        && word_layout_platform() == WordLayoutPlatform::Windows;
+                    let collapsed_section_mark = endnote_section_mark
+                        || (hanging_section_mark
+                            && windows_section_mark_collapses(
+                                &body.elements,
+                                start,
+                                body_element_index,
+                            ));
                     let empty_section_mark = empty_boundary
                         && next_section.is_some_and(|next| {
                             endnote_section_mark
@@ -21411,16 +21539,18 @@ where
                     let y_before = self.current_y;
                     let baseline_before = self.last_line_baseline;
                     let body_line_before = self.last_body_line_px;
+                    if (empty_section_mark || collapsed_section_mark) && self.valign_justify_active
+                    {
+                        self.valign_section_mark_surfaces
+                            .push(self.paragraph_counter);
+                    }
                     if empty_section_mark {
-                        if self.valign_justify_active {
-                            self.valign_section_mark_surfaces
-                                .push(self.paragraph_counter);
-                        }
-                        let next_break = SectionBreakType::from_word_value(
+                        let next_break = SectionBreakType::for_document(
                             sections[index + 1]
                                 .properties
                                 .as_ref()
                                 .and_then(|props| props.section_type.as_deref()),
+                            document,
                         );
                         let next_column = self.column_index + 1 < self.column_layout.count();
                         if matches!(
@@ -21448,7 +21578,8 @@ where
                         self.force_page_break()?;
                     }
                     self.continuous_anchor_advance = deferred_anchor;
-                    self.rendering_endnote_section_mark = endnote_section_mark;
+                    self.rendering_collapsed_section_mark = collapsed_section_mark;
+                    self.rendering_hanging_section_mark = hanging_section_mark;
                     let result = self.render_body_element(
                         element,
                         options,
@@ -21458,15 +21589,18 @@ where
                         body_element_index,
                         index,
                     );
-                    self.rendering_endnote_section_mark = false;
+                    self.rendering_collapsed_section_mark = false;
+                    self.rendering_hanging_section_mark = false;
                     self.section_mark_flow_page = None;
                     self.continuous_anchor_advance = None;
                     result?;
-                    if empty_section_mark
+                    if (empty_section_mark || collapsed_section_mark)
                         && flow_before == (self.current_page_number, self.column_index)
                     {
-                        section_mark_top = Some(y_before);
-                        if endnote_section_mark {
+                        if empty_section_mark {
+                            section_mark_top = Some(y_before);
+                        }
+                        if collapsed_section_mark {
                             self.current_y = y_before;
                             self.last_line_baseline = baseline_before;
                             self.last_body_line_px = body_line_before;
@@ -23068,7 +23202,8 @@ where
                         .unwrap_or(DEFAULT_MARGIN_PT),
                     settings
                         .and_then(|s| s.margin_top)
-                        .unwrap_or(DEFAULT_MARGIN_PT),
+                        .unwrap_or(DEFAULT_MARGIN_PT)
+                        .abs(),
                     settings.and_then(|s| s.gutter).unwrap_or(0.0),
                     document.gutter_at_top,
                     document.mirror_margins || document.book_fold_printing,
@@ -23085,7 +23220,8 @@ where
                     margin_bottom: points_to_px(
                         settings
                             .and_then(|s| s.margin_bottom)
-                            .unwrap_or(DEFAULT_MARGIN_PT),
+                            .unwrap_or(DEFAULT_MARGIN_PT)
+                            .abs(),
                     ),
                     header_distance: points_to_px(
                         settings.and_then(|s| s.header_distance).unwrap_or(36.0),
@@ -23131,6 +23267,26 @@ where
                         .as_ref()
                         .and_then(|props| props.vertical_alignment.as_deref()),
                 )
+            })
+            .collect();
+        let fixed_margins = |settings: Option<&PageSettings>| {
+            settings.map_or((false, false), |settings| {
+                (
+                    settings.margin_top.is_some_and(|margin| margin < 0.0),
+                    settings.margin_bottom.is_some_and(|margin| margin < 0.0),
+                )
+            })
+        };
+        self.fixed_page_margins =
+            fixed_margins(Self::resolve_section_page_settings(None, document));
+        self.section_fixed_page_margins = document
+            .sections
+            .iter()
+            .map(|section| {
+                fixed_margins(Self::resolve_section_page_settings(
+                    section.properties.as_ref(),
+                    document,
+                ))
             })
             .collect();
         // Justified (`both`) bookkeeping runs only when some section uses it,
@@ -23355,11 +23511,12 @@ where
             if let Some(m) = settings.margin_right {
                 margin_right_pt = m;
             }
+            // A negative top or bottom margin is that distance, fixed.
             if let Some(m) = settings.margin_top {
-                margin_top_pt = m;
+                margin_top_pt = m.abs();
             }
             if let Some(m) = settings.margin_bottom {
-                margin_bottom_pt = m;
+                margin_bottom_pt = m.abs();
             }
             if let Some(distance) = settings.header_distance {
                 header_distance_pt = distance;
@@ -23453,6 +23610,7 @@ where
             self.paragraph_wrap_cache.borrow_mut().clear();
         }
 
+        self.deferred_vertical_margins = None;
         self.page_width = new_page_width;
         self.page_height = new_page_height;
         self.margin_left = new_margin_left;
@@ -23640,11 +23798,12 @@ where
             if let Some(m) = settings.margin_right {
                 margin_right_pt = m;
             }
+            // A negative top or bottom margin is that distance, fixed.
             if let Some(m) = settings.margin_top {
-                margin_top_pt = m;
+                margin_top_pt = m.abs();
             }
             if let Some(m) = settings.margin_bottom {
-                margin_bottom_pt = m;
+                margin_bottom_pt = m.abs();
             }
             if let Some(distance) = settings.header_distance {
                 header_distance_pt = distance;
@@ -23739,11 +23898,25 @@ where
             && (new_header_distance - self.header_distance).abs() < EPS
             && (new_footer_distance - self.footer_distance).abs() < EPS;
 
-        let section_break = SectionBreakType::from_word_value(section_break_type);
+        let section_break = SectionBreakType::for_document(section_break_type, document);
         let section_break = if std::mem::take(&mut self.deferred_section_page_break) {
             section_break.after_manual_page_break()
         } else {
             section_break
+        };
+        // Word for Windows starts a continuous section on the current page
+        // whenever the paper stays the same. New side margins and gutter
+        // apply from the section's first line; a new top or bottom margin or
+        // header or footer distance waits for the next page.
+        let page_geometry_changed = if section_break == SectionBreakType::Continuous
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.view_geometry.is_none()
+        {
+            (new_page_width - self.page_width).abs() >= EPS
+                || (new_page_height - self.page_height).abs() >= EPS
+        } else {
+            !same_layout
         };
         let previous_column_index = self.column_index;
         let has_next_column = previous_column_index + 1 < self.column_layout.count();
@@ -23753,7 +23926,7 @@ where
             resolve_section_transition(
                 section_break,
                 self.current_page_number,
-                !same_layout,
+                page_geometry_changed,
                 has_next_column,
             ),
         );
@@ -23774,6 +23947,25 @@ where
                     .flatten()
                     .filter(|(page, _)| *page == self.current_page_number)
                     .map(|(_, y)| y);
+                if !same_layout || self.deferred_vertical_margins.is_some() {
+                    self.margin_left = new_margin_left;
+                    self.margin_right = new_margin_right;
+                    self.odd_page_margin_left_pt = odd_page_margins.left;
+                    self.odd_page_margin_right_pt = odd_page_margins.right;
+                    let vertical = DeferredVerticalMargins {
+                        margin_top: new_margin_top,
+                        margin_bottom: new_margin_bottom,
+                        header_distance: new_header_distance,
+                        footer_distance: new_footer_distance,
+                    };
+                    let current = DeferredVerticalMargins {
+                        margin_top: self.margin_top,
+                        margin_bottom: self.margin_bottom,
+                        header_distance: self.header_distance,
+                        footer_distance: self.footer_distance,
+                    };
+                    self.deferred_vertical_margins = (vertical != current).then_some(vertical);
+                }
                 self.apply_columns(section_props, document);
                 if let Some((top, previous)) = section_mark_top.zip(previous_layout) {
                     if !previous.positions_match(&self.column_layout) {
@@ -23877,6 +24069,7 @@ where
 
         let previous_page_height = self.page_height;
 
+        self.deferred_vertical_margins = None;
         self.page_width = new_page_width;
         self.page_height = new_page_height;
         self.margin_left = new_margin_left;
@@ -24381,6 +24574,7 @@ where
                 })
                 .filter(|document| {
                     jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before(document)
+                        || Self::windows_text_after_leading_break_collapses(paragraph)
                 })
                 .map_or(0.0, |_| {
                     self.paragraph_spacing_after_input(paragraph, body_element_index, section_index)
@@ -25774,6 +25968,12 @@ where
             paragraph_style.default_tab_width = default_tab_width;
         }
         paragraph_style.use_hanging_indent_tab_stop = !self.document_no_tab_hanging_indent;
+        paragraph_style.right_tabs_end_at_column_edge = !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && self.column_layout.count() == 1
+            && !self.column_layout.has_vertical_bands();
         paragraph_style.hyphenation =
             jade_docx_layout::line_wrap::ParagraphHyphenation::for_paragraph(
                 &self.document_hyphenation,
@@ -25983,6 +26183,7 @@ where
         let line_height = points_to_px(line_height_points);
 
         let suppress_spacing_before = continuing_note_paragraph
+            || self.rendering_collapsed_section_mark
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
@@ -26091,7 +26292,11 @@ where
                     body_element_index,
                     section_index,
                     requested_before,
-                    0.0,
+                    if Self::windows_text_after_leading_break_collapses(paragraph) {
+                        preceding_spacing_after
+                    } else {
+                        0.0
+                    },
                 );
                 // The original page-start snapshot still owns the pending
                 // after spacing. Replace it only when reservation actually
@@ -27324,6 +27529,8 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.drop_cap)
+            // Inside its own frame the paragraph is the drop cap already.
+            .filter(|_| self.paragraph_frame_column.is_none())
             .filter(|_| {
                 !matches!(
                     self.current_text_direction,
@@ -27901,15 +28108,9 @@ where
         {
             paragraph_style.set_leading_page_breaks(&layout_text);
         }
-        // Section-leading paragraphs retain their spacing on the first text
-        // page. Ordinary leading breaks drop it when the break fits.
-        let starts_section = paragraph_style.leading_page_breaks != 0
-            && self
-                .last_document
-                .as_deref()
-                .and_then(|document| document.sections.get(section_index))
-                .map_or(0, |section| section.start)
-                == body_element_index;
+        // The text after a paragraph's leading manual breaks takes its before
+        // spacing on the page it lands on.
+        let opens_with_page_break = paragraph_style.leading_page_breaks != 0;
         let section_consumes_final_break = layout_text.ends_with(PAGE_BREAK_CHAR)
             && !self.pageless_mode
             && !self.measuring_keep_next
@@ -29121,7 +29322,7 @@ where
                     } else {
                         applied_spacing_before
                     },
-                    starts_section && !continuing_in_column,
+                    opens_with_page_break && !continuing_in_column,
                     spacing_advanced_page && !continuing_in_column,
                     first_line_positioned,
                     section_consumes_final_break,
@@ -29296,7 +29497,9 @@ where
                 self.ensure_space(skipped_float_height)?;
                 self.current_y += skipped_float_height;
             }
-            self.ensure_space(required_height)?;
+            if !self.rendering_hanging_section_mark {
+                self.ensure_space(required_height)?;
+            }
             // In a vertical section (縦書き) the empty line is a column of its
             // own, to the left of the paragraph before it.
             let vertical_column = match self.current_text_direction {
@@ -30229,9 +30432,31 @@ where
         }
         let props = paragraph.properties.as_ref()?;
         if props.drop_cap.is_some() {
-            return None;
+            return Self::word_drop_cap_frame(props);
         }
         props.frame
+    }
+
+    /// The frame of a drop cap as Word for Windows writes one: a paragraph of
+    /// its own that holds the enlarged letters on a line of exact height. A
+    /// drop cap set on a paragraph of running text keeps the in-flow path,
+    /// which enlarges that paragraph's first letter.
+    fn word_drop_cap_frame(props: &ParagraphProperties) -> Option<ParagraphFrame> {
+        let exact_line = props.spacing.as_ref().is_some_and(|spacing| {
+            spacing.line.is_some()
+                && spacing
+                    .line_rule
+                    .as_deref()
+                    .is_some_and(|rule| rule.eq_ignore_ascii_case("exact"))
+        });
+        (exact_line
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+            .then(|| {
+                jade_docx_layout::paragraph_frame::drop_cap_paragraph_frame(
+                    props.drop_cap_frame.as_ref(),
+                )
+            })
     }
 
     /// Seek snapshots restore the flow cursor but not float exclusions, so
@@ -30288,16 +30513,18 @@ where
             .collect()
     }
 
-    /// Widest unwrapped line of the frame's paragraphs, for auto-width frames.
+    /// Widest unwrapped line of the frame's paragraphs and how many such
+    /// lines they hold (an empty paragraph is one), for auto-width frames.
     /// The renderer only wraps each paragraph against an unbounded edge; the
     /// line extent itself is computed by `jade_docx_layout::paragraph_frame`.
     fn measure_paragraph_frame_natural_width(
         &mut self,
         paragraphs: &[Paragraph],
         content_left: f64,
-    ) -> Result<f64, JsValue> {
+    ) -> Result<(f64, usize), JsValue> {
         const UNBOUNDED: f64 = 1.0e7;
         let mut widest: f64 = 0.0;
+        let mut line_count = 0usize;
         for paragraph in paragraphs {
             let (text, run_styles, _) = self.text_box_paragraph_layout(paragraph)?;
             let format = self.text_box_paragraph_format(
@@ -30310,6 +30537,7 @@ where
                 .as_ref()
                 .and_then(|props| props.indent.as_ref());
             let mut start_offset = 0usize;
+            line_count += text.split_inclusive('\n').count().max(1);
             for (chunk_index, chunk) in text.split_inclusive('\n').enumerate() {
                 let chunk_styles = jade_docx_layout::line_wrap::run_styles_for_text_range(
                     &run_styles,
@@ -30339,7 +30567,7 @@ where
                 start_offset += chunk.len();
             }
         }
-        Ok(widest)
+        Ok((widest, line_count))
     }
 
     /// Lays out one paragraph of a `w:framePr` frame. The first paragraph of
@@ -30362,11 +30590,18 @@ where
         section_index: usize,
     ) -> Result<(), JsValue> {
         use jade_docx_layout::paragraph_frame::{
-            paragraph_frame_clips_content, paragraph_frame_wrap_exclusion,
+            drop_cap_frame_wrap_exclusion, paragraph_frame_clips_content,
+            paragraph_frame_wrap_exclusion, resolve_drop_cap_frame_rect, resolve_frame_text_width,
             resolve_paragraph_frame_height, resolve_paragraph_frame_rect,
-            resolve_paragraph_frame_width, FrameReferenceBoxes, ParagraphFrameRect,
+            resolve_paragraph_frame_width, resolve_windows_auto_frame_width, FrameReferenceBoxes,
+            ParagraphFrameRect,
         };
 
+        // A drop cap frame holds its own paragraph only.
+        let drop_cap = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.drop_cap);
         let continuing = self.paragraph_frame.as_ref().is_some_and(|active| {
             active.frame == frame
                 && active.page_number == self.current_page_number
@@ -30375,16 +30610,29 @@ where
         let mut active = match self.paragraph_frame.take().filter(|_| continuing) {
             Some(active) => active,
             None => {
-                let group = self.paragraph_frame_group(&frame, body_element_index);
+                let group = if drop_cap.is_some() {
+                    vec![paragraph.clone()]
+                } else {
+                    self.paragraph_frame_group(&frame, body_element_index)
+                };
                 let group_len = group.len().max(1);
                 let column_left = self.column_layout.start_x(self.column_index);
                 let column_width = self.column_layout.width(self.column_index).max(1.0);
-                let natural_width = if frame.width_twips.is_none() {
+                let (natural_width, natural_lines) = if frame.width_twips.is_none() {
                     self.measure_paragraph_frame_natural_width(&group, column_left)?
                 } else {
-                    0.0
+                    (0.0, 0)
                 };
-                let width = resolve_paragraph_frame_width(&frame, column_width, natural_width);
+                let width = if drop_cap.is_some() {
+                    resolve_frame_text_width(column_width, natural_width)
+                } else if frame.width_twips.is_none()
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    resolve_windows_auto_frame_width(column_width, natural_width, natural_lines)
+                } else {
+                    resolve_paragraph_frame_width(&frame, column_width, natural_width)
+                };
                 // Only center/bottom alignment needs the height up front; the
                 // wrap region always uses the laid-out height.
                 let needs_height = frame
@@ -30418,7 +30666,16 @@ where
                     anchor_top: self.current_y,
                     page_number: self.facing_layout_page_number(),
                 };
-                let rect = resolve_paragraph_frame_rect(&frame, &boxes, width, estimated_height);
+                let rect = match drop_cap {
+                    Some(drop_cap) => resolve_drop_cap_frame_rect(
+                        drop_cap.kind,
+                        &frame,
+                        &boxes,
+                        width,
+                        estimated_height,
+                    ),
+                    None => resolve_paragraph_frame_rect(&frame, &boxes, width, estimated_height),
+                };
                 ActiveParagraphFrame {
                     frame,
                     page_number: self.current_page_number,
@@ -30508,7 +30765,12 @@ where
                 width: active.width,
                 height,
             };
-            if let Some(bounds) = paragraph_frame_wrap_exclusion(&active.frame, &rect) {
+            let exclusion = if drop_cap.is_some() {
+                drop_cap_frame_wrap_exclusion(&active.frame, &rect)
+            } else {
+                paragraph_frame_wrap_exclusion(&active.frame, &rect)
+            };
+            if let Some(bounds) = exclusion {
                 self.paragraph_frame_wrap_guard = Some((active.page_number, bounds.bottom));
                 self.active_float_exclusions.push(PageFloatExclusion {
                     is_table: false,
@@ -32369,7 +32631,7 @@ where
         top_leading_share: f64,
         exact_line_baseline_share: Option<f64>,
         spacing_before: f64,
-        starts_section: bool,
+        opens_with_page_break: bool,
         spacing_advanced_page: bool,
         first_line_positioned: bool,
         section_consumes_final_break: bool,
@@ -32571,7 +32833,7 @@ where
         let bounded_prefix = if automatic_column_widths.is_none()
             && can_measure_column_flow
             && self.footnote_carry.is_none()
-            && !starts_section
+            && !opens_with_page_break
             && !paragraph_style.bidi
             && line_height_neutral_ranges.is_empty()
             && paragraph_style.hyphenation.is_none()
@@ -33699,7 +33961,8 @@ where
         let distribute_justification_to_whitespace =
             |prepared_segments: &mut [PreparedSegment<'_, '_>],
              extra_total: f64,
-             soft_break: bool|
+             soft_break: bool,
+             from_offset: usize|
              -> f64 {
                 if extra_total <= 0.0 {
                     return 0.0;
@@ -33707,6 +33970,9 @@ where
 
                 let mut opportunities = BumpVec::new_in(&render_pass_arena);
                 for (segment_index, prepared) in prepared_segments.iter().enumerate() {
+                    if prepared.segment.start < from_offset {
+                        continue;
+                    }
                     for (glyph_index, step) in prepared.glyph_steps.iter().enumerate() {
                         if jade_docx_layout::line_wrap::is_justification_space(
                             step.text(&prepared.segment.text),
@@ -34282,7 +34548,7 @@ where
                         .last()
                         .is_some_and(|cluster| cluster.text == "\u{ad}")
             });
-        let mut spacing_after_leading_breaks = if starts_section { spacing_before } else { 0.0 };
+        let mut spacing_after_leading_breaks = if opens_with_page_break { spacing_before } else { 0.0 };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
             if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
@@ -35018,10 +35284,11 @@ where
             // The section transition lays out the new page for a break-only
             // line without reserving a separate text band at the page foot.
             let section_only_mark = opening_break_marker
-                || self.rendering_endnote_section_mark
+                || self.rendering_collapsed_section_mark
                 || (defer_page_advance && prepared_segments.is_empty() && !has_inline_object);
             let already_positioned = first_line_positioned && line_index == 0;
-            let needs_vertical_space = !self.rendering_endnote_section_mark
+            let needs_vertical_space = !self.rendering_collapsed_section_mark
+                && !self.rendering_hanging_section_mark
                 && !opening_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             let mut closing_fit_height = None;
@@ -35385,7 +35652,10 @@ where
                     self.draw_line_number(
                         display,
                         baseline,
-                        line_numbering.distance_px,
+                        line_numbering.distance_px(
+                            self.column_layout.count(),
+                            jade_docx_layout::line_metrics::word_layout_platform(),
+                        ),
                         &mut commands_out,
                         paragraph_index,
                         column_origin_x,
@@ -36077,6 +36347,15 @@ where
                 } else {
                     0.0
                 };
+                // Windows Word spreads only the words after the line's last
+                // tab; the text before it keeps its natural widths.
+                let justification_start = if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    wrapped_line.windows_justification_start()
+                } else {
+                    0
+                };
                 let distributed_space_extra = if justify && extra_total > 0.0 {
                     // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
                     // expands the spaces inside a single Latin run for two-column
@@ -36108,6 +36387,7 @@ where
                             prepared_segments.as_mut_slice(),
                             extra_total,
                             matches!(break_kind, LineBreakKind::Soft),
+                            justification_start,
                         )
                     })
                 } else {
@@ -36125,7 +36405,7 @@ where
                     };
                 let remaining_extra =
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
-                let extra_per_gap = if justify && segment_count > 1 {
+                let extra_per_gap = if justify && segment_count > 1 && justification_start == 0 {
                     remaining_extra / (segment_count - 1) as f64
                 } else {
                     0.0
@@ -48766,6 +49046,7 @@ where
         // page must not inherit this page's answers.
         self.current_page_cleared_whole = false;
         self.current_page_border_frame = None;
+        self.apply_deferred_vertical_margins();
         let displayed_number = displayed_number.or_else(|| {
             (self.even_and_odd_headers
                 && jade_docx_layout::line_metrics::word_layout_platform()
@@ -48799,6 +49080,17 @@ where
             self.draw_content_crop_marks_for_page(next_page);
         }
         Ok(())
+    }
+
+    /// The page about to start takes the vertical margins of the continuous
+    /// section that began on the page ending here.
+    fn apply_deferred_vertical_margins(&mut self) {
+        if let Some(margins) = self.deferred_vertical_margins.take() {
+            self.margin_top = margins.margin_top;
+            self.margin_bottom = margins.margin_bottom;
+            self.header_distance = margins.header_distance;
+            self.footer_distance = margins.footer_distance;
+        }
     }
 
     fn apply_mirrored_margins_for_page(
@@ -50193,6 +50485,7 @@ where
 
         measured_height
             .or_else(fallback_height)
+            .filter(|_| !self.active_section_fixed_page_margins().0)
             .map(|height| {
                 // The spare typing line belongs to header edit geometry;
                 // body flow starts at the measured story's content edge.
@@ -50233,32 +50526,21 @@ where
                 .as_ref()
                 .is_some_and(|properties| properties.page_break_before == Some(true));
             // Word 2013+ omits before spacing for pageBreakBefore. Legacy
-            // compatibility modes retain it, as do section starts. Read the
-            // declared mode: the East Asian shaping fallback is mode 12
-            // even for modern, minimal documents with no compatSetting.
-            if at_flow_start
-                && body_element_index != section_start
-                && !paragraph
-                    .runs
-                    .iter()
-                    .any(|run| run.text.contains(PAGE_BREAK_CHAR))
-                && ((page_break_before
-                    && self.last_document.as_deref().is_none_or(|document| {
-                        !jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before(
-                            document,
-                        )
-                    }))
-                    || (!page_break_before
-                        && self.last_document.as_deref().is_some_and(|document| {
-                            jade_docx_layout::text_extract::body_follows_manual_page_break(
-                                document,
-                                body_element_index,
-                            )
-                        })))
-            {
-                return 0.0;
-            }
-            return collapsed_spacing_before(before, preceding_after);
+            // compatibility modes retain it. Read the declared mode: the
+            // East Asian shaping fallback is mode 12 even for modern,
+            // minimal documents with no compatSetting.
+            let legacy_page_break_before = page_break_before
+                && self.last_document.as_deref().is_some_and(
+                    jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before,
+                );
+            return jade_docx_layout::line_metrics::resolve_windows_body_paragraph_spacing_before(
+                before,
+                preceding_after,
+                at_flow_start,
+                body_element_index == section_start
+                    || legacy_page_break_before
+                    || jade_docx_layout::text_extract::paragraph_opens_with_page_break(paragraph),
+            );
         }
         jade_docx_layout::line_metrics::resolve_body_paragraph_spacing_before(
             before,
@@ -50303,7 +50585,7 @@ where
         }
         // Without a footer story the footer distance reserves nothing: the
         // body keeps its bottom margin, as the header side keeps its top.
-        let Some(footer_height) = self.current_page_footer_content_height().or_else(|| {
+        let footer_height = self.current_page_footer_content_height().or_else(|| {
             self.active_footer_lines()
                 .filter(|lines| !lines.is_empty())
                 .map(|lines| {
@@ -50312,7 +50594,10 @@ where
                         .map(Self::header_footer_line_height)
                         .sum::<f64>()
                 })
-        }) else {
+        });
+        let Some(footer_height) =
+            footer_height.filter(|_| !self.active_section_fixed_page_margins().1)
+        else {
             return margin_edge + self.valign_gap_bottom_allowance();
         };
         let footer_top = self.footer_edit_content_bottom() - footer_height;
@@ -50340,6 +50625,17 @@ where
                     .iter()
                     .any(|align| *align != SectionVerticalAlign::Top)
             }
+    }
+
+    /// Whether the active section's top and bottom page margins are fixed.
+    fn active_section_fixed_page_margins(&self) -> (bool, bool) {
+        if self.pageless_mode {
+            return (false, false);
+        }
+        self.section_fixed_page_margins
+            .get(self.active_section_index)
+            .copied()
+            .unwrap_or(self.fixed_page_margins)
     }
 
     fn active_section_vertical_align(&self) -> SectionVerticalAlign {
@@ -60569,6 +60865,16 @@ mod tests {
         // 360 twips = 18pt.
         assert!((resolved.distance_px - points_to_px(18.0)).abs() < 1e-9);
 
+        // Windows Word halves the automatic distance beside several columns;
+        // an authored distance and a single column keep theirs.
+        use jade_docx_layout::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let automatic = resolve_line_numbering(&LineNumbering::default());
+        assert!((automatic.distance_px(1, Windows) - points_to_px(18.0)).abs() < 1e-9);
+        assert!((automatic.distance_px(2, Windows) - points_to_px(9.0)).abs() < 1e-9);
+        assert!((automatic.distance_px(3, Windows) - points_to_px(9.0)).abs() < 1e-9);
+        assert!((automatic.distance_px(2, Mac) - points_to_px(18.0)).abs() < 1e-9);
+        assert!((resolved.distance_px(2, Windows) - points_to_px(18.0)).abs() < 1e-9);
+
         // countBy is clamped to at least 1 to avoid a divide-by-zero cadence.
         let resolved = resolve_line_numbering(&LineNumbering {
             count_by: Some(0),
@@ -60674,6 +60980,7 @@ mod tests {
             start: 1,
             restart: LineNumberRestart::NewPage,
             distance_px: 24.0,
+            automatic_distance: false,
         };
         assert_eq!(line_number_to_display(1, &every), Some(1));
         assert_eq!(line_number_to_display(2, &every), Some(2));
@@ -60685,6 +60992,7 @@ mod tests {
             start: 1,
             restart: LineNumberRestart::NewPage,
             distance_px: 24.0,
+            automatic_distance: false,
         };
         assert_eq!(line_number_to_display(1, &by_five), None);
         assert_eq!(line_number_to_display(4, &by_five), None);
@@ -60699,6 +61007,7 @@ mod tests {
             start: 10,
             restart: LineNumberRestart::Continuous,
             distance_px: 24.0,
+            automatic_distance: false,
         };
         // line 1 → displayed 10 (multiple of 5) → shown.
         assert_eq!(line_number_to_display(1, &start_ten), Some(10));
@@ -69108,13 +69417,20 @@ mod tests {
             .filter(|c| c.text.as_str() == " ")
             .map(|c| c.width)
             .sum();
-        let edge = width - spaces * 0.18;
-        for (alignment, platform, expected_lines) in [
-            ("left", WordLayoutPlatform::Mac, 2),
-            ("both", WordLayoutPlatform::Mac, 1),
-            ("both", WordLayoutPlatform::Windows, 2),
-            ("both", WordLayoutPlatform::Mac, 1),
+        // The last word fits a justified line once its spaces give up a
+        // share of their width: Mac Word allows a fifth, Windows Word a
+        // quarter (and at most half of what leaving the word out would add
+        // to the earlier spaces, which holds on both lines here).
+        for (shrink, alignment, platform, expected_lines) in [
+            (0.18, "left", WordLayoutPlatform::Mac, 2),
+            (0.18, "both", WordLayoutPlatform::Mac, 1),
+            (0.18, "both", WordLayoutPlatform::Windows, 1),
+            (0.22, "both", WordLayoutPlatform::Mac, 2),
+            (0.22, "both", WordLayoutPlatform::Windows, 1),
+            (0.22, "left", WordLayoutPlatform::Windows, 2),
+            (0.22, "both", WordLayoutPlatform::Mac, 2),
         ] {
+            let edge = width - spaces * shrink;
             let style = ParagraphStyle {
                 alignment: alignment.into(),
                 word_platform: platform,
@@ -69127,12 +69443,16 @@ mod tests {
             assert_eq!(
                 fresh.len(),
                 expected_lines,
-                "fresh {alignment} {platform:?}"
+                "fresh {shrink} {alignment} {platform:?}"
             );
             let cached = renderer
                 .wrap_text_into_lines_cached(text, &runs, 0.0, &style, 0, edge)
                 .unwrap();
-            assert_eq!(cached.len(), expected_lines, "{alignment} {platform:?}");
+            assert_eq!(
+                cached.len(),
+                expected_lines,
+                "{shrink} {alignment} {platform:?}"
+            );
         }
     }
 
