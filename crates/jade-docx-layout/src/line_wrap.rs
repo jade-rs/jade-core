@@ -14354,7 +14354,24 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                             paragraph_style,
                         )
                     })
-                    <= effective_available + WRAP_FIT_TOLERANCE_PX;
+                    <= effective_available + WRAP_FIT_TOLERANCE_PX
+                // A word repair can lengthen a line after the wrap loop chose
+                // its last word, so that word is admitted again here.
+                && (manual_capacity.is_some() || {
+                    let clusters = &lines[line_index].clusters;
+                    let interior_end = clusters
+                        .iter()
+                        .rposition(|cluster| !cluster.is_whitespace)
+                        .map_or(0, |index| index + 1);
+                    let line_width = width - trailing_whitespace_width(clusters);
+                    windows_space_shrink_beats_expansion(
+                        &clusters[..interior_end],
+                        paragraph_style,
+                        line_width,
+                        effective_available,
+                        line_width - effective_available,
+                    )
+                });
             // A line the wrap loop admitted by narrowing its punctuation or
             // auto spacing (`mac_squeeze_admits`) is compressed afterwards.
             let fits_with_mac_punctuation_squeeze =
@@ -26582,6 +26599,34 @@ mod tests {
         assert!(lines[0].tab_stops.is_empty());
         assert_eq!(lines[1].tab_stops.len(), 1);
         assert!((lines[1].tab_stops[0].end_x - 48.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn windows_justified_line_readmits_its_last_word_after_a_word_repair() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let ctx = TestContext::new(10.0);
+        let text = "aaaa bbbb cccc dddd ee ff gg hh i j";
+        let lines = |word_platform| {
+            let style = ParagraphStyle {
+                alignment: "both".into(),
+                word_platform,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 170.0).unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The first line cannot take "dddd", which then starts the second
+        // line. There "i" would take 2px from each of five spaces while
+        // leaving it out gives the four earlier spaces 2.5px each.
+        assert_eq!(
+            lines(Windows),
+            ["aaaa bbbb cccc", "dddd ee ff gg hh", "i j"]
+        );
+        assert_eq!(lines(Mac), ["aaaa bbbb cccc", "dddd ee ff gg hh i", "j"]);
     }
 
     #[test]
