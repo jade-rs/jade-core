@@ -14205,9 +14205,19 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             let mut shaping_text = None;
             let shape_arabic = SHAPE_ARABIC
                 && can_shape_arabic_wrap(paragraph_style, segment.properties.as_deref());
+            // A soft hyphen typed as text takes the non-breaking hyphen's
+            // advance, as it does while the line is being chosen.
+            let literal_hyphens = (paragraph_style.word_platform
+                == crate::line_metrics::WordLayoutPlatform::Windows
+                && segment
+                    .properties
+                    .as_deref()
+                    .is_some_and(|properties| properties.literal_soft_hyphen)
+                && segment.text.contains('\u{ad}'))
+            .then(|| segment.text.replace('\u{ad}', "\u{2011}"));
             let end_state = walk_text_advance_steps_at_offset(
                 ctx,
-                &segment.text,
+                literal_hyphens.as_deref().unwrap_or(&segment.text),
                 &style,
                 Some(paragraph_style),
                 &state,

@@ -270,6 +270,48 @@ mod tests {
     }
 
     #[test]
+    fn literal_hyphens_keep_their_advance_when_a_word_repair_refits_the_line() {
+        let xml="<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>ab\u{ad}cd ef\u{ad}gh ij\u{ad}kl mn\u{ad}op</w:t></w:r></w:p></w:body></w:document>";
+        let doc = DocumentParser::new().parse_document_xml(xml).unwrap();
+        let body = doc.body.unwrap();
+        let BodyElement::Paragraph(paragraph) = &body.elements[0] else {
+            panic!("paragraph")
+        };
+        let run = &paragraph.runs[0];
+        let mut styles = vec![style(0, run.text.len())];
+        mark_literal_soft_hyphens(
+            run,
+            &run.text,
+            0,
+            0,
+            &mut styles,
+            WordLayoutPlatform::Windows,
+        );
+        let visible = run.text.replace('\u{ad}', "\u{2011}");
+        // At 100px the second line receives "ef-g" from the first and must
+        // hand "ij-kl" on: with its hyphens it is 110px wide.
+        for width in [60.0, 100.0, 110.0, 160.0] {
+            let actual = frames(&run.text, &styles, width);
+            assert_eq!(actual, frames(&visible, &[style(0, visible.len())], width));
+            assert!(actual
+                .iter()
+                .all(|line| line.1.iter().sum::<f64>() <= width + 10.0));
+        }
+        assert_eq!(
+            frames(&run.text, &styles, 100.0)
+                .iter()
+                .map(|line| line.0.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ab\u{2011}cd ",
+                "ef\u{2011}gh ",
+                "ij\u{2011}kl ",
+                "mn\u{2011}op"
+            ]
+        );
+    }
+
+    #[test]
     fn literal_metrics_and_wrap_match_visible_nonbreaking_hyphens_without_optional_ink() {
         let xml="<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>ab\u{ad}cdef</w:t></w:r></w:p></w:body></w:document>";
         let doc = DocumentParser::new().parse_document_xml(xml).unwrap();
