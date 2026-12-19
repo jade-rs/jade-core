@@ -69417,13 +69417,20 @@ mod tests {
             .filter(|c| c.text.as_str() == " ")
             .map(|c| c.width)
             .sum();
-        let edge = width - spaces * 0.18;
-        for (alignment, platform, expected_lines) in [
-            ("left", WordLayoutPlatform::Mac, 2),
-            ("both", WordLayoutPlatform::Mac, 1),
-            ("both", WordLayoutPlatform::Windows, 2),
-            ("both", WordLayoutPlatform::Mac, 1),
+        // The last word fits a justified line once its spaces give up a
+        // share of their width: Mac Word allows a fifth, Windows Word a
+        // quarter (and at most half of what leaving the word out would add
+        // to the earlier spaces, which holds on both lines here).
+        for (shrink, alignment, platform, expected_lines) in [
+            (0.18, "left", WordLayoutPlatform::Mac, 2),
+            (0.18, "both", WordLayoutPlatform::Mac, 1),
+            (0.18, "both", WordLayoutPlatform::Windows, 1),
+            (0.22, "both", WordLayoutPlatform::Mac, 2),
+            (0.22, "both", WordLayoutPlatform::Windows, 1),
+            (0.22, "left", WordLayoutPlatform::Windows, 2),
+            (0.22, "both", WordLayoutPlatform::Mac, 2),
         ] {
+            let edge = width - spaces * shrink;
             let style = ParagraphStyle {
                 alignment: alignment.into(),
                 word_platform: platform,
@@ -69436,12 +69443,16 @@ mod tests {
             assert_eq!(
                 fresh.len(),
                 expected_lines,
-                "fresh {alignment} {platform:?}"
+                "fresh {shrink} {alignment} {platform:?}"
             );
             let cached = renderer
                 .wrap_text_into_lines_cached(text, &runs, 0.0, &style, 0, edge)
                 .unwrap();
-            assert_eq!(cached.len(), expected_lines, "{alignment} {platform:?}");
+            assert_eq!(
+                cached.len(),
+                expected_lines,
+                "{shrink} {alignment} {platform:?}"
+            );
         }
     }
 
