@@ -320,6 +320,12 @@ pub struct ParagraphStyle {
     pub enable_line_break_rules: bool,
     pub doc_grid_snap_to_chars: bool,
     pub doc_grid_char_space_px: Option<f64>,
+    /// The character pitch of a Word for Windows `snapToChars` grid: the
+    /// text width shared evenly by the whole characters of the default size
+    /// plus `w:charSpace` that fit it ([`windows_char_grid_pitch_pt`]). Its
+    /// East Asian characters take a pitch each and its other text is centred
+    /// run by run in whole pitches ([`centre_runs_in_char_pitches`]).
+    pub doc_grid_char_pitch_px: Option<f64>,
     pub oracle_advance_px_by_text_offset: Option<Rc<FxHashMap<usize, f64>>>,
     /// Initial authored ASCII space in a note paragraph, immediately after a
     /// generated mark or at byte zero on subsequent paragraphs.
@@ -511,6 +517,7 @@ impl Default for ParagraphStyle {
             enable_line_break_rules: false,
             doc_grid_snap_to_chars: false,
             doc_grid_char_space_px: None,
+            doc_grid_char_pitch_px: None,
             oracle_advance_px_by_text_offset: None,
             automatic_note_separator_offset: None,
             windows_note_separator_uses_font_average: false,
@@ -1622,6 +1629,9 @@ fn resolve_snap_to_chars_cell_width<C: LineWrapContext>(
     if !snap_to_grid || !paragraph_style.doc_grid_snap_to_chars {
         return Ok(None);
     }
+    if let Some(pitch) = paragraph_style.doc_grid_char_pitch_px {
+        return Ok(Some(pitch));
+    }
 
     let char_space_px = paragraph_style.doc_grid_char_space_px.unwrap_or(0.0);
     let cache_key = SnapToCharsCacheKey {
@@ -1674,6 +1684,105 @@ pub fn snap_to_chars_cell_span_adjustment(
         return (0.0, 0.0);
     }
     centre_in_char_cells(core_advance, cell_width)
+}
+
+/// The character pitch of a `snapToChars` grid in Word for Windows
+/// 16.0.19127.20936, in points. A character asks for the default font size
+/// plus `w:charSpace`, and the whole characters that fit the text width share
+/// it evenly: 468pt of text at 12pt with 0.5pt of character space holds 37
+/// characters 12.6486pt apart, with 2pt 33 characters 14.18pt apart, and with
+/// none 39 characters 12pt apart. The size of the text itself does not change
+/// the pitch.
+pub fn windows_char_grid_pitch_pt(
+    text_width_pt: f64,
+    default_font_size_pt: f64,
+    char_space_pt: f64,
+) -> Option<f64> {
+    let requested = default_font_size_pt + char_space_pt;
+    if !(text_width_pt.is_finite() && requested.is_finite() && requested > 0.0) {
+        return None;
+    }
+    let characters = (text_width_pt / requested + 1e-6).floor();
+    (characters >= 1.0).then(|| text_width_pt / characters)
+}
+
+/// Centres the text that is not East Asian in whole character pitches, as
+/// Word for Windows 16.0.19127.20936 lays out a `snapToChars` grid. A stretch
+/// of such text between the start of its line, tabs, East Asian characters
+/// and the end of its paragraph keeps its own advances and takes the whole
+/// pitches it needs, with the spare width halved before and after it: `Line
+/// 001`, 42.96pt wide in 12pt Times New Roman, starts 3.82pt into four
+/// 12.6486pt pitches, and ` Latin words ` between kana starts 6.1pt into
+/// six. The stretch a line wraps in stays as it is, so every line of a
+/// wrapped paragraph but its last starts at the paragraph's edge. A tab that
+/// follows a stretch gives up the width added before it and still ends at
+/// its stop.
+fn centre_runs_in_char_pitches(lines: &mut [WrappedLine], pitch: f64) {
+    if !(pitch.is_finite() && pitch > 0.0) {
+        return;
+    }
+    let in_stretch = |cluster: &InlineCluster| {
+        cluster.kind == InlineClusterKind::Grapheme
+            && cluster
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.script != ScriptCategory::EastAsia)
+    };
+    for line in lines {
+        let wraps = line.break_kind == LineBreakKind::Soft;
+        let mut start = 0;
+        while start < line.clusters.len() {
+            if !in_stretch(&line.clusters[start]) {
+                start += 1;
+                continue;
+            }
+            let end = line.clusters[start..]
+                .iter()
+                .position(|cluster| !in_stretch(cluster))
+                .map_or(line.clusters.len(), |length| start + length);
+            let stretch_start = start;
+            start = end;
+            if wraps && end == line.clusters.len() {
+                break;
+            }
+            let width: f64 = line.clusters[stretch_start..end]
+                .iter()
+                .map(|cluster| cluster.width)
+                .sum();
+            let (leading, trailing) = centre_in_char_cells(width, pitch);
+            let added = leading + trailing;
+            if added <= 0.0 {
+                continue;
+            }
+            // A tab too narrow to give the width up keeps the text as it is.
+            if let Some(tab) = line.clusters.get(end) {
+                if tab.kind == InlineClusterKind::Tab {
+                    if tab.width < added {
+                        continue;
+                    }
+                    let tab_start = tab.start;
+                    line.clusters[end].width -= added;
+                    if let Some(stop) = line
+                        .tab_stops
+                        .iter_mut()
+                        .find(|stop| stop.start_offset == tab_start)
+                    {
+                        stop.start_x += added;
+                    }
+                }
+            }
+            let first = &mut line.clusters[stretch_start];
+            first.width += leading;
+            if let Some(layout) = first.layout.as_mut() {
+                layout.leading_advance += leading;
+            }
+            let last = &mut line.clusters[end - 1];
+            last.width += trailing;
+            if let Some(layout) = last.layout.as_mut() {
+                layout.glyph_box_width += trailing;
+            }
+        }
+    }
 }
 
 /// The space before and after an advance of `core_advance` centred in the
@@ -2502,8 +2611,15 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     let implicit_latin_gap = widen(implicit_latin_gap);
     let implicit_latin_trailing_gap = widen(implicit_latin_trailing_gap);
     let implicit_numeric_gap = widen(implicit_numeric_gap);
+    // Under a Windows character pitch only East Asian characters take
+    // cells of their own; other text is centred run by run once its line is
+    // known ([`centre_runs_in_char_pitches`]).
     let (snap_leading, snap_trailing) = snap_cell_width
         .filter(|_| SNAP_TO_GRID)
+        .filter(|_| {
+            script == ScriptCategory::EastAsia
+                || paragraph_style.is_none_or(|style| style.doc_grid_char_pitch_px.is_none())
+        })
         .map(|cell_width| snap_to_chars_cell_span_adjustment(grapheme, core_advance, cell_width))
         .unwrap_or((0.0, 0.0));
     let glyph_box_width =
@@ -2645,6 +2761,11 @@ pub fn implicit_latin_east_asian_gap_width(
     // Missing autoSpaceDE is interpreted as enabled by Word.
     // Only explicit false disables this implicit boundary spacing.
     if paragraph_style.east_asian_rules.auto_space_de == Some(false) {
+        return (0.0, 0.0);
+    }
+    // Character pitches already part Latin from East Asian text: Word for
+    // Windows adds no space between `Aa` and `ああ` on a `snapToChars` grid.
+    if paragraph_style.doc_grid_char_pitch_px.is_some() {
         return (0.0, 0.0);
     }
     if !is_latin_letter_for_auto_spacing(grapheme, script) {
@@ -2848,6 +2969,11 @@ fn implicit_numeric_east_asian_gap_width_with_style(
         && (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
             || (fixed_em_px().is_none() && windows_metrics.is_none()))
     {
+        return 0.0;
+    }
+    // Nor do character pitches leave space between digits and East Asian
+    // text: `123う` keeps the digits' own advances.
+    if paragraph_style.doc_grid_char_pitch_px.is_some() {
         return 0.0;
     }
     if paragraph_style
@@ -11874,6 +12000,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 apply_character_border_inline_spacing(line);
             }
         }
+    }
+    if let Some(pitch) = paragraph_style
+        .doc_grid_char_pitch_px
+        .filter(|_| paragraph_style.doc_grid_snap_to_chars)
+    {
+        centre_runs_in_char_pitches(&mut lines, pitch);
     }
     compress_justified_word_spaces_to_available_width::<C, SHAPE_ARABIC>(
         ctx,
@@ -32653,6 +32785,50 @@ mod tests {
             clusters[0].width,
             expected_cell
         );
+    }
+
+    #[test]
+    fn windows_char_grid_pitch_shares_the_text_width() {
+        let pitch = |space| windows_char_grid_pitch_pt(468.0, 12.0, space).expect("pitch");
+        assert!((pitch(0.0) - 12.0).abs() < 1e-9);
+        assert!((pitch(0.5) - 468.0 / 37.0).abs() < 1e-9);
+        assert!((pitch(0.25) - 468.0 / 38.0).abs() < 1e-9);
+        assert!((pitch(2.0) - 468.0 / 33.0).abs() < 1e-9);
+        assert_eq!(windows_char_grid_pitch_pt(468.0, 12.0, -12.0), None);
+    }
+
+    #[test]
+    fn windows_char_pitch_centres_latin_text_run_by_run() {
+        let ctx = VariableWidthContext::new(6.0, 10.0);
+        let paragraph_style = ParagraphStyle {
+            doc_grid_snap_to_chars: true,
+            doc_grid_char_space_px: Some(2.0),
+            doc_grid_char_pitch_px: Some(16.0),
+            ..ParagraphStyle::default()
+        };
+        let widths = |text: &str, right: f64| -> Vec<Vec<f64>> {
+            let runs = vec![make_run(text)];
+            wrap_text_into_lines(&ctx, text, &runs, 0.0, &paragraph_style, 0, right)
+                .expect("wrap")
+                .iter()
+                .map(|line| line.clusters.iter().map(|cluster| cluster.width).collect())
+                .collect()
+        };
+
+        // 18px of Latin text takes two 16px pitches, 7px before and after it.
+        assert_eq!(widths("abc", 400.0), [[13.0, 6.0, 13.0]]);
+        // An East Asian character takes a pitch of its own, and the Latin
+        // text on each side of it is centred separately.
+        assert_eq!(
+            widths("abあcd", 400.0),
+            [[8.0, 8.0, 16.0, 8.0, 8.0]]
+        );
+        // A line that wraps keeps its text at the edge; the last line is
+        // centred in its own pitches.
+        let wrapped = widths("aaaa bbb", 32.0);
+        assert_eq!(wrapped.len(), 2);
+        assert!((wrapped[0][0] - 6.0).abs() < 1e-9, "{wrapped:?}");
+        assert_eq!(wrapped[1], [13.0, 6.0, 13.0]);
     }
 
     #[test]

@@ -14088,6 +14088,10 @@ where
         paragraph_style.enable_line_break_rules.hash(&mut hasher);
         paragraph_style.doc_grid_snap_to_chars.hash(&mut hasher);
         paragraph_style
+            .doc_grid_char_pitch_px
+            .map(f64::to_bits)
+            .hash(&mut hasher);
+        paragraph_style
             .doc_grid_char_space_px
             .map(|value| value.to_bits())
             .hash(&mut hasher);
@@ -24198,6 +24202,30 @@ where
         self.current_doc_grid_char_spacing_px = char_spacing_px;
     }
 
+    /// The character pitch a Word for Windows `snapToChars` section gives
+    /// `paragraph_style`: the section's text width shared by the characters
+    /// of the default font size (Word's 10pt without one) that fit it.
+    fn windows_char_grid_pitch_px(&self, paragraph_style: &ParagraphStyle) -> Option<f64> {
+        if !paragraph_style.doc_grid_snap_to_chars
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return None;
+        }
+        let text_width_pt = (self.page_width - self.margin_left - self.margin_right) * 72.0 / 96.0;
+        let char_space_pt = self
+            .current_doc_grid
+            .as_ref()
+            .and_then(|grid| grid.char_space)
+            .unwrap_or(0.0);
+        jade_docx_layout::line_wrap::windows_char_grid_pitch_pt(
+            text_width_pt,
+            f64::from(self.default_font_size_pt.unwrap_or(10.0)),
+            f64::from(char_space_pt),
+        )
+        .map(|pitch_pt| pitch_pt * 96.0 / 72.0)
+    }
+
     fn apply_doc_grid_style_to_paragraph(
         paragraph_style: &mut ParagraphStyle,
         doc_grid: Option<&DocGrid>,
@@ -26180,16 +26208,18 @@ where
         // A Windows paragraph's own `w:snapToGrid="0"` takes its lines off
         // the line pitch only: Word 16.0.19127.20936 still adds the
         // `linesAndChars` character pitch to its characters, which a run
-        // leaves with its own `w:snapToGrid`.
+        // leaves with its own `w:snapToGrid`, and still centres its text in
+        // `snapToChars` pitches.
         let snap_characters_to_grid = snap_to_grid
             || (jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                && self.current_doc_grid_char_spacing_px.is_some());
+                && doc_grid_has_active_char_grid(self.current_doc_grid.as_ref()));
         Self::apply_doc_grid_style_to_paragraph(
             &mut paragraph_style,
             self.current_doc_grid.as_ref(),
             snap_characters_to_grid,
         );
+        paragraph_style.doc_grid_char_pitch_px = self.windows_char_grid_pitch_px(&paragraph_style);
         paragraph_style.word_grid_line_sizing =
             jade_docx_layout::line_metrics::WordGridLineSizing::new(
                 spacing_ref,
