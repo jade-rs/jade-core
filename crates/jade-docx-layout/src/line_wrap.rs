@@ -13991,6 +13991,7 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && has_internal_arabic_nbsp(&line.clusters);
     let source = source.filter(|_| !shape_within_line);
     let mut width = 0.0;
+    let mut last_character_spacing = 0.0;
     let mut state = TextAdvanceState::default();
     let mut arabic_span = ArabicWrapSpan::default();
     for (segment_index, segment) in line.segments.iter().enumerate() {
@@ -14071,6 +14072,18 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             segment_width
         };
         width += segment_width;
+        last_character_spacing = style.letter_spacing_px;
+    }
+    // Word for Windows counts the character spacing (`w:spacing`) after a
+    // line's last character in the width that has to fit: `rho` condensed by
+    // 0.5pt stays on a line whose edge is 0.5pt inside the end of its `o`,
+    // and expanded by 0.5pt it needs 0.5pt past it. The walk above gives the
+    // line's last character, a space left hanging included, no spacing,
+    // while its cluster has the spacing it was wrapped with.
+    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && line.break_kind == LineBreakKind::Soft
+    {
+        width += last_character_spacing;
     }
     Ok(width)
 }
@@ -32520,6 +32533,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Word 16.0.19127.20936 for Windows fits a line with the character
+    /// spacing of its last character: a run of `n`, a space and `rho` condensed
+    /// by 0.5pt or 1pt stay on one line until the edge is 0.5pt or 1pt inside
+    /// the end of the `o`, and expanded they need as much past it.
+    #[test]
+    fn windows_line_fit_counts_the_last_characters_spacing() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let text = "nnnn rho omega";
+        let first_line = |spacing: f64, available: f64| {
+            let mut ctx = VariableWidthContext::new(6.0, 10.0);
+            ctx.style.letter_spacing_px = spacing;
+            let style = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, available)
+                    .unwrap();
+            lines[0]
+                .segments
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        // The narrowest line that keeps `rho`, to a twentieth of a pixel.
+        let narrowest = |spacing: f64| {
+            (0..1200)
+                .map(|step| 20.0 + f64::from(step) * 0.05)
+                .find(|&available| first_line(spacing, available) == "nnnn rho")
+                .unwrap()
+        };
+        let plain = narrowest(0.0);
+        // Eight characters end with the `o`, each followed by its spacing.
+        for spacing in [-1.0, -0.5, 0.5, 1.0] {
+            let moved = narrowest(spacing) - plain;
+            assert!(
+                (moved - 8.0 * spacing).abs() < 0.075,
+                "{spacing}: {moved} from {plain}"
+            );
         }
     }
 
