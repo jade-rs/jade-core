@@ -12091,7 +12091,25 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         drop_windows_line_end_auto_space(&mut lines);
     }
     if text.as_bytes().contains(&0xc2) && text.contains('\u{ad}') {
-        hyphenate::show_discretionary_hyphens(ctx, &mut lines, paragraph_style, base_available)?;
+        if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !paragraph_style.enable_line_break_rules
+            && !paragraph_style.bidi
+            && paragraph_style.float_line_segments.is_empty()
+        {
+            hyphenate::show_windows_discretionary_hyphens(
+                ctx,
+                &mut lines,
+                paragraph_style,
+                base_available,
+            )?;
+        } else {
+            hyphenate::show_discretionary_hyphens(
+                ctx,
+                &mut lines,
+                paragraph_style,
+                base_available,
+            )?;
+        }
     }
     hyphenate::hyphenate_lines(ctx, &mut lines, paragraph_style, base_available)?;
     // Border detection already checked every original segment. Ordinary text
