@@ -9633,6 +9633,21 @@ pub fn tab_leader_from_str(value: &str) -> TabLeader {
 /// Performs line wrapping using resolved run styles and measurements.
 /// `base_x`/`column_right_edge` define the available width, `base_offset` adjusts reported positions,
 /// and `paragraph_style` supplies indent/tab/line break rules.
+///
+/// A caller that predicts Word's line ends must pass what the DOCX path
+/// resolves, not defaults (#2449). For adjacent East Asian punctuation to
+/// share its blank as Word for Windows sets it:
+///
+/// - the run style enables pair kerning (`w:kern` at or below the font size,
+///   which Word's Japanese Normal template sets). Word itself keeps full
+///   cells in an unkerned run;
+/// - the font descriptor names the requested face (`'MS Mincho'` or
+///   `'ＭＳ 明朝'`), so that the advances are Word's fixed cells and not a
+///   measured stand-in with the generic `compressPunctuation` narrowing;
+/// - `enable_line_break_rules` and `east_asian_rules.kinsoku` are on, as
+///   Word's default, to keep an opening bracket off the line end.
+///
+/// `characterSpacingControl` does not change a left-aligned line.
 pub fn wrap_text_into_lines<C: LineWrapContext>(
     ctx: &C,
     text: &str,
@@ -17963,6 +17978,83 @@ mod tests {
                 adjustment(WordLayoutPlatform::Mac, realized, realized),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn windows_fixed_punctuation_pairs_set_the_first_line_end_as_word_does() {
+        // #2449: Word for Windows 16.0 (compatibility mode 15), a 10467 twip
+        // column of 10.5pt ＭＳ 明朝. First-line lengths by wdFirstCharacterLineNumber.
+        use crate::line_metrics::WordLayoutPlatform;
+        let first_line = |text: &str,
+                          descriptor: &str,
+                          kerning: bool,
+                          kinsoku: bool,
+                          control: Option<&str>,
+                          alignment: &str| {
+            let mut ctx = TestContext::new(14.0);
+            ctx.style = ResolvedRunStyle::new(
+                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, kerning, None,
+            );
+            let mut paragraph = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Windows,
+                enable_line_break_rules: true,
+                alignment: alignment.into(),
+                ..Default::default()
+            };
+            paragraph.east_asian_rules.use_east_asian_layout = true;
+            paragraph.east_asian_rules.kinsoku = Some(kinsoku);
+            paragraph.east_asian_rules.character_spacing_control = control.map(str::to_string);
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 697.8)
+                    .unwrap();
+            text[..lines[1].clusters[0].start].chars().count()
+        };
+        let punctuation: String = "「実験」、句読点。（確認）。"
+            .repeat(13)
+            .chars()
+            .take(128)
+            .collect();
+        let kanji = "漢".repeat(128);
+        // A justified compressPunctuation paragraph is left out: Word also
+        // narrows punctuation to admit more characters there (58 kerned).
+        let cases = [
+            ("left", Some("compressPunctuation")),
+            ("left", Some("doNotCompress")),
+            ("left", None),
+            ("both", Some("doNotCompress")),
+        ];
+        for descriptor in ["10.50pt 'MS Mincho', serif", "10.50pt 'ＭＳ 明朝', serif"] {
+            for (alignment, control) in cases {
+                // (w:kern applies, kinsoku, Word's first line)
+                for (kerning, kinsoku, expected) in [
+                    // Fifteen pairs share half an em each; 「 cannot end the line.
+                    (true, true, 56),
+                    (true, false, 57),
+                    // Word keeps full cells without w:kern.
+                    (false, true, 49),
+                    (false, false, 49),
+                ] {
+                    let label = format!("{descriptor} {alignment} {control:?} {kerning} {kinsoku}");
+                    assert_eq!(
+                        first_line(
+                            &punctuation,
+                            descriptor,
+                            kerning,
+                            kinsoku,
+                            control,
+                            alignment
+                        ),
+                        expected,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        first_line(&kanji, descriptor, kerning, kinsoku, control, alignment),
+                        49,
+                        "{label}"
+                    );
+                }
+            }
         }
     }
 
