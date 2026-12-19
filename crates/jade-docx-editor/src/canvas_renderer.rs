@@ -4518,6 +4518,27 @@ struct ResolvedLineNumbering {
     restart: LineNumberRestart,
     /// Gap (in px) between the text margin and the line number.
     distance_px: f64,
+    /// `w:distance` is absent, so Word chooses the gap itself.
+    automatic_distance: bool,
+}
+
+impl ResolvedLineNumbering {
+    /// The gap in a section of `column_count` columns. Word for Windows
+    /// halves its automatic gap, to 9pt, when the section has several columns.
+    fn distance_px(
+        &self,
+        column_count: usize,
+        platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+    ) -> f64 {
+        if self.automatic_distance
+            && column_count > 1
+            && platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.distance_px / 2.0
+        } else {
+            self.distance_px
+        }
+    }
 }
 
 /// Default gap (points) between the left text margin and the line number when
@@ -4546,6 +4567,7 @@ fn resolve_line_numbering(ln: &jade_docx_reader::document::LineNumbering) -> Res
         start: ln.start.unwrap_or(0).min(32767) + 1,
         restart,
         distance_px,
+        automatic_distance: ln.distance.is_none(),
     }
 }
 
@@ -15695,6 +15717,7 @@ where
             ln.start.hash(&mut hasher);
             (ln.restart as u8).hash(&mut hasher);
             ln.distance_px.to_bits().hash(&mut hasher);
+            ln.automatic_distance.hash(&mut hasher);
             // `w:suppressLineNumbers` (§17.3.1.35) excludes this paragraph from
             // numbering, which changes its draw commands relative to a numbered
             // paragraph — fold it in so a toggle invalidates the cache.
@@ -35385,7 +35408,10 @@ where
                     self.draw_line_number(
                         display,
                         baseline,
-                        line_numbering.distance_px,
+                        line_numbering.distance_px(
+                            self.column_layout.count(),
+                            jade_docx_layout::line_metrics::word_layout_platform(),
+                        ),
                         &mut commands_out,
                         paragraph_index,
                         column_origin_x,
@@ -60569,6 +60595,16 @@ mod tests {
         // 360 twips = 18pt.
         assert!((resolved.distance_px - points_to_px(18.0)).abs() < 1e-9);
 
+        // Windows Word halves the automatic distance beside several columns;
+        // an authored distance and a single column keep theirs.
+        use jade_docx_layout::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let automatic = resolve_line_numbering(&LineNumbering::default());
+        assert!((automatic.distance_px(1, Windows) - points_to_px(18.0)).abs() < 1e-9);
+        assert!((automatic.distance_px(2, Windows) - points_to_px(9.0)).abs() < 1e-9);
+        assert!((automatic.distance_px(3, Windows) - points_to_px(9.0)).abs() < 1e-9);
+        assert!((automatic.distance_px(2, Mac) - points_to_px(18.0)).abs() < 1e-9);
+        assert!((resolved.distance_px(2, Windows) - points_to_px(18.0)).abs() < 1e-9);
+
         // countBy is clamped to at least 1 to avoid a divide-by-zero cadence.
         let resolved = resolve_line_numbering(&LineNumbering {
             count_by: Some(0),
@@ -60674,6 +60710,7 @@ mod tests {
             start: 1,
             restart: LineNumberRestart::NewPage,
             distance_px: 24.0,
+            automatic_distance: false,
         };
         assert_eq!(line_number_to_display(1, &every), Some(1));
         assert_eq!(line_number_to_display(2, &every), Some(2));
@@ -60685,6 +60722,7 @@ mod tests {
             start: 1,
             restart: LineNumberRestart::NewPage,
             distance_px: 24.0,
+            automatic_distance: false,
         };
         assert_eq!(line_number_to_display(1, &by_five), None);
         assert_eq!(line_number_to_display(4, &by_five), None);
@@ -60699,6 +60737,7 @@ mod tests {
             start: 10,
             restart: LineNumberRestart::Continuous,
             distance_px: 24.0,
+            automatic_distance: false,
         };
         // line 1 → displayed 10 (multiple of 5) → shown.
         assert_eq!(line_number_to_display(1, &start_ten), Some(10));
