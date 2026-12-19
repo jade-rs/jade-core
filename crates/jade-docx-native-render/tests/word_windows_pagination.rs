@@ -253,3 +253,34 @@ fn a_section_break_paragraph_never_overflows_a_full_page() {
         );
     }
 }
+
+#[test]
+fn balanced_columns_do_not_count_the_section_break_paragraph() {
+    // word-windows-feature-section-continuous-columns-overflow and its
+    // 40-line probe: an even number of lines splits evenly, the mark
+    // adding no line to the second column.
+    let body = lines(5)
+        + &section_mark("")
+        + &lines(40)
+        + &section_mark(&format!("{CONTINUOUS}{TWO_COLUMNS}"))
+        + &para("", &text("Tail"));
+    let mut document = open(&body, &section(CONTINUOUS, MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    let columns_top = top + 5.0 * LINE_PX;
+    let first = 6;
+    assert_at(end_of(&mut document, first), 0, columns_top, "first column line");
+    assert_at(
+        end_of(&mut document, first + 19),
+        0,
+        columns_top + 19.0 * LINE_PX,
+        "last line of column one",
+    );
+    assert_at(end_of(&mut document, first + 20), 0, columns_top, "first line of column two");
+    assert!(x_of(&mut document, first + 20) > x_of(&mut document, first) + 200.0);
+    assert_at(
+        end_of(&mut document, first + 41),
+        0,
+        columns_top + 20.0 * LINE_PX,
+        "tail below the balanced columns",
+    );
+}

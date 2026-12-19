@@ -21301,8 +21301,18 @@ where
                         self.active_keep_next_group_end = None;
                     }
                     if balances_columns {
+                        // A section mark without a line adds no height.
+                        let balanced_end = if windows_section_mark_collapses(
+                            &body.elements,
+                            start,
+                            end - 1,
+                        ) {
+                            (end - 1).max(body_element_index)
+                        } else {
+                            end
+                        };
                         self.balance_columns_from(
-                            &body.elements[body_element_index..end],
+                            &body.elements[body_element_index..balanced_end],
                             options,
                             numbering_part,
                             &numbering_counter,
