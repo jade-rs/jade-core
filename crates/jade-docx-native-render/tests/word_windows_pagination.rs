@@ -306,3 +306,32 @@ fn a_next_column_section_starts_a_page_from_compatibility_mode_15() {
     assert_at(end_of(&mut document, 4), 1, top, "mode 15");
     assert!(x_of(&mut document, 4) < x_of(&mut document, 0) + 100.0);
 }
+
+#[test]
+fn a_continuous_section_with_new_margins_stays_on_the_page() {
+    // word-windows-feature-section-continuous-margins and its probes: the
+    // section starts below the previous one with its own side margins. The
+    // page keeps the top and bottom margins it started with; the section's
+    // own apply from the next page.
+    const WIDE: &str = r#"<w:pgMar w:top="2880" w:right="1440" w:bottom="2880" w:left="2880" w:header="720" w:footer="720" w:gutter="0"/>"#;
+    const INCH_PX: f64 = 96.0;
+    let body = lines(3) + &section_mark("") + &lines(LINES_PER_PAGE);
+    let mut document = open(&body, &section(CONTINUOUS, WIDE));
+    let (_, top) = end_of(&mut document, 0);
+    let first = 4;
+    assert_at(end_of(&mut document, first), 0, top + 3.0 * LINE_PX, "section start");
+    assert!((x_of(&mut document, first) - x_of(&mut document, 0) - INCH_PX).abs() < 0.5);
+    let fits = LINES_PER_PAGE - 3;
+    assert_at(
+        end_of(&mut document, first + fits - 1),
+        0,
+        top + (LINES_PER_PAGE as f64 - 1.0) * LINE_PX,
+        "last line above the first page's own bottom margin",
+    );
+    assert_at(
+        end_of(&mut document, first + fits),
+        1,
+        top + INCH_PX,
+        "first line below the section's top margin",
+    );
+}

@@ -267,6 +267,15 @@ struct SectionSeekGeometry {
     footer_distance: f64,
 }
 
+/// See `CanvasRenderer::deferred_vertical_margins`. Lengths in px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DeferredVerticalMargins {
+    margin_top: f64,
+    margin_bottom: f64,
+    header_distance: f64,
+    footer_distance: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TrailingParagraphSpacing {
     flow: (usize, usize),
@@ -1060,9 +1069,6 @@ enum SectionVerticalAlign {
     Bottom,
 }
 
-/// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
-/// unknown / absent token collapse to [`SectionVerticalAlign::Top`] (the Word
-/// default = no vertical offset), so existing documents are unchanged.
 /// Whether `elements[index]`, the last block of a section starting at
 /// `section_start`, is a section-break paragraph without a line of its own
 /// in Word for Windows: an empty paragraph that only carries the section
@@ -1085,6 +1091,9 @@ fn windows_section_mark_collapses(
         && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
 }
 
+/// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
+/// unknown / absent token collapse to [`SectionVerticalAlign::Top`] (the Word
+/// default = no vertical offset), so existing documents are unchanged.
 fn resolve_section_vertical_align(token: Option<&str>) -> SectionVerticalAlign {
     match token {
         Some("center") => SectionVerticalAlign::Center,
@@ -5616,6 +5625,10 @@ where
     /// The paragraph being laid out is an empty section-break paragraph that
     /// Word for Windows never moves to a new page for want of room.
     rendering_hanging_section_mark: bool,
+    /// Top and bottom margins and header and footer distances of a
+    /// continuous section that began below the top of the current page.
+    /// Word for Windows keeps the page's own until the next page starts.
+    deferred_vertical_margins: Option<DeferredVerticalMargins>,
     deferred_section_page_break: bool,
     /// Natural per-page used body-content heights recorded during the current
     /// full repaint (index = `page_number - 1`). Fed into
@@ -7597,6 +7610,12 @@ where
             && !self.mirror_margins
     }
 
+    /// A seek restores a section's own margins, which the current page does
+    /// not have while [`Self::deferred_vertical_margins`] is pending.
+    fn page_keeps_earlier_vertical_margins(&self) -> bool {
+        self.deferred_vertical_margins.is_some()
+    }
+
     fn record_page_start_seek_snapshot(
         &self,
         paragraph_index: usize,
@@ -7623,7 +7642,8 @@ where
         if (self.current_y - self.effective_body_top()).abs() > EPS {
             return;
         }
-        let Some(notes) = self.note_seek_state() else {
+        let Some(notes) = self.note_seek_state().filter(|_| !self.page_keeps_earlier_vertical_margins())
+        else {
             self.forget_seek_snapshots_of(paragraph_index);
             return;
         };
@@ -7880,7 +7900,8 @@ where
         if body_element_index == usize::MAX || section_index == usize::MAX {
             return;
         }
-        let Some(notes) = self.note_seek_state() else {
+        let Some(notes) = self.note_seek_state().filter(|_| !self.page_keeps_earlier_vertical_margins())
+        else {
             self.forget_seek_snapshots_of(paragraph_index);
             return;
         };
@@ -12420,6 +12441,7 @@ where
             section_mark_flow_page: None,
             rendering_collapsed_section_mark: false,
             rendering_hanging_section_mark: false,
+            deferred_vertical_margins: None,
             deferred_section_page_break: false,
             valign_used_heights: Vec::new(),
             valign_available_heights: Vec::new(),
@@ -21007,6 +21029,7 @@ where
                 // before them is drawn (`note_seek_state`).
                 self.rendered_footnote_count = self.footnote_order.len();
                 self.last_body_line_px = seek.notes.last_body_line_px;
+                self.deferred_vertical_margins = None;
                 self.page_width = seek.page_width;
                 self.page_height = seek.page_height;
                 self.margin_top = seek.margin_top;
@@ -23562,6 +23585,7 @@ where
             self.paragraph_wrap_cache.borrow_mut().clear();
         }
 
+        self.deferred_vertical_margins = None;
         self.page_width = new_page_width;
         self.page_height = new_page_height;
         self.margin_left = new_margin_left;
@@ -23855,6 +23879,20 @@ where
         } else {
             section_break
         };
+        // Word for Windows starts a continuous section on the current page
+        // whenever the paper stays the same. New side margins and gutter
+        // apply from the section's first line; a new top or bottom margin or
+        // header or footer distance waits for the next page.
+        let page_geometry_changed = if section_break == SectionBreakType::Continuous
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.view_geometry.is_none()
+        {
+            (new_page_width - self.page_width).abs() >= EPS
+                || (new_page_height - self.page_height).abs() >= EPS
+        } else {
+            !same_layout
+        };
         let previous_column_index = self.column_index;
         let has_next_column = previous_column_index + 1 < self.column_layout.count();
         let transition = self.settle_parity_transition(
@@ -23863,7 +23901,7 @@ where
             resolve_section_transition(
                 section_break,
                 self.current_page_number,
-                !same_layout,
+                page_geometry_changed,
                 has_next_column,
             ),
         );
@@ -23884,6 +23922,25 @@ where
                     .flatten()
                     .filter(|(page, _)| *page == self.current_page_number)
                     .map(|(_, y)| y);
+                if !same_layout || self.deferred_vertical_margins.is_some() {
+                    self.margin_left = new_margin_left;
+                    self.margin_right = new_margin_right;
+                    self.odd_page_margin_left_pt = odd_page_margins.left;
+                    self.odd_page_margin_right_pt = odd_page_margins.right;
+                    let vertical = DeferredVerticalMargins {
+                        margin_top: new_margin_top,
+                        margin_bottom: new_margin_bottom,
+                        header_distance: new_header_distance,
+                        footer_distance: new_footer_distance,
+                    };
+                    let current = DeferredVerticalMargins {
+                        margin_top: self.margin_top,
+                        margin_bottom: self.margin_bottom,
+                        header_distance: self.header_distance,
+                        footer_distance: self.footer_distance,
+                    };
+                    self.deferred_vertical_margins = (vertical != current).then_some(vertical);
+                }
                 self.apply_columns(section_props, document);
                 if let Some((top, previous)) = section_mark_top.zip(previous_layout) {
                     if !previous.positions_match(&self.column_layout) {
@@ -23987,6 +24044,7 @@ where
 
         let previous_page_height = self.page_height;
 
+        self.deferred_vertical_margins = None;
         self.page_width = new_page_width;
         self.page_height = new_page_height;
         self.margin_left = new_margin_left;
@@ -48958,6 +49016,7 @@ where
         // page must not inherit this page's answers.
         self.current_page_cleared_whole = false;
         self.current_page_border_frame = None;
+        self.apply_deferred_vertical_margins();
         let displayed_number = displayed_number.or_else(|| {
             (self.even_and_odd_headers
                 && jade_docx_layout::line_metrics::word_layout_platform()
@@ -48991,6 +49050,17 @@ where
             self.draw_content_crop_marks_for_page(next_page);
         }
         Ok(())
+    }
+
+    /// The page about to start takes the vertical margins of the continuous
+    /// section that began on the page ending here.
+    fn apply_deferred_vertical_margins(&mut self) {
+        if let Some(margins) = self.deferred_vertical_margins.take() {
+            self.margin_top = margins.margin_top;
+            self.margin_bottom = margins.margin_bottom;
+            self.header_distance = margins.header_distance;
+            self.footer_distance = margins.footer_distance;
+        }
     }
 
     fn apply_mirrored_margins_for_page(
