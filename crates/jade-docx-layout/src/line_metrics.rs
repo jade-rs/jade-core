@@ -157,6 +157,17 @@ impl WordGridLineSizing {
     fn grid_line_px(self, single_px: Option<f64>) -> Option<f64> {
         let single_px = single_px.filter(|px| px.is_finite() && *px > 0.0)?;
         let pitch_px = self.pitch_pt * 96.0 / 72.0;
+        if word_layout_platform() == WordLayoutPlatform::Windows {
+            // Word for Windows 16.0.19127.20936 multiplies the pitch, not the
+            // font box: 12pt Times New Roman (13.8pt) on a 15.6pt grid is
+            // 17.94pt apart at 1.15 lines and 23.4pt at 1.5, where 1.5 font
+            // boxes would round up to two pitches. Text taller than that many
+            // pitches still takes the whole pitches it needs and no more: a
+            // 24pt line of the 1.5-spaced paragraph is 31.2pt, like a single
+            // spaced one, and a multiple below one keeps the whole pitch.
+            let steps = (single_px / pitch_px).ceil().max(1.0).max(self.multiple);
+            return Some(steps * pitch_px);
+        }
         Some(((single_px * self.multiple / pitch_px).ceil().max(1.0)) * pitch_px)
     }
 }
@@ -6929,6 +6940,42 @@ mod tests {
             resolve_body_paragraph_spacing_before(32.0, 8.0, true, false, false),
             24.0
         );
+    }
+
+    #[test]
+    fn windows_grid_multiplies_the_pitch_instead_of_the_font_box() {
+        let previous = word_layout_platform();
+        let grid = doc_grid("lines", Some(15.6), None);
+        let px = |pt: f64| pt * 96.0 / 72.0;
+        let sizing = |line: f32| {
+            let spacing = Spacing {
+                line: Some(line),
+                line_rule: Some("auto".into()),
+                ..Spacing::default()
+            };
+            WordGridLineSizing::new(Some(&spacing), true, Some(&grid), Some(648.0), 12.0).unwrap()
+        };
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // 12pt Times New Roman is 13.8pt and 24pt is 27.6pt.
+        for (line, single_pt, expected_pt) in [
+            (1.0, 13.8, 15.6),
+            (1.15, 13.8, 17.94),
+            (1.5, 13.8, 23.4),
+            (2.0, 13.8, 31.2),
+            (0.8, 13.8, 15.6),
+            (1.5, 27.6, 31.2),
+            (1.15, 27.6, 31.2),
+        ] {
+            let actual = sizing(line).line_height_px(Some(px(single_pt)), 40.0);
+            assert!(
+                (actual - px(expected_pt)).abs() < 1e-4,
+                "{line} x {single_pt}: {actual}"
+            );
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = sizing(1.5).line_height_px(Some(px(13.8)), 40.0);
+        assert!((mac - px(31.2)).abs() < 1e-4, "{mac}");
+        set_word_layout_platform(previous);
     }
 
     #[test]
