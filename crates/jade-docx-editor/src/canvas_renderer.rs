@@ -1063,6 +1063,28 @@ enum SectionVerticalAlign {
 /// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
 /// unknown / absent token collapse to [`SectionVerticalAlign::Top`] (the Word
 /// default = no vertical offset), so existing documents are unchanged.
+/// Whether `elements[index]`, the last block of a section starting at
+/// `section_start`, is a section-break paragraph without a line of its own
+/// in Word for Windows: an empty paragraph that only carries the section
+/// properties and follows another paragraph of its section. Word sets the
+/// next section's first line, or the columns it balances, directly below
+/// that paragraph. As the section's first block or below a table the mark
+/// keeps its line.
+fn windows_section_mark_collapses(
+    elements: &[BodyElement],
+    section_start: usize,
+    index: usize,
+) -> bool {
+    jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && index > section_start
+        && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
+            if paragraph.runs.is_empty()
+                && paragraph.properties.as_ref().is_some_and(|props|
+                    props.section.is_some() && props.numbering.is_none()))
+        && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
+}
+
 fn resolve_section_vertical_align(token: Option<&str>) -> SectionVerticalAlign {
     match token {
         Some("center") => SectionVerticalAlign::Center,
@@ -5590,7 +5612,10 @@ where
     /// Page whose empty section mark uses the unaligned cursor for pagination.
     section_mark_flow_page: Option<usize>,
     /// Word's empty boundary for a section-end note stays out of body flow.
-    rendering_endnote_section_mark: bool,
+    rendering_collapsed_section_mark: bool,
+    /// The paragraph being laid out is an empty section-break paragraph that
+    /// Word for Windows never moves to a new page for want of room.
+    rendering_hanging_section_mark: bool,
     deferred_section_page_break: bool,
     /// Natural per-page used body-content heights recorded during the current
     /// full repaint (index = `page_number - 1`). Fed into
@@ -12393,7 +12418,8 @@ where
             valign_pending_gap_slot: None,
             valign_gap_applied: (0, 0.0),
             section_mark_flow_page: None,
-            rendering_endnote_section_mark: false,
+            rendering_collapsed_section_mark: false,
+            rendering_hanging_section_mark: false,
             deferred_section_page_break: false,
             valign_used_heights: Vec::new(),
             valign_available_heights: Vec::new(),
@@ -21431,6 +21457,16 @@ where
                     // continuous section ignore its height.
                     let endnote_section_mark =
                         empty_boundary && windows_section_endnotes && next_section.is_some();
+                    let hanging_section_mark = empty_boundary
+                        && next_section.is_some()
+                        && word_layout_platform() == WordLayoutPlatform::Windows;
+                    let collapsed_section_mark = endnote_section_mark
+                        || (hanging_section_mark
+                            && windows_section_mark_collapses(
+                                &body.elements,
+                                start,
+                                body_element_index,
+                            ));
                     let empty_section_mark = empty_boundary
                         && next_section.is_some_and(|next| {
                             endnote_section_mark
@@ -21483,7 +21519,8 @@ where
                         self.force_page_break()?;
                     }
                     self.continuous_anchor_advance = deferred_anchor;
-                    self.rendering_endnote_section_mark = endnote_section_mark;
+                    self.rendering_collapsed_section_mark = collapsed_section_mark;
+                    self.rendering_hanging_section_mark = hanging_section_mark;
                     let result = self.render_body_element(
                         element,
                         options,
@@ -21493,15 +21530,18 @@ where
                         body_element_index,
                         index,
                     );
-                    self.rendering_endnote_section_mark = false;
+                    self.rendering_collapsed_section_mark = false;
+                    self.rendering_hanging_section_mark = false;
                     self.section_mark_flow_page = None;
                     self.continuous_anchor_advance = None;
                     result?;
-                    if empty_section_mark
+                    if (empty_section_mark || collapsed_section_mark)
                         && flow_before == (self.current_page_number, self.column_index)
                     {
-                        section_mark_top = Some(y_before);
-                        if endnote_section_mark {
+                        if empty_section_mark {
+                            section_mark_top = Some(y_before);
+                        }
+                        if collapsed_section_mark {
                             self.current_y = y_before;
                             self.last_line_baseline = baseline_before;
                             self.last_body_line_px = body_line_before;
@@ -26048,6 +26088,7 @@ where
         let line_height = points_to_px(line_height_points);
 
         let suppress_spacing_before = continuing_note_paragraph
+            || self.rendering_collapsed_section_mark
             || self.contextual_suppresses_spacing_before(body_element_index);
         let preceding_spacing_after =
             self.paragraph_spacing_after_input(paragraph, body_element_index, section_index);
@@ -29357,7 +29398,9 @@ where
                 self.ensure_space(skipped_float_height)?;
                 self.current_y += skipped_float_height;
             }
-            self.ensure_space(required_height)?;
+            if !self.rendering_hanging_section_mark {
+                self.ensure_space(required_height)?;
+            }
             // In a vertical section (縦書き) the empty line is a column of its
             // own, to the left of the paragraph before it.
             let vertical_column = match self.current_text_direction {
@@ -35142,10 +35185,11 @@ where
             // The section transition lays out the new page for a break-only
             // line without reserving a separate text band at the page foot.
             let section_only_mark = opening_break_marker
-                || self.rendering_endnote_section_mark
+                || self.rendering_collapsed_section_mark
                 || (defer_page_advance && prepared_segments.is_empty() && !has_inline_object);
             let already_positioned = first_line_positioned && line_index == 0;
-            let needs_vertical_space = !self.rendering_endnote_section_mark
+            let needs_vertical_space = !self.rendering_collapsed_section_mark
+                && !self.rendering_hanging_section_mark
                 && !opening_break_marker
                 && (!section_only_mark || self.current_y >= self.effective_body_bottom() - 1e-3);
             let mut closing_fit_height = None;

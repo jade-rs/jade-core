@@ -90,8 +90,23 @@ fn docx(body: &str, final_section: &str, compatibility_mode: u32) -> Vec<u8> {
 }
 
 fn open(body: &str, final_section: &str) -> Doc {
+    open_in_mode(body, final_section, 15)
+}
+
+fn open_in_mode(body: &str, final_section: &str, compatibility_mode: u32) -> Doc {
     set_word_layout_platform(WordLayoutPlatform::Windows);
-    open_bytes(&docx(body, final_section, 15))
+    open_bytes(&docx(body, final_section, compatibility_mode))
+}
+
+/// An empty paragraph that only carries a section's properties.
+fn section_mark(properties: &str) -> String {
+    para(&section(properties, MARGINS), "")
+}
+
+/// The caret's x at the end of `paragraph`.
+fn x_of(document: &mut Doc, paragraph: usize) -> f64 {
+    let offset = document.caret_text(paragraph).unwrap().chars().count();
+    document.place_caret(paragraph, offset).expect("a caret").x
 }
 
 /// Zero-based page and the caret's distance below that page's top edge, for
@@ -178,4 +193,63 @@ fn before_spacing_is_omitted_after_a_break_inside_the_paragraph() {
     let mut document = open(&body, &section("", MARGINS));
     let (_, top) = end_of(&mut document, 0);
     assert_at(end_of(&mut document, 3), 1, top, "tail");
+}
+
+const CONTINUOUS: &str = r#"<w:type w:val="continuous"/>"#;
+const NEXT_PAGE: &str = r#"<w:type w:val="nextPage"/>"#;
+const TWO_COLUMNS: &str = r#"<w:cols w:num="2" w:space="720"/>"#;
+
+#[test]
+fn an_empty_section_break_paragraph_takes_no_line() {
+    // word-windows-feature-section-type-continuous: the next section's
+    // first line follows the previous section's last line directly, even
+    // when the mark carries spacing of its own.
+    for mark in [
+        section_mark(""),
+        para(
+            &format!(
+                r#"<w:spacing w:before="240" w:after="240"/>{}"#,
+                section("", MARGINS)
+            ),
+            "",
+        ),
+    ] {
+        let body = lines(3) + &mark + &para("", &text("Second"));
+        let mut document = open(&body, &section(CONTINUOUS, MARGINS));
+        let (_, top) = end_of(&mut document, 0);
+        assert_at(end_of(&mut document, 4), 0, top + 3.0 * LINE_PX, "second section");
+    }
+}
+
+#[test]
+fn a_section_break_paragraph_that_opens_its_section_keeps_its_line() {
+    // Two marks in a row: the second is the only paragraph of its section
+    // and Word gives it a line.
+    let body = lines(3) + &section_mark("") + &section_mark(CONTINUOUS) + &para("", &text("Second"));
+    let mut document = open(&body, &section(CONTINUOUS, MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(end_of(&mut document, 5), 0, top + 4.0 * LINE_PX, "second section");
+}
+
+#[test]
+fn a_section_break_paragraph_never_overflows_a_full_page() {
+    // A full page, then the mark: the next section starts page 2, not 3,
+    // whether the mark has no line or (opening its own section) one line.
+    for (marks, kind) in [
+        (section_mark(""), NEXT_PAGE),
+        (section_mark(""), CONTINUOUS),
+        (section_mark("") + &section_mark(CONTINUOUS), NEXT_PAGE),
+        (section_mark("") + &section_mark(CONTINUOUS), CONTINUOUS),
+    ] {
+        let count = marks.matches("<w:p>").count();
+        let body = lines(LINES_PER_PAGE) + &marks + &para("", &text("Second"));
+        let mut document = open(&body, &section(kind, MARGINS));
+        let (_, top) = end_of(&mut document, 0);
+        assert_at(
+            end_of(&mut document, LINES_PER_PAGE + count),
+            1,
+            top,
+            &format!("{count} marks before a {kind} section"),
+        );
+    }
 }
