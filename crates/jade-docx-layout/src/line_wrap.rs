@@ -96,6 +96,14 @@ fn justified_word_space_shrink_ratio(style: &ParagraphStyle) -> f64 {
         // including at ParagraphEnd. One sixth cannot admit that line.
         // Keep a bounded fifth for Mac; only the necessary amount is removed.
         0.2
+    } else if style
+        .east_asian_rules
+        .compatibility_mode
+        .is_some_and(|mode| mode < 15)
+    {
+        // Before compatibility mode 15 Word for Windows only widens the
+        // spaces of a justified line.
+        0.0
     } else {
         JUSTIFIED_WORD_SPACE_SHRINK_RATIO
     }
@@ -26627,6 +26635,29 @@ mod tests {
             ["aaaa bbbb cccc", "dddd ee ff gg hh", "i j"]
         );
         assert_eq!(lines(Mac), ["aaaa bbbb cccc", "dddd ee ff gg hh i", "j"]);
+    }
+
+    #[test]
+    fn windows_justified_line_keeps_its_spaces_before_compatibility_mode_15() {
+        let ctx = TestContext::new(10.0);
+        let text = "aa bb cc dd eeeee ff";
+        let first_line = |compatibility_mode| {
+            let style = ParagraphStyle {
+                alignment: "both".into(),
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    compatibility_mode,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 160.0).unwrap();
+            collect_line_infos(&lines)[0].text.trim_end().to_string()
+        };
+        assert_eq!(first_line(Some(15)), "aa bb cc dd eeeee");
+        assert_eq!(first_line(Some(14)), "aa bb cc dd");
+        assert_eq!(first_line(Some(12)), "aa bb cc dd");
     }
 
     #[test]
