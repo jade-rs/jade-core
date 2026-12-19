@@ -659,6 +659,8 @@ jobs:
         run: python scripts/word-oracle/check_windows_section_endnotes.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-endnotes
       - name: Assert versioned Windows Word section header stories
         run: python scripts/word-oracle/check_windows_section_header_stories.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-header-stories
+      - name: Assert versioned Windows Word page-layout features
+        run: python scripts/word-oracle/check_windows_layout_features.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-layout-features
       - name: Assert versioned Windows section footer unlink printing
         run: python scripts/word-oracle/check_windows_footer_unlink.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-footer-unlink
       - name: Assert versioned Windows metafile picture frames
