@@ -5605,8 +5605,10 @@ where
     /// Set where a seek snapshot is restored: the next top-level element
     /// hook resumes from a position a painted pass already shifted.
     valign_seek_resume: bool,
-    /// Paragraph surfaces laid out as Word for Mac's empty section mark,
-    /// which stays out of page vAlign (diagnostics for the overflow checks).
+    /// Paragraph surfaces laid out as an empty section mark that stays out
+    /// of page vAlign: Word for Mac's, and the mark Word for Windows gives no
+    /// line, which hangs below the section's last line (diagnostics for the
+    /// overflow checks).
     valign_section_mark_surfaces: Vec<usize>,
     /// `(page offset y, real body bottom)` of each page measured in the last
     /// full repaint (diagnostics for the overflow checks).
@@ -21537,11 +21539,12 @@ where
                     let y_before = self.current_y;
                     let baseline_before = self.last_line_baseline;
                     let body_line_before = self.last_body_line_px;
+                    if (empty_section_mark || collapsed_section_mark) && self.valign_justify_active
+                    {
+                        self.valign_section_mark_surfaces
+                            .push(self.paragraph_counter);
+                    }
                     if empty_section_mark {
-                        if self.valign_justify_active {
-                            self.valign_section_mark_surfaces
-                                .push(self.paragraph_counter);
-                        }
                         let next_break = SectionBreakType::for_document(
                             sections[index + 1]
                                 .properties
