@@ -31228,10 +31228,23 @@ where
         if run_styles.len() < 2 || !multiple.is_finite() || multiple <= 0.0 {
             return None;
         }
+        // Runs of one formatting share one box: nothing is mixed.
+        let first_properties = run_styles[0].properties.as_ref().map(Rc::as_ptr);
+        if run_styles[1..]
+            .iter()
+            .all(|run| run.properties.as_ref().map(Rc::as_ptr) == first_properties)
+        {
+            return None;
+        }
         let east_asian_faces_size_lines = word_sizes_east_asian_lines_from_faces(
             self.document_east_asian_rules.use_east_asian_layout,
         );
         let mut runs = Vec::with_capacity(run_styles.len());
+        // The boxes already found, by formatting and font slots: a paragraph
+        // alternates between a few.
+        type KnownBox = (Option<*const RunProperties>, (bool, bool), (f64, f64));
+        let mut known: [Option<KnownBox>; 4] = [None; 4];
+        let mut known_len = 0;
         let mut tallest = (0.0_f64, 0.0_f64);
         let mut mixed = false;
         // The properties and box of the last run that showed text.
@@ -31261,16 +31274,38 @@ where
                     }) {
                         return None;
                     }
-                    let style = self.resolve_applied_run_style_cached_rc(run.properties.as_ref());
                     let slots = match jade_docx_layout::line_metrics::text_font_slots(text) {
                         (false, false) => (true, false),
                         slots => slots,
                     };
-                    let (ascent, descent) = self
-                        .word_run_faces(&style.resolved, east_asian_faces_size_lines)
-                        .run_vertical_extent_pt(slots, word_run_border_extent_pt(properties))
-                        .ok()??;
-                    (points_to_px(ascent), points_to_px(descent))
+                    let pointer = run.properties.as_ref().map(Rc::as_ptr);
+                    let found = known[..known_len]
+                        .iter()
+                        .flatten()
+                        .find(|(properties, known_slots, _)| {
+                            *properties == pointer && *known_slots == slots
+                        })
+                        .map(|(_, _, extent)| *extent);
+                    match found {
+                        Some(extent) => extent,
+                        None => {
+                            let style =
+                                self.resolve_applied_run_style_cached_rc(run.properties.as_ref());
+                            let (ascent, descent) = self
+                                .word_run_faces(&style.resolved, east_asian_faces_size_lines)
+                                .run_vertical_extent_pt(
+                                    slots,
+                                    word_run_border_extent_pt(properties),
+                                )
+                                .ok()??;
+                            let extent = (points_to_px(ascent), points_to_px(descent));
+                            if known_len < known.len() {
+                                known[known_len] = Some((pointer, slots, extent));
+                                known_len += 1;
+                            }
+                            extent
+                        }
+                    }
                 }
             };
             if visible {
@@ -35074,10 +35109,10 @@ where
                 && min_top_offset.is_finite()
                 && max_bottom_offset.is_finite()
                 && prepared_segments.iter().any(|prepared| {
-                    sizes_line(prepared)
+                    // Few runs are moved: test that before reading the text.
+                    (prepared.style.baseline_shift_px - prepared.style.script_shift_px).abs() > 1e-6
+                        && sizes_line(prepared)
                         && !segment_text_is_whitespace(&prepared.segment.text)
-                        && (prepared.style.baseline_shift_px - prepared.style.script_shift_px).abs()
-                            > 1e-6
                 });
             if windows_positioned_text {
                 min_top_offset = min_top_offset.min(0.0);
@@ -35444,11 +35479,15 @@ where
                 } else {
                     1
                 };
-                let reference_end = lines[line_index..line_index + kept_together]
-                    .iter()
-                    .flat_map(|line| line.segments.iter())
-                    .map(|segment| segment.end)
-                    .fold(line_end, usize::max);
+                let reference_end = if kept_together > 1 {
+                    lines[line_index..line_index + kept_together]
+                        .iter()
+                        .flat_map(|line| line.segments.iter())
+                        .map(|segment| segment.end)
+                        .fold(line_end, usize::max)
+                } else {
+                    line_end
+                };
                 if self.place_line_footnote_references(
                     paragraph_index,
                     line_start,
