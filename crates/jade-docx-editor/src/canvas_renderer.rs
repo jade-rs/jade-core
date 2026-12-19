@@ -11734,6 +11734,15 @@ where
         let top = self.current_column_top();
         let used = (self.current_y - top).max(0.0);
         let room = (self.effective_body_bottom() - top).max(0.0) * columns as f64;
+        let past = room - used;
+        // Word for Windows shares out every line of a wrapped paragraph.
+        let measure = if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            keep_next::Measure::EveryLine { past }
+        } else {
+            keep_next::Measure::Whole { past }
+        };
         let height = self.measure_elements_height(
             rest,
             options,
@@ -11742,7 +11751,7 @@ where
             deleted,
             first_element,
             section,
-            keep_next::Measure::Whole { past: room - used },
+            measure,
         )?;
         let total = used + height;
         if total <= room {

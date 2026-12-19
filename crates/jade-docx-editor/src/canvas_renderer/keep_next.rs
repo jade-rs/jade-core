@@ -11,6 +11,9 @@ pub(super) enum Measure {
     GroupHead,
     /// Every element whole, stopping once the height is past `past`.
     Whole { past: f64 },
+    /// As [`Self::Whole`], counting every line of a paragraph that may
+    /// split: the height columns share out when they balance.
+    EveryLine { past: f64 },
 }
 
 #[derive(PartialEq, Eq)]
@@ -466,9 +469,10 @@ where
                 })
         });
         let past = match measure {
-            Measure::Whole { past } => Some(past),
+            Measure::Whole { past } | Measure::EveryLine { past } => Some(past),
             Measure::GroupHead => None,
         };
+        let every_line = matches!(measure, Measure::EveryLine { .. });
         measurer.keep_next_tail_bottom = None;
         measurer.keep_next_wraps_authored_picture_field = false;
         measurer.paragraph_join = None;
@@ -487,6 +491,7 @@ where
                 // `keep_next_tail_pending`).
                 measurer.keep_next_tail_pending = element
                     .as_paragraph()
+                    .filter(|_| !every_line)
                     .is_some()
                     .then_some(Some(offset) == tail);
                 measurer.keep_next_table_prefix = group_head

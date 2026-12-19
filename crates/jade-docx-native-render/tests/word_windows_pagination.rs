@@ -335,3 +335,22 @@ fn a_continuous_section_with_new_margins_stays_on_the_page() {
         "first line below the section's top margin",
     );
 }
+
+#[test]
+fn balanced_columns_share_every_line_of_wrapped_paragraphs() {
+    // Six equal paragraphs of several lines each balance as three and
+    // three, not as the first lines of one paragraph against the rest.
+    let wrapped = para("", &text(&"word ".repeat(70)));
+    let body = lines(2)
+        + &section_mark("")
+        + &wrapped.repeat(6)
+        + &section_mark(&format!("{CONTINUOUS}{TWO_COLUMNS}"))
+        + &para("", &text("Tail"));
+    let mut document = open(&body, &section(CONTINUOUS, MARGINS));
+    let first = 3;
+    let (page, bottom) = end_of(&mut document, first + 2);
+    assert_at(end_of(&mut document, first + 5), page, bottom, "column two's last line");
+    assert!(x_of(&mut document, first + 3) > x_of(&mut document, first) + 200.0);
+    assert!((x_of(&mut document, first + 2) - x_of(&mut document, first)).abs() < 0.5);
+    assert_at(end_of(&mut document, first + 7), page, bottom + LINE_PX, "tail");
+}
