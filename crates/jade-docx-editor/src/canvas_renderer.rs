@@ -31228,12 +31228,25 @@ where
         if run_styles.len() < 2 || !multiple.is_finite() || multiple <= 0.0 {
             return None;
         }
-        // Runs of one formatting share one box: nothing is mixed.
-        let first_properties = run_styles[0].properties.as_ref().map(Rc::as_ptr);
-        if run_styles[1..]
-            .iter()
-            .all(|run| run.properties.as_ref().map(Rc::as_ptr) == first_properties)
-        {
+        // Visible runs of one formatting share one box: nothing is mixed, and
+        // no style has to be resolved to know it.
+        let mut shown: Option<Option<*const RunProperties>> = None;
+        let mut formats_differ = false;
+        for run in run_styles {
+            let text = layout_text.get(run.start..run.end)?;
+            if text.chars().any(|ch| !ch.is_whitespace()) {
+                let properties = run.properties.as_ref().map(Rc::as_ptr);
+                match shown {
+                    None => shown = Some(properties),
+                    Some(first) if first != properties => {
+                        formats_differ = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if !formats_differ {
             return None;
         }
         let east_asian_faces_size_lines = word_sizes_east_asian_lines_from_faces(
@@ -35037,6 +35050,8 @@ where
             if !line_has_visible_text {
                 self.band_note_control_marks.set(true);
             }
+            // Whether visible text of the line is moved by `w:position`.
+            let mut line_has_positioned_text = false;
             for prepared in &prepared_segments {
                 if !sizes_line(prepared)
                     || (line_has_visible_text && segment_text_is_whitespace(&prepared.segment.text))
@@ -35098,6 +35113,13 @@ where
                 }
                 min_top_offset = min_top_offset.min(top);
                 max_bottom_offset = max_bottom_offset.max(bottom);
+                // Few runs are moved: test that before reading the text.
+                if (prepared.style.baseline_shift_px - prepared.style.script_shift_px).abs() > 1e-6
+                    && (line_has_visible_text
+                        || !segment_text_is_whitespace(&prepared.segment.text))
+                {
+                    line_has_positioned_text = true;
+                }
             }
             // Word for Windows keeps the baseline inside a line whose text
             // `w:position` moves: a line raised 12pt as a whole has no
@@ -35108,12 +35130,7 @@ where
                 && !paragraph_style.exact_line_spacing
                 && min_top_offset.is_finite()
                 && max_bottom_offset.is_finite()
-                && prepared_segments.iter().any(|prepared| {
-                    // Few runs are moved: test that before reading the text.
-                    (prepared.style.baseline_shift_px - prepared.style.script_shift_px).abs() > 1e-6
-                        && sizes_line(prepared)
-                        && !segment_text_is_whitespace(&prepared.segment.text)
-                });
+                && line_has_positioned_text;
             if windows_positioned_text {
                 min_top_offset = min_top_offset.min(0.0);
                 max_bottom_offset = max_bottom_offset.max(0.0);
@@ -35474,7 +35491,12 @@ where
                 // holds together on the page of their notes: the first of
                 // them takes the references of all, and moves with them when
                 // a note has no room.
-                let kept_together = if body_note_widow_control {
+                // Without a note to place or one placed, no line moves.
+                let kept_together = if body_note_widow_control
+                    && (self.footnote_reserve_px > 0.0
+                        || (self.unplaced_footnote_owner == Some(paragraph_index)
+                            && !self.unplaced_footnote_refs.is_empty()))
+                {
                     note_paragraph_lines_kept_together(line_index, lines_len, false)
                 } else {
                     1
