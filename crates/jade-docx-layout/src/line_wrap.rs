@@ -198,6 +198,67 @@ pub struct ParagraphTabStop {
     pub leader: TabLeader,
 }
 
+/// Word's font box of one run of an auto-spaced Windows paragraph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowsAutoLineRun {
+    /// Layout text offset the run ends at; runs are contiguous from 0.
+    pub end: usize,
+    pub ascent_px: f64,
+    pub descent_px: f64,
+}
+
+/// Per-line sizing of an auto-spaced Windows Word paragraph that mixes font
+/// boxes. Word 16.0.19127.20936 sizes each line by the tallest ascent and
+/// descent among the visible runs on it, times the `w:line` multiple: the
+/// 12pt second line of a Times New Roman paragraph that opens with a 36pt
+/// word is 13.8pt tall, not the first line's 41.4pt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowsAutoLineSizing {
+    pub multiple: f64,
+    pub runs: Rc<[WindowsAutoLineRun]>,
+}
+
+impl WindowsAutoLineSizing {
+    /// Identifies the sizing for line-height plan caches.
+    pub fn cache_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        self.multiple.to_bits().hash(&mut hasher);
+        for run in self.runs.iter() {
+            run.end.hash(&mut hasher);
+            run.ascent_px.to_bits().hash(&mut hasher);
+            run.descent_px.to_bits().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// The height of `line`, or `None` when it holds an inline object or no
+    /// cluster of a known run, which keep the paragraph's height.
+    fn line_height_px(&self, line: &WrappedLine) -> Option<f64> {
+        let visible = line.clusters.iter().any(|cluster| !cluster.is_whitespace);
+        let mut extent: Option<(f64, f64)> = None;
+        let mut previous = usize::MAX;
+        for cluster in &line.clusters {
+            if cluster.inline_object.is_some() {
+                return None;
+            }
+            if visible && cluster.is_whitespace {
+                continue;
+            }
+            let index = self.runs.partition_point(|run| run.end <= cluster.start);
+            if index == previous {
+                continue;
+            }
+            previous = index;
+            let run = self.runs.get(index)?;
+            extent = Some(extent.map_or((run.ascent_px, run.descent_px), |(a, d)| {
+                (a.max(run.ascent_px), d.max(run.descent_px))
+            }));
+        }
+        extent.map(|(ascent, descent)| ((ascent + descent) * self.multiple).max(96.0 / 72.0))
+    }
+}
+
 /// Paragraph layout configuration used during line wrapping.
 #[derive(Clone, Debug)]
 pub struct ParagraphStyle {
@@ -288,6 +349,9 @@ pub struct ParagraphStyle {
     pub windows_empty_end_line_height_px: Option<f64>,
     /// Automatic spacing applied to a Windows Word line occupied only by a manual break.
     pub windows_empty_break_line_multiple: Option<f64>,
+    /// The font boxes of an auto-spaced Windows Word paragraph whose runs
+    /// differ in height: each line takes the faces set on it.
+    pub windows_auto_line_sizing: Option<WindowsAutoLineSizing>,
     /// Prepared first-letter drop-cap geometry. Its occupied width is consumed
     /// by this shared wrapper for every affected line; renderers must not
     /// independently recalculate wrap boundaries.
@@ -460,6 +524,7 @@ impl Default for ParagraphStyle {
             word_proportional_line_sizing: None,
             windows_empty_end_line_height_px: None,
             windows_empty_break_line_multiple: None,
+            windows_auto_line_sizing: None,
             drop_cap: None,
             float_line_segments: Vec::new(),
             hyphenation: None,
@@ -5419,6 +5484,14 @@ impl WrappedLine {
                 _ => {}
             }
         }
+        if let Some(height) = style
+            .windows_auto_line_sizing
+            .as_ref()
+            .and_then(|sizing| sizing.line_height_px(self))
+        {
+            // The paragraph's height is that of its tallest runs together.
+            return height.min(fallback_px);
+        }
         style
             .word_proportional_line_sizing
             .map_or(fallback_px, |sizing| {
@@ -5462,6 +5535,7 @@ impl WrappedLine {
         if style.word_proportional_line_sizing.is_none()
             && style.windows_empty_end_line_height_px.is_none()
             && style.windows_empty_break_line_multiple.is_none()
+            && style.windows_auto_line_sizing.is_none()
         {
             return None;
         }
@@ -16342,6 +16416,52 @@ mod tests {
         assert_eq!(
             style.uniform_column_font_box(&context, "A VA", &mixed),
             Ok(None)
+        );
+    }
+
+    /// Word 16.0.19127.20936 for Windows: an auto-spaced paragraph that mixes
+    /// font boxes sizes each line by the runs on it.
+    #[test]
+    fn windows_auto_line_sizing_takes_the_runs_on_each_line() {
+        let context = KerningAwareContext::new(true);
+        let text = "AB\ncd \nef";
+        let run = RunStyle {
+            start: 0,
+            end: text.len(),
+            properties: None,
+            revision: None,
+            hyperlink: None,
+            inline_object: None,
+        };
+        let mut style = ParagraphStyle::default();
+        let lines = wrap_text_into_lines(&context, text, &[run], 0.0, &style, 0, 500.0).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(WrappedLine::line_heights_px(&lines, &style, 75.0), None);
+        let box_of = |end, ascent_px, descent_px| WindowsAutoLineRun {
+            end,
+            ascent_px,
+            descent_px,
+        };
+        // `AB` is 40 + 10 tall, `cd` 12 + 4, the space after it 40 + 10 and
+        // `ef` 12 + 6 with a 14 + 2 `f`.
+        style.windows_auto_line_sizing = Some(WindowsAutoLineSizing {
+            multiple: 1.5,
+            runs: Rc::from(vec![
+                box_of(3, 40.0, 10.0),
+                box_of(5, 12.0, 4.0),
+                box_of(7, 40.0, 10.0),
+                box_of(8, 12.0, 6.0),
+                box_of(9, 14.0, 2.0),
+            ]),
+        });
+        assert_eq!(
+            WrappedLine::line_heights_px(&lines, &style, 75.0),
+            Some(vec![75.0, 24.0, 30.0])
+        );
+        // Never above the paragraph's own height.
+        assert_eq!(
+            WrappedLine::line_heights_px(&lines, &style, 26.0),
+            Some(vec![26.0, 24.0, 26.0])
         );
     }
 

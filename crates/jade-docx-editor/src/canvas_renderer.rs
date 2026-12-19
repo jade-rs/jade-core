@@ -622,6 +622,8 @@ mod recording_host;
 mod run_style_key;
 #[cfg(test)]
 mod section_tests;
+#[cfg(test)]
+mod windows_line_box_tests;
 mod structure;
 mod table;
 pub(crate) use table::windows_nested_resize_grid;
@@ -27414,6 +27416,24 @@ where
                 }
             }
         }
+        if paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_none()
+            && paragraph_style.word_proportional_line_sizing.is_none()
+            && !paragraph_style.exact_line_spacing
+            && line_height_neutral_ranges.is_empty()
+        {
+            if let Some(multiple) =
+                jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+            {
+                paragraph_style.windows_auto_line_sizing = self.windows_auto_line_sizing(
+                    &layout_text,
+                    &run_styles,
+                    multiple,
+                    line_height,
+                );
+            }
+        }
         // `w:br/@w:clear`: find each clearing break's `\n` in the layout text
         // by its order among the run's breaks, which case and field display
         // transforms keep.
@@ -31138,6 +31158,88 @@ where
                 .insert(paragraph, context, lines);
         }
         Ok(lines)
+    }
+
+    /// The per-line sizing of an auto-spaced Windows paragraph whose runs
+    /// differ in font box (see
+    /// [`jade_docx_layout::line_wrap::WindowsAutoLineSizing`]). `None` when
+    /// every run has the same box, a face has no known Word metrics, a run
+    /// is drawn at a size other than its box's (small capitals, ruby, 組み文字),
+    /// or `line_height_px` is not the runs' tallest box times `multiple`:
+    /// the paragraph's height then sizes every line.
+    fn windows_auto_line_sizing(
+        &self,
+        layout_text: &str,
+        run_styles: &[RunStyle],
+        multiple: f64,
+        line_height_px: f64,
+    ) -> Option<jade_docx_layout::line_wrap::WindowsAutoLineSizing> {
+        if run_styles.len() < 2 || !multiple.is_finite() || multiple <= 0.0 {
+            return None;
+        }
+        let east_asian_faces_size_lines = word_sizes_east_asian_lines_from_faces(
+            self.document_east_asian_rules.use_east_asian_layout,
+        );
+        let mut runs = Vec::with_capacity(run_styles.len());
+        let mut tallest = (0.0_f64, 0.0_f64);
+        let mut mixed = false;
+        let mut previous: Option<(Option<&Rc<RunProperties>>, (f64, f64))> = None;
+        for run in run_styles {
+            if run.inline_object.is_some() {
+                return None;
+            }
+            let text = layout_text.get(run.start..run.end)?;
+            let visible = text.chars().any(|ch| !ch.is_whitespace());
+            let extent = match previous {
+                Some((properties, extent))
+                    if !visible
+                        || properties.map(Rc::as_ptr) == run.properties.as_ref().map(Rc::as_ptr) =>
+                {
+                    extent
+                }
+                _ => {
+                    let properties = run.properties.as_deref();
+                    if properties.is_some_and(|props| {
+                        props.small_caps == Some(true)
+                            || props.ruby.is_some()
+                            || props.east_asian_layout.is_some()
+                            || props.fit_text.is_some()
+                    }) {
+                        return None;
+                    }
+                    let style = self.resolve_applied_run_style_cached_rc(run.properties.as_ref());
+                    let slots = match jade_docx_layout::line_metrics::text_font_slots(text) {
+                        (false, false) => (true, false),
+                        slots => slots,
+                    };
+                    let (ascent, descent) = self
+                        .word_run_faces(&style.resolved, east_asian_faces_size_lines)
+                        .run_vertical_extent_pt(slots, word_run_border_extent_pt(properties))
+                        .ok()??;
+                    (
+                        points_to_px(ascent),
+                        points_to_px(descent),
+                    )
+                }
+            };
+            if visible {
+                mixed |= previous.is_some_and(|(_, earlier)| earlier != extent);
+                previous = Some((run.properties.as_ref(), extent));
+                tallest = (tallest.0.max(extent.0), tallest.1.max(extent.1));
+            }
+            runs.push(jade_docx_layout::line_wrap::WindowsAutoLineRun {
+                end: run.end,
+                ascent_px: extent.0,
+                descent_px: extent.1,
+            });
+        }
+        if !mixed || ((tallest.0 + tallest.1) * multiple - line_height_px).abs() > 0.01 {
+            return None;
+        }
+        Some(jade_docx_layout::line_wrap::WindowsAutoLineSizing {
+            multiple,
+            runs: runs.into(),
+        })
     }
 
     /// [`WordRunFaces`] of `resolved`'s font descriptors, parsed once per
@@ -34891,6 +34993,26 @@ where
                 min_top_offset = min_top_offset.min(top);
                 max_bottom_offset = max_bottom_offset.max(bottom);
             }
+            // Word for Windows keeps the baseline inside a line whose text
+            // `w:position` moves: a line raised 12pt as a whole has no
+            // descent, one lowered 12pt no ascent (Times New Roman 12pt:
+            // 23.2pt and 14.6pt lines).
+            let windows_positioned_text = paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !paragraph_style.exact_line_spacing
+                && min_top_offset.is_finite()
+                && max_bottom_offset.is_finite()
+                && prepared_segments.iter().any(|prepared| {
+                    sizes_line(prepared)
+                        && !segment_text_is_whitespace(&prepared.segment.text)
+                        && (prepared.style.baseline_shift_px - prepared.style.script_shift_px)
+                            .abs()
+                            > 1e-6
+                });
+            if windows_positioned_text {
+                min_top_offset = min_top_offset.min(0.0);
+                max_bottom_offset = max_bottom_offset.max(0.0);
+            }
             let mut has_inline_object = false;
             let mut object_top = 0.0_f64;
             for cluster in &wrapped_line.clusters {
@@ -35075,7 +35197,14 @@ where
                     Some(extra) if prepared_segments.is_empty() || content_height > line_height => {
                         content_height + extra
                     }
-                    _ => line_height.max(content_height),
+                    _ => {
+                        // The extra of a multiple above single spacing stays
+                        // below text that `w:position` pushes out of the line.
+                        let spacing = auto_line_multiple
+                            .filter(|multiple| windows_positioned_text && *multiple > 1.0)
+                            .map_or(0.0, |multiple| line_height - line_height / multiple);
+                        line_height.max(content_height + spacing)
+                    }
                 }
             };
             // Word puts the leading added by an atLeast minimum above the text.
