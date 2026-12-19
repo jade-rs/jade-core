@@ -8008,6 +8008,13 @@ pub struct InlineCluster {
     /// This grapheme begins a source text run in the Mac Word 2010 layout,
     /// where the boundary can limit punctuation compression.
     pub starts_text_run: bool,
+    /// Word for Windows keeps this character with the one after it: in
+    /// Western text it ends a line only after a space, a hyphen, a dash or a
+    /// zero width space.
+    pub joins_word: bool,
+    /// Word for Windows may end a line of Western text after this hyphen,
+    /// dash or zero width space, whatever follows it.
+    pub ends_word: bool,
     /// Auto spacing (autoSpaceDE/DN) set before and after this cluster's
     /// glyph, inside its width; Word for Mac narrows it to fit a line.
     pub auto_space_leading: f64,
@@ -8769,6 +8776,8 @@ impl InlineCluster {
             forbid_line_end,
             can_hang_line_end: false,
             starts_text_run: false,
+            joins_word: false,
+            ends_word: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
@@ -8798,6 +8807,8 @@ impl InlineCluster {
             forbid_line_end,
             can_hang_line_end: false,
             starts_text_run: false,
+            joins_word: false,
+            ends_word: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: Some(layout),
@@ -8817,6 +8828,8 @@ impl InlineCluster {
             forbid_line_end: false,
             can_hang_line_end: false,
             starts_text_run: false,
+            joins_word: false,
+            ends_word: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
@@ -8836,6 +8849,8 @@ impl InlineCluster {
             forbid_line_end: false,
             can_hang_line_end: false,
             starts_text_run: false,
+            joins_word: false,
+            ends_word: false,
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
@@ -10105,6 +10120,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let windows_latin_opening_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.kinsoku_enabled();
+    // Measured on Western documents only: East Asian layout keeps its rules.
+    let windows_latin_words = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && !paragraph_style.enable_line_break_rules
+        && !paragraph_style.bidi;
     let windows_float_words = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.bidi
@@ -11623,6 +11643,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                     font_desc,
                                 )))))
                     && (!is_whitespace
+                        // A no-break, figure or thin space wraps as a letter.
+                        || (windows_latin_words
+                            && script == ScriptCategory::Latin
+                            && !windows_latin_line_can_end_after(metric_grapheme))
                         || wraps_arabic_space
                         || wraps_arabic_nbsp
                         || wraps_picture_tab_space)
@@ -11843,6 +11867,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             );
             (cluster.auto_space_leading, cluster.auto_space_trailing) = auto_space;
             cluster.starts_text_run = starts_text_run;
+            cluster.joins_word = windows_latin_words
+                && script == ScriptCategory::Latin
+                && !windows_latin_line_can_end_after(metric_grapheme);
+            cluster.ends_word = windows_latin_words
+                && matches!(metric_grapheme, "-" | "\u{2013}" | "\u{2014}" | "\u{200b}");
             cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
                 single_char(grapheme).is_some_and(|character| char_set_contains(set, character))
             });
@@ -12734,6 +12763,18 @@ fn compress_mac_punctuation_on_completed_lines(
         let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
         compress_mac_punctuation_on_completed_line(line, style, available, natural);
     }
+}
+
+/// Whether Word for Windows may end a line of Western text after `grapheme`.
+/// Every other character stays with the one after it, including the
+/// no-break, figure and thin spaces, quotation marks and other punctuation
+/// (measured on unspaced chains of each character).
+fn windows_latin_line_can_end_after(grapheme: &str) -> bool {
+    matches!(
+        grapheme,
+        "-" | "\u{2013}" | "\u{2014}" | "\u{200b}" | "\u{ad}"
+    ) || (is_whitespace_text(grapheme)
+        && !matches!(grapheme, "\u{a0}" | "\u{2007}" | "\u{2009}" | "\u{202f}"))
 }
 
 fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
@@ -14421,7 +14462,8 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             if lines[line_index]
                 .clusters
                 .last()
-                .is_some_and(|cluster| cluster.width <= f64::EPSILON)
+                // A zero width space ends its word and goes down with it.
+                .is_some_and(|cluster| cluster.width <= f64::EPSILON && !cluster.ends_word)
             {
                 break;
             }
@@ -14435,14 +14477,14 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             if lines[line_index]
                 .clusters
                 .last()
-                .map(|cluster| cluster.is_whitespace)
+                .map(|cluster| cluster.is_whitespace && !cluster.joins_word)
                 .unwrap_or(false)
             {
                 let trailing_space_width: f64 = lines[line_index]
                     .clusters
                     .iter()
                     .rev()
-                    .take_while(|cluster| cluster.is_whitespace)
+                    .take_while(|cluster| cluster.is_whitespace && !cluster.joins_word)
                     .map(|cluster| cluster.width)
                     .sum();
                 if width - trailing_space_width <= effective_available + WRAP_FIT_TOLERANCE_PX {
@@ -14603,6 +14645,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                             && previous.clusters.len() > 1
                             && previous.clusters.last().is_some_and(|cluster| {
                                 (windows_latin_wrap && cluster.is_whitespace)
+                                    || cluster.ends_word
                                     || (cluster.text == "-"
                                         && is_latin_word_grapheme(
                                             &previous.clusters[previous.clusters.len() - 2].text,
@@ -14611,9 +14654,11 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                     })
                     && line.clusters.iter().all(|cluster| {
                         cluster.kind == InlineClusterKind::Grapheme
-                            && (is_latin_word_grapheme(&cluster.text)
+                            && (cluster.joins_word
+                                || is_latin_word_grapheme(&cluster.text)
                                 || (windows_latin_wrap
-                                    && (is_ascii_opening_bracket(&cluster.text)
+                                    && (is_ascii_digit_grapheme(&cluster.text)
+                                        || is_ascii_opening_bracket(&cluster.text)
                                         || is_ascii_closing_punctuation(&cluster.text))))
                     });
                 // The repair of an over-long word hands the letters that no
@@ -14631,7 +14676,8 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                                 .chain(&line.clusters)
                                 .all(|cluster| {
                                     cluster.kind == InlineClusterKind::Grapheme
-                                        && (is_latin_word_grapheme(&cluster.text)
+                                        && (cluster.joins_word
+                                            || is_latin_word_grapheme(&cluster.text)
                                             || is_ascii_digit_grapheme(&cluster.text))
                                 })
                     });
@@ -15199,8 +15245,17 @@ fn prevent_mid_word_breaks(
                 .clusters
                 .last()
                 .is_some_and(|c| is_latin_word_grapheme(&c.text));
+        // Nor does any other hyphen or dash start a line of Western text:
+        // the word before it goes down with it.
+        let windows_dash_after_word = next_line
+            .clusters
+            .first()
+            .is_some_and(|c| c.ends_word && c.text != "\u{200b}")
+            && !prev_line.clusters.is_empty()
+            && is_latin_word_cluster(prev_line, prev_line.clusters.len() - 1);
         let next_starts_latin_word = !next_line.clusters.is_empty()
             && (is_latin_word_cluster(next_line, 0)
+                || windows_dash_after_word
                 || (next_line.clusters[0].forbid_line_end
                     && is_ascii_opening_bracket(&next_line.clusters[0].text))
                 || closes_latin_word(prev_line, next_line)
@@ -15334,7 +15389,8 @@ fn is_latin_word_cluster(line: &WrappedLine, index: usize) -> bool {
         .checked_sub(1)
         .map(|index| clusters[index].text.as_str());
     let follows_letter = previous.is_some_and(is_latin_word_grapheme);
-    is_latin_word_grapheme(text)
+    clusters[index].joins_word
+        || is_latin_word_grapheme(text)
         || is_ascii_digit_grapheme(text)
         || (text == "/" && follows_letter)
         || (text == "."
@@ -15417,7 +15473,10 @@ fn has_preceding_latin_break_opportunity(line: &WrappedLine) -> bool {
                 || (cluster.text == "-"
                     && index > 0
                     && !line.clusters[index - 1].text.is_empty()
-                    && is_latin_word_grapheme(&line.clusters[index - 1].text)));
+                    && is_latin_word_grapheme(&line.clusters[index - 1].text))
+                // Word for Windows ends a line after any hyphen or dash and
+                // at a zero width space.
+                || cluster.ends_word);
     }
     false
 }
@@ -15440,7 +15499,10 @@ fn detach_remaining_split_latin_word(
     windows_latin_wrap: bool,
 ) -> f64 {
     if !detached.last().is_some_and(|(cluster, _)| {
-        is_latin_word_grapheme(&cluster.text)
+        cluster.joins_word
+            // A hyphen or dash goes down with the word before it.
+            || (cluster.ends_word && cluster.text != "\u{200b}")
+            || is_latin_word_grapheme(&cluster.text)
             || is_ascii_digit_grapheme(&cluster.text)
             || (windows_latin_wrap && is_ascii_closing_punctuation(&cluster.text))
     }) || !has_preceding_latin_break_opportunity(current)
@@ -15501,7 +15563,7 @@ fn move_trailing_latin_word_and_spaces_to_next_line(
     while current
         .clusters
         .last()
-        .map(|cluster| is_latin_word_grapheme(&cluster.text))
+        .map(|cluster| cluster.joins_word || is_latin_word_grapheme(&cluster.text))
         .unwrap_or(false)
     {
         if current.clusters.len() <= 1 {
@@ -29961,7 +30023,10 @@ mod tests {
                 text,
                 &[make_run(text)],
                 0.0,
-                &ParagraphStyle::default(),
+                &ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                    ..ParagraphStyle::default()
+                },
                 0,
                 45.0,
             )
@@ -30084,6 +30149,89 @@ mod tests {
         assert_eq!(
             texts(crate::line_metrics::WordLayoutPlatform::Windows),
             ["lead ", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX", "X"]
+        );
+    }
+
+    #[test]
+    fn windows_hyphen_or_dash_moves_down_with_the_word_before_it() {
+        let ctx = TestContext::new(10.0);
+        let texts = |text: &str, available: f64| {
+            let paragraph = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, available)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // "bbbbbbb cc" fills the second line, so "cc-" goes down whole.
+        assert_eq!(
+            texts("aaaa bbbbbbb cc-dd-ee ff", 100.0),
+            ["aaaa ", "bbbbbbb ", "cc-dd-ee ", "ff"]
+        );
+        // Between digits too: "33" fits after "22\u{2014}" but its dash does not.
+        assert_eq!(
+            texts("dash 11\u{2014}22\u{2014}33\u{2014}44", 120.0),
+            ["dash 11\u{2014}22\u{2014}", "33\u{2014}44"]
+        );
+        // A figure space wraps as a letter does: it starts the next line.
+        assert_eq!(
+            texts("f aaaa\u{2007}bbbb\u{2007}cc", 90.0),
+            ["f ", "aaaa\u{2007}bbbb", "\u{2007}cc"]
+        );
+        // A line ends after a hyphen that follows digits as well.
+        assert_eq!(texts("12-bravo", 45.0), ["12-", "brav", "o"]);
+    }
+
+    #[test]
+    fn windows_western_line_ends_only_after_a_space_hyphen_dash_or_zero_width_space() {
+        use crate::line_metrics::WordLayoutPlatform::Windows;
+        let ctx = TestContext::new(10.0);
+        let texts = |text: &str, available: f64| {
+            let paragraph = ParagraphStyle {
+                word_platform: Windows,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, available)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // A no-break space and a non-breaking hyphen hold their words together.
+        assert_eq!(
+            texts("aaaa bbbb\u{a0}cccc dddd", 120.0),
+            ["aaaa ", "bbbb\u{a0}cccc ", "dddd"]
+        );
+        assert_eq!(
+            texts("aaaa bbbb\u{2011}cccc dddd", 120.0),
+            ["aaaa ", "bbbb\u{2011}cccc ", "dddd"]
+        );
+        // Quotation marks and other punctuation belong to their word.
+        assert_eq!(
+            texts("aaaa bbbb \u{2018}cccc\u{2019} dddd", 120.0),
+            ["aaaa bbbb ", "\u{2018}cccc\u{2019} dddd"]
+        );
+        assert_eq!(texts("aaaa bb it's dddd", 100.0), ["aaaa bb ", "it's dddd"]);
+        // An unspaced chain starts on its own line and wraps where it must.
+        assert_eq!(
+            texts("amp ab&cd&ef&gh&ij", 80.0),
+            ["amp ", "ab&cd&ef", "&gh&ij"]
+        );
+        // A line may end after a dash or at a zero width space.
+        assert_eq!(
+            texts("aaaa bbbb\u{2014}cccc dddd", 120.0),
+            ["aaaa bbbb\u{2014}", "cccc dddd"]
+        );
+        assert_eq!(
+            texts("aaaa bbbb\u{200b}cccc", 120.0),
+            ["aaaa bbbb\u{200b}", "cccc"]
         );
     }
 
@@ -33238,6 +33386,37 @@ mod tests {
             "L1"
         );
         assert_eq!(collect_line_infos(&lines)[1].text, "ab ");
+    }
+
+    #[test]
+    fn windows_overfull_line_ending_at_a_zero_width_space_is_refitted() {
+        let ctx = TestContext::new(1.0);
+        let mut lines = final_line_repair_fixture("ab cd\u{200b}");
+        let space = lines[1].clusters.last_mut().unwrap();
+        space.width = 0.0;
+        space.ends_word = true;
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        ensure_lines_fit_available_width::<_, false>(
+            &ctx,
+            false,
+            &mut lines,
+            0.0..4.5,
+            &paragraph,
+            None,
+            &mut FxHashMap::default(),
+        )
+        .unwrap();
+        // Word repairs moved letters onto the line after it was wrapped.
+        assert_eq!(
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["x", "ab ", "cd\u{200b}"]
+        );
     }
 
     #[test]
