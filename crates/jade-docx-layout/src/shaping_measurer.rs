@@ -1131,7 +1131,10 @@ mod tests {
                 let exact = measurer
                     .measure_text("AV", &format!("{size}pt '{family}'"))
                     .unwrap();
-                assert!((exact / normal12 - size / 12.0).abs() < 1e-12, "{family} {size}");
+                assert!(
+                    (exact / normal12 - size / 12.0).abs() < 1e-12,
+                    "{family} {size}"
+                );
             }
         }
         set_word_layout_platform(WordLayoutPlatform::Mac);

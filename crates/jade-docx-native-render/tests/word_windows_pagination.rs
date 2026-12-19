@@ -138,12 +138,21 @@ fn before_spacing_is_omitted_at_the_top_of_a_page_the_flow_reaches() {
     // word-windows-feature-pagination-space-before-after-46: the paragraph
     // after a full page starts page 2 at the top margin, and its after
     // spacing still separates it from the next one.
-    let body =
-        lines(LINES_PER_PAGE) + &para(SPACED, &text("Spaced")) + &para("", &text("After"));
+    let body = lines(LINES_PER_PAGE) + &para(SPACED, &text("Spaced")) + &para("", &text("After"));
     let mut document = open(&body, &section("", MARGINS));
     let (_, top) = end_of(&mut document, 0);
-    assert_at(end_of(&mut document, LINES_PER_PAGE - 1), 0, top + 53.0 * LINE_PX, "last line");
-    assert_at(end_of(&mut document, LINES_PER_PAGE), 1, top, "spaced paragraph");
+    assert_at(
+        end_of(&mut document, LINES_PER_PAGE - 1),
+        0,
+        top + 53.0 * LINE_PX,
+        "last line",
+    );
+    assert_at(
+        end_of(&mut document, LINES_PER_PAGE),
+        1,
+        top,
+        "spaced paragraph",
+    );
     assert_at(
         end_of(&mut document, LINES_PER_PAGE + 1),
         1,
@@ -156,11 +165,15 @@ fn before_spacing_is_omitted_at_the_top_of_a_page_the_flow_reaches() {
 fn before_spacing_is_omitted_when_the_gap_itself_overflows_the_page() {
     // A 36pt gap below 53 lines does not fit the 12pt left on the page: the
     // paragraph moves to page 2 and drops the gap there.
-    let body = lines(LINES_PER_PAGE - 1)
-        + &para(r#"<w:spacing w:before="720"/>"#, &text("Spaced"));
+    let body = lines(LINES_PER_PAGE - 1) + &para(r#"<w:spacing w:before="720"/>"#, &text("Spaced"));
     let mut document = open(&body, &section("", MARGINS));
     let (_, top) = end_of(&mut document, 0);
-    assert_at(end_of(&mut document, LINES_PER_PAGE - 1), 1, top, "spaced paragraph");
+    assert_at(
+        end_of(&mut document, LINES_PER_PAGE - 1),
+        1,
+        top,
+        "spaced paragraph",
+    );
 }
 
 #[test]
@@ -172,7 +185,12 @@ fn before_spacing_follows_a_paragraphs_leading_page_break() {
         + &para("", &text("After"));
     let mut document = open(&body, &section("", MARGINS));
     let (_, top) = end_of(&mut document, 0);
-    assert_at(end_of(&mut document, 3), 1, top + 32.0, "text after the break");
+    assert_at(
+        end_of(&mut document, 3),
+        1,
+        top + 32.0,
+        "text after the break",
+    );
     assert_at(
         end_of(&mut document, 4),
         1,
@@ -210,8 +228,18 @@ fn before_spacing_after_a_leading_page_break_collapses_with_the_preceding_after_
             (format!("{previous}{}", leading("")), "", 15, 1),
             (format!("{breaking}{}", leading("")), "", 15, 2),
             (format!("{breaking}{}", leading("")), "", 12, 2),
-            (format!("{previous}{}", leading("<w:pageBreakBefore/>")), "", 15, 2),
-            (format!("{previous}{}", leading("<w:pageBreakBefore/>")), "", 14, 2),
+            (
+                format!("{previous}{}", leading("<w:pageBreakBefore/>")),
+                "",
+                15,
+                2,
+            ),
+            (
+                format!("{previous}{}", leading("<w:pageBreakBefore/>")),
+                "",
+                14,
+                2,
+            ),
             (format!("{mark}{}", leading("")), NEXT_PAGE, 15, 2),
         ];
         for (index, (body, kind, mode, page)) in cases.into_iter().enumerate() {
@@ -282,7 +310,12 @@ fn an_empty_section_break_paragraph_takes_no_line() {
         let body = lines(3) + &mark + &para("", &text("Second"));
         let mut document = open(&body, &section(CONTINUOUS, MARGINS));
         let (_, top) = end_of(&mut document, 0);
-        assert_at(end_of(&mut document, 4), 0, top + 3.0 * LINE_PX, "second section");
+        assert_at(
+            end_of(&mut document, 4),
+            0,
+            top + 3.0 * LINE_PX,
+            "second section",
+        );
     }
 }
 
@@ -290,10 +323,16 @@ fn an_empty_section_break_paragraph_takes_no_line() {
 fn a_section_break_paragraph_that_opens_its_section_keeps_its_line() {
     // Two marks in a row: the second is the only paragraph of its section
     // and Word gives it a line.
-    let body = lines(3) + &section_mark("") + &section_mark(CONTINUOUS) + &para("", &text("Second"));
+    let body =
+        lines(3) + &section_mark("") + &section_mark(CONTINUOUS) + &para("", &text("Second"));
     let mut document = open(&body, &section(CONTINUOUS, MARGINS));
     let (_, top) = end_of(&mut document, 0);
-    assert_at(end_of(&mut document, 5), 0, top + 4.0 * LINE_PX, "second section");
+    assert_at(
+        end_of(&mut document, 5),
+        0,
+        top + 4.0 * LINE_PX,
+        "second section",
+    );
 }
 
 #[test]
@@ -333,14 +372,24 @@ fn balanced_columns_do_not_count_the_section_break_paragraph() {
     let (_, top) = end_of(&mut document, 0);
     let columns_top = top + 5.0 * LINE_PX;
     let first = 6;
-    assert_at(end_of(&mut document, first), 0, columns_top, "first column line");
+    assert_at(
+        end_of(&mut document, first),
+        0,
+        columns_top,
+        "first column line",
+    );
     assert_at(
         end_of(&mut document, first + 19),
         0,
         columns_top + 19.0 * LINE_PX,
         "last line of column one",
     );
-    assert_at(end_of(&mut document, first + 20), 0, columns_top, "first line of column two");
+    assert_at(
+        end_of(&mut document, first + 20),
+        0,
+        columns_top,
+        "first line of column two",
+    );
     assert!(x_of(&mut document, first + 20) > x_of(&mut document, first) + 200.0);
     assert_at(
         end_of(&mut document, first + 41),
@@ -357,14 +406,16 @@ fn a_next_column_section_starts_a_page_from_compatibility_mode_15() {
     // columns. Modes up to 14 continue at the top of column two; mode 15
     // starts page 2.
     let next_column = format!(r#"<w:type w:val="nextColumn"/>{TWO_COLUMNS}"#);
-    let body = lines(3)
-        + &para(&section(TWO_COLUMNS, MARGINS), &text("Left"))
-        + &para("", &text("Right"));
+    let body =
+        lines(3) + &para(&section(TWO_COLUMNS, MARGINS), &text("Left")) + &para("", &text("Right"));
     for mode in [12, 14] {
         let mut document = open_in_mode(&body, &section(&next_column, MARGINS), mode);
         let (_, top) = end_of(&mut document, 0);
         assert_at(end_of(&mut document, 4), 0, top, &format!("mode {mode}"));
-        assert!(x_of(&mut document, 4) > x_of(&mut document, 3) + 200.0, "mode {mode}");
+        assert!(
+            x_of(&mut document, 4) > x_of(&mut document, 3) + 200.0,
+            "mode {mode}"
+        );
     }
     let mut document = open_in_mode(&body, &section(&next_column, MARGINS), 15);
     let (_, top) = end_of(&mut document, 0);
@@ -384,7 +435,12 @@ fn a_continuous_section_with_new_margins_stays_on_the_page() {
     let mut document = open(&body, &section(CONTINUOUS, WIDE));
     let (_, top) = end_of(&mut document, 0);
     let first = 4;
-    assert_at(end_of(&mut document, first), 0, top + 3.0 * LINE_PX, "section start");
+    assert_at(
+        end_of(&mut document, first),
+        0,
+        top + 3.0 * LINE_PX,
+        "section start",
+    );
     assert!((x_of(&mut document, first) - x_of(&mut document, 0) - INCH_PX).abs() < 0.5);
     let fits = LINES_PER_PAGE - 3;
     assert_at(
@@ -414,8 +470,18 @@ fn balanced_columns_share_every_line_of_wrapped_paragraphs() {
     let mut document = open(&body, &section(CONTINUOUS, MARGINS));
     let first = 3;
     let (page, bottom) = end_of(&mut document, first + 2);
-    assert_at(end_of(&mut document, first + 5), page, bottom, "column two's last line");
+    assert_at(
+        end_of(&mut document, first + 5),
+        page,
+        bottom,
+        "column two's last line",
+    );
     assert!(x_of(&mut document, first + 3) > x_of(&mut document, first) + 200.0);
     assert!((x_of(&mut document, first + 2) - x_of(&mut document, first)).abs() < 0.5);
-    assert_at(end_of(&mut document, first + 7), page, bottom + LINE_PX, "tail");
+    assert_at(
+        end_of(&mut document, first + 7),
+        page,
+        bottom + LINE_PX,
+        "tail",
+    );
 }

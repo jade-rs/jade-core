@@ -127,8 +127,8 @@ impl SectionBreakType {
     /// declares an earlier mode, or none, continues in the next column.
     pub fn for_document(value: Option<&str>, document: &jade_docx_reader::Document) -> Self {
         Self::from_word_value(value).in_windows_compatibility_mode(
-            (crate::line_metrics::word_layout_platform()
-                == crate::line_metrics::WordLayoutPlatform::Windows)
+            (jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows)
                 .then(|| document.compat.setting("compatibilityMode")?.parse().ok())
                 .flatten(),
         )
@@ -295,7 +295,10 @@ mod tests {
             assert_eq!(NextColumn.in_windows_compatibility_mode(mode), NextColumn);
         }
         assert_eq!(NextColumn.in_windows_compatibility_mode(Some(15)), NextPage);
-        assert_eq!(Continuous.in_windows_compatibility_mode(Some(15)), Continuous);
+        assert_eq!(
+            Continuous.in_windows_compatibility_mode(Some(15)),
+            Continuous
+        );
     }
 
     #[test]

@@ -26979,8 +26979,10 @@ mod tests {
         assert_eq!(first_line(Mac), "a a a abbbbb cc");
 
         let tab = InlineCluster::tab(1, 2, 20.0);
-        let space = |start| InlineCluster::grapheme(start, start + 1, 10.0, " ", true, false, false);
-        let word = |start| InlineCluster::grapheme(start, start + 1, 10.0, "a", false, false, false);
+        let space =
+            |start| InlineCluster::grapheme(start, start + 1, 10.0, " ", true, false, false);
+        let word =
+            |start| InlineCluster::grapheme(start, start + 1, 10.0, "a", false, false, false);
         let clusters = [word(0), space(1), word(2), tab, word(4), space(5), word(6)];
         assert_eq!(justified_space_start(&clusters, &style(Windows)), 4);
         assert_eq!(justified_space_start(&clusters, &style(Mac)), 0);
@@ -33110,9 +33112,7 @@ mod tests {
                 doc_grid_char_space_px: char_space,
                 ..ParagraphStyle::default()
             };
-            style
-                .east_asian_rules
-                .balance_single_byte_double_byte_width = balance;
+            style.east_asian_rules.balance_single_byte_double_byte_width = balance;
             let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 400.0)
                 .expect("wrap grid text");
             lines[0]
@@ -33146,9 +33146,7 @@ mod tests {
             doc_grid_char_space_px: Some(4.0),
             ..ParagraphStyle::default()
         };
-        style
-            .east_asian_rules
-            .balance_single_byte_double_byte_width = true;
+        style.east_asian_rules.balance_single_byte_double_byte_width = true;
         let marker = style.for_numbering_marker().into_owned();
         assert!(
             !marker
@@ -33369,10 +33367,7 @@ mod tests {
         assert_eq!(widths("abc", 400.0), [[13.0, 6.0, 13.0]]);
         // An East Asian character takes a pitch of its own, and the Latin
         // text on each side of it is centred separately.
-        assert_eq!(
-            widths("abあcd", 400.0),
-            [[8.0, 8.0, 16.0, 8.0, 8.0]]
-        );
+        assert_eq!(widths("abあcd", 400.0), [[8.0, 8.0, 16.0, 8.0, 8.0]]);
         // A line that wraps keeps its text at the edge; the last line is
         // centred in its own pitches.
         let wrapped = widths("aaaa bbb", 32.0);

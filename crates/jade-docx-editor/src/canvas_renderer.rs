@@ -7658,7 +7658,9 @@ where
         if (self.current_y - self.effective_body_top()).abs() > EPS {
             return;
         }
-        let Some(notes) = self.note_seek_state().filter(|_| !self.page_keeps_earlier_vertical_margins())
+        let Some(notes) = self
+            .note_seek_state()
+            .filter(|_| !self.page_keeps_earlier_vertical_margins())
         else {
             self.forget_seek_snapshots_of(paragraph_index);
             return;
@@ -7916,7 +7918,9 @@ where
         if body_element_index == usize::MAX || section_index == usize::MAX {
             return;
         }
-        let Some(notes) = self.note_seek_state().filter(|_| !self.page_keeps_earlier_vertical_margins())
+        let Some(notes) = self
+            .note_seek_state()
+            .filter(|_| !self.page_keeps_earlier_vertical_margins())
         else {
             self.forget_seek_snapshots_of(paragraph_index);
             return;
@@ -21370,15 +21374,12 @@ where
                     }
                     if balances_columns {
                         // A section mark without a line adds no height.
-                        let balanced_end = if windows_section_mark_collapses(
-                            &body.elements,
-                            start,
-                            end - 1,
-                        ) {
-                            (end - 1).max(body_element_index)
-                        } else {
-                            end
-                        };
+                        let balanced_end =
+                            if windows_section_mark_collapses(&body.elements, start, end - 1) {
+                                (end - 1).max(body_element_index)
+                            } else {
+                                end
+                            };
                         self.balance_columns_from(
                             &body.elements[body_element_index..balanced_end],
                             options,
@@ -34723,7 +34724,11 @@ where
                         .last()
                         .is_some_and(|cluster| cluster.text == "\u{ad}")
             });
-        let mut spacing_after_leading_breaks = if opens_with_page_break { spacing_before } else { 0.0 };
+        let mut spacing_after_leading_breaks = if opens_with_page_break {
+            spacing_before
+        } else {
+            0.0
+        };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
             if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
@@ -57065,7 +57070,10 @@ fn html_auto_spacing_suppression(upper: &Paragraph, lower: &Paragraph) -> (bool,
 /// `w:beforeAutospacing` right at the top of its area, 14pt above where the
 /// same paragraph with an explicit 14pt `w:before` starts. A paragraph that
 /// follows an empty one, or that begins a later next-page section, keeps it.
-fn story_opens_without_auto_space_before(elements: &[BodyElement], html_auto_spacing: bool) -> bool {
+fn story_opens_without_auto_space_before(
+    elements: &[BodyElement],
+    html_auto_spacing: bool,
+) -> bool {
     html_auto_spacing
         && jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -90292,9 +90300,11 @@ mod tests {
         // An explicit space before stays, and so does everything when the
         // document turns HTML auto spacing off.
         let explicit_first = vec![para(false), para(true)];
-        assert!(compute_contextual_spacing_suppression(&explicit_first, true)
-            .0
-            .is_empty());
+        assert!(
+            compute_contextual_spacing_suppression(&explicit_first, true)
+                .0
+                .is_empty()
+        );
         assert!(compute_contextual_spacing_suppression(&auto_first, false)
             .0
             .is_empty());
