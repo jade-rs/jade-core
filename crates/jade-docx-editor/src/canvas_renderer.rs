@@ -14034,6 +14034,9 @@ where
         }
         ((paragraph_style.default_tab_width * 100.0) as i64).hash(&mut hasher);
         ((paragraph_style.tab_origin_offset * 100.0) as i64).hash(&mut hasher);
+        paragraph_style
+            .right_tabs_end_at_column_edge
+            .hash(&mut hasher);
 
         for stop in &paragraph_style.tab_stops {
             ((stop.position_pt as f64 * 100.0) as i64).hash(&mut hasher);
@@ -25797,6 +25800,12 @@ where
             paragraph_style.default_tab_width = default_tab_width;
         }
         paragraph_style.use_hanging_indent_tab_stop = !self.document_no_tab_hanging_indent;
+        paragraph_style.right_tabs_end_at_column_edge = !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && self.column_layout.count() == 1
+            && !self.column_layout.has_vertical_bands();
         paragraph_style.hyphenation =
             jade_docx_layout::line_wrap::ParagraphHyphenation::for_paragraph(
                 &self.document_hyphenation,

@@ -248,6 +248,10 @@ pub struct ParagraphStyle {
     /// Whether a negative first-line indent contributes the implicit custom
     /// tab stop required by OOXML `w:ind/@w:hanging`.
     pub use_hanging_indent_tab_stop: bool,
+    /// The column's right edge is the section's right text margin: the body
+    /// of a single-column section. Word for Windows aligns the text of a
+    /// right or decimal tab at that margin when its stop lies beyond it.
+    pub right_tabs_end_at_column_edge: bool,
     /// A justified line that ends in a manual line break is spread like any
     /// other: Word does so unless the document sets `doNotExpandShiftReturn`.
     pub expand_lines_ending_in_breaks: bool,
@@ -437,6 +441,7 @@ impl Default for ParagraphStyle {
             default_tab_width: points_to_px(DEFAULT_TAB_WIDTH_PT),
             tab_origin_offset: 0.0,
             use_hanging_indent_tab_stop: true,
+            right_tabs_end_at_column_edge: false,
             expand_lines_ending_in_breaks: false,
             east_asian_rules: EastAsianLineBreakingRules::default(),
             enable_line_break_rules: false,
@@ -10222,6 +10227,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     positional.and_then(|stop| positional_tab_at(stop.ordinal + 1));
                 let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
+                // A right or decimal stop beyond the section's text margin
+                // aligns its text at the margin instead.
+                let ends_at_margin = |target: f64, alignment: TabAlignment| {
+                    windows_authored_tabs
+                        && !legacy_tabs
+                        && paragraph_style.right_tabs_end_at_column_edge
+                        && matches!(alignment, TabAlignment::Right | TabAlignment::Decimal)
+                        && target > frame_right_edge + WRAP_FIT_TOLERANCE_PX
+                };
+                let stop_beyond_margin = ends_at_margin(target_x, alignment);
+                if stop_beyond_margin {
+                    target_x = frame_right_edge;
+                }
                 let normal_windows_tabs = windows_tabs
                     && (windows_authored_tabs || positional.is_some())
                     && paragraph_style.float_line_segments.is_empty();
@@ -10552,6 +10570,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     alignment,
                     aligned_width,
                 );
+                // Text that has no room before the margin moves, with its
+                // tab, to the next line.
+                if stop_beyond_margin {
+                    authored_field_end_x = None;
+                }
 
                 // Word keeps the text following a tab together when the
                 // complete tabbed segment does not fit on the current line but
@@ -10610,8 +10633,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     let next_line_origin = paragraph_style
                         .line_base_x(frame_base_x, next_line_index)
                         + next_line_indent;
-                    let (next_target_x, next_alignment, next_leader_kind) =
+                    let (mut next_target_x, next_alignment, next_leader_kind) =
                         tab_target(next_line_origin, next_line_origin, next_line_index);
+                    if ends_at_margin(next_target_x, next_alignment) {
+                        next_target_x = frame_right_edge;
+                    }
                     let (mut next_desired_width, next_authored_field_end_x) = aligned_tab_start(
                         next_target_x,
                         next_line_origin,
@@ -25746,6 +25772,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn windows_right_tab_beyond_the_text_margin_aligns_at_the_margin() {
+        let ctx = TestContext::new(10.0);
+        let style = |stops: &[f32], at_margin| ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            tab_stops: resolve_tab_stops(
+                &stops
+                    .iter()
+                    .map(|&position| TabStop {
+                        kind: Some("right".into()),
+                        position: Some(position),
+                        leader: None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            right_tabs_end_at_column_edge: at_margin,
+            ..ParagraphStyle::default()
+        };
+        let wrap = |text: &str, style: &ParagraphStyle| {
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, style, 0, 200.0).unwrap()
+        };
+        // The 200px line ends at the margin; 150pt is that margin, 180pt
+        // (240px) lies beyond it.
+        // One tab: the text ends at the margin, not at the stop.
+        let lines = wrap("A\tone", &style(&[180.0], true));
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].tab_stops[0].end_x - 170.0).abs() < 0.001);
+        // In a column that is not the text margin the stop is kept.
+        let lines = wrap("A\tone", &style(&[180.0], false));
+        assert!((lines[0].tab_stops[0].end_x - 210.0).abs() < 0.001);
+        // "one" ends at the margin, so "two" has no room there: its tab
+        // starts the next line and takes the first stop again.
+        let lines = wrap("A\tone\ttwo", &style(&[150.0, 180.0], true));
+        let infos = collect_line_infos(&lines);
+        assert_eq!(infos[0].text, "Aone");
+        assert_eq!(infos[1].text, "two");
+        assert!((lines[0].tab_stops[0].end_x - 170.0).abs() < 0.001);
+        assert_eq!(lines[1].tab_stops.len(), 1);
+        assert!((lines[1].tab_stops[0].end_x - 170.0).abs() < 0.001);
+        // With room before the margin the text stays on the line.
+        let lines = wrap("A\tone\ttwo", &style(&[75.0, 180.0], true));
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].tab_stops[0].end_x - 70.0).abs() < 0.001);
+        assert!((lines[0].tab_stops[1].end_x - 170.0).abs() < 0.001);
     }
 
     #[test]
