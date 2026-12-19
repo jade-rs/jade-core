@@ -10638,6 +10638,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     if ends_at_margin(next_target_x, next_alignment) {
                         next_target_x = frame_right_edge;
                     }
+                    // A justified line drawn together to take its last word
+                    // is full: a tab to the default grid starts the next line.
+                    let follows_full_justified_line = windows_tabs
+                        && positional.is_none()
+                        && !authored_stop
+                        && !stop_beyond_margin
+                        && alignment == TabAlignment::Left
+                        && is_justified_alignment(&paragraph_style.alignment)
+                        && current_width > effective_available + WRAP_FIT_TOLERANCE_PX;
                     let (mut next_desired_width, next_authored_field_end_x) = aligned_tab_start(
                         next_target_x,
                         next_line_origin,
@@ -10700,6 +10709,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
                         || at_float_edge
                         || move_tab_to_own_line
+                        || follows_full_justified_line
                     {
                         wraps_authored_picture_field = follows_split_picture_field
                             && move_left_position_tab
@@ -26272,6 +26282,28 @@ mod tests {
         assert_eq!(first_line(short, Windows, 153.0), "aa bb cc dd ee e");
         assert_eq!(first_line(short, Windows, 152.0), "aa bb cc dd ee");
         assert_eq!(first_line(short, Mac, 152.0), "aa bb cc dd ee e");
+    }
+
+    #[test]
+    fn windows_default_tab_after_a_full_justified_line_starts_the_next_line() {
+        let ctx = TestContext::new(10.0);
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        // "eeeee" is taken onto the 160px line by drawing its spaces together.
+        let text = "aa bb cc dd eeeee\tff gg hh ii jj kk ll mm nn oo pp qq";
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 160.0).unwrap();
+        assert_eq!(collect_line_infos(&lines)[0].text, "aa bb cc dd eeeee");
+        assert!(lines[0].tab_stops.is_empty());
+        assert_eq!(lines[1].tab_stops.len(), 1);
+        assert!((lines[1].tab_stops[0].end_x - 48.0).abs() < 0.001);
     }
 
     #[test]
