@@ -5951,6 +5951,72 @@ impl WrappedLine {
         }
     }
 
+    /// Word for Windows first widens the word spaces of a distributed line,
+    /// by up to half their width. Past that every character but the last is
+    /// followed by the same extra advance, and a space keeps its half until
+    /// four ninths of its width plus that advance is more (measured on inner
+    /// and last lines in Times New Roman and Arial).
+    pub fn distribute_windows_line_to_width(&mut self, available_width: f64) {
+        let content_end = self
+            .clusters
+            .iter()
+            .rposition(|c| !c.is_whitespace)
+            .map_or(0, |index| index + 1);
+        if content_end < 2 || !self.tab_stops.is_empty() || !available_width.is_finite() {
+            self.distribute_characters_to_width(available_width);
+            return;
+        }
+        let natural: f64 = self.clusters[..content_end].iter().map(|c| c.width).sum();
+        let extra = available_width - natural;
+        if extra <= f64::EPSILON {
+            return;
+        }
+        let content = &mut self.clusters[..content_end - 1];
+        let is_space = |cluster: &InlineCluster| cluster.text == " ";
+        let space_width: f64 = content
+            .iter()
+            .filter(|c| is_space(c))
+            .map(|c| c.width)
+            .sum();
+        let letters = content.iter().filter(|c| !is_space(c)).count() as f64;
+        let spaces_only = extra <= space_width / 2.0 || letters == 0.0;
+        let space_share = |width: f64, advance: f64| (width / 2.0).max(width * 4.0 / 9.0 + advance);
+        let advance = if spaces_only {
+            0.0
+        } else {
+            // The shares grow with the advance: find the one that fills the line.
+            let (mut low, mut high) = (0.0, extra / letters);
+            for _ in 0..60 {
+                let middle = (low + high) / 2.0;
+                let filled = letters * middle
+                    + content
+                        .iter()
+                        .filter(|c| is_space(c))
+                        .map(|c| space_share(c.width, middle))
+                        .sum::<f64>();
+                if filled < extra {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            (low + high) / 2.0
+        };
+        for cluster in content {
+            let share = if !is_space(cluster) {
+                advance
+            } else if spaces_only && space_width > f64::EPSILON {
+                extra * cluster.width / space_width
+            } else {
+                space_share(cluster.width, advance)
+            };
+            cluster.width += share;
+            if let Some(layout) = cluster.layout.as_mut() {
+                layout.glyph_box_width += share;
+            }
+        }
+    }
+
     /// Width of a terminal punctuation mark outside the line's content edge.
     /// Tab closure and punctuation eligibility belong to the shared line plan.
     pub fn hanging_punctuation_width_px(
@@ -12185,12 +12251,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .trim()
         .eq_ignore_ascii_case("distribute")
     {
+        let windows =
+            paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows;
         for (index, line) in lines.iter_mut().enumerate() {
-            line.distribute_characters_to_width(
-                paragraph_style
-                    .available_width_for_wrapped_line(base_available, index, line)
-                    .max(1.0),
-            );
+            let available = paragraph_style
+                .available_width_for_wrapped_line(base_available, index, line)
+                .max(1.0);
+            if windows {
+                line.distribute_windows_line_to_width(available);
+            } else {
+                line.distribute_characters_to_width(available);
+            }
         }
     }
 
@@ -12796,8 +12867,12 @@ fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &Paragraph
 
 /// Word for Windows draws a justified line together to admit one more word
 /// only while each space gives up at most half the share it would gain were
-/// that word left for the next line. `overflow` is the excess of the line
-/// with the word, `line_width` the advance of `clusters`.
+/// that word left for the next line. A distributed line would also widen
+/// its characters, which count for the line without the word: with Times
+/// New Roman and Arial each weighs 0.049 of a space against the half space
+/// a space may gain (twip steps of the line width at 10, 12 and 24pt;
+/// Courier New weighs 0.030). `overflow` is the excess of the line with
+/// the word, `line_width` the advance of `clusters`.
 fn windows_space_shrink_beats_expansion(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
@@ -12831,7 +12906,30 @@ fn windows_space_shrink_beats_expansion(
         .map(|cluster| cluster.width)
         .sum();
     let slack = available - (line_width - tail);
-    2.0 * overflow * earlier_spaces <= slack * spaces + WRAP_FIT_TOLERANCE_PX
+    let characters = if is_windows_distributed(paragraph_style) {
+        let (count, width) = clusters[start..]
+            .iter()
+            .filter(|cluster| is_shrinkable_word_space(cluster))
+            .fold((0.0, 0.0), |(count, width), cluster| {
+                (count + 1.0, width + cluster.width)
+            });
+        let letters = clusters[start..last_space]
+            .iter()
+            .filter(|cluster| !cluster.is_whitespace)
+            .count() as f64;
+        0.195 * letters * width / count
+    } else {
+        0.0
+    };
+    overflow * (2.0 * earlier_spaces + characters) <= slack * spaces + WRAP_FIT_TOLERANCE_PX
+}
+
+fn is_windows_distributed(paragraph_style: &ParagraphStyle) -> bool {
+    paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph_style
+            .alignment
+            .trim()
+            .eq_ignore_ascii_case("distribute")
 }
 
 fn justified_word_space_shrink_capacity(
@@ -13112,7 +13210,8 @@ fn compress_justified_word_spaces_to_available_width<
         }
         let mut natural_cache = None;
         if line.break_kind != LineBreakKind::Soft {
-            if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
+            if (paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
+                && !is_windows_distributed(paragraph_style))
                 || line.break_kind != LineBreakKind::ParagraphEnd
                 || !line.tab_stops.is_empty()
             {
@@ -14398,9 +14497,13 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             } else {
                 None
             };
+            // Word for Windows fills the last line of a distributed
+            // paragraph too, so it draws that line together like the others.
             let compressible_line = manual_capacity.is_some()
                 || lines[line_index].break_kind == LineBreakKind::Soft
-                || (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                || ((paragraph_style.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Mac
+                    || is_windows_distributed(paragraph_style))
                     && lines[line_index].break_kind == LineBreakKind::ParagraphEnd
                     && lines[line_index].tab_stops.is_empty());
             let fits_with_justified_space_shrink = compressible_line
@@ -22706,6 +22809,77 @@ mod tests {
             let lines = wrap_text_into_lines(&ctx, text, &runs, 0.0, &paragraph, 0, 100.0).unwrap();
             assert_eq!(lines[0].clusters.iter().map(|c| c.width).sum::<f64>(), 20.0);
         }
+    }
+
+    #[test]
+    fn windows_distributed_line_widens_spaces_before_characters() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let ctx = TestContext::new(10.0);
+        let text = "ab cd";
+        let widths = |word_platform, available: f64| {
+            let paragraph = ParagraphStyle {
+                alignment: "distribute".into(),
+                word_platform,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, available)
+                    .unwrap();
+            lines[0]
+                .clusters
+                .iter()
+                .map(|c| (c.width * 1000.0).round() / 1000.0)
+                .collect::<Vec<_>>()
+        };
+        // Up to half its width the space takes all of it.
+        assert_eq!(widths(Windows, 53.0), [10.0, 10.0, 13.0, 10.0, 10.0]);
+        // Then the three characters before another share the rest, 1px ...
+        assert_eq!(widths(Windows, 56.0), [10.333, 10.333, 15.0, 10.333, 10.0]);
+        // ... until four ninths of the space and the same advance is more:
+        // 3 x 0.889 + 4.444 + 0.889 = 8.
+        assert_eq!(
+            widths(Windows, 58.0),
+            [10.889, 10.889, 15.333, 10.889, 10.0]
+        );
+        // Word for Mac spreads the characters evenly.
+        assert_eq!(widths(Mac, 58.0), [12.0, 12.0, 12.0, 12.0, 10.0]);
+    }
+
+    #[test]
+    fn windows_distributed_line_weighs_its_characters_when_admitting_a_word() {
+        let ctx = TestContext::new(10.0);
+        let text = "aa bb cc dd ee f g";
+        let lines = |text: &str, alignment: &str, available: f64| {
+            let paragraph = ParagraphStyle {
+                alignment: alignment.into(),
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, available)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        // "f" overflows by 7px and leaves 13px without it. Justified, the
+        // five spaces may give 7 x 2 x 40 = 560 against 13 x 50 = 650. The
+        // ten characters of a distributed line add 7 x 19.5 to the left.
+        assert_eq!(lines(text, "both", 153.0)[0], "aa bb cc dd ee f");
+        assert_eq!(lines(text, "distribute", 153.0)[0], "aa bb cc dd ee");
+        // 5 x 99.5 against 15 x 50.
+        assert_eq!(lines(text, "distribute", 155.0)[0], "aa bb cc dd ee f");
+        // The last line of a distributed paragraph draws together as well.
+        let last = "zzzzzzzzzzzzzzz aa bb cc dd ee f";
+        assert_eq!(
+            lines(last, "distribute", 155.0),
+            ["zzzzzzzzzzzzzzz", "aa bb cc dd ee f"]
+        );
+        assert_eq!(
+            lines(last, "both", 155.0),
+            ["zzzzzzzzzzzzzzz", "aa bb cc dd ee", "f"]
+        );
     }
 
     #[test]
