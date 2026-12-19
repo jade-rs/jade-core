@@ -30377,16 +30377,18 @@ where
             .collect()
     }
 
-    /// Widest unwrapped line of the frame's paragraphs, for auto-width frames.
+    /// Widest unwrapped line of the frame's paragraphs and how many such
+    /// lines they hold (an empty paragraph is one), for auto-width frames.
     /// The renderer only wraps each paragraph against an unbounded edge; the
     /// line extent itself is computed by `jade_docx_layout::paragraph_frame`.
     fn measure_paragraph_frame_natural_width(
         &mut self,
         paragraphs: &[Paragraph],
         content_left: f64,
-    ) -> Result<f64, JsValue> {
+    ) -> Result<(f64, usize), JsValue> {
         const UNBOUNDED: f64 = 1.0e7;
         let mut widest: f64 = 0.0;
+        let mut line_count = 0usize;
         for paragraph in paragraphs {
             let (text, run_styles, _) = self.text_box_paragraph_layout(paragraph)?;
             let format = self.text_box_paragraph_format(
@@ -30399,6 +30401,7 @@ where
                 .as_ref()
                 .and_then(|props| props.indent.as_ref());
             let mut start_offset = 0usize;
+            line_count += text.split_inclusive('\n').count().max(1);
             for (chunk_index, chunk) in text.split_inclusive('\n').enumerate() {
                 let chunk_styles = jade_docx_layout::line_wrap::run_styles_for_text_range(
                     &run_styles,
@@ -30428,7 +30431,7 @@ where
                 start_offset += chunk.len();
             }
         }
-        Ok(widest)
+        Ok((widest, line_count))
     }
 
     /// Lays out one paragraph of a `w:framePr` frame. The first paragraph of
@@ -30454,7 +30457,8 @@ where
             drop_cap_frame_wrap_exclusion, paragraph_frame_clips_content,
             paragraph_frame_wrap_exclusion, resolve_drop_cap_frame_rect, resolve_frame_text_width,
             resolve_paragraph_frame_height, resolve_paragraph_frame_rect,
-            resolve_paragraph_frame_width, FrameReferenceBoxes, ParagraphFrameRect,
+            resolve_paragraph_frame_width, resolve_windows_auto_frame_width, FrameReferenceBoxes,
+            ParagraphFrameRect,
         };
 
         // A drop cap frame holds its own paragraph only.
@@ -30478,13 +30482,18 @@ where
                 let group_len = group.len().max(1);
                 let column_left = self.column_layout.start_x(self.column_index);
                 let column_width = self.column_layout.width(self.column_index).max(1.0);
-                let natural_width = if frame.width_twips.is_none() {
+                let (natural_width, natural_lines) = if frame.width_twips.is_none() {
                     self.measure_paragraph_frame_natural_width(&group, column_left)?
                 } else {
-                    0.0
+                    (0.0, 0)
                 };
                 let width = if drop_cap.is_some() {
                     resolve_frame_text_width(column_width, natural_width)
+                } else if frame.width_twips.is_none()
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    resolve_windows_auto_frame_width(column_width, natural_width, natural_lines)
                 } else {
                     resolve_paragraph_frame_width(&frame, column_width, natural_width)
                 };

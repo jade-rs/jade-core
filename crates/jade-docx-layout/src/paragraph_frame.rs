@@ -273,6 +273,23 @@ pub fn resolve_frame_text_width(column_width: f64, natural_content_width: f64) -
     natural_content_width.clamp(1.0, column_width.max(1.0))
 }
 
+/// Width of an auto-width frame (`w:framePr` without `w:w`) in Word for
+/// Windows. A frame that holds a single line is exactly as wide as that
+/// line. One that holds more — several paragraphs, a line break, text too
+/// long for one line — takes the whole text column, whatever its alignment.
+pub fn resolve_windows_auto_frame_width(
+    column_width: f64,
+    natural_content_width: f64,
+    lines: usize,
+) -> f64 {
+    let column_width = column_width.max(1.0);
+    if lines > 1 || natural_content_width > column_width {
+        column_width
+    } else {
+        resolve_frame_text_width(column_width, natural_content_width)
+    }
+}
+
 /// Places a drop cap frame. A dropped cap starts at the text column's left
 /// edge; a cap in the margin ends `w:hSpace` before it, so the text beside
 /// it keeps the whole column.
@@ -559,6 +576,14 @@ mod tests {
         assert!(segments
             .iter()
             .all(|segment| segment.start_x == 96.0 && segment.width == 624.0));
+    }
+
+    #[test]
+    fn windows_auto_width_is_one_line_of_text_or_the_whole_column() {
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 127.04, 1), 127.04);
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 127.04, 2), 624.0);
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 9_000.0, 1), 624.0);
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 0.0, 1), 1.0);
     }
 
     #[test]
