@@ -182,6 +182,71 @@ fn before_spacing_follows_a_paragraphs_leading_page_break() {
 }
 
 #[test]
+fn before_spacing_after_a_leading_page_break_collapses_with_the_preceding_after_spacing() {
+    // The text after the break takes the 24pt before spacing less the after
+    // spacing of the paragraph above (6pt, 12pt, 24pt), whatever page
+    // boundary lies between the two: none, a manual break ending that
+    // paragraph, pageBreakBefore (in every compatibility mode) or a section
+    // start. The committed word-windows-edge-page-break-leading-after-terminal
+    // and -leading-page-break-before baselines have 12pt before below 16pt
+    // after: the text sits at the top margin.
+    let before = r#"<w:spacing w:before="480"/>"#;
+    let leading = |properties: &str| {
+        para(
+            &format!("{properties}{before}"),
+            &format!("{PAGE_BREAK}{}", text("After the break")),
+        )
+    };
+    for (after, gap) in [(0, 32.0), (120, 24.0), (240, 16.0), (480, 0.0), (720, 0.0)] {
+        let after = format!(r#"<w:spacing w:after="{after}"/>"#);
+        let previous = para(&after, &text("Previous"));
+        let breaking = para(&after, &format!("{}{PAGE_BREAK}", text("Previous")));
+        let mark = para(
+            &format!("{after}{}", section("", MARGINS)),
+            &text("Previous"),
+        );
+        // (body, the section the document ends with, compatibility mode, text page)
+        let cases = [
+            (format!("{previous}{}", leading("")), "", 15, 1),
+            (format!("{breaking}{}", leading("")), "", 15, 2),
+            (format!("{breaking}{}", leading("")), "", 12, 2),
+            (format!("{previous}{}", leading("<w:pageBreakBefore/>")), "", 15, 2),
+            (format!("{previous}{}", leading("<w:pageBreakBefore/>")), "", 14, 2),
+            (format!("{mark}{}", leading("")), NEXT_PAGE, 15, 2),
+        ];
+        for (index, (body, kind, mode, page)) in cases.into_iter().enumerate() {
+            let body = lines(3) + &body + &para("", &text("After"));
+            let mut document = open_in_mode(&body, &section(kind, MARGINS), mode);
+            let (_, top) = end_of(&mut document, 0);
+            let what = format!("case {index}, after {after}");
+            assert_at(end_of(&mut document, 4), page, top + gap, &what);
+            assert_at(end_of(&mut document, 5), page, top + gap + LINE_PX, &what);
+        }
+    }
+}
+
+#[test]
+fn before_spacing_after_a_leading_page_break_collapses_across_a_full_page() {
+    // 52 lines and a paragraph with 6pt after leave 6pt of page 1: the next
+    // paragraph's break has no room there and its text starts page 2,
+    // 24pt - 6pt below the top margin.
+    let body = lines(LINES_PER_PAGE - 2)
+        + &para(r#"<w:spacing w:after="120"/>"#, &text("Previous"))
+        + &para(
+            r#"<w:spacing w:before="480"/>"#,
+            &format!("{PAGE_BREAK}{}", text("After the break")),
+        );
+    let mut document = open(&body, &section("", MARGINS));
+    let (_, top) = end_of(&mut document, 0);
+    assert_at(
+        end_of(&mut document, LINES_PER_PAGE - 1),
+        1,
+        top + 24.0,
+        "text after the break",
+    );
+}
+
+#[test]
 fn before_spacing_is_omitted_after_a_break_inside_the_paragraph() {
     // `Head<br/>Tail`: the head takes the spacing on page 1 and the tail
     // starts page 2 at the top margin.

@@ -8837,12 +8837,25 @@ where
                         - self.current_page_valign_offset())
                     .abs()
                         <= 1e-3
-                    && !paragraph
+                    && (!paragraph
                         .runs
                         .iter()
                         .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+                        || Self::windows_text_after_leading_break_collapses(paragraph))
             },
         )
+    }
+
+    /// In Word for Windows the text after a paragraph's leading page break
+    /// takes the before spacing left once the preceding paragraph's after
+    /// spacing is collapsed into it, whatever page boundary (a full page, a
+    /// manual break, pageBreakBefore, a section start) separates the two
+    /// paragraphs. Measured with Word 16.0.19127.20936, compatibility
+    /// modes 12-15.
+    fn windows_text_after_leading_break_collapses(paragraph: &Paragraph) -> bool {
+        jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && jade_docx_layout::text_extract::paragraph_opens_with_page_break(paragraph)
     }
 
     /// Returns cached paragraph height (end_y - start_y) if present.
@@ -24558,6 +24571,7 @@ where
                 })
                 .filter(|document| {
                     jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before(document)
+                        || Self::windows_text_after_leading_break_collapses(paragraph)
                 })
                 .map_or(0.0, |_| {
                     self.paragraph_spacing_after_input(paragraph, body_element_index, section_index)
@@ -26275,7 +26289,11 @@ where
                     body_element_index,
                     section_index,
                     requested_before,
-                    0.0,
+                    if Self::windows_text_after_leading_break_collapses(paragraph) {
+                        preceding_spacing_after
+                    } else {
+                        0.0
+                    },
                 );
                 // The original page-start snapshot still owns the pending
                 // after spacing. Replace it only when reservation actually

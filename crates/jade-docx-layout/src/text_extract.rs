@@ -1458,7 +1458,8 @@ pub fn paragraph_opens_with_page_break(paragraph: &jade_docx_reader::Paragraph) 
 }
 
 /// Windows Word collapses the preceding paragraph's authored after spacing
-/// against a following pageBreakBefore or section start after a manual break.
+/// against a following pageBreakBefore or section start after a manual break,
+/// and against a following paragraph that opens with a page break of its own.
 /// The after spacing takes no vertical space of its own.
 pub fn manual_page_break_preserves_spacing_collapse(
     document: &Document,
@@ -1479,15 +1480,16 @@ pub fn manual_page_break_preserves_spacing_collapse(
             .and_then(BodyElement::as_paragraph)
             .is_some_and(|next| {
                 next.properties.as_ref().is_none_or(|p| p.frame.is_none())
-                    && (document
-                        .sections
-                        .get(section_index + 1)
-                        .is_some_and(|section| section.start == index)
-                        || paragraph_page_break_before(next, styles))
-                    && !next
-                        .runs
-                        .iter()
-                        .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+                    && (paragraph_opens_with_page_break(next)
+                        || ((document
+                            .sections
+                            .get(section_index + 1)
+                            .is_some_and(|section| section.start == index)
+                            || paragraph_page_break_before(next, styles))
+                            && !next
+                                .runs
+                                .iter()
+                                .any(|run| run.text.contains(PAGE_BREAK_CHAR))))
             })
     })
 }
