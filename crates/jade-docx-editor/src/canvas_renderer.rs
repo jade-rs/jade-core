@@ -27646,7 +27646,12 @@ where
                 // the same visible byte space as ordinary text. A freshly
                 // resolved value replaces that saved result; it must not be
                 // appended or the field would render twice.
-                if let Some(value) = self.resolve_run_field(field) {
+                let value = if matches!(field.kind, RunFieldKind::PageNumber) {
+                    self.windows_later_page_number(&layout_text, line_height)
+                } else {
+                    None
+                };
+                if let Some(value) = value.or_else(|| self.resolve_run_field(field)) {
                     if !is_duplicate_field_value(&paragraph.runs, previous_visible_run, run_index) {
                         segment.push_str(&value);
                         if let (Some(lengths), Some(id)) =
@@ -56186,6 +56191,30 @@ where
         let section = self.numbering_section_for_page(page);
         let displayed = self.page_number_value(page);
         self.page_number_with_format(page, section, displayed)
+    }
+
+    /// What a PAGE field after `text` in a body paragraph shows when it is
+    /// not on the page the layout has reached: Word for Windows
+    /// 16.0.19127.20936 numbers the page the field is on. The paragraph about
+    /// to be placed moves on when its first line of `line_height` does not
+    /// fit, and the page breaks in `text` end a page each.
+    fn windows_later_page_number(&self, text: &str, line_height: f64) -> Option<String> {
+        if self.rendering_header_footer_story
+            || self.rendering_note_story
+            || self.pageless_mode
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return None;
+        }
+        let breaks = text.matches(PAGE_BREAK_CHAR).count();
+        let epsilon = jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX;
+        let moves_on = breaks == 0
+            && self.column_index + 1 >= self.column_layout.count()
+            && self.current_y > self.current_column_top() + epsilon
+            && self.current_y + line_height > self.effective_body_bottom() + epsilon;
+        let later = breaks + usize::from(moves_on);
+        (later > 0).then(|| self.page_reference_number(self.current_page_number + later))
     }
 
     /// The number a PAGEREF to a physical (1-based) page shows: what a PAGE
