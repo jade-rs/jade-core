@@ -36995,6 +36995,23 @@ where
                 justify,
             );
             line_layout.start_x = line_start_x;
+            // A centred or right-aligned line moves its tabs with it.
+            let shifted_leaders = (pending_leaders.peek().is_some()
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !paragraph_style.bidi)
+                .then(|| line_start_x - (base_x + first_line_offset))
+                .filter(|offset| offset.abs() > 1e-6)
+                .map(|offset| {
+                    wrapped_line
+                        .leaders
+                        .iter()
+                        .map(|leader| leader.shifted(offset))
+                        .collect::<Vec<_>>()
+                });
+            if let Some(leaders) = &shifted_leaders {
+                pending_leaders = leaders.iter().peekable();
+            }
 
             let mut positions = Vec::with_capacity(segment_count);
             let mut inline_image_draws: Vec<(usize, &RunImage, f64, f64, f64, f64)> = Vec::new();
@@ -71060,6 +71077,7 @@ mod tests {
             properties: None,
             glyph_advance: 4.0,
             glyph_positions: jade_docx_layout::line_wrap::tab_leader_positions(start_x, end_x, 4.0),
+            page_grid_end_x: None,
         }
     }
 

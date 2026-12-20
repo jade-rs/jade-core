@@ -301,6 +301,9 @@ struct LineLayout {
     /// Automatic hyphenation ended the line with a hyphen this wide, already
     /// part of its last glyph's advance (as in body paragraphs).
     hyphen: Option<f64>,
+    /// Tab leaders as Word for Windows paints them, measured from the start
+    /// of the line's text.
+    tab_leaders: Option<Rc<[TabLeaderSegment]>>,
 }
 
 impl LineLayout {
@@ -6767,6 +6770,16 @@ where
                                         },
                                         false,
                                     );
+                                    self.capture_cell_tab_leaders(
+                                        line,
+                                        paragraph_index,
+                                        line_index,
+                                        CellLinePlacement {
+                                            start_x: text_x,
+                                            top: line_top,
+                                            height: line_height,
+                                        },
+                                    )?;
                                 }
                             }
                             if draw_enabled
@@ -8132,6 +8145,16 @@ where
                                 },
                                 false,
                             );
+                            self.capture_cell_tab_leaders(
+                                line,
+                                capture_paragraph,
+                                line_index,
+                                CellLinePlacement {
+                                    start_x: text_x,
+                                    top: line_top,
+                                    height: line_height,
+                                },
+                            )?;
                         }
                     }
                     if !matches!(cell.text_direction, Some(TextDirection::LrTbV)) {
@@ -8968,8 +8991,22 @@ where
         if guides.is_empty() {
             return;
         }
+        let line = self.cell_guide_line(placement, vertical);
+        for guide in guides {
+            self.capture_ruby_guide(
+                guide.baseline,
+                &guide.glyphs,
+                paragraph_index,
+                line_index,
+                &line,
+            );
+        }
+    }
+
+    /// The line that carries generated text of a cell line in a capture.
+    fn cell_guide_line(&self, placement: CellLinePlacement, vertical: bool) -> SelectionLineLayout {
         let absolute_top = self.page_offset_y + placement.top;
-        let line = SelectionLineLayout {
+        SelectionLineLayout {
             top: placement.top,
             absolute_top,
             height: placement.height,
@@ -8987,15 +9024,6 @@ where
             column_index: self.column_index,
             vertical,
             vertical_reversed: false,
-        };
-        for guide in guides {
-            self.capture_ruby_guide(
-                guide.baseline,
-                &guide.glyphs,
-                paragraph_index,
-                line_index,
-                &line,
-            );
         }
     }
 
@@ -9356,10 +9384,74 @@ where
                 decorations,
             )?;
         }
+        self.draw_cell_tab_leaders(context, paragraph, line, start_x, text_y, default_color)?;
         let guides =
             self.draw_horizontal_cell_ruby(paragraph, line, start_x, text_y, default_color)?;
         self.draw_line_hyphen(context, paragraph, line, start_x, text_y, default_color)?;
         Ok(guides)
+    }
+
+    fn draw_cell_tab_leaders<P: Painter<Error: PainterError>>(
+        &self,
+        context: &P,
+        paragraph: &CellParagraph,
+        line: &LineLayout,
+        start_x: f64,
+        text_y: f64,
+        default_color: &str,
+    ) -> Result<(), JsValue> {
+        let Some(leaders) = line.tab_leaders.as_deref() else {
+            return Ok(());
+        };
+        for leader in leaders {
+            let properties = leader.properties.as_deref();
+            let style = self.resolve_applied_run_style_cached(properties);
+            context.set_font(&style.resolved.font_descriptor_latin_ascii);
+            self.reset_font_state();
+            let background = table_run_background(properties);
+            let color = self.resolve_text_fill_color_on_background(
+                properties
+                    .and_then(|properties| properties.color.as_deref())
+                    .unwrap_or(default_color),
+                background.as_deref().or(paragraph.background.as_deref()),
+            );
+            context.set_fill_style_str(color.as_ref());
+            self.draw_tab_leader(context, &leader.shifted(start_x), text_y, &style)?;
+            self.reset_font_state();
+            self.reset_fill_style_state();
+        }
+        Ok(())
+    }
+
+    fn capture_cell_tab_leaders(
+        &mut self,
+        line: &LineLayout,
+        paragraph_index: usize,
+        line_index: usize,
+        placement: CellLinePlacement,
+    ) -> Result<(), JsValue> {
+        let Some(leaders) = line
+            .tab_leaders
+            .as_ref()
+            .filter(|_| self.auxiliary_story_capture_mode.enabled())
+        else {
+            return Ok(());
+        };
+        let leaders = Rc::clone(leaders);
+        let selection_line = self.cell_guide_line(placement, false);
+        let baseline = placement.top + line.word_baseline_offset.unwrap_or(placement.height);
+        for leader in leaders.iter() {
+            let style = self.resolve_applied_run_style_cached(leader.properties.as_deref());
+            self.capture_tab_leader(
+                &leader.shifted(placement.start_x),
+                &style,
+                baseline,
+                paragraph_index,
+                line_index,
+                &selection_line,
+            )?;
+        }
+        Ok(())
     }
 
     /// Paint one guide across all runs of its base, using the shared ruby
@@ -10032,6 +10124,7 @@ where
         let lines = if paragraph.lines.is_empty() {
             vec![LineLayout {
                 hyphen: None,
+                tab_leaders: None,
                 min_advance: 0.0,
                 shorter_line_advance: 0.0,
                 left_inset: 0.0,
@@ -22008,6 +22101,7 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
 
     LineLayout {
         hyphen: line.hyphen.map(|hyphen| hyphen.width),
+        tab_leaders: None,
         left_inset: 0.0,
         right_inset: 0.0,
         text,
@@ -22799,6 +22893,18 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
             }
             line.left_inset = paragraph_style.line_indent(index);
             line.right_inset = paragraph_style.right_indent;
+            if !wrapped.leaders.is_empty()
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                line.tab_leaders = Some(
+                    wrapped
+                        .leaders
+                        .iter()
+                        .map(|leader| leader.shifted(-line.left_inset))
+                        .collect(),
+                );
+            }
             let leading_share = match paragraph_style.text_alignment.as_deref() {
                 Some("top") => Some(0.0),
                 Some("center") => Some(0.5),
@@ -22888,6 +22994,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
     if lines.is_empty() {
         lines.push(LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: paragraph_style.line_indent(0),
@@ -22956,6 +23063,7 @@ fn empty_cell_paragraph(line_height: f64) -> CellParagraph {
         align: None,
         lines: Rc::new(vec![LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: 0.0,
@@ -27841,6 +27949,7 @@ mod tests {
     fn line_range_width_handles_partial_overlap() {
         let line = LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: 0.0,
@@ -27882,6 +27991,7 @@ mod tests {
         };
         let line = LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             text: "AB ".into(),
@@ -27944,6 +28054,7 @@ mod tests {
     fn line_layout_visual_end_x_uses_visual_width() {
         let line = LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: 0.0,

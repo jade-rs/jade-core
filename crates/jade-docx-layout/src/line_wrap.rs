@@ -8182,6 +8182,37 @@ pub struct TabLeaderSegment {
     pub glyph_advance: f64,
     /// Repeated glyph origins resolved by shared layout, including advances.
     pub glyph_positions: Rc<[f64]>,
+    /// Where the last glyph must end when the glyphs stand on Word for
+    /// Windows's grid: whole multiples of the advance from the page edge.
+    pub page_grid_end_x: Option<f64>,
+}
+
+impl TabLeaderSegment {
+    /// This leader on a line placed `offset` further right. Its glyphs stay
+    /// on the page grid, so they do not move with the line.
+    pub fn shifted(&self, offset: f64) -> Self {
+        let start_x = self.start_x + offset;
+        let page_grid_end_x = self.page_grid_end_x.map(|end| end + offset);
+        Self {
+            start_x,
+            end_x: self.end_x + offset,
+            leader: self.leader,
+            properties: self.properties.clone(),
+            glyph_advance: self.glyph_advance,
+            glyph_positions: match page_grid_end_x {
+                Some(end) => page_grid_leader_positions(start_x, end, self.glyph_advance),
+                None => self.glyph_positions.iter().map(|x| x + offset).collect(),
+            },
+            page_grid_end_x,
+        }
+    }
+}
+
+fn page_grid_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
+    // Word compares the ends of the gap as whole dots of its 600 dpi printer.
+    let dot = 96.0 / 600.0;
+    let on_dot = |x: f64| (x / dot).round() * dot;
+    tab_leader_positions_with_tolerance(on_dot(start_x) - 1e-3, on_dot(end_x), advance, true, 1e-3)
 }
 
 pub fn tab_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
@@ -14066,49 +14097,67 @@ fn measure_tab_leader<C: LineWrapContext>(
     if leader_kind == TabLeader::None || gap_end <= gap_start + 0.5 {
         return Ok(None);
     }
+    let windows = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows;
+    // Word for Windows draws the heavy leader with underscores.
+    let leader_kind = if windows && leader_kind == TabLeader::Heavy {
+        TabLeader::Underscore
+    } else {
+        leader_kind
+    };
     let mac_dot = leader_kind == TabLeader::Dot
         && crate::line_metrics::word_layout_platform()
             == crate::line_metrics::WordLayoutPlatform::Mac;
-    let windows_grid_advance = (paragraph_style.word_platform
-        == crate::line_metrics::WordLayoutPlatform::Windows
-        && style.text_scale_x == 1.0
-        && style.letter_spacing_px == 0.0)
-        .then(|| {
-            crate::line_metrics::word_windows_tab_leader_advance_px(
-                &style.font_descriptor_latin_ascii,
-                leader_kind.character(),
-            )
-        })
-        .flatten();
-    let requested_advance = windows_grid_advance.or_else(|| {
-        mac_dot
-            .then(|| {
-                crate::line_metrics::word_ascii_metrics(&style.font_descriptor_latin_ascii)
-                    .and_then(|metrics| metrics.advance_px(b'.'))
-            })
-            .flatten()
-    });
-    let glyph_advance = match requested_advance {
+    let descriptor = &style.font_descriptor_latin_ascii;
+    let requested_advance = if windows {
+        crate::line_metrics::word_windows_tab_leader_advance_px(descriptor, leader_kind.character())
+    } else if mac_dot {
+        crate::line_metrics::word_ascii_metrics(descriptor)
+            .and_then(|metrics| metrics.advance_px(b'.'))
+    } else {
+        None
+    };
+    let natural_advance = match requested_advance {
         Some(advance) => advance,
         None => ctx.measure_text_with_font_key(
             leader_kind.character(),
-            &style.font_descriptor_latin_ascii,
+            descriptor,
             style.font_descriptor_latin_ascii_hash,
             style.font_descriptor_latin_ascii_id,
         )?,
     };
+    let windows_grid_advance = if windows {
+        requested_advance
+            .or_else(|| {
+                crate::line_metrics::word_windows_measured_tab_leader_advance_px(
+                    descriptor,
+                    leader_kind.character(),
+                    natural_advance,
+                )
+            })
+            .map(|advance| {
+                crate::line_metrics::word_windows_styled_tab_leader_advance_px(
+                    advance,
+                    style.text_scale_x,
+                    style.letter_spacing_px,
+                )
+            })
+    } else {
+        None
+    };
+    let glyph_advance = windows_grid_advance.unwrap_or(natural_advance);
+    let page_grid_end_x = windows_grid_advance
+        .map(|_| windows_tab.map_or(gap_end, |stop| stop.printer_field_start(gap_end)));
     Ok(Some(TabLeaderSegment {
         start_x: gap_start,
         end_x: gap_end,
         leader: leader_kind,
         properties: properties.clone(),
         glyph_advance,
-        glyph_positions: if windows_grid_advance.is_some() {
-            let fit_end = windows_tab.map_or(gap_end, |stop| stop.printer_field_start(gap_end));
-            tab_leader_positions_with_tolerance(gap_start, fit_end, glyph_advance, true, 1e-6)
-        } else {
-            tab_leader_positions_with_grid(gap_start, gap_end, glyph_advance, mac_dot)
+        glyph_positions: match page_grid_end_x {
+            Some(end) => page_grid_leader_positions(gap_start, end, glyph_advance),
+            None => tab_leader_positions_with_grid(gap_start, gap_end, glyph_advance, mac_dot),
         },
+        page_grid_end_x,
     }))
 }
 
@@ -28513,15 +28562,19 @@ mod tests {
         assert!((second.segments[1].leading_width - (value_start_x - 30.0)).abs() < 1e-6);
         assert!((second.leaders[0].end_x - value_start_x).abs() < 1e-6);
         let leader = &second.leaders[0];
-        let advance = ctx.measure_text(".", "12pt serif").unwrap();
-        assert_eq!(leader.glyph_positions[0], leader.start_x);
+        let advance = leader.glyph_advance;
+        // Windows rounds the advance to a 600 dpi dot and starts on its grid.
+        let natural = ctx.measure_text(".", "12pt serif").unwrap();
+        assert!((advance - natural).abs() <= 0.08 + 1e-9);
+        let first = leader.glyph_positions[0];
+        assert!(first >= leader.start_x - 0.1 && first < leader.start_x + advance);
         assert!(leader.glyph_positions.len() > 1);
         for pair in leader.glyph_positions.windows(2) {
             assert!((pair[1] - pair[0] - advance).abs() < 1e-6);
         }
         let last = *leader.glyph_positions.last().unwrap();
         assert!(last + advance <= leader.end_x + 0.5);
-        assert!(last + 2.0 * advance > leader.end_x + 0.5);
+        assert!(last + 2.0 * advance > leader.end_x - 0.5);
     }
 
     #[test]
@@ -31850,6 +31903,69 @@ mod tests {
         assert_eq!(
             texts(crate::line_metrics::WordLayoutPlatform::Windows),
             ["lead ", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX", "X"]
+        );
+    }
+
+    #[test]
+    fn windows_tab_leaders_stand_on_the_page_grid() {
+        // 10px letters; the 12pt face takes the natural 10px leader advance,
+        // 62.5 printer dots, as 63 dots.
+        let ctx = TestContext::new(10.0);
+        let text = "ab\tcd";
+        let layout = |leader: &str, base_x: f64, word_platform, properties: RunProperties| {
+            let paragraph = ParagraphStyle {
+                word_platform,
+                tab_stops: resolve_tab_stops(&[TabStop {
+                    kind: Some("right".to_string()),
+                    position: Some(150.0),
+                    leader: Some(leader.to_string()),
+                }]),
+                ..ParagraphStyle::default()
+            };
+            let mut run = make_run(text);
+            run.properties = Some(Rc::new(properties));
+            let lines = wrap_text_into_lines(&ctx, text, &[run], base_x, &paragraph, 0, 400.0)
+                .expect("wrap");
+            lines[0].leaders[0].clone()
+        };
+        let windows = crate::line_metrics::WordLayoutPlatform::Windows;
+        let advance = 63.0 * 0.16;
+        for base_x in [0.0, 37.0] {
+            let leader = layout("dot", base_x, windows, RunProperties::default());
+            assert!((leader.glyph_advance - advance).abs() < 1e-9);
+            for x in leader.glyph_positions.iter() {
+                assert!((x / advance - (x / advance).round()).abs() < 1e-6, "{x}");
+            }
+            let first = leader.glyph_positions[0];
+            let last = leader.glyph_positions[leader.glyph_positions.len() - 1];
+            assert!(first >= leader.start_x - 0.1 && first < leader.start_x + advance);
+            assert!(last + advance <= leader.end_x + 0.1 && last + 2.0 * advance > leader.end_x);
+            // A leader moved with its line keeps the page grid.
+            let moved = leader.shifted(5.0);
+            let direct = layout("dot", base_x + 5.0, windows, RunProperties::default());
+            assert_eq!(moved.glyph_positions.len(), direct.glyph_positions.len());
+            for (a, b) in moved
+                .glyph_positions
+                .iter()
+                .zip(direct.glyph_positions.iter())
+            {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+
+        assert_eq!(
+            layout("heavy", 0.0, windows, RunProperties::default()).leader,
+            TabLeader::Underscore
+        );
+        assert_eq!(
+            layout(
+                "heavy",
+                0.0,
+                crate::line_metrics::WordLayoutPlatform::Mac,
+                RunProperties::default()
+            )
+            .leader,
+            TabLeader::Heavy
         );
     }
 
