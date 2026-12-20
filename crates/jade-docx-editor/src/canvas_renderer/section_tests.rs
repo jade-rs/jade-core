@@ -56,6 +56,42 @@ fn line_counts(
         .collect()
 }
 
+/// Word for Windows 16.0.19127 moves a paragraph that opens with a column
+/// break to the next column and keeps its space before there: with
+/// `w:spacing w:before="240"` the text after the break starts 12pt below
+/// the top margin.
+#[test]
+fn windows_leading_column_break_keeps_space_before_after_the_break() {
+    let top_after_break = |spacing: &str| {
+        let body = format!(
+            r#"<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr>{spacing}</w:pPr><w:r><w:br w:type="column"/><w:t>B</w:t></w:r></w:p>"#
+        );
+        let data = build_docx_with_body(&body);
+        let word_doc = futures::executor::block_on(WordDocument::load(&data, &Options::default()))
+            .expect("load");
+        let mut renderer = recording_renderer();
+        renderer
+            .render(
+                word_doc.document.as_ref().expect("document"),
+                &Options::default(),
+            )
+            .expect("render");
+        let paragraphs = renderer.selection.paragraphs();
+        let line = paragraphs[1].lines.last().expect("line after the break");
+        assert!(
+            line.absolute_top > line.top,
+            "the break ends the page's only column"
+        );
+        line.top
+    };
+    let plain = top_after_break("");
+    let spaced = top_after_break(r#"<w:spacing w:before="240"/>"#);
+    assert!(
+        (spaced - plain - points_to_px(12.0)).abs() < 0.01,
+        "plain {plain}, spaced {spaced}"
+    );
+}
+
 /// Backspace at the start of the first landscape paragraph removes the
 /// portrait section's break. At 10px a character an 80-character paragraph
 /// fits on one landscape A4 line (930px of text width) but not on a portrait

@@ -62,6 +62,9 @@ fn collect_coordinates() {
     args.retain(|arg| arg != "--word-pdf-patterns");
     let without_page_image = args.iter().any(|arg| arg == "--without-page-image");
     args.retain(|arg| arg != "--without-page-image");
+    // Keeps the editable format characters Word paints no glyph for.
+    let editable_controls = args.iter().any(|arg| arg == "--editable-controls");
+    args.retain(|arg| arg != "--editable-controls");
     let unclipped_tables = args.iter().any(|arg| arg == "--unclipped-tables");
     args.retain(|arg| arg != "--unclipped-tables");
     let painted_table_headers = args.iter().any(|arg| arg == "--painted-table-headers");
@@ -71,10 +74,11 @@ fn collect_coordinates() {
         "choose one table glyph projection"
     );
     assert!(args.len() >= 3, "document.docx output.json [mac|windows]");
-    set_word_layout_platform(if args.get(3).map(String::as_str) == Some("mac") {
-        WordLayoutPlatform::Mac
-    } else {
+    let windows = args.get(3).map(String::as_str) != Some("mac");
+    set_word_layout_platform(if windows {
         WordLayoutPlatform::Windows
+    } else {
+        WordLayoutPlatform::Mac
     });
     let input = std::fs::read(&args[1]).unwrap();
     let input_sha256 = format!("{:x}", Sha256::digest(&input));
@@ -150,6 +154,15 @@ fn collect_coordinates() {
         for fragment in line.fragments {
             for glyph in fragment.glyphs {
                 if glyph.text.is_empty() || glyph.text.chars().all(char::is_control) {
+                    continue;
+                }
+                // Word for Windows paints no glyph for a zero-width space
+                // or for an optional hyphen its line does not break at: its
+                // EMF holds none.
+                if windows
+                    && !editable_controls
+                    && (glyph.text == "\u{200b}" || glyph.text == "\u{ad}" && glyph.width <= 0.0)
+                {
                     continue;
                 }
                 glyphs.push(json!([

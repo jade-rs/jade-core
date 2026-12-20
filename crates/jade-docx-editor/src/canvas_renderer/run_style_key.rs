@@ -88,6 +88,10 @@ pub(super) fn windows_key_impl<const INCLUDE_LANGUAGES: bool>(
         1_u8.hash(&mut hasher);
         let flags = boolean_flags(props);
         flags.hash(&mut hasher);
+        if props.small_caps_reduced {
+            // Ordinary style keys stay unchanged.
+            0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+        }
         if props.literal_soft_hyphen {
             // Ordinary style keys stay unchanged; the source-aware slice
             // needs a distinct paint-cache identity.

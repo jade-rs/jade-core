@@ -7,9 +7,11 @@ the document was first captured, so a capture can be matched to its fixture.
 import argparse
 import re
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from generate_windows_layout_feature_cases import (
-    PREFIX, ROOT, field, lines, package, para, reference, run, section, section_break, words, write)
+    CONTENT, PREFIX, R, REL, ROOT, W, field, lines, package, para, reference, run, section, section_break, words)
+from generate_windows_layout_feature_cases import write as write_parts
 
 BR = '<w:r><w:br w:type="page"/></w:r>'
 CB = '<w:r><w:br w:type="column"/></w:r>'
@@ -97,6 +99,10 @@ def marked(content, properties='', hidden_mark=False):
     return f'<w:p>{properties}{content}</w:p>'
 
 
+def hidden_paragraph(properties):
+    return f'<w:p><w:pPr>{properties}{HIDDEN_MARK}</w:pPr>' + run('Entirely hidden paragraph.', '<w:vanish/>') + '</w:p>'
+
+
 def fixed_table(*cells):
     row = ''.join(f'<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>{cell}</w:tc>' for cell in cells)
     columns = ''.join('<w:gridCol w:w="3000"/>' for _ in cells)
@@ -105,7 +111,7 @@ def fixed_table(*cells):
 
 
 def hidden_mark_cases():
-    p = marked
+    p, whole = marked, hidden_paragraph
     tail = para(words(40))
     continuous = section(CONTINUOUS)
     yield 'probe-hm-center-left', package(p('Centered first. ', CENTER, True) + p('Left second.') + tail)
@@ -135,9 +141,6 @@ def hidden_mark_cases():
         para('Lead paragraph.') + p('', spaced, True) + p('After empty hidden mark.', RIGHT) + tail)
     yield 'probe-hm-empty-run', package(
         para('Lead paragraph.') + p('', spaced, True) + p('', spaced, True) + p('After two empty hidden marks.', RIGHT) + tail)
-
-    def whole(properties):
-        return f'<w:p><w:pPr>{properties}{HIDDEN_MARK}</w:pPr>' + run('Entirely hidden paragraph.', '<w:vanish/>') + '</w:p>'
 
     yield 'probe-hw-props', package(
         p('Before, centered.', CENTER) + whole(spaced + '<w:ind w:left="2000"/>')
@@ -530,18 +533,19 @@ def grid_cases():
         stories={'header1': ('header', auto('header first') + auto('header second'))})
 
 
+def japanese(parts):
+    parts = dict(parts)
+    parts['word/styles.xml'] = (parts['word/styles.xml'].replace('w:eastAsia="Times New Roman"', 'w:eastAsia="MS Mincho"')
+                                .replace('w:eastAsia="en-US"', 'w:eastAsia="ja-JP"'))
+    return parts
+
+
 def grid_follow_up_cases():
     japanese_run = '<w:rFonts w:eastAsia="MS Mincho"/><w:lang w:eastAsia="ja-JP"/>'
     mixed = (para('Line 001') + para(run('Aa\u3042\u3042 Latin words \u3042\u3044\u3046 end', japanese_run))
              + para(run('\u3042\u3044\u3046\u3048\u304a\u304b\u304d\u304f\u3051\u3053', japanese_run))
              + para(run('abc\u3042def\u3044ghi 123\u3046', japanese_run)) + para(run(words(30), japanese_run))
              + para(words(30)) + para('Line 002'))
-
-    def japanese(parts):
-        parts = dict(parts)
-        parts['word/styles.xml'] = (parts['word/styles.xml'].replace('w:eastAsia="Times New Roman"', 'w:eastAsia="MS Mincho"')
-                                    .replace('w:eastAsia="en-US"', 'w:eastAsia="ja-JP"'))
-        return parts
 
     for kind, tag in (('linesAndChars', 'lc'), ('snapToChars', 'sc')):
         spaced = package(mixed, grid(kind, 360, ' w:charSpace="2048"'))
@@ -1123,22 +1127,30 @@ def column_line_number_cases():
     yield 'probe-ln-2col-100s', numbered(TWO, numbers='w:countBy="1" w:start="98"')
 
 
-def ordinal_cases():
-    def ordinal(level='', mark='', defaults='en-US', start=1, count=24, numbers='ordinal'):
-        level = f'<w:rPr><w:lang w:val="{level}"/></w:rPr>' if level else ''
-        numbering = ('<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>'
-                     f'<w:lvl w:ilvl="0"><w:start w:val="{start}"/><w:numFmt w:val="{numbers}"/><w:lvlText w:val="%1"/><w:lvlJc w:val="left"/>'
-                     f'<w:pPr><w:ind w:left="1440" w:hanging="1440"/></w:pPr>{level}</w:lvl></w:abstractNum>'
-                     '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
-        mark = f'<w:rPr><w:lang w:val="{mark}"/></w:rPr>' if mark else ''
-        parts = package(''.join(para(f'Item {index}', '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>' + mark)
-                                for index in range(count)), numbering=numbering)
-        language = '<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>'
-        assert language in parts['word/styles.xml']
-        parts['word/styles.xml'] = parts['word/styles.xml'].replace(
-            language, '' if defaults is None else f'<w:lang w:val="{defaults}" w:eastAsia="{defaults}" w:bidi="ar-SA"/>')
-        return parts
+def ordinal(level='', mark='', defaults='en-US', start=1, count=24, numbers='ordinal', *, indent=1440, east_asia=None,
+            normal='', text='%1', item=''):
+    """A list of `count` items. The languages are those of the level, of the
+    paragraph marks, of the document defaults, of Normal and of the item text."""
+    level = f'<w:rPr><w:lang w:val="{level}"/></w:rPr>' if level else ''
+    numbering = ('<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>'
+                 f'<w:lvl w:ilvl="0"><w:start w:val="{start}"/><w:numFmt w:val="{numbers}"/><w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/>'
+                 f'<w:pPr><w:ind w:left="{indent}" w:hanging="{indent}"/></w:pPr>{level}</w:lvl></w:abstractNum>'
+                 '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+    mark = f'<w:rPr><w:lang w:val="{mark}"/></w:rPr>' if mark else ''
+    item = f'<w:lang w:val="{item}"/>' if item else ''
+    parts = package(''.join(para(run(f'Item {index}', item), '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>' + mark)
+                            for index in range(count)), numbering=numbering)
+    language = '<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>'
+    assert language in parts['word/styles.xml']
+    styles = parts['word/styles.xml'].replace(
+        language, '' if defaults is None else f'<w:lang w:val="{defaults}" w:eastAsia="{east_asia or defaults}" w:bidi="ar-SA"/>')
+    if normal:
+        styles = styles.replace(NORMAL, f'{NORMAL}<w:rPr><w:lang w:val="{normal}"/></w:rPr>')
+    parts['word/styles.xml'] = styles
+    return parts
 
+
+def ordinal_cases():
     yield 'probe-ord-default-en', ordinal()
     yield 'probe-ord-default-en-99', ordinal(start=99, count=16)
     yield 'probe-ord-level-ja', ordinal(level='ja-JP')
@@ -1327,6 +1339,255 @@ def distribute_font_cases():
             yield f'probe-dist4-{name}-{base}-{last}', package(body)
 
 
+# --- round 2: scaled letters, hidden marks before tables, note separators, list languages, last lines, body tabs
+
+NORMAL = '<w:name w:val="Normal"/>'
+LISTED = '<w:footnotePr><w:footnote w:id="0"/><w:footnote w:id="1"/></w:footnotePr>'
+
+
+def scaled_letter_cases():
+    """Lines of one letter, long enough to wrap at each size and scale."""
+    for font, tag in (('Times New Roman', 'tnr'), ('Arial', 'arial'), ('Courier New', 'cour')):
+        fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+        for size in (16, 20, 21, 24, 28, 40):
+            body = ''
+            for scale in (33, 50, 80, 150):
+                for letter in 'nim':
+                    count = int(1100 * 24 / size * 50 / scale / (1.5 if letter == 'm' else 1))
+                    body += para(run(letter * count, fonts + f'<w:sz w:val="{size}"/><w:w w:val="{scale}"/>'))
+            yield f's1-{tag}-{size}', package(body)
+
+
+def hidden_before_table_cases():
+    p, whole = marked, hidden_paragraph
+    lead, tail = para('Lead paragraph.'), para(words(40))
+    table = fixed_table(p('Cell one'), p('Cell two'))
+    spaced = '<w:spacing w:before="100" w:after="300"/>'
+    documents = {
+        'before100-after300': lead + p('Hidden mark before table. ', spaced, True) + table,
+        'visible-after300': lead + p('Visible mark before table. ', spaced) + table,
+        'line360': lead + p('Hidden mark before table. ', line_spacing(480, 'auto'), True) + table,
+        'two-then-table': lead + p('First hidden. ', spaced, True)
+        + p('Second hidden. ', RIGHT + '<w:spacing w:before="500" w:after="200"/>', True) + table,
+        'whole-first': whole(SPACED) + table,
+        'whole-two': lead + whole(SPACED) + whole('') + table,
+        'empty-hidden': lead + p('', SPACED, True) + table,
+        'text-then-whole': lead + p('Text hidden mark. ', spaced, True) + whole(SPACED) + table,
+        'whole-then-text': lead + whole(SPACED) + p('Text hidden mark. ', spaced, True) + table,
+        'between-tables': lead + table + p('Between tables hidden mark. ', spaced, True) + table,
+        'whole-between-tables': lead + table + whole('') + table,
+    }
+    for name, body in documents.items():
+        yield f'probe-h1-{name}', package(body + tail)
+
+
+def separator_cases():
+    """A page of exact 10pt lines whose first line grows by half a point a
+    step, to find the height the footnote separator takes."""
+    small = '<w:sz w:val="16"/>'
+
+    def exact(line):
+        return f'<w:pPr><w:spacing w:before="0" w:after="0" w:line="{line}" w:lineRule="exact"/></w:pPr>'
+
+    def document(step, listed=True, present=True, mark='', normal='', styles=None):
+        body = (f'<w:p>{exact(200 + 10 * step)}<w:r><w:rPr>{small}</w:rPr><w:t>Ref</w:t></w:r>'
+                f'<w:r><w:rPr>{small}{SUPERSCRIPT}</w:rPr><w:footnoteReference w:id="2"/></w:r></w:p>')
+        body += ''.join(f'<w:p>{exact(200)}<w:r><w:rPr>{small}</w:rPr><w:t>L{index:02d}</w:t></w:r></w:p>' for index in range(75))
+        note = (f'<w:footnote w:id="2"><w:p>{exact(200)}<w:r><w:rPr>{small}{SUPERSCRIPT}</w:rPr><w:footnoteRef/></w:r>'
+                + run(' Note', small) + '</w:p></w:footnote>')
+        parts = package(body, notes={'footnotes': note})
+        story = parts['word/footnotes.xml']
+        start, end = story.index('<w:footnote w:type'), story.index('<w:footnote w:id="2"')
+        separators = story[start:end]
+        if mark:
+            separators = separators.replace('<w:p><w:r><w:separator/>', f'<w:p><w:pPr></w:pPr><w:r><w:rPr>{mark}</w:rPr><w:separator/>')
+        parts['word/footnotes.xml'] = story[:start] + (separators if present else '') + story[end:]
+        assert LISTED in parts['word/settings.xml']
+        if not listed:
+            parts['word/settings.xml'] = parts['word/settings.xml'].replace(LISTED, '')
+        parts['word/styles.xml'] = parts['word/styles.xml'].replace(NORMAL, NORMAL + normal)
+        if styles:
+            assert styles[0] in parts['word/styles.xml']
+            parts['word/styles.xml'] = parts['word/styles.xml'].replace(*styles)
+        return parts
+
+    large = '<w:sz w:val="40"/>'
+    absent = dict(listed=False, present=False)
+    defaults = '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>'
+    documents = {
+        'A-listed': {},
+        'B-unlisted': dict(listed=False),
+        'Bbig-unlisted-sz40': dict(listed=False, mark=large),
+        'Abig-listed-sz40': dict(mark=large),
+        'C-absent': absent,
+        'D-absent-normal-sa-line': dict(absent, normal='<w:pPr><w:spacing w:after="200" w:line="360" w:lineRule="auto"/></w:pPr>'),
+        'E-absent-default-sa-line': dict(absent, styles=(defaults, defaults.replace('w:after="0" w:line="240"', 'w:after="200" w:line="360"'))),
+        'F-absent-normal-sz40': dict(absent, normal=f'<w:rPr>{large}</w:rPr>'),
+        'G-absent-default-sz40': dict(absent, styles=('<w:sz w:val="24"/>', large)),
+        'H-absent-normal-arial': dict(absent, normal=f'<w:rPr>{ARIAL}{large}</w:rPr>'),
+        'I-absent-normal-sb': dict(absent, normal='<w:pPr><w:spacing w:before="200"/></w:pPr>'),
+    }
+    for name, options in documents.items():
+        for step in range(20):
+            yield f'sep-{name}-k{step:02d}', document(step, **options)
+
+
+def ordinal_language_cases():
+    def document(**options):
+        return ordinal(indent=2880, east_asia='en-US', **options)
+
+    for language in ('fr-FR', 'de-DE', 'es-ES', 'it-IT', 'nl-NL', 'fr-CA', 'de-AT', 'pt-BR', 'sv-SE', 'ru-RU'):
+        yield f'ord-default-{language}', document(defaults=language)
+    yield 'ord-default-fr-100', document(defaults='fr-FR', start=99, count=6)
+    yield 'ord-default-de-100', document(defaults='de-DE', start=99, count=6)
+    yield 'ord-default-fr-level-en', document(defaults='fr-FR', level='en-US', count=5)
+    yield 'ord-default-en-level-fr', document(level='fr-FR', count=5)
+    yield 'ord-default-en-level-de', document(level='de-DE', count=5)
+    yield 'ord-default-en-mark-fr', document(mark='fr-FR', count=5)
+    yield 'ord-default-en-run-fr', document(item='fr-FR', count=5)
+    yield 'ord-default-en-normal-fr', document(normal='fr-FR', count=5)
+    yield 'ord-default-fr-normal-en', document(defaults='fr-FR', normal='en-US', count=5)
+    yield 'ord-default-jaonly-eastasia', document(count=5)
+    yield 'ord-fr-text-suffix', document(defaults='fr-FR', count=5, text='%1)')
+    for numbers in ('cardinalText', 'ordinalText'):
+        yield f'ord-{numbers}-level-en', document(numbers=numbers, level='en-US', start=19, count=5)
+        yield f'ord-{numbers}-default-en-gb', document(numbers=numbers, defaults='en-GB', start=99, count=5)
+        yield f'ord-{numbers}-default-en-1', document(numbers=numbers)
+        yield f'ord-{numbers}-default-en-big', document(numbers=numbers, start=998, count=6)
+        yield f'ord-{numbers}-default-fr', document(numbers=numbers, defaults='fr-FR', start=19, count=5)
+        yield f'ord-{numbers}-default-de', document(numbers=numbers, defaults='de-DE', start=19, count=5)
+        yield f'ord-{numbers}-no-lang', document(numbers=numbers, defaults=None, start=19, count=5)
+        yield f'ord-{numbers}-level-ja', document(numbers=numbers, level='ja-JP', start=19, count=5)
+        yield f'ord-{numbers}-en-text', document(numbers=numbers, start=19, count=5, text='Chapter %1.')
+
+
+def last_line_cases():
+    """The right indent steps across the width of the second line in fifths
+    of a point, where that line is the last of its paragraph or not."""
+    width = measure('times', 12)
+    omegas = ' omega omega omega omega'
+    for word in ('a', 'xi', 'rho'):
+        for tail, label in ((omegas, 'last'), (omegas + ' theta theta theta theta theta theta', 'mid'),
+                            (' omega omega omegaomega', 'last3sp'), (' omegaomegaomegaomega', 'last1sp')):
+            second = word + (omegas if label == 'mid' else tail)
+            body = ''
+            for index in range(22):
+                available = round((width(second) - (-0.3 + index * 0.2)) * 20)
+                body += para(run(words(6, 6) + ' ' + word + tail), BOTH + f'<w:ind w:right="{9360 - available}"/>')
+            yield f'last-{label}-{word}', package(body)
+
+
+def body_tab_cases():
+    def document(kind, texts, extra='', positions=(9360, 9300, 9200, 9100, 9000, 8900, 8800, 8600, 9500, 9800)):
+        return package(''.join(
+            para(run('left') + TAB + run(text), tabs((kind, position)) + extra) for position in positions for text in texts))
+
+    yield 'dec-body', document('decimal', ('12.50', '1234.5678', '7', '3.14159265'))
+    yield 'dec-body-right-ind', document('decimal', ('12.50', '1234.5678'), '<w:ind w:right="720"/>', (8640, 8600, 8500, 8300, 8000, 8900))
+    yield 'center-body', document('center', ('centre', 'a much longer centred text'))
+    yield 'right-body', document('right', ('right',), positions=(9360, 9300, 9500, 9800))
+    yield 'dec-body-jc-center', document('decimal', ('12.50',), CENTER)
+    yield 'dec-body-then-text', document(
+        'decimal', ('12.50 and more words follow the number here',), positions=(9360, 9200, 9000, 8000, 7000, 6000))
+
+
+def half_width_grid_cases():
+    """Which property halves the character space that a grid of lines and
+    characters adds to half-width text?"""
+    mode = '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+    east_asian, balanced = '<w:useFELayout/>', '<w:balanceSingleByteDoubleByteWidth/>'
+    every = ('<w:spaceForUL/>' + balanced + '<w:doNotLeaveBackslashAlone/><w:ulTrailSpace/><w:doNotExpandShiftReturn/>'
+             '<w:adjustLineHeightInTable/>' + east_asian)
+    control = '<w:characterSpacingControl w:val="compressPunctuation"/>'
+
+    def settings(flags='', extra=''):
+        return f'<w:defaultTabStop w:val="720"/>{extra}<w:compat>{flags}{mode}</w:compat>'
+
+    def body(properties=''):
+        text = 'Article1 iiiiiiii MMMMMMMM'
+        return (para(run(text, properties)) + para(run(text, ARIAL + properties))
+                + para(run('\u3042\u3044\u3046abc\u3048\u304a 123', '<w:rFonts w:eastAsia="MS Mincho"/>' + properties)))
+
+    for space in (2048, 12288):
+        def document(properties='', **options):
+            return package(body(properties), grid('linesAndChars', 360, f' w:charSpace="{space}"'), **options)
+
+        yield f'word-windows-probe-hw-{space}-base', document()
+        yield f'word-windows-probe-hw-{space}-spacing', document('<w:spacing w:val="-20"/>')
+        yield f'word-windows-probe-hw-{space}-fe', document(settings=settings(east_asian))
+        yield f'word-windows-probe-hw-{space}-bal', document(settings=settings(balanced))
+        yield f'word-windows-probe-hw-{space}-ja', japanese(document())
+        yield f'word-windows-probe-hw-{space}-ja-fe', japanese(document(settings=settings(east_asian)))
+        yield f'word-windows-probe-hw-{space}-ja-bal', japanese(document(settings=settings(balanced)))
+        yield f'word-windows-probe-hw-{space}-ja-all', japanese(document(settings=settings(every, control)))
+        yield f'word-windows-probe-hw-{space}-csc', document(settings=settings('', control))
+
+
+class Captured(dict):
+    """Parts of a document that was captured before its archive had a fixed
+    entry time. `times` holds the time of each entry of that capture."""
+
+    def __init__(self, parts, times):
+        super().__init__(parts)
+        self.times = times
+
+
+def bare_note_cases(label, fillers, kinds, widow, time):
+    """Documents without a styles part: `fillers` lines, a paragraph that
+    refers to a footnote, and ten lines. `time` gives the entry time of the
+    capture from the number of entries written before."""
+    shapes = {'n2': (1, 0, 2), 'n4': (1, 0, 4), 'nowidow-n4': (1, 0, 4), 'b4r1': (4, 1, 2), 'b5r4': (5, 4, 2)}
+    declaration = '<?xml version="1.0" encoding="UTF-8"?>'
+    mark = f'</w:r><w:r>{SUP}<w:footnoteReference w:id="2"/></w:r><w:r>'
+    overrides = (('document', 'document.main'), ('footnotes', 'footnotes'), ('settings', 'settings'))
+
+    def line(text):
+        return f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p>'
+
+    def broken(index, count):
+        return '<w:br/>' if index + 1 < count else ''
+
+    written = 0
+    for count in fillers:
+        for kind in kinds:
+            body_lines, reference_line, note_lines = shapes[kind]
+            properties = f'<w:pPr>{NO_WIDOW}</w:pPr>' if kind.startswith('nowidow') else widow
+            runs = ''.join(
+                f'<w:r><w:t>Reference line {index}</w:t>{mark if index == reference_line else ""}{broken(index, body_lines)}</w:r>'
+                for index in range(body_lines))
+            note = ''.join(
+                f'<w:r><w:t xml:space="preserve"> Note line {index}</w:t>{broken(index, note_lines)}</w:r>' for index in range(note_lines))
+            full = package(
+                ''.join(line(f'Filler {index}') for index in range(count)) + f'<w:p>{properties}{runs}</w:p>'
+                + ''.join(line(f'After {index}') for index in range(10)),
+                notes={'footnotes': f'<w:footnote w:id="2"><w:p>{properties}<w:r>{SUP}<w:footnoteRef/></w:r>{note}</w:p></w:footnote>'})
+            parts = {
+                '[Content_Types].xml': full['[Content_Types].xml'].partition('<Override')[0] + ''.join(
+                    f'<Override PartName="/word/{part}.xml" ContentType="{CONTENT}{content}+xml"/>' for part, content in overrides)
+                + '</Types>',
+                '_rels/.rels': full['_rels/.rels'],
+                'word/_rels/document.xml.rels': full['_rels/.rels'].partition('<Relationship ')[0] + ''.join(
+                    f'<Relationship Id="rId{part.title()}" Type="{REL}{part}" Target="{part}.xml"/>' for part, _ in overrides[1:])
+                + '</Relationships>',
+                'word/document.xml': full['word/document.xml'],
+                'word/footnotes.xml': full['word/footnotes.xml'],
+                'word/settings.xml': full['word/settings.xml'].replace(LISTED, '').replace(f'xmlns:w="{W}"', f'xmlns:w="{W}" xmlns:r="{R}"'),
+            }
+            yield f'{label}-{kind}-f{count}', Captured(
+                {name: declaration + data for name, data in parts.items()}, [time(written + index) for index in range(len(parts))])
+            written += len(parts)
+
+
+def bare_cases():
+    return bare_note_cases('bare', range(27, 38), ('n2', 'n4', 'nowidow-n4', 'b4r1', 'b5r4'), '', lambda written: (2026, 12, 19, 23, 11, 6))
+
+
+def bare_widow_control_cases():
+    # The clock passed a second of two after 176 entries of this capture.
+    return bare_note_cases('bareon', range(28, 37), ('n2', 'n4', 'b4r1', 'b5r4'), '<w:pPr><w:widowControl/></w:pPr>',
+                           lambda written: (2026, 12, 19, 23, 14, 58) if written < 176 else (2026, 12, 19, 23, 15, 0))
+
+
 # Each cohort names the folder of its first capture and the generator of
 # (original file stem, parts) pairs.
 COHORTS = {
@@ -1348,6 +1609,8 @@ COHORTS = {
     'probe-int-lb': ('agent-int/probe-lb', leading_break_cases),
     'probe-int-va': ('agent-int/probe-va', vertical_alignment_cases),
     'probe-notes-adv': ('agent-notes/probe-adv', note_advance_cases),
+    'probe-notes-bare': ('agent-notes/probe-bare', bare_cases),
+    'probe-notes-bare-on': ('agent-notes/probe-bare-on', bare_widow_control_cases),
     'probe-notes-hf': ('agent-notes/probe-hf', story_spacing_cases),
     'probe-notes-marks': ('agent-notes/probe-marks', note_mark_cases),
     'probe-notes-notes': ('agent-notes/probe-notes', note_cases),
@@ -1356,6 +1619,7 @@ COHORTS = {
     'probe-notes-split': ('agent-notes/probe-split', note_split_cases),
     'probe-notes-sweep': ('agent-notes/probe-sweep', note_sweep_cases),
     'probe-notes-tail': ('agent-notes/probe-tail', note_tail_cases),
+    'probe-num-1': ('agent-num/p1', half_width_grid_cases),
     'probe-pagination-bal': ('agent-pagination/probe-bal', column_balance_cases),
     'probe-pagination-cm': ('agent-pagination/probe-cm', continuous_margin_cases),
     'probe-pagination-nc': ('agent-pagination/probe-nc', next_column_cases),
@@ -1365,6 +1629,12 @@ COHORTS = {
     'probe-pagination-sb2': ('agent-pagination/probe-sb2', space_before_follow_up_cases),
     'probe-pagination-sm': ('agent-pagination/probe-sm', section_mark_cases),
     'probe-pagination-sm2': ('agent-pagination/probe-sm2', section_mark_follow_up_cases),
+    'probe-r2a-h1': ('agent-r2a/h1', hidden_before_table_cases),
+    'probe-r2a-s1': ('agent-r2a/s1', scaled_letter_cases),
+    'probe-r2b-dec': ('agent-r2b/p-dec', body_tab_cases),
+    'probe-r2b-last': ('agent-r2b/p-last', last_line_cases),
+    'probe-r2b-ord': ('agent-r2b/p-ord', ordinal_language_cases),
+    'probe-r2b-sep': ('agent-r2b/p-sep', separator_cases),
     'probe-tabs-justtab': ('agent-tabs/p-justtab', justified_tab_cases),
     'probe-tabs-linenum': ('agent-tabs/p-linenum', column_line_number_cases),
     'probe-tabs-ordinal': ('agent-tabs/p-ordinal', ordinal_cases),
@@ -1402,6 +1672,16 @@ def cases(cohort):
 
 # Fixture name -> (folder of the first capture, original file stem).
 ORIGINAL = {name: (SOURCES[cohort], stem) for cohort in COHORTS for name, stem, _ in originals(cohort)}
+
+
+def write(path, parts):
+    """Write one document. Parts that carry the entry times of their capture
+    are packed as that capture was, at the default level."""
+    if not isinstance(parts, Captured):
+        return write_parts(path, parts)
+    with ZipFile(path, 'w', compression=ZIP_DEFLATED) as archive:
+        for (name, data), time in zip(parts.items(), parts.times):
+            archive.writestr(ZipInfo(name, time), data.encode('utf-8'), ZIP_DEFLATED)
 
 
 def generate(directory, cohort):

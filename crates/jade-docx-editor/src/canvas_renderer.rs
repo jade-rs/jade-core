@@ -943,7 +943,7 @@ fn small_caps_font_size(size: f32) -> f32 {
     if jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
     {
-        return ((size * 1.6).round() / 2.0).max(0.5);
+        return jade_docx_layout::line_metrics::word_windows_small_caps_size_pt(size);
     }
     (size - 2.0).max(0.5)
 }
@@ -1114,10 +1114,31 @@ fn windows_section_mark_collapses(
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         && index > section_start
         && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
-            if paragraph.runs.is_empty()
-                && paragraph.properties.as_ref().is_some_and(|props|
-                    props.section.is_some() && props.numbering.is_none()))
+            if is_empty_section_mark(paragraph))
         && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
+}
+
+/// Whether a section-break paragraph carries nothing but its section
+/// properties. Word for Windows takes a run without content, such as
+/// `<w:r><w:t/></w:r>`, for no run.
+fn is_empty_section_mark(paragraph: &Paragraph) -> bool {
+    let no_content = paragraph.runs.is_empty()
+        || (jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph.runs.iter().all(|run| {
+                run.text.is_empty()
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+                    && run.math.is_none()
+                    && run.field.is_none()
+                    && run.footnote_reference_ids.is_empty()
+                    && run.endnote_reference_ids.is_empty()
+            }));
+    no_content
+        && paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.section.is_some() && props.numbering.is_none())
 }
 
 /// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
@@ -10835,6 +10856,14 @@ where
             {
                 return height;
             }
+            if !Self::lists_footnote_separator(document) {
+                if let Ok((height, _)) = self.resolve_paragraph_line_height_plan_with_grid(
+                    &Self::windows_builtin_note_separator(),
+                    None,
+                ) {
+                    return points_to_px(height);
+                }
+            }
         }
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -11399,7 +11428,12 @@ where
                 .as_deref()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("separator"))
         }) else {
-            return Ok(points_to_px(FOOTNOTE_SEPARATOR_HEIGHT_PT));
+            return self
+                .resolve_paragraph_line_height_plan_with_grid(
+                    &Self::windows_builtin_note_separator(),
+                    None,
+                )
+                .map(|(height, _)| points_to_px(height));
         };
         if let [BodyElement::Paragraph(paragraph)] = note.body.as_slice() {
             if Self::note_separator_is_one_rule_line(paragraph) {
@@ -11589,6 +11623,38 @@ where
         self.suppress_structure(false);
         self.invalidate_context_state_tracking();
         Ok(())
+    }
+
+    /// Whether the document carries a footnote separator story. A separator
+    /// the settings do not list is not loaded.
+    fn lists_footnote_separator(document: &Document) -> bool {
+        document.footnotes.values().any(|note| {
+            note.note_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("separator"))
+        })
+    }
+
+    /// The story Word for Windows separates the notes with when the document
+    /// lists none: one single-spaced line in the default paragraph style's
+    /// font, without that style's paragraph spacing or line multiple.
+    fn windows_builtin_note_separator() -> Paragraph {
+        Paragraph {
+            runs: Vec::new(),
+            properties: Some(ParagraphProperties {
+                spacing: Some(Spacing {
+                    before: Some(0.0),
+                    after: Some(0.0),
+                    line: Some(1.0),
+                    line_rule: Some("auto".into()),
+                    ..Spacing::default()
+                }),
+                ..ParagraphProperties::default()
+            }),
+            node_id: None,
+            comment_ranges: Vec::new(),
+            comment_markers: Vec::new(),
+        }
     }
 
     fn note_separator_is_one_rule_line(paragraph: &Paragraph) -> bool {
@@ -14020,6 +14086,9 @@ where
                 if props.literal_soft_hyphen {
                     0x4c49_5445_5241_4cad_u64.hash(&mut hasher);
                 }
+                if props.small_caps_reduced {
+                    0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+                }
                 // Hash the Options themselves: skipping absent fields aliases
                 // e.g. bold-only and italic-only runs with identical boundaries.
                 // Keep exact float bits, too: the cached lines retain the original
@@ -14132,6 +14201,10 @@ where
         paragraph_style.bidi.hash(&mut hasher);
         if paragraph_style.leading_page_breaks != 0 {
             paragraph_style.leading_page_breaks.hash(&mut hasher);
+        }
+        if paragraph_style.repeated_first_lines.lines != 0 {
+            0x4649_5253_544c_4e53_u64.hash(&mut hasher);
+            paragraph_style.repeated_first_lines.lines.hash(&mut hasher);
         }
         if paragraph_style.ignore_page_and_column_breaks {
             paragraph_style
@@ -16001,6 +16074,9 @@ where
                 hash_optional!(13, props.kerning.map(f32::to_bits));
                 hash_optional!(14, props.text_scale.map(f32::to_bits));
                 hash_optional!(15, props.font_size.map(f32::to_bits));
+                if props.small_caps_reduced {
+                    0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+                }
                 hash_optional!(16, props.font_size_complex.map(f32::to_bits));
                 hash_optional!(17, props.style.as_deref());
                 hash_optional!(18, props.fit_text.as_ref().map(|fit| (fit.val, fit.id)));
@@ -21592,9 +21668,7 @@ where
                     let next_section = sections.get(index + 1);
                     let empty_boundary = body_element_index + 1 == end
                         && matches!(element, BodyElement::Paragraph(paragraph)
-                            if paragraph.runs.is_empty()
-                                && paragraph.properties.as_ref().is_some_and(|props|
-                                    props.section.is_some() && props.numbering.is_none()));
+                            if is_empty_section_mark(paragraph));
                     // Keep the boundary's editable paragraph surface. In Word
                     // for Windows the section-end notes and the following
                     // continuous section ignore its height.
@@ -26622,6 +26696,9 @@ where
 
                         let paragraph_fallback_run_props =
                             self.paragraph_numbering_fallback_props(paragraph);
+                        let paragraph_language = paragraph_fallback_run_props
+                            .as_ref()
+                            .and_then(|props| props.language.as_deref());
 
                         let old_number_text = if should_render_numbering {
                             numbering_counter.initialize_ancestor_levels(
@@ -26637,7 +26714,13 @@ where
                                 start_override,
                                 has_start_override,
                             );
-                            Some(numbering_part.format_number(num_id, level, numbering_counter))
+                            Some(numbering_part.format_paragraph_number(
+                                num_id,
+                                level,
+                                numbering_counter,
+                                None,
+                                paragraph_language,
+                            ))
                         } else {
                             None
                         };
@@ -26736,11 +26819,12 @@ where
                             }
                         } else if should_render_numbering {
                             let new_number_text = if render_changes {
-                                numbering_part.format_number_with_offsets(
+                                numbering_part.format_paragraph_number(
                                     num_id,
                                     level,
                                     numbering_counter,
                                     Some(deleted_numbering_offsets),
+                                    paragraph_language,
                                 )
                             } else {
                                 old_number_text.clone().unwrap_or_default()
@@ -27471,9 +27555,19 @@ where
                         let mut chunk_props = effective_props.clone();
                         if scaled {
                             let props = Rc::make_mut(chunk_props.get_or_insert_with(Rc::default));
-                            props.font_size = Some(small_caps_font_size(base_size));
-                            props.font_size_complex =
-                                props.font_size_complex.map(small_caps_font_size);
+                            if paragraph_style.word_platform
+                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                            {
+                                // Word for Windows keeps the run's size for
+                                // the line and for a superscript's or
+                                // subscript's shift, and reduces the
+                                // capitals from the size the run is drawn at.
+                                props.small_caps_reduced = true;
+                            } else {
+                                props.font_size = Some(small_caps_font_size(base_size));
+                                props.font_size_complex =
+                                    props.font_size_complex.map(small_caps_font_size);
+                            }
                         }
                         run_styles.push(RunStyle {
                             start: start_pos,
@@ -28301,6 +28395,41 @@ where
             None,
             float_line_bottom_leading,
         );
+        if let Some((first_lines_end, earlier_line_advance)) =
+            self.joined_render.as_ref().and_then(|joined| {
+                Some((
+                    joined.first_lines_end()?,
+                    joined.earlier_line_advance_px(line_height),
+                ))
+            })
+        {
+            // Whether a line is a first line depends on where it starts,
+            // and where it starts on the first lines before it.
+            paragraph_style.repeated_first_lines.advance_before =
+                (applied_spacing_before + earlier_line_advance) as f32;
+            for _ in 0..8 {
+                let lines = self.wrap_text_into_lines_cached(
+                    &layout_text,
+                    &run_styles,
+                    x,
+                    &paragraph_style,
+                    paragraph_offset,
+                    column_right,
+                )?;
+                let first_lines = lines
+                    .iter()
+                    .take_while(|line| {
+                        line.first_source_offset()
+                            .is_some_and(|start| start < first_lines_end)
+                    })
+                    .count();
+                let repeated = first_lines.saturating_sub(1) as u32;
+                if repeated == paragraph_style.repeated_first_lines.lines {
+                    break;
+                }
+                paragraph_style.repeated_first_lines.lines = repeated;
+            }
+        }
         // The final line of unsnapped, single-spaced text includes the mark's
         // font box. Word also retains it below an inline image in an
         // object-only paragraph. An auto-spaced line of nothing but objects is as tall as the
@@ -34926,7 +35055,30 @@ where
         } else {
             0.0
         };
+        // Word for Windows gives the text after a paragraph's leading column
+        // breaks its before spacing at the top of the column it lands in.
+        let mut spacing_after_leading_column_breaks = if spacing_before > 0.0
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+        {
+            spacing_before
+        } else {
+            0.0
+        };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
+            if spacing_after_leading_column_breaks > 0.0
+                && (wrapped_line.break_kind != LineBreakKind::Column
+                    || wrapped_line
+                        .segments
+                        .iter()
+                        .any(|segment| !segment.text.is_empty()))
+            {
+                spacing_after_leading_column_breaks = 0.0;
+            }
             if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
                 return Ok(Some(ColumnWrapRestart {
@@ -35225,16 +35377,21 @@ where
                 };
                 let mut top = prepared.top_offset - script_shift;
                 let mut bottom = prepared.bottom_offset - script_shift;
-                if !mac_line_ignores_script_shift
-                    && prepared.style.script_shift_px != 0.0
-                    && prepared.segment.text.is_ascii()
-                    && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
-                        prepared.style.families.latin_ascii_stack(),
-                    )
+                if prepared.style.small_caps_reduced
+                    || (!mac_line_ignores_script_shift
+                        && prepared.style.script_shift_px != 0.0
+                        && prepared.segment.text.is_ascii()
+                        && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
+                            prepared.style.families.latin_ascii_stack(),
+                        ))
                 {
                     // Windows keeps the unscaled face's box for a script run.
                     // A Yu Mincho note mark beside Arial text can therefore
                     // enlarge the first line even though its glyph is small.
+                    // Its small capitals keep the run's box too: a line of
+                    // nothing but 12pt small capitals has the baseline of
+                    // 12pt text, 13.8pt below the line before it in Times
+                    // New Roman.
                     let size = prepared
                         .segment
                         .properties
@@ -35578,6 +35735,10 @@ where
                     if !keeps_fixed_anchor_line {
                         self.ensure_space(skipped_float_height)?;
                     }
+                    self.current_y += skipped_float_height;
+                } else if skipped_float_height < 0.0 {
+                    // A joined paragraph's line after one of a smaller line
+                    // spacing than the paragraph's own.
                     self.current_y += skipped_float_height;
                 }
                 // Reserve the whole band before its first segment so both
@@ -36122,6 +36283,7 @@ where
                 // consumes only the extent and baseline after this point.
                 self.last_line_baseline = baseline;
                 self.advance_after_break(break_kind)?;
+                self.current_y += spacing_after_leading_column_breaks;
                 continue;
             }
 
@@ -36514,6 +36676,7 @@ where
                 // otherwise consecutive manual breaks collapse into one.
                 if !defer_page_advance {
                     self.advance_after_empty_prepared_line(break_kind)?;
+                    self.current_y += spacing_after_leading_column_breaks;
                 }
                 if bare_picture_break {
                     // The break has a caret in the old column. Carry the
@@ -37931,6 +38094,7 @@ where
 
             if !defer_page_advance {
                 self.advance_after_break(break_kind)?;
+                self.current_y += spacing_after_leading_column_breaks;
             }
         }
 
@@ -42359,11 +42523,18 @@ where
             numbering_part.start_value(num_id, level),
             numbering_part.has_start_override(num_id, level),
         );
-        let display_text = numbering_part.format_number(num_id, level, numbering_counter);
-        let display_props = Self::merge_numbering_run_props(
-            level_info.run_props.clone(),
-            self.paragraph_numbering_fallback_props(paragraph).as_ref(),
+        let fallback_props = self.paragraph_numbering_fallback_props(paragraph);
+        let display_text = numbering_part.format_paragraph_number(
+            num_id,
+            level,
+            numbering_counter,
+            None,
+            fallback_props
+                .as_ref()
+                .and_then(|props| props.language.as_deref()),
         );
+        let display_props =
+            Self::merge_numbering_run_props(level_info.run_props.clone(), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
         let suffix_space = level_info.suffix.as_deref() == Some("space");
         let following_grapheme = paragraph
@@ -44396,7 +44567,13 @@ where
         let mut chunks: Vec<(String, bool)> = Vec::new();
         for ch in text.chars() {
             let (display, scaled) = if ch.is_lowercase() {
-                (ch.to_uppercase().collect::<String>(), true)
+                let mut upper = ch.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    // Word for Windows keeps a letter with no single capital
+                    // (`ß`) and sets it at the reduced size.
+                    (Some(_), Some(_)) if small_spaces => (ch.to_string(), true),
+                    _ => (ch.to_uppercase().collect::<String>(), true),
+                }
             } else {
                 (ch.to_string(), small_spaces && ch == ' ')
             };
@@ -46501,6 +46678,14 @@ where
 
             script_shift_px = baseline_shift_px;
 
+            // Windows small capitals are reduced from the script size.
+            if props.small_caps_reduced {
+                font_size_pt =
+                    jade_docx_layout::line_metrics::word_windows_small_caps_size_pt(font_size_pt);
+                font_size_complex_pt = font_size_complex_pt
+                    .map(jade_docx_layout::line_metrics::word_windows_small_caps_size_pt);
+            }
+
             // `w:position` (§17.3.2.24) raises (positive) or lowers (negative)
             // the baseline without changing the font size, combining additively
             // with any super/subscript shift above. Canvas y grows downward, so a
@@ -46607,6 +46792,7 @@ where
                 .cloned()
                 .map(Rc::new),
             caps: properties.and_then(|props| props.caps).unwrap_or(false),
+            small_caps_reduced: properties.is_some_and(|props| props.small_caps_reduced),
             literal_soft_hyphen: properties.is_some_and(|p| p.literal_soft_hyphen)
                 && jade_docx_layout::line_metrics::word_layout_platform()
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows,
@@ -46682,6 +46868,9 @@ where
             props.double_strike.hash(&mut hasher);
             props.caps.hash(&mut hasher);
             props.small_caps.hash(&mut hasher);
+            if props.small_caps_reduced {
+                0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+            }
             props.vanish.hash(&mut hasher);
             props.spec_vanish.hash(&mut hasher);
             props.shadow.hash(&mut hasher);
@@ -48287,8 +48476,17 @@ where
         let plan = self.build_numbering_layout::<true>(&arena, text, style, context, ink_bounds)?;
         // distance measures from the right edge of a margin line number to
         // the column's text margin. The shared glyph plan owns its width.
+        // Word for Windows keeps that distance in a margin too narrow for
+        // the number, which then starts left of the page.
         let position = if context.margin_line_number {
-            ((position.0 - plan.width).max(2.0), position.1)
+            let x = position.0 - plan.width;
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                (x, position.1)
+            } else {
+                (x.max(2.0), position.1)
+            }
         } else {
             position
         };
@@ -56244,6 +56442,9 @@ struct DisplayMathNoteMarker<'a> {
 struct AppliedRunStyle {
     small_caps_props: Option<Rc<RunProperties>>,
     caps: bool,
+    /// Reduced capitals of a Windows `w:smallCaps` run (see
+    /// [`RunProperties::small_caps_reduced`]).
+    small_caps_reduced: bool,
     literal_soft_hyphen: bool,
     font_size_pt: f32,
     letter_spacing_px: f64,
@@ -61391,6 +61592,39 @@ mod tests {
         }
     }
 
+    /// Word for Windows 16.0.19127 with an 18pt left margin: the number
+    /// "1", 6pt wide and 18pt left of the text, is drawn at -6pt.
+    #[test]
+    fn windows_margin_line_number_keeps_its_distance_in_a_narrow_margin() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        for (platform, start) in [
+            (WordLayoutPlatform::Windows, -10.0),
+            (WordLayoutPlatform::Mac, 2.0),
+        ] {
+            set_word_layout_platform(platform);
+            let (mut renderer, _painter) = recording_renderer();
+            renderer.auxiliary_story_capture_mode = AuxiliaryStoryCaptureMode::Auxiliary;
+            renderer
+                .draw_line_number(1, 100.0, 24.0, &mut None, 0, 24.0)
+                .unwrap();
+            let captured = renderer.auxiliary_story_debug_lines();
+            assert!(
+                (captured[0].line.start_x - start).abs() < 1e-9,
+                "{platform:?}: {}",
+                captured[0].line.start_x
+            );
+        }
+    }
+
     #[test]
     fn margin_line_number_uses_default_style_and_captures_painted_geometry() {
         let (mut renderer, painter) = recording_renderer();
@@ -64408,65 +64642,81 @@ mod tests {
         }
     }
 
+    /// Word for Mac takes two points off the run's size and then sizes a
+    /// superscript or subscript. Word 16.0.19127.20936 for Windows reduces
+    /// the size the run is drawn at (12pt superscript: 8pt, its small
+    /// capitals 6.5pt) and keeps a letter with no single capital (ß).
     #[test]
-    fn small_caps_body_reduces_two_points_before_script_sizing() {
+    fn small_caps_body_reduces_the_platforms_size_around_script_sizing() {
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
         use jade_painter::recording::Op;
-        for size in [8.0, 12.0, 24.0] {
-            for baseline in [None, Some("superscript"), Some("subscript")] {
-                let mut document = doc_with_paragraph_texts(&["Abß."]);
-                let BodyElement::Paragraph(paragraph) =
-                    &mut document.body.as_mut().unwrap().elements[0]
-                else {
-                    unreachable!();
-                };
-                paragraph.runs[0].properties = Some(RunProperties {
-                    font_size: Some(size),
-                    small_caps: Some(true),
-                    baseline: baseline.map(Rc::from),
-                    ..RunProperties::default()
-                });
-                let (mut renderer, painter) = recording_renderer();
-                let normal = renderer.resolve_applied_run_style_cached(Some(&RunProperties {
-                    font_size: Some(size),
-                    baseline: baseline.map(Rc::from),
-                    ..RunProperties::default()
-                }));
-                let reduced = renderer.resolve_applied_run_style_cached(Some(&RunProperties {
-                    font_size: Some(small_caps_font_size(size)),
-                    baseline: baseline.map(Rc::from),
-                    ..RunProperties::default()
-                }));
-                renderer
-                    .render(
-                        &document,
-                        &Options {
-                            show_formatting_marks: false,
-                            ..Options::default()
-                        },
-                    )
-                    .unwrap();
-                let mut font = String::new();
-                let mut text = String::new();
-                for op in painter.ops() {
-                    match op {
-                        Op::SetFont(value) => font = value,
-                        Op::FillText(value, _, _) => {
-                            for ch in value.chars() {
-                                let expected = if "BS".contains(ch) {
-                                    reduced.font_size_pt
-                                } else {
-                                    normal.font_size_pt
-                                };
-                                assert!(font.contains(&format!("{expected:.2}pt")), "text={value}, font={font}, size={size}, baseline={baseline:?}, expected={expected}");
+        let previous = jade_docx_layout::line_metrics::word_layout_platform();
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            let windows = platform == WordLayoutPlatform::Windows;
+            for size in [8.0, 12.0, 24.0] {
+                for baseline in [None, Some("superscript"), Some("subscript")] {
+                    let mut document = doc_with_paragraph_texts(&["Abß."]);
+                    let BodyElement::Paragraph(paragraph) =
+                        &mut document.body.as_mut().unwrap().elements[0]
+                    else {
+                        unreachable!();
+                    };
+                    paragraph.runs[0].properties = Some(RunProperties {
+                        font_size: Some(size),
+                        small_caps: Some(true),
+                        baseline: baseline.map(Rc::from),
+                        ..RunProperties::default()
+                    });
+                    let (mut renderer, painter) = recording_renderer();
+                    let normal = renderer
+                        .resolve_applied_run_style_cached(Some(&RunProperties {
+                            font_size: Some(size),
+                            baseline: baseline.map(Rc::from),
+                            ..RunProperties::default()
+                        }))
+                        .font_size_pt;
+                    let reduced = if windows {
+                        jade_docx_layout::line_metrics::word_windows_small_caps_size_pt(normal)
+                    } else {
+                        renderer
+                            .resolve_applied_run_style_cached(Some(&RunProperties {
+                                font_size: Some(small_caps_font_size(size)),
+                                baseline: baseline.map(Rc::from),
+                                ..RunProperties::default()
+                            }))
+                            .font_size_pt
+                    };
+                    renderer
+                        .render(
+                            &document,
+                            &Options {
+                                show_formatting_marks: false,
+                                ..Options::default()
+                            },
+                        )
+                        .unwrap();
+                    let mut font = String::new();
+                    let mut text = String::new();
+                    for op in painter.ops() {
+                        match op {
+                            Op::SetFont(value) => font = value,
+                            Op::FillText(value, _, _) => {
+                                for ch in value.chars() {
+                                    let expected =
+                                        if "BSß".contains(ch) { reduced } else { normal };
+                                    assert!(font.contains(&format!("{expected:.2}pt")), "{platform:?} text={value}, font={font}, size={size}, baseline={baseline:?}, expected={expected}");
+                                }
+                                text.push_str(&value);
                             }
-                            text.push_str(&value);
+                            _ => {}
                         }
-                        _ => {}
                     }
+                    assert_eq!(text, if windows { "ABß." } else { "ABSS." });
                 }
-                assert_eq!(text, "ABSS.");
             }
         }
+        set_word_layout_platform(previous);
     }
 
     #[test]
@@ -65072,8 +65322,11 @@ mod tests {
             }
         }
         assert!(widths[1] > 0.0);
-        assert!((widths[0] * 2.0 - widths[1]).abs() < 1e-9);
-        assert!((widths[2] - widths[1] * 2.0).abs() < 1e-9);
+        // Word for Windows sets a scaled digit in whole units of the 2048
+        // unit em of the scaled face.
+        let unit = points_to_px(12.0) / 2048.0;
+        assert!((widths[0] * 2.0 - widths[1]).abs() < 2.0 * unit + 1e-9);
+        assert!((widths[2] - widths[1] * 2.0).abs() < unit + 1e-9);
     }
 
     #[test]
@@ -72251,6 +72504,7 @@ mod tests {
         AppliedRunStyle {
             small_caps_props: None,
             caps: false,
+            small_caps_reduced: false,
             literal_soft_hyphen: false,
             font_size_pt,
             letter_spacing_px: 0.0,
@@ -74760,10 +75014,15 @@ mod tests {
         .map(small_caps_font_size)
         .collect();
         let chunks = <CanvasRenderer>::split_small_caps_segments("Ab C 12");
+        // A letter with no single capital stays as it is, at the reduced size.
+        let sharp_s = <CanvasRenderer>::split_small_caps_segments("aß");
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let mac_size = small_caps_font_size(12.0);
         let mac_chunks = <CanvasRenderer>::split_small_caps_segments("Ab C 12");
+        let mac_sharp_s = <CanvasRenderer>::split_small_caps_segments("aß");
         set_word_layout_platform(saved);
+        assert_eq!(sharp_s, vec![("Aß".to_string(), true)]);
+        assert_eq!(mac_sharp_s, vec![("ASS".to_string(), true)]);
         assert_eq!(
             sizes,
             [
@@ -89547,6 +89806,40 @@ mod tests {
         }
     }
 
+    /// Word for Windows 16.0.19127 separates the notes of a document that
+    /// lists no separator story with one single-spaced line of the default
+    /// paragraph style's font: 13.8pt at 12pt Times New Roman and 23pt at
+    /// 20pt, whatever paragraph spacing and line multiple that style sets.
+    #[test]
+    fn windows_builtin_footnote_separator_is_one_default_font_line() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let height = |size: u32, spacing: &str| {
+            let (mut renderer, _) = recording_renderer();
+            renderer.styles_part = Some(Rc::new(
+                StylesPart::from_xml(&format!(
+                    r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:docDefaults><w:rPrDefault><w:rPr>
+                    <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/>
+                    <w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>
+                    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>
+                    <w:pPr>{spacing}</w:pPr><w:rPr><w:sz w:val="{size}"/></w:rPr></w:style></w:styles>"#
+                ))
+                .expect("styles"),
+            ));
+            renderer.page_footnote_separator_height(&Document::default()) * 0.75
+        };
+        let spaced = r#"<w:spacing w:before="200" w:after="200" w:line="360" w:lineRule="auto"/>"#;
+        assert!((height(24, "") - 13.8).abs() < 0.05, "{}", height(24, ""));
+        assert!((height(40, "") - 23.0).abs() < 0.05, "{}", height(40, ""));
+        assert_eq!(height(24, spaced), height(24, ""));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(height(40, ""), 12.0);
+    }
+
     #[test]
     fn windows_footnote_separator_height_uses_its_font_without_body_grid() {
         use jade_docx_layout::line_metrics::{
@@ -96487,6 +96780,32 @@ mod tests {
             assert_eq!(page(4, 0), heading_page, "{case}");
             assert_eq!(page(4, 1), 1, "{case}");
         }
+    }
+
+    /// Word for Windows 16.0.19127 gives a section-break paragraph whose
+    /// only run is `<w:r><w:t/></w:r>` no line, like one without runs: the
+    /// next continuous section starts directly below the text before it.
+    #[test]
+    fn windows_section_mark_with_an_empty_run_collapses() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let elements = |mark: &str| {
+            let mut document = doc_with_paragraph_texts(&["before", mark, "after"]);
+            let body = document.body.as_mut().unwrap();
+            body.elements[1].as_paragraph_mut().unwrap().properties = Some(ParagraphProperties {
+                section: Some(SectionProperties::default()),
+                ..Default::default()
+            });
+            std::mem::take(&mut body.elements)
+        };
+        assert!(windows_section_mark_collapses(&elements(""), 0, 1));
+        assert!(!windows_section_mark_collapses(&elements("x"), 0, 1));
+        assert!(!windows_section_mark_collapses(&elements(""), 1, 1));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert!(!windows_section_mark_collapses(&elements(""), 0, 1));
     }
 
     #[test]

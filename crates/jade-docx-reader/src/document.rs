@@ -4461,7 +4461,9 @@ mod tests {
         // foreground/background boxed theme references. 8 more: the border's
         // boxed theme reference. 8 more: optional, boxed source-control
         // annotations; their offset vectors are not stored inline in every run.
-        assert_eq!(std::mem::size_of::<Run>(), 3200);
+        // 8 more: the layout-only flag of the reduced letters of Windows small
+        // capitals (`RunProperties::small_caps_reduced`).
+        assert_eq!(std::mem::size_of::<Run>(), 3208);
         let kind = RunFieldKind::NumPages.with_lock(true);
         let clone = kind.clone();
         match (&kind, &clone) {
@@ -6638,6 +6640,11 @@ pub struct RunProperties {
     /// Source identity lives on `Run::text_controls`, not inherited formatting.
     #[serde(skip)]
     pub literal_soft_hyphen: bool,
+    /// Layout-only flag on a derived style slice: the lowercase letters of a
+    /// `w:smallCaps` run as Word for Windows sets them, reduced capitals in a
+    /// run that keeps its own `font_size`.
+    #[serde(skip)]
+    pub small_caps_reduced: bool,
     /// Unmodeled `w:rPr` children preserved verbatim (see [`PreservedRunProps`]).
     /// Not serialized: this is an in-memory preservation bridge, reconstructed at
     /// load and consulted only by the export writer.

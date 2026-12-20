@@ -281,6 +281,8 @@ pub struct ParagraphStyle {
     /// resolution so renderers consume the same cluster order as selection.
     pub bidi: bool,
     pub first_line_indent: f64,
+    /// Lines after the first that Word for Windows also sets as first lines.
+    pub repeated_first_lines: RepeatedFirstLines,
     /// Physical break-only lines before the first content line of a Windows
     /// body paragraph. They advance pages without using its first-line indent.
     pub leading_page_breaks: usize,
@@ -511,6 +513,7 @@ impl Default for ParagraphStyle {
             text_alignment: None,
             bidi: false,
             first_line_indent: 0.0,
+            repeated_first_lines: RepeatedFirstLines::default(),
             leading_page_breaks: 0,
             ignore_page_and_column_breaks: false,
             manual_break_columns: Vec::new(),
@@ -1256,15 +1259,23 @@ impl ParagraphStyle {
 
     /// Vertical advance consumed before a usable float segment.
     pub fn skipped_float_height_before(&self, line_index: usize, line_height: f64) -> f64 {
-        self.float_line_segments
-            .get(line_index)
-            .map_or(0.0, |segment| {
-                if segment.exact_clearance_height > 0.0 {
-                    segment.exact_clearance_height
-                } else {
-                    segment.skipped_lines_before as f64 * line_height
-                }
-            })
+        let repeated = self.repeated_first_lines;
+        let space_before = if line_index != 0 && line_index <= repeated.lines as usize {
+            f64::from(repeated.advance_before)
+        } else {
+            0.0
+        };
+        space_before
+            + self
+                .float_line_segments
+                .get(line_index)
+                .map_or(0.0, |segment| {
+                    if segment.exact_clearance_height > 0.0 {
+                        segment.exact_clearance_height
+                    } else {
+                        segment.skipped_lines_before as f64 * line_height
+                    }
+                })
     }
 
     /// Horizontal origin relative to the paragraph base for a wrapped line.
@@ -1274,7 +1285,7 @@ impl ParagraphStyle {
         let Some(line_index) = line_index.checked_sub(self.leading_page_breaks) else {
             return 0.0;
         };
-        let mut indent = if line_index == 0 {
+        let mut indent = if line_index <= self.repeated_first_lines.lines as usize {
             self.first_line_indent
         } else {
             0.0
@@ -2392,13 +2403,28 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     let glyph_width = if measured_width_is_oracle {
         measured_glyph_width
     } else {
-        adjusted_glyph_advance_width(
-            script,
-            requested_ascii_width
-                .or(observed_unicode_width)
-                .unwrap_or(measured_glyph_width),
-            text_scale_x,
-        )
+        let unscaled = requested_ascii_width
+            .or(observed_unicode_width)
+            .unwrap_or(measured_glyph_width);
+        // Check the rare character scale before anything else on this hot path.
+        let windows_scaled = if text_scale_x != 1.0
+            && resolved_style.is_none_or(|style| !style.fits_text_width)
+            && paragraph_style.map_or_else(crate::line_metrics::word_layout_platform, |style| {
+                style.word_platform
+            }) == crate::line_metrics::WordLayoutPlatform::Windows
+        {
+            font_descriptor.and_then(|descriptor| {
+                crate::line_metrics::word_windows_scaled_advance_px(
+                    descriptor,
+                    unscaled,
+                    text_scale_x,
+                )
+            })
+        } else {
+            None
+        };
+        windows_scaled
+            .unwrap_or_else(|| adjusted_glyph_advance_width(script, unscaled, text_scale_x))
     };
     // Windows Word's fixed Japanese faces retain full cells. The old
     // heuristic 1% expansion / 18% punctuation reduction changes both the
@@ -6139,14 +6165,32 @@ impl WrappedLine {
         shares
     }
 
-    /// Windows Word excludes trailing spaces even on the final line.
+    /// Windows Word excludes trailing spaces even on the final line, and
+    /// counts the character spacing (`w:spacing`) after the last character:
+    /// a right-aligned line expanded by 1pt ends 1pt before the edge and one
+    /// condensed by 1pt 1pt past it; a centred line moves by half of that.
+    /// `natural_advance` ends at the last character's own advance.
     pub fn alignment_width_px(
         &self,
         natural_advance: f64,
         platform: crate::line_metrics::WordLayoutPlatform,
     ) -> f64 {
         if platform == crate::line_metrics::WordLayoutPlatform::Windows {
-            (natural_advance - trailing_whitespace_width(&self.clusters)).max(0.0)
+            let last_character_spacing = self
+                .clusters
+                .iter()
+                .rev()
+                .find(|cluster| !cluster.is_whitespace)
+                .and_then(|cluster| {
+                    self.segments.iter().rev().find(|segment| {
+                        segment.start <= cluster.start && cluster.end <= segment.end
+                    })
+                })
+                .and_then(|segment| segment.properties.as_deref())
+                .and_then(|properties| properties.char_spacing)
+                .map_or(0.0, |spacing| f64::from(spacing) * 96.0 / 72.0);
+            (natural_advance - trailing_whitespace_width(&self.clusters) + last_character_spacing)
+                .max(0.0)
         } else {
             natural_advance
         }
@@ -6274,6 +6318,27 @@ pub struct FloatExclusion {
     /// Absolute contour for tight/through wrapping. Invalid contours fall back
     /// to the rectangular bounds above.
     pub polygon: Option<FloatWrapPolygon>,
+}
+
+/// The lines after the first that a paragraph sets as first lines too.
+///
+/// Word 16.0.19127.20936 for Windows joins a paragraph whose mark is hidden
+/// text to the next one. Every line of the joined paragraph that starts
+/// before the last joined paragraph's text has the first-line indent and the
+/// space before: with 7pt before, a first paragraph of two lines has its
+/// second line 20.7pt below its first at a 13.8pt pitch, and both start at
+/// the hanging or first-line position of the last paragraph's indent. A line
+/// has the line spacing of the paragraph it ends in: a first paragraph at 1.5
+/// lines joined to a single-spaced one has its second line 20.7pt below its
+/// first and the third 13.8pt below the second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RepeatedFirstLines {
+    /// Lines after the first that are first lines.
+    pub lines: u32,
+    /// What each of them is set below the line before it, over the
+    /// paragraph's line height (px): the space before, and the difference
+    /// to the line height of the paragraph that line ends in.
+    pub advance_before: f32,
 }
 
 /// One usable physical line segment after excluding floating objects.
@@ -10624,12 +10689,25 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !authored_stop
                     && alignment == TabAlignment::Left;
                 let implicit_capacity = (line_origin + current_available - target_x).max(0.0);
-                let mut fitting_prefix = (fits_aligned_prefix || implicit_stop_after_aligned_stop)
+                // Word keeps a tab to a default stop on its line when the
+                // first word after it fits there.
+                let default_stop_after_text = windows_tabs
+                    && !legacy_tabs
+                    && positional.is_none()
+                    && paragraph_style.float_line_segments.is_empty()
+                    && current_width > 0.0
+                    && alignment == TabAlignment::Left
+                    && !authored_stop
+                    && !implicit_stop_after_aligned_stop
+                    && !fits_aligned_prefix;
+                let mut fitting_prefix = (fits_aligned_prefix
+                    || implicit_stop_after_aligned_stop
+                    || default_stop_after_text)
                     .then(|| TabFieldPrefix {
-                        capacity: if implicit_stop_after_aligned_stop {
-                            implicit_capacity
-                        } else {
+                        capacity: if fits_aligned_prefix {
                             capacity
+                        } else {
+                            implicit_capacity
                         },
                         width: Some(0.0),
                         previous_width: None,
@@ -10890,11 +10968,29 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             };
                             return (start, None);
                         }
+                        // Its field still ends no later than the section's
+                        // text margin.
+                        let margin_start = frame_right_edge - origin - visible_width;
+                        let start = if windows_authored_tabs
+                            && !legacy_tabs
+                            && positional.is_none()
+                            && paragraph_style.right_tabs_end_at_column_edge
+                            && margin_start >= prefix
+                        {
+                            start.min(margin_start)
+                        } else {
+                            start
+                        };
                         let field_end = origin + start + width;
                         (start, (field_end > origin + available).then_some(field_end))
                     };
                 let mut previous_width = current_width;
                 let mut wraps_authored_picture_field = false;
+                let word_fits_at_default_stop = default_stop_after_text
+                    && fitting_prefix
+                        .as_ref()
+                        .and_then(|prefix| prefix.width)
+                        .is_some_and(|width| width > 0.0);
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
@@ -11038,8 +11134,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || move_left_position_tab
                         || retry_aligned_stop
                         || retry_authored_picture_successor
-                        || next_desired_width + visible_segment_width
+                        || (next_desired_width + visible_segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
+                            && !word_fits_at_default_stop)
                         || at_float_edge
                         || move_tab_to_own_line
                         || follows_full_justified_line
@@ -13600,11 +13697,7 @@ fn compress_justified_word_spaces_to_available_width<
         }
         let mut natural_cache = None;
         if line.break_kind != LineBreakKind::Soft {
-            if (paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
-                && !is_windows_distributed(paragraph_style))
-                || line.break_kind != LineBreakKind::ParagraphEnd
-                || !line.tab_stops.is_empty()
-            {
+            if line.break_kind != LineBreakKind::ParagraphEnd || !line.tab_stops.is_empty() {
                 continue;
             }
             // A terminal line stays left aligned when its natural cluster
@@ -14895,14 +14988,11 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             } else {
                 None
             };
-            // Word for Windows fills the last line of a distributed
-            // paragraph too, so it draws that line together like the others.
+            // Word draws the last line of a justified paragraph together
+            // like the others, although it does not spread that line.
             let compressible_line = manual_capacity.is_some()
                 || lines[line_index].break_kind == LineBreakKind::Soft
-                || ((paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Mac
-                    || is_windows_distributed(paragraph_style))
-                    && lines[line_index].break_kind == LineBreakKind::ParagraphEnd
+                || (lines[line_index].break_kind == LineBreakKind::ParagraphEnd
                     && lines[line_index].tab_stops.is_empty());
             let fits_with_justified_space_shrink = compressible_line
                 && is_justified_alignment(&paragraph_style.alignment)
@@ -23537,7 +23627,7 @@ mod tests {
         assert_eq!(lines(text, "distribute", 153.0)[0], "aa bb cc dd ee");
         // 5 x 99.5 against 15 x 50.
         assert_eq!(lines(text, "distribute", 155.0)[0], "aa bb cc dd ee f");
-        // The last line of a distributed paragraph draws together as well.
+        // The last line of a paragraph draws together as well.
         let last = "zzzzzzzzzzzzzzz aa bb cc dd ee f";
         assert_eq!(
             lines(last, "distribute", 155.0),
@@ -23545,7 +23635,7 @@ mod tests {
         );
         assert_eq!(
             lines(last, "both", 155.0),
-            ["zzzzzzzzzzzzzzz", "aa bb cc dd ee", "f"]
+            ["zzzzzzzzzzzzzzz", "aa bb cc dd ee f"]
         );
     }
 
@@ -27070,6 +27160,46 @@ mod tests {
         assert!((lines[0].tab_stops[1].end_x - 170.0).abs() < 0.001);
     }
 
+    /// Word for Windows 16.0.19127, 12pt Times New Roman in a 468pt text
+    /// width: "12.50" after a decimal stop at 468pt, 475pt or 490pt, and
+    /// "centre" after a centre stop there, end at the margin (540pt on the
+    /// page). With a 36pt right indent, "1234.5678" at a 445pt stop ends at
+    /// the margin too, while "12.50" keeps its point at the stop.
+    #[test]
+    fn windows_aligned_field_at_or_beyond_the_edge_ends_at_the_text_margin() {
+        let ctx = TestContext::new(10.0);
+        let style = |kind: &str, position: f32, right_indent: f64| ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            tab_stops: resolve_tab_stops(&[TabStop {
+                kind: Some(kind.into()),
+                position: Some(position),
+                leader: None,
+            }]),
+            right_indent,
+            right_tabs_end_at_column_edge: true,
+            ..ParagraphStyle::default()
+        };
+        let start = |text: &str, style: &ParagraphStyle| {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, style, 0, 200.0).unwrap();
+            assert_eq!(lines.len(), 1, "{text}");
+            lines[0].tab_stops[0].end_x
+        };
+        // 150pt is the 200px margin; 165pt lies 20px beyond it.
+        for position in [150.0, 165.0] {
+            assert!((start("A\t12.50", &style("decimal", position, 0.0)) - 150.0).abs() < 0.001);
+            assert!((start("A\tcentre", &style("center", position, 0.0)) - 140.0).abs() < 0.001);
+        }
+        // The line ends 40px before the margin, the stop 20px before it.
+        let indented = style("decimal", 135.0, 40.0);
+        assert!((start("A\t1.5", &indented) - 170.0).abs() < 0.001);
+        assert!((start("A\t1234.5678", &indented) - 110.0).abs() < 0.001);
+    }
+
     #[test]
     fn windows_decimal_tab_uses_the_words_that_fit_before_wrapping() {
         let ctx = TestContext::new(10.0);
@@ -27242,6 +27372,128 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Word 16.0.19127.20936 for Windows: a Times New Roman `n` (1024 units)
+    /// at 50% is 511 units wide and an `m` (1593 units) at 33% is 524; Word
+    /// for Mac keeps the exact scale.
+    #[test]
+    fn windows_character_scale_rounds_each_advance_to_the_scaled_average_width() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let units = |platform: WordLayoutPlatform, grapheme: &str, units: f64, scale: f64| {
+            let paragraph = ParagraphStyle {
+                word_platform: platform,
+                ..ParagraphStyle::default()
+            };
+            compute_grapheme_advance(GraphemeAdvanceContext {
+                snap_to_grid: false,
+                paragraph_style: Some(&paragraph),
+                grapheme,
+                script: ScriptCategory::Latin,
+                measured_glyph_width: units * 16.0 / 2048.0,
+                measured_width_is_oracle: false,
+                text_scale_x: scale,
+                extra_spacing: 0.0,
+                kerning_adjustment: 0.0,
+                is_line_start: false,
+                prev_prev_grapheme: None,
+                prev_grapheme: None,
+                next_grapheme: None,
+                prev_glyph_width: None,
+                snap_cell_width: None,
+                font_descriptor: Some("12.00pt 'Times New Roman'"),
+                prev_auto_space: None,
+                run_letter_spacing: 0.0,
+            })
+            .total_advance
+                * 2048.0
+                / 16.0
+        };
+        for (grapheme, advance, scale, windows, mac) in [
+            ("n", 1024.0, 0.5, 511.0, 512.0),
+            ("m", 1593.0, 0.33, 524.0, 525.69),
+            ("n", 1024.0, 1.0, 1024.0, 1024.0),
+        ] {
+            let actual = units(WordLayoutPlatform::Windows, grapheme, advance, scale);
+            assert!(
+                (actual - windows).abs() < 1e-6,
+                "{grapheme} {scale}: {actual}"
+            );
+            let actual = units(WordLayoutPlatform::Mac, grapheme, advance, scale);
+            assert!((actual - mac).abs() < 1e-6, "{grapheme} {scale}: {actual}");
+        }
+    }
+
+    /// A paragraph joined to the next by a hidden mark sets the lines that
+    /// start before the next paragraph's text as first lines: Word
+    /// 16.0.19127.20936 for Windows gives each the first-line indent and the
+    /// space before.
+    #[test]
+    fn repeated_first_lines_take_the_first_line_indent_and_an_advance() {
+        let style = ParagraphStyle {
+            first_line_indent: 10.0,
+            repeated_first_lines: RepeatedFirstLines {
+                lines: 2,
+                advance_before: 5.0,
+            },
+            ..Default::default()
+        };
+        for line in 0..3 {
+            assert_eq!(style.line_indent(line), 10.0);
+            assert_eq!(style.available_width_for_line(400.0, line), 390.0);
+        }
+        assert_eq!(style.line_indent(3), 0.0);
+        assert_eq!(style.available_width_for_line(400.0, 3), 400.0);
+        assert_eq!(style.skipped_float_height_before(0, 20.0), 0.0);
+        assert_eq!(style.skipped_float_height_before(1, 20.0), 5.0);
+        assert_eq!(style.skipped_float_height_before(2, 20.0), 5.0);
+        assert_eq!(style.skipped_float_height_before(3, 20.0), 0.0);
+
+        let plain = ParagraphStyle {
+            first_line_indent: 10.0,
+            ..Default::default()
+        };
+        assert_eq!(plain.line_indent(1), 0.0);
+        assert_eq!(plain.skipped_float_height_before(1, 20.0), 0.0);
+    }
+
+    /// Word 16.0.19127.20936 for Windows: right-aligned text expanded by 1pt
+    /// ends 1pt before the edge, condensed by 1pt 1pt past it.
+    #[test]
+    fn windows_alignment_counts_the_last_characters_spacing() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let ctx = TestContext::new(2.0);
+        let text = "AB ";
+        for (spacing, expected) in [(Some(0.75_f32), 5.0), (Some(-0.75), 3.0), (None, 4.0)] {
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    char_spacing: spacing,
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            let lines = wrap_text_into_lines(
+                &ctx,
+                text,
+                &[run],
+                0.0,
+                &ParagraphStyle::default(),
+                0,
+                500.0,
+            )
+            .unwrap();
+            assert_eq!(lines.len(), 1);
+            let trailing: f64 = lines[0].clusters[2].width;
+            // The natural advance ends at the last character's own advance.
+            assert_eq!(
+                lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Windows),
+                expected
+            );
+            assert_eq!(
+                lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Mac),
+                4.0 + trailing
+            );
         }
     }
 
@@ -27520,6 +27772,48 @@ mod tests {
         assert_eq!(first_line(short, Mac, 152.0), "aa bb cc dd ee e");
     }
 
+    /// Word for Windows 16.0.19127 draws the spaces of a justified
+    /// paragraph's last line together to keep its last word, as it does on
+    /// the lines before: "xi omega omega omega omega" stays one 149.33pt
+    /// line in a 148.65pt column of 12pt Times New Roman.
+    #[test]
+    fn windows_justified_last_line_admits_its_last_word_by_shrink() {
+        use crate::line_metrics::WordLayoutPlatform::Windows;
+        let ctx = TestContext::new(10.0);
+        let lines = |text: &str, alignment: &str, mode| {
+            let style = ParagraphStyle {
+                alignment: alignment.into(),
+                word_platform: Windows,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    compatibility_mode: Some(mode),
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 157.0).unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        // "dd" would take 6.5px from each of two spaces: it starts the second
+        // line, whose four spaces give up 0.75px each for "hhhh".
+        let text = "aaaa bbbb cccc dd ee ff gg hhhh";
+        assert_eq!(
+            lines(text, "both", 15),
+            ["aaaa bbbb cccc", "dd ee ff gg hhhh"]
+        );
+        assert_eq!(
+            lines(text, "left", 15),
+            ["aaaa bbbb cccc", "dd ee ff gg", "hhhh"]
+        );
+        assert_eq!(
+            lines(text, "both", 14),
+            ["aaaa bbbb cccc", "dd ee ff gg", "hhhh"]
+        );
+    }
+
     #[test]
     fn windows_default_tab_after_a_full_justified_line_starts_the_next_line() {
         let ctx = TestContext::new(10.0);
@@ -27627,6 +27921,42 @@ mod tests {
         let ratio = justified_word_space_shrink_ratio(&style(Windows));
         let capacity = justified_word_space_shrink_capacity(&clusters, &style(Windows));
         assert!((capacity - 10.0 * ratio).abs() < 1e-9);
+    }
+
+    /// Word for Windows 16.0.19127: fourteen words end at 417pt of a 468pt
+    /// line and a tab follows. The tab goes to the default stop at 360pt
+    /// and "delta lambda sigma" stays on the line, though the eight words
+    /// after the tab would fit the next line together.
+    #[test]
+    fn windows_default_tab_keeps_the_words_that_fit_after_it() {
+        let ctx = TestContext::new(10.0);
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        let lines = |text: &str| {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 200.0)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The 48px default grid puts the tab at 144px: 56px remain.
+        assert_eq!(
+            lines("aaaa bbbb cc\tdd ee ff gg"),
+            ["aaaa bbbb ccdd ee", "ff gg"]
+        );
+        // No word fits there: the tab moves down with the text.
+        assert_eq!(
+            lines("aaaa bbbb cc\tdddddd ee"),
+            ["aaaa bbbb cc", "dddddd ee"]
+        );
     }
 
     #[test]

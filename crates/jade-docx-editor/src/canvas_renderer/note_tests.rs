@@ -1974,6 +1974,52 @@ fn windows_split_footnotes_keep_two_lines_on_each_page() {
     assert_eq!(kept(6, false), [1, 2, 3, 4, 5, 6]);
 }
 
+/// Word for Windows separates the notes with one line of the default
+/// paragraph style's font when the settings list no separator story (an
+/// unlisted one in the footnotes part is not loaded): the page of a note
+/// then holds one body line fewer than a page without notes, not the line
+/// a fixed 12pt gap would leave room for.
+#[test]
+fn windows_unlisted_footnote_separator_takes_one_default_line() {
+    let lines_on_first_page = |fillers: usize, note_lines: usize| {
+        let package = split_note_package(fillers, (1, 0), note_lines, false);
+        let model = futures::executor::block_on(WordDocument::load(&package, &Options::default()))
+            .expect("load");
+        let mut renderer = recording_renderer();
+        renderer.set_style_context(model.styles_part.clone().map(std::rc::Rc::new), None);
+        renderer
+            .render(
+                model.document.as_ref().expect("document"),
+                &Options::default(),
+            )
+            .expect("render");
+        let on_first_page = |note: bool| {
+            renderer
+                .selection
+                .paragraphs()
+                .iter()
+                .filter(|paragraph| paragraph.text.contains("Note line 0") == note)
+                .flat_map(|paragraph| paragraph.lines.iter())
+                .filter(|line| renderer.page_for_y(line.absolute_top) == 0)
+                .count()
+        };
+        (on_first_page(false), on_first_page(true))
+    };
+    // The reference is far down the second page: the first holds body only.
+    let (capacity, none) = lines_on_first_page(70, 2);
+    assert_eq!(none, 0);
+    assert!(capacity > 10, "{capacity}");
+    for note_lines in [2, 4] {
+        let fullest = (capacity.saturating_sub(12)..capacity)
+            .map(|fillers| lines_on_first_page(fillers, note_lines))
+            .filter(|(_, note)| *note == note_lines)
+            .map(|(body, note)| body + note)
+            .max()
+            .expect("a page holding the whole note");
+        assert_eq!(fullest + 1, capacity, "{note_lines} note lines");
+    }
+}
+
 /// The body lines widow and orphan control keeps together stay on the page
 /// of their notes in Word for Windows: when the note of a paragraph's second
 /// line has no room, the first line moves with it instead of staying behind
