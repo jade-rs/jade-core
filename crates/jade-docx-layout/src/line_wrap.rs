@@ -281,6 +281,8 @@ pub struct ParagraphStyle {
     /// resolution so renderers consume the same cluster order as selection.
     pub bidi: bool,
     pub first_line_indent: f64,
+    /// Lines after the first that Word for Windows also sets as first lines.
+    pub repeated_first_lines: RepeatedFirstLines,
     /// Physical break-only lines before the first content line of a Windows
     /// body paragraph. They advance pages without using its first-line indent.
     pub leading_page_breaks: usize,
@@ -511,6 +513,7 @@ impl Default for ParagraphStyle {
             text_alignment: None,
             bidi: false,
             first_line_indent: 0.0,
+            repeated_first_lines: RepeatedFirstLines::default(),
             leading_page_breaks: 0,
             ignore_page_and_column_breaks: false,
             manual_break_columns: Vec::new(),
@@ -1256,15 +1259,23 @@ impl ParagraphStyle {
 
     /// Vertical advance consumed before a usable float segment.
     pub fn skipped_float_height_before(&self, line_index: usize, line_height: f64) -> f64 {
-        self.float_line_segments
-            .get(line_index)
-            .map_or(0.0, |segment| {
-                if segment.exact_clearance_height > 0.0 {
-                    segment.exact_clearance_height
-                } else {
-                    segment.skipped_lines_before as f64 * line_height
-                }
-            })
+        let repeated = self.repeated_first_lines;
+        let space_before = if line_index != 0 && line_index <= repeated.lines as usize {
+            f64::from(repeated.advance_before)
+        } else {
+            0.0
+        };
+        space_before
+            + self
+                .float_line_segments
+                .get(line_index)
+                .map_or(0.0, |segment| {
+                    if segment.exact_clearance_height > 0.0 {
+                        segment.exact_clearance_height
+                    } else {
+                        segment.skipped_lines_before as f64 * line_height
+                    }
+                })
     }
 
     /// Horizontal origin relative to the paragraph base for a wrapped line.
@@ -1274,7 +1285,7 @@ impl ParagraphStyle {
         let Some(line_index) = line_index.checked_sub(self.leading_page_breaks) else {
             return 0.0;
         };
-        let mut indent = if line_index == 0 {
+        let mut indent = if line_index <= self.repeated_first_lines.lines as usize {
             self.first_line_indent
         } else {
             0.0
@@ -6307,6 +6318,27 @@ pub struct FloatExclusion {
     /// Absolute contour for tight/through wrapping. Invalid contours fall back
     /// to the rectangular bounds above.
     pub polygon: Option<FloatWrapPolygon>,
+}
+
+/// The lines after the first that a paragraph sets as first lines too.
+///
+/// Word 16.0.19127.20936 for Windows joins a paragraph whose mark is hidden
+/// text to the next one. Every line of the joined paragraph that starts
+/// before the last joined paragraph's text has the first-line indent and the
+/// space before: with 7pt before, a first paragraph of two lines has its
+/// second line 20.7pt below its first at a 13.8pt pitch, and both start at
+/// the hanging or first-line position of the last paragraph's indent. A line
+/// has the line spacing of the paragraph it ends in: a first paragraph at 1.5
+/// lines joined to a single-spaced one has its second line 20.7pt below its
+/// first and the third 13.8pt below the second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RepeatedFirstLines {
+    /// Lines after the first that are first lines.
+    pub lines: u32,
+    /// What each of them is set below the line before it, over the
+    /// paragraph's line height (px): the space before, and the difference
+    /// to the line height of the paragraph that line ends in.
+    pub advance_before: f32,
 }
 
 /// One usable physical line segment after excluding floating objects.
@@ -26688,6 +26720,39 @@ mod tests {
             let actual = units(WordLayoutPlatform::Mac, grapheme, advance, scale);
             assert!((actual - mac).abs() < 1e-6, "{grapheme} {scale}: {actual}");
         }
+    }
+
+    /// A paragraph joined to the next by a hidden mark sets the lines that
+    /// start before the next paragraph's text as first lines: Word
+    /// 16.0.19127.20936 for Windows gives each the first-line indent and the
+    /// space before.
+    #[test]
+    fn repeated_first_lines_take_the_first_line_indent_and_an_advance() {
+        let style = ParagraphStyle {
+            first_line_indent: 10.0,
+            repeated_first_lines: RepeatedFirstLines {
+                lines: 2,
+                advance_before: 5.0,
+            },
+            ..Default::default()
+        };
+        for line in 0..3 {
+            assert_eq!(style.line_indent(line), 10.0);
+            assert_eq!(style.available_width_for_line(400.0, line), 390.0);
+        }
+        assert_eq!(style.line_indent(3), 0.0);
+        assert_eq!(style.available_width_for_line(400.0, 3), 400.0);
+        assert_eq!(style.skipped_float_height_before(0, 20.0), 0.0);
+        assert_eq!(style.skipped_float_height_before(1, 20.0), 5.0);
+        assert_eq!(style.skipped_float_height_before(2, 20.0), 5.0);
+        assert_eq!(style.skipped_float_height_before(3, 20.0), 0.0);
+
+        let plain = ParagraphStyle {
+            first_line_indent: 10.0,
+            ..Default::default()
+        };
+        assert_eq!(plain.line_indent(1), 0.0);
+        assert_eq!(plain.skipped_float_height_before(1, 20.0), 0.0);
     }
 
     /// Word 16.0.19127.20936 for Windows: right-aligned text expanded by 1pt

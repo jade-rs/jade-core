@@ -14136,6 +14136,10 @@ where
         if paragraph_style.leading_page_breaks != 0 {
             paragraph_style.leading_page_breaks.hash(&mut hasher);
         }
+        if paragraph_style.repeated_first_lines.lines != 0 {
+            0x4649_5253_544c_4e53_u64.hash(&mut hasher);
+            paragraph_style.repeated_first_lines.lines.hash(&mut hasher);
+        }
         if paragraph_style.ignore_page_and_column_breaks {
             paragraph_style
                 .ignore_page_and_column_breaks
@@ -28317,6 +28321,41 @@ where
             None,
             float_line_bottom_leading,
         );
+        if let Some((first_lines_end, earlier_line_advance)) =
+            self.joined_render.as_ref().and_then(|joined| {
+                Some((
+                    joined.first_lines_end()?,
+                    joined.earlier_line_advance_px(line_height),
+                ))
+            })
+        {
+            // Whether a line is a first line depends on where it starts,
+            // and where it starts on the first lines before it.
+            paragraph_style.repeated_first_lines.advance_before =
+                (applied_spacing_before + earlier_line_advance) as f32;
+            for _ in 0..8 {
+                let lines = self.wrap_text_into_lines_cached(
+                    &layout_text,
+                    &run_styles,
+                    x,
+                    &paragraph_style,
+                    paragraph_offset,
+                    column_right,
+                )?;
+                let first_lines = lines
+                    .iter()
+                    .take_while(|line| {
+                        line.first_source_offset()
+                            .is_some_and(|start| start < first_lines_end)
+                    })
+                    .count();
+                let repeated = first_lines.saturating_sub(1) as u32;
+                if repeated == paragraph_style.repeated_first_lines.lines {
+                    break;
+                }
+                paragraph_style.repeated_first_lines.lines = repeated;
+            }
+        }
         // The final line of unsnapped, single-spaced text includes the mark's
         // font box. Word also retains it below an inline image in an
         // object-only paragraph. An auto-spaced line of nothing but objects is as tall as the
@@ -35599,6 +35638,10 @@ where
                     if !keeps_fixed_anchor_line {
                         self.ensure_space(skipped_float_height)?;
                     }
+                    self.current_y += skipped_float_height;
+                } else if skipped_float_height < 0.0 {
+                    // A joined paragraph's line after one of a smaller line
+                    // spacing than the paragraph's own.
                     self.current_y += skipped_float_height;
                 }
                 // Reserve the whole band before its first segment so both

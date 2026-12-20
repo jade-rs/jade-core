@@ -28,10 +28,12 @@
 //! nothing. A next paragraph that starts a page keeps its own line. Every
 //! numbered paragraph of the group counts in its list, though only the last
 //! one's number shows. Before a table the group ends with its last hidden
-//! mark and has no space after; one that shows no text leaves nothing. A group
-//! whose earlier paragraphs wrap past its first line is approximated: Word
-//! gives every line starting in them the first-line indent and that space
-//! before, and sizes each line by the paragraph it ends in.
+//! mark and has no space after; one that shows no text leaves nothing. Every
+//! line that starts before the last paragraph's text has the first-line
+//! indent and that space before, and a line has the line spacing of the
+//! paragraph it ends in. That is not followed for a numbered group, for
+//! earlier paragraphs that differ in line spacing or set an exact or minimum
+//! one, or past a page break.
 
 use super::*;
 
@@ -51,6 +53,11 @@ pub(super) struct ParagraphJoin {
     /// A group that shows no text before a table: Word for Windows leaves
     /// neither a line nor spacing for it.
     leaves_nothing: bool,
+    /// Joined by hidden marks, and not numbered.
+    repeats_first_lines: bool,
+    /// Line spacing multiple of the members before the last, when they
+    /// agree on an automatic line spacing that is not the last member's.
+    earlier_line: Option<Option<f32>>,
 }
 
 /// The joined paragraph being rendered.
@@ -60,9 +67,31 @@ pub(super) struct JoinedRender {
     member_offsets: Vec<Option<usize>>,
     /// Content hash of the first member, keyed by the layout cache.
     pub(super) head_hash: ContentHash,
+    /// The members are joined by hidden marks: every line that starts
+    /// before the last member is a first line.
+    repeats_first_lines: bool,
+    /// Line height (pt) of the joined paragraph at the automatic line
+    /// spacing of the members before the last, when that differs.
+    earlier_line_height_pt: Option<f32>,
 }
 
 impl JoinedRender {
+    /// What a line that ends before the last member adds (px) to the
+    /// joined paragraph's `line_height`.
+    pub(super) fn earlier_line_advance_px(&self, line_height: f64) -> f64 {
+        self.earlier_line_height_pt
+            .map_or(0.0, |height| points_to_px(height) - line_height)
+    }
+
+    /// Layout text offset before which a line is a first line.
+    pub(super) fn first_lines_end(&self) -> Option<usize> {
+        self.member_offsets
+            .last()
+            .copied()
+            .flatten()
+            .filter(|offset| self.repeats_first_lines && *offset > 0)
+    }
+
     /// Called for every run of the joined paragraph as its layout text is
     /// built.
     pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) {
@@ -130,6 +159,19 @@ fn joinable(paragraph: &Paragraph) -> bool {
                 && run.footnote_reference_ids.is_empty()
                 && run.endnote_reference_ids.is_empty()
         })
+}
+
+/// The line spacing multiple of a paragraph with automatic line spacing;
+/// `Some(None)` when it sets none.
+fn automatic_line(paragraph: &Paragraph) -> Option<Option<f32>> {
+    let spacing = paragraph
+        .properties
+        .as_ref()
+        .and_then(|props| props.spacing.as_ref());
+    match spacing.and_then(|spacing| spacing.line_rule.as_deref()) {
+        None | Some("auto") => Some(spacing.and_then(|spacing| spacing.line)),
+        Some(_) => None,
+    }
 }
 
 fn shows_text(paragraph: &Paragraph, options: &Options) -> bool {
@@ -359,6 +401,20 @@ where
                 merged.runs.extend(member.runs.iter().cloned());
             }
         }
+        let repeats_first_lines = joined_by_hidden_text
+            && merged
+                .properties
+                .as_ref()
+                .is_none_or(|props| props.numbering.is_none());
+        let earlier_line = repeats_first_lines
+            .then(|| automatic_line(members[0]))
+            .flatten()
+            .filter(|line| {
+                members[..members.len() - 1]
+                    .iter()
+                    .all(|member| automatic_line(member) == Some(*line))
+                    && automatic_line(formatting).is_some_and(|last| last != *line)
+            });
         let member_hashes = members
             .iter()
             .map(|member| self.paragraph_content_hash_cached(member))
@@ -371,6 +427,8 @@ where
             member_hashes,
             counted_numbering,
             leaves_nothing,
+            repeats_first_lines,
+            earlier_line,
         });
     }
 
@@ -468,6 +526,19 @@ where
             member_offsets: vec![None; join.member_runs.len()],
             member_runs: join.member_runs,
             head_hash: join.member_hashes[0],
+            repeats_first_lines: join.repeats_first_lines,
+            earlier_line_height_pt: join.earlier_line.and_then(|line| {
+                let mut earlier = join.merged.clone();
+                earlier
+                    .properties
+                    .get_or_insert_with(Default::default)
+                    .spacing
+                    .get_or_insert_with(Default::default)
+                    .line = line;
+                self.resolve_paragraph_line_height_plan(&earlier)
+                    .ok()
+                    .map(|(height, _)| height)
+            }),
         });
         let result = self.render_paragraph_with_numbering(
             &join.merged,
@@ -1005,5 +1076,75 @@ mod tests {
             )))
         });
         assert_eq!(mac, mac_shown);
+    }
+
+    /// Top and left edge (px) of every line of every paragraph surface.
+    fn surface_lines(body: &str) -> Vec<Vec<(i64, i64)>> {
+        let doc = load(body);
+        let mut renderer = recording_renderer();
+        let options = Options {
+            show_formatting_marks: false,
+            ..options(false)
+        };
+        renderer
+            .render(doc.document.as_ref().expect("document"), &options)
+            .expect("render");
+        registrations(&renderer)
+            .into_iter()
+            .map(|(_, lines)| {
+                lines
+                    .into_iter()
+                    .filter_map(|(top, fragments)| Some((top, fragments.first()?.2)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Word 16.0.19127.20936 for Windows sets every line that starts before
+    /// the last joined paragraph as a first line: at the first-line position
+    /// of the last paragraph's indent and with the space before again (7pt
+    /// before: the first paragraph's second line 20.7pt below its first at a
+    /// 13.8pt pitch).
+    #[test]
+    fn windows_lines_before_the_last_joined_paragraph_are_first_lines() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let words = "alpha theta omicron chi epsilon mu tau beta iota pi psi zeta nu ".repeat(4);
+        let document = |first: &str, second: &str| {
+            format!(
+                "{}{}{}{}",
+                spaced("", "", &text_run("Top")),
+                spaced(first, HIDDEN_MARK, &text_run(&words)),
+                spaced(second, "", &text_run(&words)),
+                spaced("", "", &text_run("Next")),
+            )
+        };
+        let indented = document(
+            r#"<w:spacing w:before="140" w:after="260"/><w:ind w:left="600" w:firstLine="300"/>"#,
+            r#"<w:spacing w:before="460" w:after="340"/><w:ind w:left="1500" w:hanging="400"/>"#,
+        );
+        let windows = with_platform(WordLayoutPlatform::Windows, || surface_lines(&indented));
+        let (first, second) = (&windows[1], &windows[2]);
+        assert!(first.len() >= 3 && second.len() >= 3, "{windows:?}");
+        // 1500 - 400 twips from the 1in margin, and 1500 twips after.
+        let first_line_left = first[0].1;
+        assert!(
+            first.iter().all(|line| line.1 == first_line_left),
+            "{windows:?}"
+        );
+        let last = second[second.len() - 1];
+        assert!(
+            (26..=27).contains(&(last.1 - first_line_left)),
+            "{windows:?}"
+        );
+        let pitch = last.0 - second[second.len() - 2].0;
+        for lines in first.windows(2) {
+            // 7pt before: 9.33px.
+            let step = lines[1].0 - lines[0].0 - pitch;
+            assert!((8..=10).contains(&step), "{windows:?}");
+        }
+
+        // Word for Mac output is not changed here.
+        let mac = with_platform(WordLayoutPlatform::Mac, || surface_lines(&indented));
+        assert_ne!(mac[1][0].1, mac[1][1].1, "{mac:?}");
     }
 }
