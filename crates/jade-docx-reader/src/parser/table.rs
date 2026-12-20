@@ -103,6 +103,8 @@ impl DocumentParser {
             && props.shading.as_ref().is_none_or(|s| s.is_empty())
             && props.borders.as_ref().is_none_or(|b| b.is_empty())
             && props.contextual_spacing.is_none()
+            // A `w:pPrChange` alone still records the formatting before it.
+            && !props.has_format_change
     }
 
     pub(super) fn indent_is_empty(indent: &Indent) -> bool {

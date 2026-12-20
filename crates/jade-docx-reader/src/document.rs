@@ -5435,6 +5435,10 @@ pub struct ParagraphProperties {
     /// list marker in review without applying historical paragraph properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbering_before_change: Option<Numbering>,
+    /// The direct formatting before the tracked change (`w:pPrChange`), for
+    /// the view of the original document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties_before_change: Option<Box<ParagraphProperties>>,
     pub section: Option<SectionProperties>,
     /// First-letter drop cap (`w:framePr w:dropCap="drop|margin"`).
     #[serde(skip_serializing_if = "Option::is_none")]

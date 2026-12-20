@@ -22691,7 +22691,7 @@ where
                 if let Some((num_id, level)) =
                     numbering.and_then(|numbering| Some((numbering.id.as_ref()?, numbering.level?)))
                 {
-                    if !Self::paragraph_is_entirely_deleted(paragraph) {
+                    if !Self::paragraph_loses_its_number(paragraph, options) {
                         if let Some(abstract_num_id) = numbering_part.abstract_num_id(num_id) {
                             numbering_counter.initialize_ancestor_levels(
                                 Some(numbering_part),
@@ -24925,6 +24925,8 @@ where
                 reviewed.properties.as_mut()?.numbering = Some(numbering);
                 Some(reviewed)
             })
+        } else if options.render_original {
+            windows_paragraph_before_changes(paragraph)
         } else {
             None
         };
@@ -26906,7 +26908,7 @@ where
         }
         let render_changes = options.render_changes;
         let render_original = options.render_original;
-        let paragraph_deleted = Self::paragraph_is_entirely_deleted(paragraph);
+        let paragraph_deleted = Self::paragraph_loses_its_number(paragraph, options);
         let render_deleted_number = render_changes && paragraph_deleted;
         let mut numbering_first_line_offset = 0.0_f64;
         let mut pending_numbering: Option<PendingNumberingRender> = None;
@@ -30458,7 +30460,8 @@ where
                             // Cache entries exist only when render_changes is false, so we never
                             // render deleted numbering. Keep behavior consistent by skipping
                             // increment for entirely-deleted paragraphs.
-                            let paragraph_deleted = Self::paragraph_is_entirely_deleted(paragraph);
+                            let paragraph_deleted =
+                                Self::paragraph_loses_its_number(paragraph, options);
                             if !paragraph_deleted {
                                 if let Some(abstract_num_id) =
                                     numbering_part.abstract_num_id(num_id)
@@ -30977,6 +30980,17 @@ where
             self.span_seek_recorded
                 .set(self.span_seek_recorded.get() + 1);
         }
+    }
+
+    /// Whether a list item does not count because its text is deleted. Word
+    /// for Windows counts it in the view of the original document, which
+    /// still shows it.
+    fn paragraph_loses_its_number(paragraph: &Paragraph, options: &Options) -> bool {
+        let shown = options.render_original
+            && !options.render_changes
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        !shown && Self::paragraph_is_entirely_deleted(paragraph)
     }
 
     fn paragraph_is_entirely_deleted(paragraph: &Paragraph) -> bool {
@@ -58197,6 +58211,70 @@ fn table_first_paragraph(table: &Table) -> Option<&Paragraph> {
         BodyElement::Table(nested) => table_first_paragraph(nested),
         BodyElement::Math(_) => None,
     }
+}
+
+/// `paragraph` with the formatting it had before its tracked changes
+/// (`w:pPrChange`, `w:rPrChange`), as Word for Windows 16.0.19127.20936 shows
+/// the original document. `None` when no formatting changed.
+fn windows_paragraph_before_changes(paragraph: &Paragraph) -> Option<Paragraph> {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return None;
+    }
+    let properties = paragraph.properties.as_ref();
+    let previous = properties
+        .filter(|properties| properties.has_format_change)
+        .and_then(|properties| properties.properties_before_change.as_deref());
+    let changed = |properties: &RunProperties| properties.change.is_some();
+    let mark_changed = properties
+        .and_then(|properties| properties.mark_run_properties.as_ref())
+        .is_some_and(changed);
+    if previous.is_none()
+        && !mark_changed
+        && !paragraph
+            .runs
+            .iter()
+            .any(|run| run.properties.as_ref().is_some_and(changed))
+    {
+        return None;
+    }
+    let mut original = paragraph.clone();
+    if let (Some(current), Some(previous)) = (original.properties.as_mut(), previous) {
+        // The section and the state of the mark are not formatting.
+        let section = current.section.take();
+        let mark_revision = current.mark_revision.take();
+        let mark_run_properties = current.mark_run_properties.take();
+        *current = ParagraphProperties {
+            section,
+            mark_revision,
+            mark_run_properties,
+            ..previous.clone()
+        };
+        // Historical numPr may omit the level, which is then the first.
+        if let Some(numbering) = current.numbering.as_mut() {
+            numbering.level.get_or_insert(0);
+        }
+    }
+    if let Some(mark) = original
+        .properties
+        .as_mut()
+        .and_then(|properties| properties.mark_run_properties.as_mut())
+    {
+        if let Some(change) = mark.change.take() {
+            *mark = change.previous;
+        }
+    }
+    for run in &mut original.runs {
+        if let Some(change) = run
+            .properties
+            .as_mut()
+            .and_then(|properties| properties.change.take())
+        {
+            run.properties = Some(change.previous);
+        }
+    }
+    Some(original)
 }
 
 /// The paragraph's spacing, when it has any.

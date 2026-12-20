@@ -486,6 +486,87 @@ fn windows_paragraphs_joined_by_a_removed_mark_take_the_remaining_marks_properti
     );
 }
 
+/// Word for Windows 16.0.19127.20936 shows the original document with the
+/// formatting it had before its tracked formatting changes.
+#[test]
+fn windows_original_view_undoes_formatting_changes() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let body = r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="600"/><w:ind w:left="2880"/><w:pPrChange w:id="1" w:author="A"><w:pPr><w:ind w:left="1440"/></w:pPr></w:pPrChange></w:pPr><w:r><w:rPr><w:sz w:val="72"/><w:rPrChange w:id="2" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:t>Q</w:t></w:r><w:r><w:t>R</w:t></w:r></w:p>"#;
+    let plain = r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:ind w:left="1440"/></w:pPr><w:r><w:t>Q</w:t></w:r><w:r><w:t>R</w:t></w:r></w:p>"#;
+    let marks = ["P", "Q", "R"];
+    let expected = revision_view_positions(plain, true, &marks);
+    assert_eq!(revision_view_positions(body, true, &marks), expected);
+    assert_ne!(revision_view_positions(body, false, &marks), expected);
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    assert_eq!(
+        revision_view_positions(body, true, &marks),
+        revision_view_positions(body, false, &marks)
+    );
+}
+
+/// A list item whose text is deleted keeps its number in the original view of
+/// Word for Windows 16.0.19127.20936; applied, the deletion takes it away.
+#[test]
+fn windows_original_view_numbers_a_deleted_list_item() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let item = |content: &str, mark: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{mark}</w:pPr>{content}</w:p>"#
+        )
+    };
+    let body = [
+        item("<w:r><w:t>P</w:t></w:r>", ""),
+        item(
+            r#"<w:del w:id="1" w:author="A"><w:r><w:delText>Q</w:delText></w:r></w:del>"#,
+            r#"<w:rPr><w:del w:id="2" w:author="A"/></w:rPr>"#,
+        ),
+        item("<w:r><w:t>R</w:t></w:r>", ""),
+    ]
+    .concat();
+    let document = jade_docx_reader::DocumentParser::new()
+        .parse_document_xml(&format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        ))
+        .expect("document");
+    let numbering = NumberingPart::from_xml(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+    )
+    .expect("numbering");
+    let document = Rc::new(document);
+    let labels = |original: bool| {
+        let mut renderer = recording_renderer();
+        let options = Options {
+            render_original: original,
+            render_changes: false,
+            ..Options::default()
+        };
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(&document),
+                &options,
+                Some(&numbering),
+                None,
+                None,
+                None,
+            )
+            .expect("render");
+        renderer
+            .host
+            .painter()
+            .inner()
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::FillText(text, _, _) => Some(text),
+                _ => None,
+            })
+            .collect::<String>()
+            .replace(['\t', ' ', '\u{21b5}'], "")
+    };
+    assert_eq!(labels(true), "1.P2.Q3.R");
+    assert_eq!(labels(false), "1.P2.R");
+}
+
 /// Character borders are drawn in table cells too, in their line style.
 #[test]
 fn a_character_border_in_a_table_cell_is_drawn_in_its_line_style() {

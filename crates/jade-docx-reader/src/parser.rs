@@ -710,8 +710,11 @@ impl DocumentParser {
                             props.has_format_change = true;
                             props.format_change_author = author.map(Into::into);
                             let raw = Self::capture_element_xml(reader, e.to_owned())?;
-                            props.numbering_before_change =
-                                self.parse_previous_paragraph_numbering(&raw);
+                            let previous = self.parse_previous_paragraph_properties(&raw);
+                            props.numbering_before_change = previous
+                                .as_ref()
+                                .and_then(|previous| previous.numbering.clone());
+                            props.properties_before_change = previous.map(Box::new);
                         }
                         // A tracked change to a run's formatting: what the
                         // run's formatting was before it, for review.
@@ -4575,7 +4578,7 @@ impl DocumentParser {
         Ok(String::from_utf8(bytes)?)
     }
 
-    fn parse_previous_paragraph_numbering(&self, xml: &str) -> Option<crate::document::Numbering> {
+    fn parse_previous_paragraph_properties(&self, xml: &str) -> Option<ParagraphProperties> {
         let inner_start = xml.find('>')? + 1;
         let inner_end = xml.rfind("</")?.max(inner_start);
         let inner = &xml[inner_start..inner_end];
@@ -4591,7 +4594,7 @@ impl DocumentParser {
                 let crate::document::BodyElement::Paragraph(paragraph) = element else {
                     return None;
                 };
-                paragraph.properties?.numbering
+                Some(paragraph.properties.unwrap_or_default())
             })
     }
 
@@ -12232,6 +12235,20 @@ mod tests {
         let previous = properties.numbering_before_change.as_ref().unwrap();
         assert_eq!(previous.id.as_deref(), Some("7"));
         assert_eq!(previous.level, Some(2));
+        // A paragraph whose only property is the change keeps its history.
+        let document = parse_document_from_body(
+            r#"<w:p><w:pPr><w:pPrChange w:id="5"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p>"#,
+        );
+        let BodyElement::Paragraph(paragraph) = &document.body.unwrap().elements[0] else {
+            panic!("paragraph missing")
+        };
+        let properties = paragraph.properties.as_ref().unwrap();
+        assert!(properties.has_format_change);
+        let previous = properties.properties_before_change.as_ref().unwrap();
+        assert_eq!(
+            previous.numbering.as_ref().unwrap().id.as_deref(),
+            Some("1")
+        );
     }
 
     fn read_document_xml(path: &std::path::Path) -> Option<String> {
