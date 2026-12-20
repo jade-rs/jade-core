@@ -41363,7 +41363,6 @@ where
             }
             let text_color = self.resolve_text_fill_color("#000000");
             context.set_fill_style_str(text_color.as_ref());
-            context.set_font("12pt 'Times New Roman', serif");
         }
         let mac_layout = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
@@ -62350,6 +62349,75 @@ mod tests {
         }
     }
 
+    /// [`NonCanvasHost`] that measures through its painter, so the recorded
+    /// operations show which font each measurement ran under.
+    struct PainterMeasuredHost(NonCanvasHost);
+
+    impl crate::render_host::CanvasRenderHost for PainterMeasuredHost {
+        type Painter = jade_painter::recording::RecordingPainter;
+
+        fn painter(&self) -> Self::Painter {
+            self.0.painter()
+        }
+        fn device_pixel_ratio(&self) -> f64 {
+            1.0
+        }
+        fn update_device_pixel_ratio(&mut self) -> Result<bool, JsValue> {
+            Ok(false)
+        }
+        fn reset_pages(&mut self) -> Result<(), JsValue> {
+            Ok(())
+        }
+        fn configure_base_canvas(
+            &mut self,
+            _width: f64,
+            _height: f64,
+            _pageless: bool,
+            _margin_top: f64,
+        ) -> Result<(), JsValue> {
+            Ok(())
+        }
+        fn clear(&mut self, _page_width: f64, _pageless: bool, _full: f64) -> Result<(), JsValue> {
+            Ok(())
+        }
+        fn ensure_pageless_height(&mut self, _h: f64, _mb: f64) -> Result<(), JsValue> {
+            Ok(())
+        }
+        fn start_new_page(&mut self, _w: f64, _h: f64, _mt: f64) -> Result<(), JsValue> {
+            Ok(())
+        }
+        fn device_to_css(&self, value: f64) -> f64 {
+            value
+        }
+        fn canvas_css_size(&self) -> (f64, f64) {
+            self.0.canvas_css_size()
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_dimensions(&self, page_index: usize) -> Option<(f64, f64)> {
+            self.0.page_dimensions(page_index)
+        }
+        fn take_paged_snapshots(&mut self) -> Result<Option<Vec<JsValue>>, JsValue> {
+            Ok(None)
+        }
+        fn take_paged_snapshots_for_pages(
+            &mut self,
+            _pages: Option<&[usize]>,
+        ) -> Result<Option<Vec<JsValue>>, JsValue> {
+            Ok(None)
+        }
+        fn context(&self) -> &web_sys::CanvasRenderingContext2d {
+            unreachable!("non-canvas host: context() must not be called")
+        }
+        fn context_mut(&mut self) -> &mut web_sys::CanvasRenderingContext2d {
+            unreachable!("non-canvas host: context_mut() must not be called")
+        }
+        fn create_page_bitmap(&self, _page_index: usize) -> Result<js_sys::Promise, JsValue> {
+            unreachable!("non-canvas host: bitmap snapshots are browser-side")
+        }
+    }
+
     /// [`NonCanvasHost`] with the paged host's page bookkeeping, so a test can
     /// see how many pages a render pass leaves behind.
     struct PageCountingHost {
@@ -68166,6 +68234,68 @@ mod tests {
                 comment_markers: Vec::new(),
             })],
             ..RunTextBox::default()
+        }
+    }
+
+    /// Regression: drawing a text box set the surface's font directly, behind
+    /// the font tracker's back. When the box's run font was the last one the
+    /// body applied, the tracker still named it, so the box text was measured
+    /// in the stray font and that width was cached under the run's font.
+    #[test]
+    fn text_box_text_is_measured_in_its_run_font() {
+        use jade_painter::recording::Op;
+        let arial = || RunProperties {
+            font_family: Some("Arial".into()),
+            font_size: Some(10.5),
+            ..RunProperties::default()
+        };
+        let mut anchor = build_run(Some(arial()));
+        anchor.text_box = Some(page_anchored_text_box(
+            None,
+            vec![text_box_run("FLOAT", Some(arial()))],
+        ));
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(band_test_paragraph(vec![
+                    text_box_run("body", Some(arial())),
+                    anchor,
+                ]))],
+            }),
+            ..Document::default()
+        };
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(PainterMeasuredHost(NonCanvasHost {
+                painter: painter.clone(),
+            })),
+            true,
+        )
+        .unwrap();
+        let run_font = renderer
+            .resolve_applied_run_style_cached(Some(&arial()))
+            .resolved
+            .font_descriptor_latin_ascii
+            .to_string();
+
+        renderer.render(&document, &Options::default()).unwrap();
+
+        let mut font = String::new();
+        let mut saved = Vec::new();
+        let mut box_measurements = Vec::new();
+        for op in painter.ops() {
+            match op {
+                Op::Save => saved.push(font.clone()),
+                Op::Restore => font = saved.pop().unwrap_or_default(),
+                Op::SetFont(value) => font = value,
+                Op::MeasureText(text) if text.chars().any(|ch| "FLOAT".contains(ch)) => {
+                    box_measurements.push((text, font.clone()));
+                }
+                _ => {}
+            }
+        }
+        assert!(!box_measurements.is_empty(), "box text was never measured");
+        for (text, font) in &box_measurements {
+            assert_eq!(font, &run_font, "{text:?} measured in the wrong font");
         }
     }
 
