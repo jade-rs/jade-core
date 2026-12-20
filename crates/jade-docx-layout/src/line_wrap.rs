@@ -13304,11 +13304,7 @@ fn compress_justified_word_spaces_to_available_width<
         }
         let mut natural_cache = None;
         if line.break_kind != LineBreakKind::Soft {
-            if (paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
-                && !is_windows_distributed(paragraph_style))
-                || line.break_kind != LineBreakKind::ParagraphEnd
-                || !line.tab_stops.is_empty()
-            {
+            if line.break_kind != LineBreakKind::ParagraphEnd || !line.tab_stops.is_empty() {
                 continue;
             }
             // A terminal line stays left aligned when its natural cluster
@@ -14591,14 +14587,11 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
             } else {
                 None
             };
-            // Word for Windows fills the last line of a distributed
-            // paragraph too, so it draws that line together like the others.
+            // Word draws the last line of a justified paragraph together
+            // like the others, although it does not spread that line.
             let compressible_line = manual_capacity.is_some()
                 || lines[line_index].break_kind == LineBreakKind::Soft
-                || ((paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Mac
-                    || is_windows_distributed(paragraph_style))
-                    && lines[line_index].break_kind == LineBreakKind::ParagraphEnd
+                || (lines[line_index].break_kind == LineBreakKind::ParagraphEnd
                     && lines[line_index].tab_stops.is_empty());
             let fits_with_justified_space_shrink = compressible_line
                 && is_justified_alignment(&paragraph_style.alignment)
@@ -22964,7 +22957,7 @@ mod tests {
         assert_eq!(lines(text, "distribute", 153.0)[0], "aa bb cc dd ee");
         // 5 x 99.5 against 15 x 50.
         assert_eq!(lines(text, "distribute", 155.0)[0], "aa bb cc dd ee f");
-        // The last line of a distributed paragraph draws together as well.
+        // The last line of a paragraph draws together as well.
         let last = "zzzzzzzzzzzzzzz aa bb cc dd ee f";
         assert_eq!(
             lines(last, "distribute", 155.0),
@@ -22972,7 +22965,7 @@ mod tests {
         );
         assert_eq!(
             lines(last, "both", 155.0),
-            ["zzzzzzzzzzzzzzz", "aa bb cc dd ee", "f"]
+            ["zzzzzzzzzzzzzzz", "aa bb cc dd ee f"]
         );
     }
 
@@ -27067,6 +27060,48 @@ mod tests {
         assert_eq!(first_line(short, Windows, 153.0), "aa bb cc dd ee e");
         assert_eq!(first_line(short, Windows, 152.0), "aa bb cc dd ee");
         assert_eq!(first_line(short, Mac, 152.0), "aa bb cc dd ee e");
+    }
+
+    /// Word for Windows 16.0.19127 draws the spaces of a justified
+    /// paragraph's last line together to keep its last word, as it does on
+    /// the lines before: "xi omega omega omega omega" stays one 149.33pt
+    /// line in a 148.65pt column of 12pt Times New Roman.
+    #[test]
+    fn windows_justified_last_line_admits_its_last_word_by_shrink() {
+        use crate::line_metrics::WordLayoutPlatform::Windows;
+        let ctx = TestContext::new(10.0);
+        let lines = |text: &str, alignment: &str, mode| {
+            let style = ParagraphStyle {
+                alignment: alignment.into(),
+                word_platform: Windows,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    compatibility_mode: Some(mode),
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 157.0).unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        // "dd" would take 6.5px from each of two spaces: it starts the second
+        // line, whose four spaces give up 0.75px each for "hhhh".
+        let text = "aaaa bbbb cccc dd ee ff gg hhhh";
+        assert_eq!(
+            lines(text, "both", 15),
+            ["aaaa bbbb cccc", "dd ee ff gg hhhh"]
+        );
+        assert_eq!(
+            lines(text, "left", 15),
+            ["aaaa bbbb cccc", "dd ee ff gg", "hhhh"]
+        );
+        assert_eq!(
+            lines(text, "both", 14),
+            ["aaaa bbbb cccc", "dd ee ff gg", "hhhh"]
+        );
     }
 
     #[test]
