@@ -723,6 +723,32 @@ fn a_table_styles_size_sets_the_line_height() {
     assert_near(&[step(r#"<w:rPr><w:sz w:val="22"/></w:rPr>"#)], &[13.1]);
 }
 
+/// An automatic table sizes its columns from their contents, whatever its
+/// saved grid: here each column is its text and its 5.4pt side margins.
+#[test]
+fn automatic_tables_size_columns_from_their_contents() {
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}{}</w:tr></w:tbl>{}"#,
+        cell("Axx"),
+        cell("Byyyyy"),
+        cell("C"),
+        paragraph("", "z"),
+    );
+    let steps = |platform| {
+        origins(platform, &body, "", "ABC")
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect::<Vec<_>>()
+    };
+    assert_near(&steps(WINDOWS), &[33.3, 55.8]);
+    assert_near(&steps(MAC), &[100.0, 100.0]);
+}
+
 /// A continuous section of columns starting down the page: its first
 /// paragraph's before spacing collapses against the after spacing of the
 /// empty paragraph ending the previous section, and a paragraph that

@@ -654,6 +654,7 @@ fn word_bidi_alignment(alignment: &str, bidi: bool, logical_legacy_sides: bool) 
 
 mod text_alignment;
 mod text_regions;
+mod windows_autofit;
 use self::table::{
     border_edge_to_spec, layout_paragraph as table_layout_paragraph,
     layout_vertical_paragraph_with_wrap_context as table_layout_vertical_paragraph,

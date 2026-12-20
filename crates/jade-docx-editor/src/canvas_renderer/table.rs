@@ -3966,6 +3966,13 @@ where
                 }
             }
         }
+        let windows_frame = (!(windows_exact_rtl_column_table
+            || windows_rtl_spaced_percentage_grid
+            || windows_legacy_rtl_merged_percentage_grid
+            || windows_legacy_autofit_column_table
+            || windows_legacy_rtl_percentage_header_grid)
+            && windows_sizes_columns_from_content(table))
+        .then(|| windows_autofit_frame(table, available_width, sizing_compatibility_mode));
         let (mut table_width, mut natural_paragraph_layouts) =
             apply_table_layout_width_for_table_with_content(
                 &table_wrap_context,
@@ -3981,6 +3988,7 @@ where
                 &|field| self.resolve_run_field(field),
                 Some(&layout_config),
                 rtl_merged_percentage_grid,
+                windows_frame,
             )?;
 
         // In unequal newspaper columns Word lays out the cell text against
@@ -14666,6 +14674,7 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
     field_value_for: &dyn Fn(&RunField) -> Option<String>,
     config: Option<&LayoutConfig>,
     fit_merged_percentage_grid_to_words: bool,
+    windows_frame: Option<windows_autofit::TableFrame>,
 ) -> Result<(f64, NaturalParagraphLayoutCache), C::Error> {
     let mode = resolve_table_layout_mode(table);
     if matches!(mode, TableLayoutMode::Fixed) {
@@ -14721,6 +14730,14 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
         }
         measured
     };
+    if let Some(widths) = windows_frame.and_then(|frame| {
+        windows_autofit::column_widths(&content_widths.cells, column_widths.len(), frame)
+    }) {
+        column_widths.copy_from_slice(&widths);
+        let mut layouts = content_widths.natural_paragraph_layouts;
+        layouts.fit_resolved_grid_on_glyph_advances = true;
+        return Ok((widths.iter().sum(), layouts));
+    }
     if fit_merged_percentage_grid_to_words {
         // This Word for Mac grid can exceed its percentage when the longest
         // word and cell padding no longer fit in each column.
@@ -15018,6 +15035,45 @@ fn windows_percentage_frame_inset_px(table: &Table) -> Option<f64> {
     Some(leading_cell_border_half_px(table, false) + trailing_cell_border_half_px(table))
 }
 
+/// The widths Word for Windows resolves an autofit table in. The outer rules
+/// of a table stand inside the text area with half their width, and a table
+/// from before Word 2013 hangs its cell margins outside it instead.
+fn windows_autofit_frame(
+    table: &Table,
+    available_width: f64,
+    compatibility_mode: Option<u32>,
+) -> windows_autofit::TableFrame {
+    let legacy = compatibility_mode.is_some_and(|mode| mode < 15);
+    let leading = pre_2013_table_text_inset_px(table, compatibility_mode, false);
+    let frame = if legacy {
+        available_width + leading + pre_2013_table_trailing_text_inset_px(table)
+    } else {
+        available_width
+            - leading_cell_border_half_px(table, false)
+            - trailing_cell_border_half_px(table)
+    };
+    let aligned = table_alignment(table).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "center" | "centre" | "right" | "end"
+        )
+    });
+    let indent = if aligned {
+        0.0
+    } else {
+        // Without `w:tblInd` the legacy text area starts past the margin.
+        table_leading_indent(table).0.unwrap_or(leading)
+    };
+    windows_autofit::TableFrame {
+        width: table
+            .style
+            .get("width")
+            .and_then(|width| preferred_width_px(width, frame))
+            .filter(|width| *width > 0.0),
+        room: (frame - indent).max(1.0),
+    }
+}
+
 /// Whether every cell of `table` gives an absolute `w:tcW`.
 fn table_cells_have_absolute_widths(table: &Table) -> bool {
     table
@@ -15098,6 +15154,9 @@ struct AutofitContentWidths {
     /// chrome: the narrowest the column gets without breaking a word.
     unbreakable: Vec<f64>,
     frame_columns: Vec<WindowsAutofitFrameColumn>,
+    /// What each cell asks of its columns under Word for Windows; empty
+    /// where the table keeps its saved grid.
+    cells: Vec<windows_autofit::CellDemand>,
     /// Full natural layouts produced while measuring preferred widths. Row
     /// preparation can reuse these in the final table when the resolved cell
     /// width still fits them, avoiding an identical second wrap pass. Values
@@ -15415,6 +15474,9 @@ fn autofit_content_widths<C: TableAutofitContext>(
     let mut unbreakable_widths = vec![0.0_f64; column_widths.len()];
     let mut natural_paragraph_layouts = Vec::new();
     let mut nested = FxHashMap::default();
+    let demand_config =
+        config.filter(|_| !fit_nested_cell_text && windows_sizes_columns_from_content(table));
+    let mut cells = Vec::new();
     let mut frame_columns = if fit_on_glyph_advances || fit_nested_cell_text {
         vec![WindowsAutofitFrameColumn::default(); column_widths.len()]
     } else {
@@ -15464,6 +15526,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
             let mut natural_content_width = 0.0_f64;
             let mut unbreakable_content_width = 0.0_f64;
             let mut nested_padding = 0.0;
+            let mut demand = (0.0_f64, 0.0_f64);
             for block in &cell.blocks {
                 if let BodyElement::Table(child) = block {
                     if shaped_minimum && resolve_cell_spacing_px(row, table) == 0.0 {
@@ -15575,6 +15638,10 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     unbreakable_content_width = minimum;
                     nested_padding = 0.0;
                 }
+                if let Some(config) = demand_config {
+                    let (low, high) = windows_paragraph_demand(config, paragraph, &natural, &text);
+                    demand = (demand.0.max(low), demand.1.max(high));
+                }
                 natural_paragraph_layouts.push(NaturalParagraphLayout {
                     layout: natural,
                     required_width,
@@ -15582,7 +15649,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     styled_runs,
                 });
             }
-            if natural_content_width <= f64::EPSILON {
+            if natural_content_width <= f64::EPSILON && demand_config.is_none() {
                 continue;
             }
 
@@ -15594,6 +15661,43 @@ fn autofit_content_widths<C: TableAutofitContext>(
                 default_padding_x,
                 0.0,
             );
+            if demand_config.is_some() && !table_row_is_hidden(row) {
+                let chrome = windows_autofit_cell_chrome(
+                    cell,
+                    row,
+                    table,
+                    &style_format,
+                    &padding,
+                    [
+                        row_index == 0,
+                        row_index + 1 == row_count,
+                        start == 0,
+                        end == column_widths.len(),
+                    ],
+                );
+                cells.push(windows_autofit::CellDemand {
+                    start,
+                    end,
+                    minimum: demand.0 + chrome,
+                    maximum: demand.1 + chrome,
+                    no_wrap,
+                    preferred: cell
+                        .style
+                        .get("width")
+                        .and_then(|width| {
+                            let value = preferred_width_px(width, 1.0).filter(|v| *v > 0.0)?;
+                            Some(if width.trim().ends_with('%') {
+                                windows_autofit::Preferred::Fraction(value)
+                            } else {
+                                windows_autofit::Preferred::Absolute(value)
+                            })
+                        })
+                        .unwrap_or(windows_autofit::Preferred::Auto),
+                });
+            }
+            if natural_content_width <= f64::EPSILON {
+                continue;
+            }
             let chrome = padding.horizontal() + resolve_cell_spacing_px(row, table);
             let required_width = natural_content_width + chrome;
             let unbreakable_width = unbreakable_content_width + chrome;
@@ -15660,6 +15764,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
         minimums,
         unbreakable: unbreakable_widths.clone(),
         frame_columns,
+        cells,
         preferred,
         natural_paragraph_layouts: NaturalParagraphLayoutCache {
             paragraphs: Rc::new(natural_paragraph_layouts),
@@ -15668,6 +15773,112 @@ fn autofit_content_widths<C: TableAutofitContext>(
             fit_resolved_grid_on_glyph_advances: false,
         },
     })
+}
+
+/// Whether Word for Windows sizes the columns of `table` from what its cells
+/// hold rather than from the saved grid, as far as the captures show it.
+fn windows_sizes_columns_from_content(table: &Table) -> bool {
+    jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && resolve_table_layout_mode(table) == TableLayoutMode::Autofit
+        && !table.bidi_visual
+        && table.rows.iter().all(|row| {
+            !row_uses_separate_cell_borders(row, table)
+                && resolve_cell_spacing_px(row, table) == 0.0
+                && row.cells.iter().all(|cell| {
+                    cell.text_direction.is_none()
+                        && !cell_fit_text_enabled(cell)
+                        && cell
+                            .blocks
+                            .iter()
+                            .all(|block| matches!(block, BodyElement::Paragraph(_)))
+                })
+        })
+}
+
+/// The greatest width a paragraph asks for: 22 inches, in px.
+const WINDOWS_AUTOFIT_PARAGRAPH_LIMIT_PX: f64 = 2112.0;
+
+/// The narrowest and the widest measure of an unwrapped paragraph, in px,
+/// with its indents.
+fn windows_paragraph_demand(
+    config: &LayoutConfig,
+    paragraph: &Paragraph,
+    natural: &CellParagraph,
+    text: &str,
+) -> (f64, f64) {
+    let (left, style) = config.paragraph_style(paragraph);
+    let (mut widest_piece, mut widest_line) = (0.0_f64, 0.0_f64);
+    for (index, line) in natural.lines.iter().enumerate() {
+        let first = if index == 0 {
+            style.first_line_indent
+        } else {
+            0.0
+        };
+        widest_line = widest_line.max(line.visual_width + first);
+        let mut piece = first;
+        for glyph in &line.glyphs {
+            let grapheme = text.get(glyph.start..glyph.end).unwrap_or("");
+            let mut chars = grapheme.chars();
+            match (chars.next(), chars.next()) {
+                (None, _) => piece = 0.0,
+                (Some('\u{a0}' | '\u{202f}'), None) => piece += glyph.width,
+                (Some(space), None) if space.is_whitespace() => piece = 0.0,
+                (Some('-' | '\u{2013}' | '\u{2014}'), None) => {
+                    widest_piece = widest_piece.max(piece + glyph.width);
+                    piece = 0.0;
+                }
+                (Some(first), _)
+                    if !first.is_ascii()
+                        && classify_script(grapheme) == ScriptCategory::EastAsia =>
+                {
+                    widest_piece = widest_piece.max(glyph.width);
+                    piece = 0.0;
+                }
+                _ => {
+                    piece += glyph.width;
+                    widest_piece = widest_piece.max(piece);
+                }
+            }
+        }
+    }
+    // Word gives no width back for a negative indent.
+    let indents = left.max(0.0) + style.right_indent.max(0.0);
+    (
+        (widest_piece + indents).max(0.0),
+        (widest_line + indents).clamp(0.0, WINDOWS_AUTOFIT_PARAGRAPH_LIMIT_PX),
+    )
+}
+
+/// What a collapsed cell needs beside its content: on each side the larger
+/// of its margin and its half of the rule.
+fn windows_autofit_cell_chrome(
+    cell: &TableCell,
+    row: &TableRow,
+    table: &Table,
+    style_format: &TableStyleCellFormat,
+    padding: &CellPadding,
+    edges: [bool; 4],
+) -> f64 {
+    let side = |margin: f64, name: &str, side: TableBorderSide| {
+        // No rule is wider than 12pt.
+        if margin >= 8.0 {
+            return margin;
+        }
+        let rule = visible_border_width(&resolve_cell_border_side(
+            cell,
+            row,
+            table,
+            style_format,
+            name,
+            side,
+            edges,
+            0.0,
+        ));
+        margin.max(rule * 0.5)
+    };
+    side(padding.left, "left", TableBorderSide::Left)
+        + side(padding.right, "right", TableBorderSide::Right)
 }
 
 /// The widest run of glyphs in `paragraph` that has no break opportunity: a
@@ -22169,6 +22380,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
             field_value_for,
             Some(config),
             false,
+            None,
         )?
         .1
     };
@@ -25629,6 +25841,7 @@ mod tests {
                 &|field| renderer.resolve_run_field(field),
                 None,
                 false,
+                None,
             )
             .unwrap();
             assert_eq!(layouts.paragraphs[0].layout.text, expected);
@@ -25675,6 +25888,7 @@ mod tests {
             &|_| panic!("ordinary cell must retain the plain text path"),
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(layouts.paragraphs[0].layout.text, "Ordinary cell");
@@ -27170,6 +27384,7 @@ mod tests {
             table_autofit_cache_signature(&table, &widths, 240.0, 8.0, &|_| 16.0, &|_| None)
                 .expect("serializable table cache key");
         let measured = AutofitContentWidths {
+            cells: Vec::new(),
             positive_spacing_grid: None,
             minimums: vec![0.0],
             preferred: vec![50.0],
@@ -27259,6 +27474,7 @@ mod tests {
             &|_| None,
             None,
             false,
+            None,
         )
         .expect("first layout");
         let first_measure_calls = context.measure_calls();
@@ -27276,6 +27492,7 @@ mod tests {
             &|_| None,
             None,
             false,
+            None,
         )
         .expect("second layout");
 
@@ -27429,6 +27646,7 @@ mod tests {
             &|_| None,
             None,
             false,
+            None,
         )
         .unwrap();
         // Ten per glyph and five per space, plus 8px padding on each side.
