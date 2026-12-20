@@ -470,21 +470,16 @@ impl NumberingPart {
                             first_line: None,
                         });
 
-                        if let Some(val) = attr_value(e, b"w:left") {
-                            if let Ok(parsed) = val.parse::<f32>() {
-                                indent.left = Some(parsed / 20.0);
-                            }
-                        }
-
-                        if let Some(val) = attr_value(e, b"w:hanging") {
-                            if let Ok(parsed) = val.parse::<f32>() {
-                                indent.hanging = Some(parsed / 20.0);
-                            }
-                        }
-
-                        if let Some(val) = attr_value(e, b"w:firstLine") {
-                            if let Ok(parsed) = val.parse::<f32>() {
-                                indent.first_line = Some(parsed / 20.0);
+                        let [left, hanging, first_line] =
+                            attr_values(e, [b"w:left", b"w:hanging", b"w:firstLine"]);
+                        for (value, side) in [
+                            (left, &mut indent.left),
+                            (hanging, &mut indent.hanging),
+                            (first_line, &mut indent.first_line),
+                        ] {
+                            if let Some(parsed) = value.and_then(|value| value.parse::<f32>().ok())
+                            {
+                                *side = Some(parsed / 20.0);
                             }
                         }
 
@@ -1446,10 +1441,39 @@ fn attr_value<'a>(e: &'a BytesStart<'_>, key: &[u8]) -> Option<Cow<'a, str>> {
             None => return None,
         }
     };
-    Some(
-        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            .unwrap_or_else(|_| Cow::Owned(String::from_utf8_lossy(&attr.value).into_owned())),
-    )
+    Some(normalized_attr_value(&attr))
+}
+
+fn normalized_attr_value<'a>(attr: &quick_xml::events::attributes::Attribute<'a>) -> Cow<'a, str> {
+    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .unwrap_or_else(|_| Cow::Owned(String::from_utf8_lossy(&attr.value).into_owned()))
+}
+
+/// [`attr_value`] for several keys in one pass over the attributes. A
+/// malformed, duplicate or long list takes the per-key lookups.
+fn attr_values<'a, const N: usize>(
+    e: &'a BytesStart<'_>,
+    keys: [&[u8]; N],
+) -> [Option<Cow<'a, str>>; N] {
+    let mut values: [Option<Cow<'a, str>>; N] = std::array::from_fn(|_| None);
+    let mut seen = [b"".as_slice(); 8];
+    let mut attributes = e.attributes();
+    attributes.with_checks(false);
+    for (seen_len, attr) in attributes.enumerate() {
+        let attr = match attr {
+            Ok(attr)
+                if seen_len < seen.len() && !seen[..seen_len].contains(&attr.key.into_inner()) =>
+            {
+                attr
+            }
+            _ => return keys.map(|key| attr_value(e, key)),
+        };
+        seen[seen_len] = attr.key.into_inner();
+        if let Some(index) = keys.iter().position(|key| attr.key.as_ref() == *key) {
+            values[index] = Some(normalized_attr_value(&attr));
+        }
+    }
+    values
 }
 
 fn ensure_run_props(level: &mut NumberingLevel) -> &mut RunProperties {
@@ -3198,6 +3222,29 @@ mod tests {
             numbering.format_number(second_num_id, second_level, &counter),
             "第2条"
         );
+    }
+
+    #[test]
+    fn attribute_values_read_together_match_the_single_lookups() {
+        use super::{attr_value, attr_values};
+        use quick_xml::events::BytesStart;
+        let keys: [&[u8]; 3] = [b"w:left", b"w:hanging", b"w:firstLine"];
+        for attributes in [
+            "",
+            r#"w:left="720" w:hanging="360""#,
+            r#"w:firstLine="&#51;60" w:right="1" w:left="720""#,
+            r#"w:left="1" w:left="2" w:hanging="3""#,
+            r#"w:left="1" broken w:hanging="3""#,
+            r#"w:left="&bad;" w:hanging=3"#,
+            r#"a="" b="" c="" d="" e="" f="" g="" h="" i="" w:left="7" w:left="8" w:hanging="9""#,
+        ] {
+            let element = BytesStart::from_content(format!("w:ind {attributes}"), 5);
+            assert_eq!(
+                attr_values(&element, keys),
+                keys.map(|key| attr_value(&element, key)),
+                "{attributes}"
+            );
+        }
     }
 
     /// Word for Windows 16.0.19127.20936, nums sharing one definition. A
