@@ -15,7 +15,7 @@ const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
 
 /// A 12pt Times New Roman document on a Letter page with 1in margins, whose
 /// list 1 has `level` as the content of its first level.
-fn package(body: &str, level: &str) -> Vec<u8> {
+fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     let part = |name: &str, kind: &str| {
         format!(
@@ -32,7 +32,7 @@ fn package(body: &str, level: &str) -> Vec<u8> {
                 r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>{}{}{}</Types>"#,
                 part("document", "document.main"),
                 part("styles", "styles"),
-                part("numbering", "numbering"),
+                part("numbering", "numbering") + &part("settings", "settings"),
             ),
         ),
         (
@@ -47,19 +47,29 @@ fn package(body: &str, level: &str) -> Vec<u8> {
             format!(
                 r#"<Relationships xmlns="{PACKAGE}/relationships">{}{}</Relationships>"#,
                 relation("r1", "styles", "styles.xml"),
-                relation("r2", "numbering", "numbering.xml"),
+                relation("r2", "numbering", "numbering.xml")
+                    + &relation("r3", "settings", "settings.xml"),
             ),
         ),
         (
             "word/styles.xml",
             format!(
-                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>{styles}</w:styles>"#
             ),
         ),
         (
             "word/numbering.xml",
             format!(
                 r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/>{level}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+            ),
+        ),
+        (
+            "word/settings.xml",
+            format!(
+                r#"<w:settings xmlns:w="{W}">{}</w:settings>"#,
+                mode.map_or(String::new(), |mode| format!(
+                    r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+                )),
             ),
         ),
         (
@@ -94,10 +104,23 @@ impl Drop for Platform {
 /// The origin, in points, of the first glyph drawn as each of `marks` on
 /// `platform`. Every character is 7.5pt wide.
 fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -> Vec<(f64, f64)> {
+    styled_origins(platform, body, level, "", None, marks)
+}
+
+/// [`origins`] in a document that also defines `styles` and may declare a
+/// compatibility mode.
+fn styled_origins(
+    platform: WordLayoutPlatform,
+    body: &str,
+    level: &str,
+    styles: &str,
+    mode: Option<u32>,
+    marks: &str,
+) -> Vec<(f64, f64)> {
     let _restore = Platform;
     set_word_layout_platform(platform);
     let model = futures::executor::block_on(WordDocument::load(
-        &package(body, level),
+        &package(body, level, styles, mode),
         &Options::default(),
     ))
     .expect("load");
@@ -110,6 +133,7 @@ fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -
     )
     .expect("paged recording renderer");
     renderer.set_style_context(model.styles_part.clone().map(Rc::new), None);
+    renderer.mark_full_repaint();
     renderer
         .render_with_numbering(
             model.document.as_ref().expect("document"),
@@ -476,4 +500,32 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
         &line_steps(WINDOWS, &empty, level, "A12B"),
         &[19.4, 19.4, 13.8],
     );
+}
+
+const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
+
+/// A table style's size sets the height of the lines in its cells, unless
+/// the Normal style names a size.
+#[test]
+fn a_table_styles_size_sets_the_line_height() {
+    let style = |normal: &str| {
+        format!(
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Body"><w:name w:val="Body"/>{normal}</w:style><w:style w:type="table" w:styleId="Large"><w:name w:val="Large"/><w:rPr><w:sz w:val="48"/></w:rPr></w:style>"#
+        )
+    };
+    let body = [
+        table(
+            r#"<w:tblStyle w:val="Large"/>"#,
+            4,
+            &[texts(&[2000], "A"), texts(&[2000], "B")],
+        ),
+        paragraph("", "z"),
+    ]
+    .concat();
+    let step = |normal: &str| {
+        let found = styled_origins(WINDOWS, &body, "", &style(normal), None, "AB");
+        found[1].1 - found[0].1
+    };
+    assert_near(&[step("")], &[28.1]);
+    assert_near(&[step(r#"<w:rPr><w:sz w:val="22"/></w:rPr>"#)], &[13.1]);
 }

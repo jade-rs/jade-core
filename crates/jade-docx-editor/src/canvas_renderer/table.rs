@@ -16627,9 +16627,17 @@ fn row_revision_hides(row: &TableRow) -> bool {
         }
 }
 
+pub(super) fn visible_row_count(table: &Table) -> usize {
+    table
+        .rows
+        .iter()
+        .filter(|row| !table_row_is_hidden(row))
+        .count()
+}
+
 /// `w:hidden` hides the row-end marker, not visible cell content.
 /// A row collapses only when its content and paragraph markers are hidden too.
-fn table_row_is_hidden(row: &TableRow) -> bool {
+pub(super) fn table_row_is_hidden(row: &TableRow) -> bool {
     if row_revision_hides(row) {
         return true;
     }
@@ -17874,6 +17882,95 @@ fn apply_windows_cell_capitals(text: &mut String, styled_runs: &mut Vec<StyledRu
         }
     }
     *styled_runs = runs;
+}
+
+/// `paragraph` with the formatting a Windows table style gives its text, for
+/// resolving the line height from the fonts and sizes the cell draws.
+pub(super) fn windows_table_styled_paragraph(
+    paragraph: &Paragraph,
+    format: &TableStyleCellFormat,
+    styles: Option<&StylesPart>,
+    theme: Option<&ThemePart>,
+) -> Paragraph {
+    let mut styled = paragraph.clone();
+    styled.node_id = None;
+    // An empty paragraph's line takes its mark's font.
+    let mark = styled.runs.iter().all(|run| run.text.is_empty());
+    let range = |properties| StyledRunRange {
+        start: 0,
+        end: 0,
+        properties,
+        revision: None,
+        inline_object: None,
+    };
+    let mut runs: Vec<_> = styled
+        .runs
+        .iter_mut()
+        .map(|run| range(run.properties.take()))
+        .collect();
+    if mark {
+        runs.push(range(
+            styled
+                .properties
+                .as_mut()
+                .and_then(|props| props.mark_run_properties.take()),
+        ));
+    }
+    apply_cell_run_styles(&mut runs, format, paragraph, styles);
+    apply_table_style_fonts(&mut runs, format, paragraph, styles, theme);
+    apply_table_style_font_sizes(&mut runs, format, paragraph, styles, true);
+    if mark {
+        if let Some(mark) = runs.pop() {
+            styled
+                .properties
+                .get_or_insert_with(Default::default)
+                .mark_run_properties = mark.properties;
+        }
+    }
+    for (run, range) in styled.runs.iter_mut().zip(runs) {
+        run.properties = range.properties;
+    }
+    styled
+}
+
+/// The format `table`'s style gives the cell at `position` when it can change
+/// the height of the cell's lines.
+pub(super) fn windows_line_height_cell_format(
+    table: &Table,
+    row: &TableRow,
+    row_index: usize,
+    row_count: usize,
+    cell_index: usize,
+) -> Option<TableStyleCellFormat> {
+    let format = table.table_style_cell_format(table_style_cell_position(
+        row, row_index, row_count, cell_index,
+    ));
+    (!format.fonts.is_empty()
+        || format.font_size.is_some()
+        || format.font_size_complex.is_some()
+        || format.bold.is_some()
+        || format.italic.is_some())
+    .then_some(format)
+}
+
+/// Whether `table`'s style has character formatting that can change the height
+/// of a cell's lines.
+pub(super) fn windows_table_style_sizes_lines(table: &Table) -> bool {
+    table.resolved_style.as_ref().is_some_and(|style| {
+        !style.fonts.is_empty()
+            || style.font_size.is_some()
+            || style.font_size_complex.is_some()
+            || style.bold.is_some()
+            || style.italic.is_some()
+            || style.conditional.values().any(|format| {
+                !format.fonts.is_empty()
+                    || format.font_size.is_some()
+                    || format.font_size_complex.is_some()
+                    || format.bold.is_some()
+                    || format.italic.is_some()
+            })
+    }) && jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
 }
 
 /// Gives cell runs the character formatting of their paragraph's style —

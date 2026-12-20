@@ -31864,21 +31864,47 @@ where
         table: &Table,
         heights: &mut FxHashMap<usize, f64>,
     ) -> Result<(), JsValue> {
-        for cell in table.rows.iter().flat_map(|row| row.cells.iter()) {
-            for block in &cell.blocks {
-                match block {
-                    BodyElement::Paragraph(paragraph) => {
-                        let key = paragraph.as_ref() as *const Paragraph as usize;
-                        let line_height_points =
-                            self.resolve_paragraph_line_height_points(paragraph)?;
-                        heights.insert(key, points_to_px(line_height_points));
+        let styled = table::windows_table_style_sizes_lines(table);
+        let row_count = if styled {
+            table::visible_row_count(table)
+        } else {
+            0
+        };
+        let mut row_index = 0;
+        for row in &table.rows {
+            for (cell_index, cell) in row.cells.iter().enumerate() {
+                let format = if styled {
+                    table::windows_line_height_cell_format(
+                        table, row, row_index, row_count, cell_index,
+                    )
+                } else {
+                    None
+                };
+                for block in &cell.blocks {
+                    match block {
+                        BodyElement::Paragraph(paragraph) => {
+                            let key = paragraph.as_ref() as *const Paragraph as usize;
+                            let line_height_points = match format.as_ref() {
+                                Some(format) => self.resolve_paragraph_line_height_points(
+                                    &table::windows_table_styled_paragraph(
+                                        paragraph,
+                                        format,
+                                        self.styles_part.as_deref(),
+                                        self.theme_part.as_deref(),
+                                    ),
+                                )?,
+                                None => self.resolve_paragraph_line_height_points(paragraph)?,
+                            };
+                            heights.insert(key, points_to_px(line_height_points));
+                        }
+                        BodyElement::Table(nested) => {
+                            self.collect_table_paragraph_line_heights_into(nested, heights)?;
+                        }
+                        _ => {}
                     }
-                    BodyElement::Table(nested) => {
-                        self.collect_table_paragraph_line_heights_into(nested, heights)?;
-                    }
-                    _ => {}
                 }
             }
+            row_index += usize::from(styled && !table::table_row_is_hidden(row));
         }
         Ok(())
     }
