@@ -324,3 +324,24 @@ fn tables_in_succession_share_the_rule_between_them() {
     .concat();
     assert_near(&line_steps(WINDOWS, &apart, "", "AXB"), &[16.8, 16.8]);
 }
+
+/// The vertical `w:tcMar` of one cell holds for its whole row.
+#[test]
+fn one_cells_vertical_margins_apply_to_the_row() {
+    let row = |margins: &str| {
+        let margins = format!("<w:tcMar>{margins}</w:tcMar>");
+        let cells = vec![
+            cell(2000, "", &paragraph("", "A")),
+            cell(2000, &margins, &paragraph("", "B")),
+        ];
+        [
+            table("", 0, &[cells, texts(&[2000; 2], "CD")]),
+            paragraph("", "E"),
+        ]
+        .concat()
+    };
+    let top = row(r#"<w:top w:w="200" w:type="dxa"/>"#);
+    let bottom = row(r#"<w:bottom w:w="300" w:type="dxa"/>"#);
+    assert_near(&line_steps(WINDOWS, &top, "", "ABC"), &[0.0, 13.8]);
+    assert_near(&line_steps(WINDOWS, &bottom, "", "ABC"), &[0.0, 28.8]);
+}

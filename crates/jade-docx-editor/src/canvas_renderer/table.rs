@@ -19964,9 +19964,21 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
         column_index = (start + span).min(total_columns);
     }
 
-    if !separated
+    // Word for Windows 16.0.19127: one cell's `w:tcMar` top of 10pt moves
+    // the first line of every cell in the row down 10pt, and a bottom of 15pt
+    // adds 15pt to the row even under a cell that is not the tallest.
+    let windows_row_margins = !separated
         && jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && row.cells.iter().any(|cell| {
+            cell.margins
+                .as_ref()
+                .is_some_and(|margins| margins.top.is_some() || margins.bottom.is_some())
+        });
+    if !separated
+        && (windows_row_margins
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
         && layouts.iter().all(|cell| {
             cell.vertical_merge.is_none()
                 && !cell.text_direction.is_some_and(|direction| {
