@@ -11116,6 +11116,17 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         )
                         && target > frame_right_edge + WRAP_FIT_TOLERANCE_PX
                 };
+                // Text already aligned at a right, center or decimal stop on
+                // this line keeps a later stop within the paragraph's edge:
+                // what does not fit there starts the next line.
+                let follows_aligned_stop = reaches_margin
+                    && positional.is_none()
+                    && current_line_tab_stops.last().is_some_and(|previous| {
+                        !matches!(
+                            tab_target(previous.start_x, line_origin, lines.len()).1,
+                            TabAlignment::Left | TabAlignment::Bar
+                        )
+                    });
                 // The text after a stop at or past the paragraph's right edge
                 // fits, wraps and is aligned as far as that margin.
                 let tab_available = |target: f64,
@@ -11123,6 +11134,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                                      origin: f64,
                                      available: f64| {
                     if reaches_margin
+                        && !follows_aligned_stop
                         && paragraph_style.float_line_segments.is_empty()
                         && target >= origin + available - WRAP_FIT_TOLERANCE_PX
                         && match alignment {
@@ -11157,7 +11169,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // complete words there before wrapping a field.
                 let fits_stop_in_frame = |target: f64, right: f64| {
                     target < right
-                        || ((positional.is_some() || (windows_authored_tabs && !legacy_tabs))
+                        || ((positional.is_some()
+                            || (windows_authored_tabs && !legacy_tabs && !follows_aligned_stop))
                             && target <= right + WRAP_FIT_TOLERANCE_PX)
                 };
                 let capacity = if positional.is_some() && target_x <= cursor_x {
@@ -33035,6 +33048,27 @@ mod tests {
             ),
             lines(&[("aaaaaaaabbbb cccc", &[110]), ("dddd eeee", &[])])
         );
+        // After text aligned at a right or center stop, a later stop past
+        // the margin does not carry its text to the margin of the next line.
+        assert_eq!(
+            wrap(
+                15,
+                &[("right", 150.0), ("right", 170.0)],
+                40.0,
+                "aaaa\tbbb\tccccc"
+            ),
+            lines(&[("aaaabbb", &[170, 200]), ("ccccc", &[])])
+        );
+        let texts = wrap(
+            15,
+            &[("center", 100.0), ("decimal", 170.0)],
+            0.0,
+            "aaaa\tbbb\tcccccc.cc",
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>();
+        assert_eq!(texts, ["aaaabbb", "cccccc.cc"]);
         // Before mode 15 a left stop on the edge itself lies past the line.
         assert_eq!(
             wrap(
