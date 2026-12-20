@@ -9,6 +9,10 @@ use std::ops::Range;
 /// here too, so editing the run text cannot detach a break from its `w:clear`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTextControls {
+    /// Byte offsets of the hyphens Word for Windows draws with the run font's
+    /// own hyphen: U+00AD typed as text, and each `w:noBreakHyphen`, which
+    /// the text holds as U+2011. A typed U+2011 is not among them: Word takes
+    /// that character from a fallback font when the run's font has none.
     pub literal_soft_hyphens: Vec<usize>,
     /// Byte offsets of `\n` breaks with a `w:clear` other than `none`, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -166,6 +170,16 @@ impl Run {
         self.text.push_str(text);
     }
 
+    /// Append the U+2011 that stands for a `w:noBreakHyphen`.
+    pub(crate) fn append_no_break_hyphen(&mut self) {
+        let offset = self.text.len();
+        self.text_controls
+            .get_or_insert_with(Default::default)
+            .literal_soft_hyphens
+            .push(offset);
+        self.text.push('\u{2011}');
+    }
+
     /// Record where the run's drawings sit in its text, in their order.
     pub(crate) fn set_object_offsets(&mut self, offsets: Vec<usize>) {
         self.text_controls
@@ -268,6 +282,18 @@ impl Run {
         })
     }
 
+    /// Whether Word for Windows draws the character at `offset` with the run
+    /// font's own hyphen ([`RunTextControls::literal_soft_hyphens`]).
+    pub fn is_font_hyphen(&self, offset: usize) -> bool {
+        self.text_controls.as_ref().is_some_and(|controls| {
+            controls.literal_soft_hyphens.contains(&offset)
+                && self
+                    .text
+                    .get(offset..)
+                    .is_some_and(|rest| rest.starts_with(['\u{ad}', '\u{2011}']))
+        })
+    }
+
     /// Case transforms keep controls in order but can change preceding UTF-8
     /// lengths (for example dotless `ı` becomes `I`). Keep literal identity by
     /// control ordinal, rather than borrowing now-stale source byte offsets.
@@ -298,11 +324,11 @@ impl Run {
             };
             let kinds: Vec<_> = self
                 .text
-                .match_indices('\u{ad}')
-                .map(|(offset, _)| self.is_literal_soft_hyphen(offset))
+                .match_indices(['\u{ad}', '\u{2011}'])
+                .map(|(offset, _)| self.is_font_hyphen(offset))
                 .collect();
             let offsets: Vec<_> = replacement
-                .match_indices('\u{ad}')
+                .match_indices(['\u{ad}', '\u{2011}'])
                 .map(|(offset, _)| offset)
                 .collect();
             assert_eq!(

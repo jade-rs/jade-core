@@ -50150,8 +50150,8 @@ impl WordDocument {
         let mut symbols = Vec::new();
         let mut start = 0;
         for run in &runs[..pieces.len()] {
-            for (offset, _) in run.text.match_indices('\u{ad}') {
-                if run.is_literal_soft_hyphen(offset) {
+            for (offset, _) in run.text.match_indices(['\u{ad}', '\u{2011}']) {
+                if run.is_font_hyphen(offset) {
                     literal_offsets.push(start + offset);
                 }
             }

@@ -11637,17 +11637,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 continue;
             }
 
-            // Measurement and break rules use the visible nonbreaking glyph;
-            // source text and all logical UTF-8 ranges remain untouched.
-            let metric_grapheme = if grapheme == "\u{ad}"
-                && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            // Break rules use the nonbreaking hyphen, measurement the run
+            // font's own hyphen that Word draws for it; source text and all
+            // logical UTF-8 ranges remain untouched.
+            let font_hyphen = matches!(grapheme, "\u{ad}" | "\u{2011}")
+                && paragraph_style.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Windows
                 && run_properties
                     .as_ref()
-                    .is_some_and(|p| p.literal_soft_hyphen)
-            {
-                "\u{2011}"
+                    .is_some_and(|p| p.literal_soft_hyphen);
+            let (metric_grapheme, measured_grapheme) = if font_hyphen {
+                ("\u{2011}", "-")
             } else {
-                grapheme
+                (grapheme, grapheme)
             };
             let next_grapheme = if next_grapheme == Some("\u{ad}")
                 && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
@@ -11680,10 +11682,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             let auto_space;
             let cluster_layout = loop {
                 let (font_slot, font_desc, font_desc_hash, font_desc_id) =
-                    style.font_key_for_grapheme(metric_grapheme, active_script);
+                    style.font_key_for_grapheme(measured_grapheme, active_script);
                 let computed = compute_text_advance_step_with_descriptor(
                     ctx,
-                    metric_grapheme,
+                    measured_grapheme,
                     &style,
                     Some(paragraph_style),
                     &advance_state_across_runs,
@@ -15236,16 +15238,16 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             let mut shaping_text = None;
             let shape_arabic = SHAPE_ARABIC
                 && can_shape_arabic_wrap(paragraph_style, segment.properties.as_deref());
-            // A soft hyphen typed as text takes the non-breaking hyphen's
-            // advance, as it does while the line is being chosen.
+            // A hyphen drawn with the font's own glyph takes its advance, as
+            // it does while the line is being chosen.
             let literal_hyphens = (paragraph_style.word_platform
                 == crate::line_metrics::WordLayoutPlatform::Windows
                 && segment
                     .properties
                     .as_deref()
                     .is_some_and(|properties| properties.literal_soft_hyphen)
-                && segment.text.contains('\u{ad}'))
-            .then(|| segment.text.replace('\u{ad}', "\u{2011}"));
+                && segment.text.contains(['\u{ad}', '\u{2011}']))
+            .then(|| segment.text.replace(['\u{ad}', '\u{2011}'], "-"));
             let end_state = walk_text_advance_steps_at_offset(
                 ctx,
                 literal_hyphens.as_deref().unwrap_or(&segment.text),
