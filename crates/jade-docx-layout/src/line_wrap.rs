@@ -11639,8 +11639,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
 
             // Break rules use the nonbreaking hyphen, measurement the run
             // font's own hyphen that Word draws for it; source text and all
-            // logical UTF-8 ranges remain untouched.
-            let font_hyphen = matches!(grapheme, "\u{ad}" | "\u{2011}")
+            // logical UTF-8 ranges remain untouched. The length settles ASCII,
+            // nearly all text, without comparing strings.
+            let font_hyphen = grapheme.len() > 1
+                && matches!(grapheme, "\u{ad}" | "\u{2011}")
                 && paragraph_style.word_platform
                     == crate::line_metrics::WordLayoutPlatform::Windows
                 && run_properties
