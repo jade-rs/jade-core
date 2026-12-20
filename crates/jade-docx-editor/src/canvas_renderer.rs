@@ -626,6 +626,8 @@ mod section_tests;
 mod structure;
 mod table;
 #[cfg(test)]
+mod windows_layout_rule_tests;
+#[cfg(test)]
 mod windows_line_box_tests;
 pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
@@ -26994,6 +26996,11 @@ where
                             } else {
                                 old_number_text.clone().unwrap_or_default()
                             };
+                            let display_text = Self::numbering_label_with_suffix(
+                                display_text,
+                                suffix_space,
+                                &paragraph_style,
+                            );
                             let mut numbering_span_width = 0.0;
                             if let Some(old_text) = deleted_text.as_deref() {
                                 let mut deleted_props =
@@ -42701,6 +42708,8 @@ where
             Self::merge_numbering_run_props(level_info.run_props.clone(), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
         let suffix_space = level_info.suffix.as_deref() == Some("space");
+        let display_text =
+            Self::numbering_label_with_suffix(display_text, suffix_space, paragraph_style);
         let following_grapheme = paragraph
             .runs
             .iter()
@@ -48411,6 +48420,23 @@ where
             Some("right" | "end") => anchor_x - marker_width,
             _ => anchor_x,
         }
+    }
+
+    /// Word for Windows separates the text with the level's `w:suff` space
+    /// even where the label itself is empty (`w:numFmt w:val="none"`).
+    fn numbering_label_with_suffix(
+        label: String,
+        suffix_space: bool,
+        paragraph_style: &ParagraphStyle,
+    ) -> String {
+        if suffix_space
+            && label.is_empty()
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return " ".to_owned();
+        }
+        label
     }
 
     fn numbering_text_for_tab_measurement<'a>(

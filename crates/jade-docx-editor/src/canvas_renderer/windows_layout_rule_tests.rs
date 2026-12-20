@@ -1,0 +1,210 @@
+//! Layout rules of Word for Windows 16.0.19127 that Word for Mac was not seen
+//! to share: every test also pins the layout the Mac mode keeps. The distances
+//! are Word's own, in points, from printed test documents.
+
+use super::recording_host::RecordingHost;
+use super::*;
+use crate::word_document::WordDocument;
+use jade_docx_reader::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+use jade_painter::recording::{Op, RecordingPainter};
+use std::io::Write;
+
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
+
+/// A 12pt Times New Roman document on a Letter page with 1in margins, whose
+/// list 1 has `level` as the content of its first level.
+fn package(body: &str, level: &str) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    let part = |name: &str, kind: &str| {
+        format!(
+            r#"<Override PartName="/word/{name}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#
+        )
+    };
+    let relation = |id: &str, name: &str, target: &str| {
+        format!(r#"<Relationship Id="{id}" Type="{R}/{name}" Target="{target}"/>"#)
+    };
+    let parts = [
+        (
+            "[Content_Types].xml",
+            format!(
+                r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>{}{}{}</Types>"#,
+                part("document", "document.main"),
+                part("styles", "styles"),
+                part("numbering", "numbering"),
+            ),
+        ),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<Relationships xmlns="{PACKAGE}/relationships">{}</Relationships>"#,
+                relation("r1", "officeDocument", "word/document.xml")
+            ),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{PACKAGE}/relationships">{}{}</Relationships>"#,
+                relation("r1", "styles", "styles.xml"),
+                relation("r2", "numbering", "numbering.xml"),
+            ),
+        ),
+        (
+            "word/styles.xml",
+            format!(
+                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+            ),
+        ),
+        (
+            "word/numbering.xml",
+            format!(
+                r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/>{level}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+            ),
+        ),
+        (
+            "word/document.xml",
+            format!(
+                r#"<w:document xmlns:w="{W}"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+            ),
+        ),
+    ];
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        for (path, content) in parts {
+            zip.start_file(path, SimpleFileOptions::default())
+                .expect("start entry");
+            zip.write_all(content.as_bytes()).expect("write entry");
+        }
+        zip.finish().expect("finish package");
+    }
+    cursor.into_inner()
+}
+
+/// Restores Windows, the thread's default, when a test ends or fails.
+struct Platform;
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+    }
+}
+
+/// The origin, in points, of the first glyph drawn as each of `marks` on
+/// `platform`. Every character is 7.5pt wide.
+fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -> Vec<(f64, f64)> {
+    let _restore = Platform;
+    set_word_layout_platform(platform);
+    let model = futures::executor::block_on(WordDocument::load(
+        &package(body, level),
+        &Options::default(),
+    ))
+    .expect("load");
+    let painter = RecordingPainter::with_width_per_char(10.0);
+    let mut renderer = CanvasRenderer::with_host(
+        Box::new(RecordingHost {
+            painter: painter.clone(),
+        }),
+        false,
+    )
+    .expect("paged recording renderer");
+    renderer.set_style_context(model.styles_part.clone().map(Rc::new), None);
+    renderer
+        .render_with_numbering(
+            model.document.as_ref().expect("document"),
+            &Options::default(),
+            model.numbering_part.as_ref(),
+            None,
+            None,
+            None,
+        )
+        .expect("render");
+    let ops = painter.ops();
+    marks
+        .chars()
+        .map(|mark| {
+            ops.iter()
+                .find_map(|op| match op {
+                    Op::FillText(text, x, y) if text.starts_with(mark) => {
+                        Some((x * 0.75, y * 0.75))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{platform:?}: no {mark:?}"))
+        })
+        .collect()
+}
+
+/// The distances between the baselines of successive `marks`.
+fn line_steps(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -> Vec<f64> {
+    origins(platform, body, level, marks)
+        .windows(2)
+        .map(|pair| pair[1].1 - pair[0].1)
+        .collect()
+}
+
+#[track_caller]
+fn assert_near(actual: &[f64], expected: &[f64]) {
+    assert!(
+        actual.len() == expected.len()
+            && actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| (actual - expected).abs() <= 0.2),
+        "{actual:?}, expected {expected:?}"
+    );
+}
+
+const WINDOWS: WordLayoutPlatform = WordLayoutPlatform::Windows;
+const MAC: WordLayoutPlatform = WordLayoutPlatform::Mac;
+
+fn paragraph(properties: &str, text: &str) -> String {
+    format!("<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+fn cell(width: u32, properties: &str, content: &str) -> String {
+    format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>{properties}</w:tcPr>{content}</w:tc>"#
+    )
+}
+
+/// A fixed-layout table over a grid of 100pt columns, with `properties` in
+/// its `w:tblPr` and single rules of `size` eighths of a point.
+fn table(properties: &str, size: u32, rows: &[Vec<String>]) -> String {
+    let borders: String = ["top", "left", "bottom", "right", "insideH", "insideV"]
+        .iter()
+        .filter(|_| size > 0)
+        .map(|side| {
+            format!(r#"<w:{side} w:val="single" w:sz="{size}" w:space="0" w:color="auto"/>"#)
+        })
+        .collect();
+    let grid = r#"<w:gridCol w:w="2000"/>"#.repeat(rows[0].len());
+    let rows: String = rows
+        .iter()
+        .map(|cells| format!("<w:tr>{}</w:tr>", cells.concat()))
+        .collect();
+    format!(
+        r#"<w:tbl><w:tblPr>{properties}<w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>{rows}</w:tbl>"#
+    )
+}
+
+fn texts(widths: &[u32], marks: &str) -> Vec<String> {
+    widths
+        .iter()
+        .zip(marks.chars())
+        .map(|(width, mark)| cell(*width, "", &paragraph("", &mark.to_string())))
+        .collect()
+}
+
+#[test]
+fn an_empty_label_keeps_its_suffix_space() {
+    let item = paragraph(
+        r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>"#,
+        "A",
+    );
+    let level = r#"<w:numFmt w:val="none"/><w:suff w:val="space"/><w:lvlText w:val=""/>"#;
+    for (platform, x) in [(WINDOWS, 79.5), (MAC, 72.0)] {
+        assert_near(&[origins(platform, &item, level, "A")[0].0], &[x]);
+    }
+}
