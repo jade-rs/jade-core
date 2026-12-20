@@ -14,6 +14,10 @@ pub struct RunTextControls {
     /// the text holds as U+2011. A typed U+2011 is not among them: Word takes
     /// that character from a fallback font when the run's font has none.
     pub literal_soft_hyphens: Vec<usize>,
+    /// Byte offsets of each U+2011 the source holds as text. Saving keeps them
+    /// as text; any other U+2011 is written as a `w:noBreakHyphen`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed_no_break_hyphens: Vec<usize>,
     /// Byte offsets of `\n` breaks with a `w:clear` other than `none`, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub break_clears: Vec<(usize, BreakClear)>,
@@ -83,6 +87,7 @@ impl BreakClear {
 impl RunTextControls {
     fn is_empty(&self) -> bool {
         self.literal_soft_hyphens.is_empty()
+            && self.typed_no_break_hyphens.is_empty()
             && self.break_clears.is_empty()
             && self.object_offsets.is_empty()
             && !self.trailing_floating_drawing
@@ -165,6 +170,12 @@ impl Run {
             self.text_controls
                 .get_or_insert_with(Default::default)
                 .literal_soft_hyphens
+                .push(start + offset);
+        }
+        for (offset, _) in text.match_indices('\u{2011}') {
+            self.text_controls
+                .get_or_insert_with(Default::default)
+                .typed_no_break_hyphens
                 .push(start + offset);
         }
         self.text.push_str(text);
@@ -282,6 +293,18 @@ impl Run {
         })
     }
 
+    /// Whether the U+2011 at `offset` is text in the source rather than a
+    /// `w:noBreakHyphen` ([`RunTextControls::typed_no_break_hyphens`]).
+    pub fn is_typed_no_break_hyphen(&self, offset: usize) -> bool {
+        self.text_controls.as_ref().is_some_and(|controls| {
+            controls.typed_no_break_hyphens.contains(&offset)
+                && self
+                    .text
+                    .get(offset..)
+                    .is_some_and(|rest| rest.starts_with('\u{2011}'))
+        })
+    }
+
     /// Whether Word for Windows draws the character at `offset` with the run
     /// font's own hyphen ([`RunTextControls::literal_soft_hyphens`]).
     pub fn is_font_hyphen(&self, offset: usize) -> bool {
@@ -336,6 +359,13 @@ impl Run {
                 offsets.len(),
                 "A control-preserving text transform changed its controls"
             );
+            let typed_no_break_hyphens = self
+                .text
+                .match_indices(['\u{ad}', '\u{2011}'])
+                .zip(&offsets)
+                .filter(|((offset, _), _)| self.is_typed_no_break_hyphen(*offset))
+                .map(|(_, &offset)| offset)
+                .collect();
             let literals: Vec<_> = kinds
                 .into_iter()
                 .zip(offsets)
@@ -371,6 +401,7 @@ impl Run {
                 .collect();
             let controls = RunTextControls {
                 literal_soft_hyphens: literals,
+                typed_no_break_hyphens,
                 break_clears,
                 object_offsets,
                 trailing_floating_drawing: controls.trailing_floating_drawing,
@@ -400,6 +431,7 @@ impl Run {
                 }
             };
             controls.literal_soft_hyphens.retain_mut(rebase);
+            controls.typed_no_break_hyphens.retain_mut(rebase);
             controls
                 .symbols
                 .retain_mut(|symbol| rebase(&mut symbol.offset));
@@ -437,6 +469,12 @@ impl Run {
                     .literal_soft_hyphens
                     .iter()
                     .copied()
+                    .filter(|offset| range.contains(offset))
+                    .map(|offset| offset - range.start)
+                    .collect(),
+                typed_no_break_hyphens: controls
+                    .typed_no_break_hyphens
+                    .iter()
                     .filter(|offset| range.contains(offset))
                     .map(|offset| offset - range.start)
                     .collect(),
@@ -567,6 +605,31 @@ mod tests {
             [1, 7]
         );
         assert!(!source.is_literal_soft_hyphen(4));
+    }
+
+    #[test]
+    fn typed_no_break_hyphens_keep_their_identity_through_edits_and_slices() {
+        let mut run = run().with_text_range(0..0);
+        run.append_source_text("ı\u{2011}a");
+        run.append_no_break_hyphen();
+        run.append_source_text("b\u{2011}");
+        let typed = |run: &Run| -> Vec<bool> {
+            run.text
+                .match_indices('\u{2011}')
+                .map(|(offset, _)| run.is_typed_no_break_hyphen(offset))
+                .collect()
+        };
+        assert_eq!(typed(&run), [true, false, true]);
+        let uppercase = run.text.to_uppercase();
+        run.replace_text_preserving_control_order(uppercase);
+        assert_eq!(run.text, "I\u{2011}A\u{2011}B\u{2011}");
+        assert_eq!(typed(&run), [true, false, true]);
+        run.replace_text_range(0..0, "\u{2011}日");
+        assert_eq!(typed(&run), [false, true, false, true]);
+        assert_eq!(
+            typed(&run.with_text_range(6..run.text.len())),
+            [true, false, true]
+        );
     }
 
     #[test]

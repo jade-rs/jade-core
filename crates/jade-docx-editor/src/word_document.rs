@@ -48266,7 +48266,7 @@ impl WordDocument {
                     nodes.push(XmlNode::Element(Self::create_soft_hyphen_element(doc)));
                     logical_offset += 1;
                 }
-                '\u{2011}' => {
+                '\u{2011}' if !run.is_typed_no_break_hyphen(byte_offset) => {
                     push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     nodes.push(XmlNode::Element(Self::create_no_break_hyphen_element(doc)));
                     logical_offset += 1;
@@ -50146,6 +50146,7 @@ impl WordDocument {
         // break; cloning only the first piece changes later literal hyphens
         // into optional controls when the edited document is reopened.
         let mut literal_offsets = Vec::new();
+        let mut typed_no_break_hyphens = Vec::new();
         let mut break_clears = Vec::new();
         let mut symbols = Vec::new();
         let mut start = 0;
@@ -50153,6 +50154,8 @@ impl WordDocument {
             for (offset, _) in run.text.match_indices(['\u{ad}', '\u{2011}']) {
                 if run.is_font_hyphen(offset) {
                     literal_offsets.push(start + offset);
+                } else if run.is_typed_no_break_hyphen(offset) {
+                    typed_no_break_hyphens.push(start + offset);
                 }
             }
             for (offset, _) in run.text.match_indices('\n') {
@@ -50172,11 +50175,13 @@ impl WordDocument {
             start += run.text.len();
         }
         combined.text_controls = (!literal_offsets.is_empty()
+            || !typed_no_break_hyphens.is_empty()
             || !break_clears.is_empty()
             || !symbols.is_empty())
         .then(|| {
             Box::new(crate::document::RunTextControls {
                 literal_soft_hyphens: literal_offsets,
+                typed_no_break_hyphens,
                 break_clears,
                 object_offsets: Vec::new(),
                 trailing_floating_drawing: false,
@@ -75223,6 +75228,40 @@ mod tests {
             }
             assert_eq!(text, "🦀日\u{ad}a\nb\u{ad}c", "{platform:?}");
             assert_eq!(literals, [7, 12], "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn typed_no_break_hyphens_stay_text_beside_the_element_after_an_edit() {
+        let xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>日\u{2011}a</w:t><w:noBreakHyphen/><w:t>b</w:t><w:br/><w:t>c\u{2011}d</w:t></w:r></w:p></w:body></w:document>";
+        for normalize in [false, true] {
+            let data = build_document_docx(xml);
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            let zero_width = doc.zero_width_runs(0);
+            let paragraph = doc.paragraph_mut(0).unwrap();
+            if normalize {
+                normalize_break_runs(&mut paragraph.runs);
+            }
+            // A hyphen the edit puts in becomes Word's element.
+            apply_text_edit(&mut paragraph.runs, 0, 0, "🦀\u{2011}", &zero_width);
+            doc.sync_paragraph_text(0);
+            let raw = doc.raw_document.as_ref().unwrap().to_string().unwrap();
+            assert_eq!(raw.matches("<w:noBreakHyphen/>").count(), 2, "{raw}");
+            for text in [">日\u{2011}a<", ">c\u{2011}d<"] {
+                assert!(raw.contains(text), "{text}: {raw}");
+            }
+            let exported = doc.export_docx().unwrap();
+            let reopened =
+                executor::block_on(WordDocument::load(&exported, &Options::default())).unwrap();
+            let text: String = reopened
+                .paragraph(0)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            assert_eq!(text, "🦀\u{2011}日\u{2011}a\u{2011}b\nc\u{2011}d");
         }
     }
 
