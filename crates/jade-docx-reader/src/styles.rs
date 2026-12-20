@@ -3343,10 +3343,10 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end.is_some() {
         target.end = source.end;
     }
-    if source.first_line.is_some() {
+    // A first line and a hanging indent are one property with either sign: the
+    // nearest level that sets one, even to zero, replaces the other.
+    if source.first_line.is_some() || source.hanging.is_some() {
         target.first_line = source.first_line;
-    }
-    if source.hanging.is_some() {
         target.hanging = source.hanging;
     }
     if source.left_chars.is_some() {
