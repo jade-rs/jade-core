@@ -60,7 +60,7 @@ use jade_docx_layout::note_area::{
 };
 use jade_docx_layout::section_columns::{resolve_section_columns, SectionColumnFrame};
 use jade_docx_layout::section_transition::{
-    parity_page_advances, resolve_page_margins, resolve_section_transition,
+    parity_page_advances, resolve_page_margins, resolve_section_transition, section_start_number,
     word_section_text_direction, SectionBreakType, SectionTransition, DEFAULT_MARGIN_PT,
     DEFAULT_PAGE_HEIGHT_PT, DEFAULT_PAGE_WIDTH_PT,
 };
@@ -23577,11 +23577,18 @@ where
         self.section_page_numbering = document
             .sections
             .iter()
-            .map(|section| {
-                section
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.page_number_type.clone())
+            .enumerate()
+            .map(|(index, section)| {
+                let properties = section.properties.as_ref()?;
+                let mut numbering = properties.page_number_type.clone()?;
+                if let Some(start) = numbering.start.as_mut().filter(|_| index > 0) {
+                    let section_type = SectionBreakType::for_document(
+                        properties.section_type.as_deref(),
+                        document,
+                    );
+                    *start = section_start_number(section_type, *start as usize) as u32;
+                }
+                Some(numbering)
             })
             .collect();
 
@@ -24671,6 +24678,7 @@ where
                         section_break,
                         self.page_number_value(self.current_page_number),
                         self.section_page_number_start(target_section),
+                        self.mirror_margins || self.even_and_odd_headers,
                     ),
                 }
             }

@@ -540,7 +540,19 @@ mod parity_filler_numbering {
         // An odd-numbered page is a right-hand page: a restarting section
         // needs a blank first when its start shares the parity of the page
         // before the break, whichever parity the break names.
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
         let start = |n: u32| format!(r#"<w:pgNumType w:start="{n}"/>"#);
+        // Word for Windows shows a number of the break's parity and needs no
+        // blank in a document without facing pages.
+        for (kind, first, shown) in [
+            ("oddPage", 1, 1),
+            ("oddPage", 2, 3),
+            ("evenPage", 1, 2),
+            ("evenPage", 2, 2),
+        ] {
+            assert_eq!(layout(&render("", kind, &start(first))), (2, vec![], shown));
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         // Front matter on page 1, then chapter 1 restarting at 1: 1, blank, 1.
         assert_eq!(layout(&render("", "oddPage", &start(1))), (3, vec![2], 1));
         assert_eq!(layout(&render("", "oddPage", &start(2))), (2, vec![], 2));
@@ -551,5 +563,6 @@ mod parity_filler_numbering {
             layout(&render(&start(2), "evenPage", &start(2))),
             (3, vec![2], 2)
         );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 }

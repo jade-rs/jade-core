@@ -14,7 +14,7 @@ use crate::line_wrap::{
     ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use crate::section_transition::{
-    parity_page_advances, resolve_page_margins, resolve_section_transition,
+    parity_page_advances, resolve_page_margins, resolve_section_transition, section_start_number,
     word_section_text_direction, SectionBreakType, SectionTransition,
 };
 use crate::units::points_to_px;
@@ -2592,7 +2592,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 } else {
                     section_type
                 };
-                let target_restart = restart(target_section.properties.as_ref());
+                let target_restart = restart(target_section.properties.as_ref())
+                    .map(|start| section_start_number(section_type, start));
                 let displayed = (current_page_0 as i64 + page_number_offset).max(0) as usize;
                 let transition = match resolve_section_transition(
                     section_type,
@@ -2614,6 +2615,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                                 section_type,
                                 displayed,
                                 target_restart,
+                                document.mirror_margins || document.book_fold_printing,
                             ),
                         }
                     }
