@@ -26677,6 +26677,9 @@ where
 
                         let paragraph_fallback_run_props =
                             self.paragraph_numbering_fallback_props(paragraph);
+                        let paragraph_language = paragraph_fallback_run_props
+                            .as_ref()
+                            .and_then(|props| props.language.as_deref());
 
                         let old_number_text = if should_render_numbering {
                             numbering_counter.initialize_ancestor_levels(
@@ -26692,7 +26695,13 @@ where
                                 start_override,
                                 has_start_override,
                             );
-                            Some(numbering_part.format_number(num_id, level, numbering_counter))
+                            Some(numbering_part.format_paragraph_number(
+                                num_id,
+                                level,
+                                numbering_counter,
+                                None,
+                                paragraph_language,
+                            ))
                         } else {
                             None
                         };
@@ -26791,11 +26800,12 @@ where
                             }
                         } else if should_render_numbering {
                             let new_number_text = if render_changes {
-                                numbering_part.format_number_with_offsets(
+                                numbering_part.format_paragraph_number(
                                     num_id,
                                     level,
                                     numbering_counter,
                                     Some(deleted_numbering_offsets),
+                                    paragraph_language,
                                 )
                             } else {
                                 old_number_text.clone().unwrap_or_default()
@@ -42468,11 +42478,18 @@ where
             numbering_part.start_value(num_id, level),
             numbering_part.has_start_override(num_id, level),
         );
-        let display_text = numbering_part.format_number(num_id, level, numbering_counter);
-        let display_props = Self::merge_numbering_run_props(
-            level_info.run_props.clone(),
-            self.paragraph_numbering_fallback_props(paragraph).as_ref(),
+        let fallback_props = self.paragraph_numbering_fallback_props(paragraph);
+        let display_text = numbering_part.format_paragraph_number(
+            num_id,
+            level,
+            numbering_counter,
+            None,
+            fallback_props
+                .as_ref()
+                .and_then(|props| props.language.as_deref()),
         );
+        let display_props =
+            Self::merge_numbering_run_props(level_info.run_props.clone(), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
         let suffix_space = level_info.suffix.as_deref() == Some("space");
         let following_grapheme = paragraph

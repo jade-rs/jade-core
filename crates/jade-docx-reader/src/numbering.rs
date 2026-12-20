@@ -1083,7 +1083,7 @@ impl NumberingPart {
     /// `%1.%2.`). The method depends on the [`NumberingCounter`] to provide
     /// per-level counter values.
     pub fn format_number(&self, num_id: &str, level: u32, counters: &NumberingCounter) -> String {
-        self.format_number_with_offsets(num_id, level, counters, None)
+        self.format_label(num_id, level, counters, None, None)
     }
 
     pub fn format_number_with_offsets(
@@ -1092,6 +1092,31 @@ impl NumberingPart {
         level: u32,
         counters: &NumberingCounter,
         offsets: Option<&HashMap<String, Vec<u32>>>,
+    ) -> String {
+        self.format_label(num_id, level, counters, offsets, None)
+    }
+
+    /// The label of a numbered paragraph whose mark has the effective
+    /// language `language`. Word for Windows words `ordinal`, `cardinalText`
+    /// and `ordinalText` numbers in that language, not in the level's own.
+    pub fn format_paragraph_number(
+        &self,
+        num_id: &str,
+        level: u32,
+        counters: &NumberingCounter,
+        offsets: Option<&HashMap<String, Vec<u32>>>,
+        language: Option<&str>,
+    ) -> String {
+        self.format_label(num_id, level, counters, offsets, Some(language))
+    }
+
+    fn format_label(
+        &self,
+        num_id: &str,
+        level: u32,
+        counters: &NumberingCounter,
+        offsets: Option<&HashMap<String, Vec<u32>>>,
+        paragraph_language: Option<Option<&str>>,
     ) -> String {
         if !self.has_instance(num_id) {
             return String::new();
@@ -1160,7 +1185,12 @@ impl NumberingPart {
                         let formatted = if legal && !hidden {
                             value.to_string()
                         } else {
-                            self.format_counter_value(num_id, placeholder_level, value)
+                            self.format_counter_value(
+                                num_id,
+                                placeholder_level,
+                                value,
+                                paragraph_language,
+                            )
                         };
                         result.push_str(&formatted);
                         continue;
@@ -1186,7 +1216,13 @@ impl NumberingPart {
         result
     }
 
-    fn format_counter_value(&self, num_id: &str, level: u32, value: u32) -> String {
+    fn format_counter_value(
+        &self,
+        num_id: &str,
+        level: u32,
+        value: u32,
+        paragraph_language: Option<Option<&str>>,
+    ) -> String {
         let level_info = self.get_level_info(num_id, level);
         let format = level_info
             .and_then(|info| info.num_fmt.as_deref())
@@ -1207,22 +1243,68 @@ impl NumberingPart {
             value.max(1)
         };
         let language = level_info.and_then(|info| info.language.as_deref());
-        // Word writes the English suffixes when the level names no language,
-        // and for Japanese, which has no ordinal figures of its own.
+        let windows = crate::word_platform::word_layout_platform()
+            == crate::word_platform::WordLayoutPlatform::Windows;
+        let worded = matches!(format, "ordinal" | "cardinalText" | "ordinalText");
+        // Word for Windows takes the language from the paragraph mark and
+        // ignores the level's. Callers that know no paragraph keep the level's.
+        let language = match paragraph_language {
+            Some(paragraph) if windows && worded => paragraph,
+            _ => language,
+        };
+        // Word writes the English forms when no language is named, and for
+        // Japanese, which has no ordinal figures or number words of its own.
+        let japanese = |language: &str| {
+            language
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ja"))
+        };
         let language = match language {
-            None if format == "ordinal" => Some("en"),
-            Some(language)
-                if format == "ordinal"
-                    && language
-                        .get(..2)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ja")) =>
-            {
+            None if format == "ordinal" || (windows && worded) => Some("en"),
+            Some(language) if japanese(language) && (format == "ordinal" || windows && worded) => {
                 Some("en")
             }
             language => language,
         };
+        if windows && worded {
+            if format == "ordinal" {
+                if let Some(ordinal) =
+                    language.and_then(|language| windows_ordinal(value, language))
+                {
+                    return ordinal;
+                }
+            } else if language.is_some_and(is_english_language) {
+                // Word for Windows starts the number words with a capital.
+                let words = format_number_value(format, value, language);
+                let mut letters = words.chars();
+                return match letters.next() {
+                    Some(first) => first.to_uppercase().chain(letters).collect(),
+                    None => words,
+                };
+            }
+        }
         format_number_value(format, value, language)
     }
+}
+
+/// The ordinal figure Word for Windows writes in a language other than
+/// English: `1er`/`2e` in French, `1.` in German, `1º` in Spanish and
+/// Portuguese, `1°` in Italian, `1e` in Dutch, `1:a`/`3:e` in Swedish and
+/// `1-й` in Russian. `None` for English and for languages not covered.
+fn windows_ordinal(value: u32, language: &str) -> Option<String> {
+    let primary = language.split(['-', '_']).next().unwrap_or(language);
+    let suffix = match primary.to_ascii_lowercase().as_str() {
+        "fr" if value == 1 => "er",
+        "fr" | "nl" => "e",
+        "de" => ".",
+        "es" | "pt" => "\u{ba}",
+        "it" => "\u{b0}",
+        "sv" if matches!(value % 10, 1 | 2) && !matches!(value % 100, 11 | 12) => ":a",
+        "sv" => ":e",
+        "ru" => "-\u{439}",
+        _ => return None,
+    };
+    Some(format!("{value}{suffix}"))
 }
 
 fn multilevel_preset_levels(preset: MultilevelListPreset) -> Vec<NumberingLevel> {
@@ -1985,12 +2067,83 @@ mod additional_word_number_format_tests {
             counter.increment("1", "1", 0, numbering.start_value("1", 0), false);
             assert_eq!(numbering.format_number("1", 0, &counter), expected);
         }
-        // Other languages keep the figure until their forms are implemented.
-        assert_eq!(format_at_start_with_language("ordinal", 1, "de-DE"), "1");
+        // Languages without a known form keep the figure.
+        assert_eq!(format_at_start_with_language("ordinal", 1, "pl-PL"), "1");
+    }
+
+    /// Word for Windows 16.0.19127 words a number in the language of the
+    /// paragraph mark, whatever the level's own language, and starts number
+    /// words with a capital.
+    #[test]
+    fn windows_words_numbers_in_the_paragraph_language() {
+        let label = |format: &str, value: u32, level: &str, paragraph: Option<&str>| {
+            let xml = format!(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="{value}"/>
+                  <w:numFmt w:val="{format}"/><w:lvlText w:val="%1)"/>
+                  <w:rPr><w:lang w:val="{level}"/></w:rPr></w:lvl></w:abstractNum>
+                  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+            );
+            let numbering = NumberingPart::from_xml(&xml).expect("parse numbering xml");
+            let mut counter = NumberingCounter::new();
+            counter.increment("1", "1", 0, numbering.start_value("1", 0), false);
+            numbering.format_paragraph_number("1", 0, &counter, None, paragraph)
+        };
+        assert_eq!(label("ordinal", 1, "fr-FR", Some("en-US")), "1st)");
+        assert_eq!(label("ordinal", 1, "en-US", Some("fr-FR")), "1er)");
+        assert_eq!(label("ordinal", 2, "en-US", Some("fr-CA")), "2e)");
+        assert_eq!(label("ordinal", 21, "en-US", Some("fr-FR")), "21e)");
+        assert_eq!(label("ordinal", 100, "en-US", Some("de-DE")), "100.)");
+        assert_eq!(label("ordinal", 3, "en-US", Some("es-ES")), "3\u{ba})");
+        assert_eq!(label("ordinal", 3, "en-US", Some("pt-BR")), "3\u{ba})");
+        assert_eq!(label("ordinal", 3, "en-US", Some("it-IT")), "3\u{b0})");
+        assert_eq!(label("ordinal", 1, "en-US", Some("nl-NL")), "1e)");
+        assert_eq!(label("ordinal", 7, "en-US", Some("ru-RU")), "7-\u{439})");
+        for (value, expected) in [(1, "1:a)"), (2, "2:a)"), (3, "3:e)"), (11, "11:e)")] {
+            assert_eq!(label("ordinal", value, "en-US", Some("sv-SE")), expected);
+        }
+        assert_eq!(label("ordinal", 12, "en-US", Some("sv-SE")), "12:e)");
+        assert_eq!(label("ordinal", 22, "en-US", Some("sv-SE")), "22:a)");
+        // No language and Japanese take the English forms.
+        assert_eq!(label("ordinal", 3, "de-DE", None), "3rd)");
+        assert_eq!(label("ordinal", 2, "de-DE", Some("ja-JP")), "2nd)");
+        assert_eq!(label("cardinalText", 21, "de-DE", None), "Twenty-one)");
+        assert_eq!(
+            label("cardinalText", 1_001, "fr-FR", Some("en-GB")),
+            "One thousand one)"
+        );
+        assert_eq!(
+            label("ordinalText", 22, "fr-FR", Some("ja-JP")),
+            "Twenty-second)"
+        );
+        assert_eq!(
+            label("ordinalText", 1_000, "fr-FR", Some("en-US")),
+            "One thousandth)"
+        );
+        // Number words of other languages are not covered: the figure stays.
+        assert_eq!(label("cardinalText", 19, "en-US", Some("fr-FR")), "19)");
+
+        // Word for Mac keeps the level's language and lower-case words.
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Mac,
+        );
+        let mac = (
+            label("ordinal", 1, "en-US", Some("fr-FR")),
+            label("cardinalText", 21, "en-US", Some("fr-FR")),
+            label("ordinal", 1, "de-DE", Some("en-US")),
+        );
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Windows,
+        );
+        assert_eq!(mac, ("1st)".into(), "twenty-one)".into(), "1)".into()));
     }
 
     #[test]
     fn english_cardinal_and_ordinal_text_follow_word_wording() {
+        // The lower-case words of Word for Mac; Windows capitalises them.
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Mac,
+        );
         for (value, expected) in [
             (1, "one"),
             (21, "twenty-one"),
@@ -2033,6 +2186,17 @@ mod additional_word_number_format_tests {
         assert_eq!(
             format_at_start_with_language("ordinalText", 21, "ja-JP"),
             "21"
+        );
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Windows,
+        );
+        assert_eq!(
+            format_at_start_with_language("cardinalText", 21, "en-US"),
+            "Twenty-one"
+        );
+        assert_eq!(
+            format_at_start_with_language("ordinalText", 21, "ja-JP"),
+            "Twenty-first"
         );
     }
 }
