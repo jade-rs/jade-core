@@ -35036,7 +35036,30 @@ where
         } else {
             0.0
         };
+        // Word for Windows gives the text after a paragraph's leading column
+        // breaks its before spacing at the top of the column it lands in.
+        let mut spacing_after_leading_column_breaks = if spacing_before > 0.0
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+        {
+            spacing_before
+        } else {
+            0.0
+        };
         for (line_index, wrapped_line) in lines.iter().enumerate() {
+            if spacing_after_leading_column_breaks > 0.0
+                && (wrapped_line.break_kind != LineBreakKind::Column
+                    || wrapped_line
+                        .segments
+                        .iter()
+                        .any(|segment| !segment.text.is_empty()))
+            {
+                spacing_after_leading_column_breaks = 0.0;
+            }
             if let Some((_, offset)) = prefix_restart.filter(|&(index, _)| index == line_index) {
                 self.band_redraw_in_edited_paragraph = saved_band_in_edited;
                 return Ok(Some(ColumnWrapRestart {
@@ -36241,6 +36264,7 @@ where
                 // consumes only the extent and baseline after this point.
                 self.last_line_baseline = baseline;
                 self.advance_after_break(break_kind)?;
+                self.current_y += spacing_after_leading_column_breaks;
                 continue;
             }
 
@@ -36633,6 +36657,7 @@ where
                 // otherwise consecutive manual breaks collapse into one.
                 if !defer_page_advance {
                     self.advance_after_empty_prepared_line(break_kind)?;
+                    self.current_y += spacing_after_leading_column_breaks;
                 }
                 if bare_picture_break {
                     // The break has a caret in the old column. Carry the
@@ -38050,6 +38075,7 @@ where
 
             if !defer_page_advance {
                 self.advance_after_break(break_kind)?;
+                self.current_y += spacing_after_leading_column_breaks;
             }
         }
 

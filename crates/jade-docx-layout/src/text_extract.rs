@@ -3236,6 +3236,15 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 preceding_spacing_after,
             );
             let mut spacing_after_leading_breaks = if section_start { spacing_before } else { 0.0 };
+            // Word for Windows gives the text after a paragraph's leading
+            // column breaks its before spacing in the column it lands in.
+            let mut spacing_after_leading_column_breaks = if input.paragraph_style.word_platform
+                == crate::line_metrics::WordLayoutPlatform::Windows
+            {
+                spacing_before
+            } else {
+                0.0
+            };
             let mut continuation = None;
             let mut consumed = 0;
             let mut next_line = 0;
@@ -3478,6 +3487,11 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     current_y += line_height_px;
                 }
 
+                if line.break_kind != crate::line_wrap::LineBreakKind::Column
+                    || line.segments.iter().any(|segment| !segment.text.is_empty())
+                {
+                    spacing_after_leading_column_breaks = 0.0;
+                }
                 match line.break_kind {
                     crate::line_wrap::LineBreakKind::Page => {
                         if !section_advances {
@@ -3494,7 +3508,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             current_page_0 += 1;
                             paragraph_ended_with_page_break = true;
                         }
-                        current_y = content_top_y;
+                        current_y = content_top_y + spacing_after_leading_column_breaks;
                     }
                     _ => {}
                 }
@@ -5934,6 +5948,50 @@ mod tests {
                 line.x
             );
         }
+    }
+
+    /// Word for Windows 16.0.19127 sets the text after a paragraph's leading
+    /// column break 24pt below the top of the next column when the paragraph
+    /// has 24pt before it; a break after text takes no spacing along.
+    #[test]
+    fn windows_leading_column_break_keeps_spacing_before_in_the_next_column() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                 <w:p><w:r><w:t>ab</w:t></w:r></w:p>
+                 <w:p><w:pPr><w:spacing w:before="480"/></w:pPr><w:r><w:br w:type="column"/><w:t>cd</w:t></w:r></w:p>
+                 <w:p><w:pPr><w:spacing w:before="480"/></w:pPr><w:r><w:t>ef</w:t><w:br w:type="column"/><w:t>gh</w:t></w:r></w:p>
+                 <w:sectPr><w:pgSz w:w="6000" w:h="8000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                  <w:cols w:num="2" w:space="400"/>
+                 </w:sectPr>
+                </w:body></w:document>"#,
+            )
+            .unwrap();
+        let context = FixedWidthContext::new(10.0);
+        let tops = |platform| {
+            set_word_layout_platform(platform);
+            let layout = layout_document_lines(&document, &context).unwrap();
+            let lines: Vec<_> = layout
+                .get_lines()
+                .map(|line| (line.text.clone(), line.page, line.y))
+                .collect();
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            lines
+        };
+        let windows = tops(WordLayoutPlatform::Windows);
+        let top = windows[0].2;
+        assert_eq!(windows[1].0, "cd");
+        assert!(
+            (windows[1].2 - top - points_to_px(24.0)).abs() < 0.01,
+            "{windows:?}"
+        );
+        // "gh" follows its paragraph's text into the first column of page 2.
+        assert_eq!((windows[3].0.as_str(), windows[3].1), ("gh", 2));
+        assert!((windows[3].2 - top).abs() < 0.01, "{windows:?}");
+        let mac = tops(WordLayoutPlatform::Mac);
+        assert!((mac[1].2 - top).abs() < 0.01, "{mac:?}");
     }
 
     #[test]
