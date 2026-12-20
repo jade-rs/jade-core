@@ -15144,11 +15144,14 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
         let line_available = base_available + column_shift.width_change;
         let line_base_x = column.start + column_shift.x_shift;
         let available = paragraph_style.available_width_for_line(line_available, line_index);
-        let mut ends_frame = !paragraph_style.manual_break_columns.is_empty()
-            && matches!(
-                lines[line_index].break_kind,
-                LineBreakKind::Page | LineBreakKind::Column
-            );
+        let mut ends_frame = match lines[line_index].break_kind {
+            LineBreakKind::Page | LineBreakKind::Column => {
+                !paragraph_style.manual_break_columns.is_empty()
+            }
+            // Text before a manual break cannot run on into the line after it.
+            LineBreakKind::Hard(_) => windows_left_to_right,
+            _ => false,
+        };
         let effective_available = (available - WRAP_SAFETY_PX).max(1.0);
         if character_borders {
             apply_character_border_inline_spacing(&mut lines[line_index]);
@@ -15459,9 +15462,13 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                         .all(|cluster| is_arabic_letter_cluster(&cluster.text));
                 // Width repair can move an entire Latin word to the final
                 // line. Word still emergency-wraps it if it is too wide there.
+                let ends_text = matches!(
+                    line.break_kind,
+                    LineBreakKind::ParagraphEnd | LineBreakKind::Hard(_)
+                );
                 let follows_windows_word_break = windows_left_to_right
                     && paragraph_style.allows_mid_word_break()
-                    && line.break_kind == LineBreakKind::ParagraphEnd
+                    && ends_text
                     && line_index.checked_sub(1).is_some_and(|previous| {
                         let previous = &lines[previous];
                         previous.break_kind == LineBreakKind::Soft
@@ -15489,7 +15496,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                 // word when its last line receives more than it holds.
                 let continues_windows_split_word = windows_left_to_right
                     && paragraph_style.allows_mid_word_break()
-                    && line.break_kind == LineBreakKind::ParagraphEnd
+                    && ends_text
                     && line_index.checked_sub(1).is_some_and(|previous| {
                         let previous = &lines[previous];
                         previous.break_kind == LineBreakKind::Soft
@@ -31844,6 +31851,34 @@ mod tests {
             texts(crate::line_metrics::WordLayoutPlatform::Windows),
             ["lead ", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX", "X"]
         );
+    }
+
+    #[test]
+    fn windows_text_repaired_before_a_manual_break_stays_before_it() {
+        let ctx = TestContext::new(10.0);
+        let text = format!("lead {} aa\nbb cc", "X".repeat(14));
+        for alignment in ["both", "left"] {
+            let paragraph = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                alignment: alignment.to_string(),
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &paragraph, 0, 80.0)
+                    .unwrap();
+            let infos = collect_line_infos(&lines);
+            let texts = infos
+                .iter()
+                .map(|line| line.text.trim_end())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                texts,
+                ["lead", "XXXXXXXX", "XXXXXX", "aa", "bb cc"],
+                "{alignment}"
+            );
+            assert!(matches!(lines[3].break_kind, LineBreakKind::Hard(_)));
+            assert_eq!(lines[2].break_kind, LineBreakKind::Soft);
+        }
     }
 
     #[test]
