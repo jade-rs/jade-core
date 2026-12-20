@@ -13233,10 +13233,11 @@ fn mac_punctuation_compression_enabled(style: &ParagraphStyle) -> bool {
 /// Measured with ＭＳ 明朝, whose marks keep their full cells until then; a
 /// face whose marks [`punctuation_compression_adjustment`] already narrows
 /// gives nothing more ([`windows_punctuation_blank`]).
+/// `compressPunctuationAndJapaneseKana` narrows kana as well
+/// ([`windows_kana_blank`]).
 fn windows_punctuation_squeeze_enabled(style: &ParagraphStyle) -> bool {
     style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-        && style.east_asian_rules.character_spacing_control.as_deref()
-            == Some("compressPunctuation")
+        && compresses_punctuation(style.east_asian_rules.character_spacing_control.as_deref())
         && is_justified_alignment(&style.alignment)
         && style.oracle_advance_px_by_text_offset.is_none()
 }
@@ -13305,6 +13306,29 @@ fn windows_punctuation_blank(mark: &WindowsSqueezeMark<'_>, first: bool) -> (f64
     (total, (after * glyph).min(total))
 }
 
+fn windows_squeezes_kana(style: &ParagraphStyle) -> bool {
+    style.east_asian_rules.character_spacing_control.as_deref()
+        == Some("compressPunctuationAndJapaneseKana")
+}
+
+/// The blank Word for Windows can take out after a hiragana or katakana
+/// letter, small ones included but not `ー`: a 16th of an em. Lines of 45
+/// characters in a cell 4.5pt too narrow take the last one with nine kana of
+/// 10.5pt on them, not with eight, and twip sweeps of the width with 20 and
+/// 45 kana break where [`windows_squeeze_admits`] puts them with it.
+fn windows_kana_blank(mark: &WindowsSqueezeMark<'_>) -> f64 {
+    if !mark.plain
+        || mark.script != ScriptCategory::EastAsia
+        || !mark.glyph.is_finite()
+        || mark.glyph <= 0.0
+        || mark.measured_glyph - mark.glyph > FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+        || !is_compressible_kana(mark.text)
+    {
+        return 0.0;
+    }
+    (mark.glyph / 16.0).min(mark.width.max(0.0))
+}
+
 /// What the punctuation of a Word for Windows line can give up.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct WindowsSqueezeBudget {
@@ -13314,16 +13338,21 @@ struct WindowsSqueezeBudget {
     final_blank: f64,
     /// The rest of a last mark that may hang past the edge.
     whole_hang: f64,
+    /// The blanks of the kana inside the line, taken after `inner`.
+    kana: f64,
+    /// The blank after a last kana, which Word always drops whole.
+    final_kana: f64,
     /// The widest East Asian glyph: the em the stretch is counted in.
     east_asian_em: f64,
 }
 
 impl WindowsSqueezeBudget {
     fn shrink(self) -> f64 {
-        self.inner + self.final_blank + self.whole_hang
+        self.inner + self.final_blank + self.whole_hang + self.kana + self.final_kana
     }
 
-    fn of<'a>(marks: impl Iterator<Item = WindowsSqueezeMark<'a>>) -> Self {
+    fn of<'a>(marks: impl Iterator<Item = WindowsSqueezeMark<'a>>, style: &ParagraphStyle) -> Self {
+        let squeezes_kana = windows_squeezes_kana(style);
         let mut budget = Self::default();
         let mut last = (0.0, 0.0, 0.0);
         let mut first = true;
@@ -13337,6 +13366,12 @@ impl WindowsSqueezeBudget {
             let (total, trailing) = windows_punctuation_blank(&mark, first);
             first = false;
             budget.inner += total;
+            budget.kana += budget.final_kana;
+            budget.final_kana = if squeezes_kana {
+                windows_kana_blank(&mark)
+            } else {
+                0.0
+            };
             last = (
                 total,
                 trailing,
@@ -13359,6 +13394,7 @@ impl WindowsSqueezeBudget {
             line.clusters
                 .iter()
                 .map(|cluster| WindowsSqueezeMark::of(cluster, hanging)),
+            style,
         )
     }
 }
@@ -13446,6 +13482,7 @@ fn windows_squeeze_admits(
             .iter()
             .map(|cluster| WindowsSqueezeMark::of(cluster, hanging))
             .chain(std::iter::once(candidate)),
+        style,
     );
     let shrink = budget.shrink();
     if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
@@ -13464,15 +13501,18 @@ fn windows_squeeze_admits(
 /// blanks inside the line, each giving the same part of its half-em, with the
 /// last mark left whole inside the edge. Only when those cannot take it does
 /// the last blank go too, and after that the mark hangs whole as it does
-/// without compression.
+/// without compression. Where kana give way as well, a last kana drops its
+/// blank first and the kana inside share what the marks could not take.
 fn compress_windows_punctuation_on_completed_line(
     line: &mut WrappedLine,
     style: &ParagraphStyle,
     available: f64,
     natural: f64,
 ) {
-    if line.break_kind != LineBreakKind::Soft
-        || !line.tab_stops.is_empty()
+    if !matches!(
+        line.break_kind,
+        LineBreakKind::Soft | LineBreakKind::ParagraphEnd
+    ) || !line.tab_stops.is_empty()
         || line
             .clusters
             .iter()
@@ -13485,12 +13525,14 @@ fn compress_windows_punctuation_on_completed_line(
         return;
     }
     let budget = WindowsSqueezeBudget::of_line(line, style);
+    let overflow = (overflow - budget.final_kana).max(0.0);
+    let blanks = budget.inner + budget.kana;
     let (terminal, inner) =
         if budget.final_blank > 0.0 && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX {
             (budget.final_blank, 0.0)
-        } else if overflow <= budget.inner + WRAP_FIT_TOLERANCE_PX {
+        } else if overflow <= blanks + WRAP_FIT_TOLERANCE_PX {
             (0.0, overflow)
-        } else if overflow <= budget.inner + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
+        } else if overflow <= blanks + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
             (budget.final_blank, overflow - budget.final_blank)
         } else if budget.whole_hang > 0.0 && overflow <= budget.shrink() + WRAP_FIT_TOLERANCE_PX {
             // The whole mark hangs (`hanging_punctuation_width_px`); the blanks
@@ -13515,16 +13557,32 @@ fn compress_windows_punctuation_on_completed_line(
     } else {
         0.0
     };
+    let kana_fraction = if budget.kana > f64::EPSILON {
+        ((inner - budget.inner) / budget.kana).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let squeezes_kana = kana_fraction > 0.0 || budget.final_kana > 0.0;
     let hanging = style.allows_hanging_punctuation_at(line.break_kind);
     for (index, cluster) in line.clusters.iter_mut().enumerate() {
         if cluster.is_whitespace {
             continue;
         }
-        let (total, trailing) = windows_punctuation_blank(
-            &WindowsSqueezeMark::of(cluster, hanging),
-            Some(index) == first,
-        );
-        let (leading_cut, trailing_cut) = if Some(index) == last {
+        let mark = WindowsSqueezeMark::of(cluster, hanging);
+        let (total, trailing) = windows_punctuation_blank(&mark, Some(index) == first);
+        let kana = if squeezes_kana {
+            windows_kana_blank(&mark)
+        } else {
+            0.0
+        };
+        let (leading_cut, trailing_cut) = if kana > 0.0 {
+            let share = if Some(index) == last {
+                1.0
+            } else {
+                kana_fraction
+            };
+            (0.0, kana * share)
+        } else if Some(index) == last {
             ((total - trailing) * fraction, terminal.min(trailing))
         } else {
             ((total - trailing) * fraction, trailing * fraction)
@@ -32947,6 +33005,43 @@ mod tests {
             style.east_asian_rules.use_east_asian_layout = true;
         });
         assert_eq!(line_texts(&lines)[0], "あああ）。");
+    }
+
+    #[test]
+    fn windows_squeezes_kana_by_a_sixteenth_of_an_em() {
+        // 45 characters in a cell 4.5pt too narrow: nine kana take the last
+        // one in, eight do not, and without the setting none do.
+        let wrap = |kana: usize, control: &str| {
+            let mut text = vec!["漢"; 57];
+            for index in 0..kana {
+                text[index * 2 + 1] = "の";
+            }
+            let text = text.concat();
+            let mut ctx = TestContext::new(14.0);
+            let descriptor = "10.50pt 'MS Mincho', serif";
+            ctx.style = ResolvedRunStyle::new(
+                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, false, None,
+            );
+            let mut style = japanese_paragraph(|rules| {
+                rules.character_spacing_control = Some(control.into());
+                rules.compatibility_mode = Some(15);
+            });
+            style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+            style.alignment = "both".into();
+            let run = make_run(&text);
+            wrap_text_into_lines(&ctx, &text, &[run], 0.0, &style, 0, 624.0).expect("wrap")
+        };
+        let kana = "compressPunctuationAndJapaneseKana";
+        assert_eq!(wrap(8, kana)[0].clusters.len(), 44);
+        assert_eq!(wrap(20, "compressPunctuation")[0].clusters.len(), 44);
+        let lines = wrap(9, kana);
+        assert_eq!(lines[0].clusters.len(), 45);
+        let width: f64 = lines[0].clusters.iter().map(|cluster| cluster.width).sum();
+        assert!((width - 624.0).abs() < 0.01, "{width}");
+        assert!(lines[0]
+            .clusters
+            .iter()
+            .all(|cluster| (cluster.width < 13.9) == (cluster.text == "の")));
     }
 
     #[test]
