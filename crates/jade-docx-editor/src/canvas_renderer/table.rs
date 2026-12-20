@@ -2110,6 +2110,9 @@ struct LayoutConfig {
     word_modern_border_insets: bool,
     windows_legacy_spaced_text_margins: bool,
     word_mac_bidi_alignment: bool,
+    /// Word for Windows spreads a justified line that ends in a manual break
+    /// (no `doNotExpandShiftReturn`).
+    expands_shift_return: bool,
     /// Auto paragraph spacing collapses like HTML margins (no
     /// `doNotUseHTMLParagraphAutoSpacing`).
     html_auto_spacing: bool,
@@ -2312,6 +2315,7 @@ impl LayoutConfig {
                 .properties
                 .as_ref()
                 .and_then(|properties| properties.text_alignment.clone()),
+            expand_lines_ending_in_breaks: self.expands_shift_return,
             ..Default::default()
         };
         if let Some(alignment) = paragraph
@@ -2602,6 +2606,9 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
             }
             paragraph_style
                 .use_hanging_indent_tab_stop
+                .hash(&mut style_hasher);
+            paragraph_style
+                .expand_lines_ending_in_breaks
                 .hash(&mut style_hasher);
             for stop in &paragraph_style.tab_stops {
                 stop.position_pt.to_bits().hash(&mut style_hasher);
@@ -3213,6 +3220,8 @@ where
             ),
             windows_legacy_spaced_text_margins: false,
             word_mac_bidi_alignment: platform == WordLayoutPlatform::Mac,
+            expands_shift_return: platform == WordLayoutPlatform::Windows
+                && self.document_expands_shift_return,
             html_auto_spacing: self.document_html_auto_spacing,
             cell_contextual_spacing: CellContextualSpacing::for_table(table, None),
             override_table_style_font_size: self.document_override_table_style_font_size,
@@ -3492,6 +3501,9 @@ where
             document_uses_east_asian_layout: self.document_east_asian_rules.use_east_asian_layout,
             word_mac_bidi_alignment: jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
+            expands_shift_return: jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && self.document_expands_shift_return,
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: word_modern_nested_border_frame_enabled(
                 self.document_east_asian_rules.compatibility_mode,
@@ -25054,6 +25066,7 @@ mod tests {
                 windows_legacy_spaced_text_margins: false,
                 word_modern_border_insets: false,
                 word_mac_bidi_alignment: false,
+                expands_shift_return: false,
                 html_auto_spacing: true,
                 cell_contextual_spacing: CellContextualSpacing::default(),
                 override_table_style_font_size: false,
@@ -25170,6 +25183,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -25200,6 +25214,42 @@ mod tests {
             )
             .unwrap();
             assert_eq!(layout.lines[0].text, expected_first_line, "{alignment}");
+        }
+    }
+
+    #[test]
+    fn windows_cells_spread_justified_lines_that_end_in_a_manual_break() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let context = FixedWidthWrapContext::new();
+        let text = "ab cd\nef gh";
+        for expand in [true, false] {
+            let style = ParagraphStyle {
+                alignment: "both".into(),
+                word_platform: WordLayoutPlatform::Windows,
+                expand_lines_ending_in_breaks: expand,
+                ..ParagraphStyle::default()
+            };
+            let layout = layout_horizontal_paragraph_with_run_styles_context(
+                &context,
+                text,
+                90.0,
+                20.0,
+                &plain_text_run_styles(text),
+                &style,
+            )
+            .unwrap();
+            let ends = layout
+                .lines
+                .iter()
+                .map(|line| {
+                    line.glyphs
+                        .last()
+                        .map_or(0.0, |glyph| glyph.x + glyph.width)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ends.len(), 2, "{expand}");
+            assert_eq!((ends[0] - 90.0).abs() < 0.001, expand, "{ends:?}");
+            assert!(ends[1] < 60.0, "{expand}: {ends:?}");
         }
     }
 
@@ -27442,6 +27492,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -29106,6 +29157,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -30719,6 +30771,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -32307,6 +32360,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: true,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -32446,6 +32500,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -32586,6 +32641,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -32844,6 +32900,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -32993,6 +33050,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -33179,6 +33237,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
@@ -34522,6 +34581,7 @@ mod tests {
             document_uses_east_asian_layout: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             windows_legacy_spaced_text_margins: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
@@ -34609,6 +34669,7 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
