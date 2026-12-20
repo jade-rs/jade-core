@@ -11183,14 +11183,16 @@ where
     /// Re-reserves the page's footnote area after more notes were placed on
     /// it, keeping `allowance` (the line or row being placed) above it.
     fn reserve_footnote_area(&mut self, allowance: f64) -> Result<NoteAreaReserve, JsValue> {
-        self.reserve_footnote_area_for_content(allowance, false)
+        self.reserve_footnote_area_for_content(allowance, None)
     }
 
+    /// `line_notes` names the notes a body reference line brings, in order.
     fn reserve_footnote_area_for_content(
         &mut self,
         allowance: f64,
-        is_body_reference_line: bool,
+        line_notes: Option<&[String]>,
     ) -> Result<NoteAreaReserve, JsValue> {
+        let is_body_reference_line = line_notes.is_some();
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
 
         let full = self.measure_footnote_area()?;
@@ -11220,6 +11222,25 @@ where
                     .and_then(|plan| plan.line_bottoms.as_slice().first())
                 {
                     min_note_line = min_note_line.max(*first);
+                }
+            }
+            if let Some((last, whole)) = line_notes.and_then(|notes| notes.split_last()) {
+                if !whole.is_empty() {
+                    // Of several notes cited on one line only the last may
+                    // continue on the next page: the others go whole with
+                    // the line.
+                    let plan = |id: &String| {
+                        let number = self.footnote_display_map.get(id).copied().unwrap_or(0);
+                        self.footnote_height_cache.get(&(id.clone(), number, None))
+                    };
+                    let whole_height = whole
+                        .iter()
+                        .map(|id| plan(id).map_or(0.0, |plan| plan.height))
+                        .sum::<f64>();
+                    let last_line = plan(last)
+                        .and_then(|plan| plan.line_bottoms.as_slice().first().copied())
+                        .unwrap_or(min_note_line);
+                    min_note_line = min_note_line.max(whole_height + last_line);
                 }
             }
         }
@@ -11286,9 +11307,15 @@ where
         if rest.len() == all.len() {
             return Ok(false);
         }
+        let line_notes: Vec<String> = all
+            .iter()
+            .filter(|unplaced| unplaced.layout_offset < line_end)
+            .map(|unplaced| unplaced.id.clone())
+            .collect();
         for attempt in 0..2 {
             self.unplaced_footnote_refs = rest.clone();
-            let decision = self.reserve_footnote_area_for_content(line_height, true)?;
+            let decision =
+                self.reserve_footnote_area_for_content(line_height, Some(&line_notes))?;
             if matches!(decision, NoteAreaReserve::Split(_)) {
                 self.footnote_split_at_body_reference = true;
             }
