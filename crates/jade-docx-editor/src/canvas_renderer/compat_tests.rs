@@ -408,6 +408,84 @@ fn windows_allowed_same_style_space_stays_in_table_cells() {
     assert_eq!(gaps("allowSpaceOfSameStyleInTable", 15), [0.0, 0.0]);
 }
 
+/// Where `marks` are painted, with tracked changes applied or, for `original`,
+/// undone. A list is `w:numId` 1.
+fn revision_view_positions(body_xml: &str, original: bool, marks: &[&str]) -> Vec<(f64, f64)> {
+    let data = super::section_tests::build_docx_with_body(body_xml);
+    let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
+    let mut renderer = recording_renderer();
+    let options = Options {
+        render_original: original,
+        render_changes: false,
+        ..Options::default()
+    };
+    renderer
+        .render(word_doc.document.as_ref().expect("document"), &options)
+        .expect("render");
+    let ops = renderer.host.painter().inner().ops();
+    marks
+        .iter()
+        .map(|mark| (glyph_x(&ops, mark).round(), glyph_y(&ops, mark)))
+        .collect()
+}
+
+/// Word for Windows 16.0.19127.20936 gives paragraphs joined by a removed
+/// mark the properties of the one whose mark remains.
+#[test]
+fn windows_paragraphs_joined_by_a_removed_mark_take_the_remaining_marks_properties() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let paragraph = |text: &str, properties: &str| {
+        format!("<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    };
+    let gone = |text: &str, mark: &str| {
+        paragraph(
+            text,
+            &format!(
+                r#"<w:spacing w:before="600" w:after="600"/><w:ind w:left="2880"/><w:rPr><w:{mark} w:id="1" w:author="A"/></w:rPr>"#
+            ),
+        )
+    };
+    let table = r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:ind w:left="1440"/></w:pPr><w:r><w:t>R</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let kept = r#"<w:spacing w:before="300" w:after="0"/><w:ind w:left="1440"/>"#;
+    let top = paragraph("P", "");
+    let left = revision_view_positions(&top, false, &["P"])[0].0;
+    for (mark, original) in [("del", false), ("ins", true)] {
+        let joined = format!("{top}{}{}", gone("Q", mark), paragraph("R", kept));
+        let alone = format!("{top}{}", paragraph("Q", kept));
+        assert_eq!(
+            revision_view_positions(&joined, original, &["Q"]),
+            revision_view_positions(&alone, original, &["Q"]),
+            "{mark}"
+        );
+        // Before a table, and before a paragraph that starts a page, the
+        // group stays apart with the properties of what follows.
+        for next in [
+            table.to_string(),
+            paragraph("R", r#"<w:pageBreakBefore/><w:ind w:left="1440"/>"#),
+        ] {
+            let body = format!("{top}{}{next}<w:p/>", gone("Q", mark));
+            let at = revision_view_positions(&body, original, &["P", "Q", "R"]);
+            let pitch = revision_view_positions(
+                &format!("{top}{}", paragraph("Q", "")),
+                original,
+                &["P", "Q"],
+            );
+            assert_eq!(at[1].0, left + 96.0, "{mark}");
+            assert_eq!(at[1].1, pitch[1].1, "{mark}");
+        }
+    }
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let joined = format!("{top}{}{}", gone("Q", "del"), paragraph("R", kept));
+    assert_eq!(
+        revision_view_positions(&joined, false, &["Q"])[0].0,
+        left + 192.0
+    );
+}
+
 /// Character borders are drawn in table cells too, in their line style.
 #[test]
 fn a_character_border_in_a_table_cell_is_drawn_in_its_line_style() {

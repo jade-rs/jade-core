@@ -18,6 +18,15 @@
 //! edit of any member lays the whole group out again from its first member.
 //! The markup view shows every mark and never joins.
 //!
+//! Word 16.0.19127.20936 for Windows instead gives the joined paragraph all
+//! the properties of the last member, the one whose mark remains: style,
+//! alignment, indents, spacing, borders and numbering. The other members'
+//! numbers neither show nor count. A paragraph that starts a page, and the
+//! first paragraph of a table, stay where they are, but the group before
+//! them still has their properties (with no space after before a table); its
+//! number repeats the one they get. A group that shows no text there leaves
+//! nothing.
+//!
 //! A paragraph mark formatted as hidden text (`w:pPr/w:rPr/w:vanish`, which a
 //! style separator carries too) joins its paragraph to the next one the same
 //! way while hidden text is not shown. Word 16.0.19127.20936 for Windows sets
@@ -53,6 +62,9 @@ pub(super) struct ParagraphJoin {
     /// A group that shows no text before a table: Word for Windows leaves
     /// neither a line nor spacing for it.
     leaves_nothing: bool,
+    /// The group borrows the number of the paragraph after it, which counts
+    /// it again.
+    borrows_number: bool,
     /// Joined by hidden marks, and not numbered.
     repeats_first_lines: bool,
     /// Line spacing multiple of the members before the last, when they
@@ -252,6 +264,11 @@ where
         let mut last = index;
         let mut joined_by_hidden_text = false;
         let mut before_table = false;
+        // The paragraph after the group whose properties Word for Windows
+        // gives it, when a tracked change removes the mark before that one.
+        let mut borrowed = None;
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         while hidden_text_mark || paragraph_mark_hidden(members[members.len() - 1], options) {
             last += 1;
             // A hidden mark before a table or the section end has nothing to
@@ -271,16 +288,29 @@ where
                     last -= 1;
                     break;
                 }
+                if windows && last < section_end {
+                    if let Some(BodyElement::Table(table)) = elements.get(last) {
+                        before_table = true;
+                        borrowed = table_first_paragraph(table);
+                        last -= 1;
+                        break;
+                    }
+                }
                 return;
             };
             // Word starts the page with the next paragraph's own line.
-            if hidden_text_mark
+            if (hidden_text_mark || windows)
                 && next
                     .properties
                     .as_ref()
                     .is_some_and(|props| props.page_break_before == Some(true))
             {
-                return;
+                if hidden_text_mark {
+                    return;
+                }
+                borrowed = Some(next);
+                last -= 1;
+                break;
             }
             joined_by_hidden_text |= hidden_text_mark;
             members.push(next);
@@ -300,10 +330,14 @@ where
             .unwrap_or(first);
         let formatting = if joined_by_hidden_text {
             members.last().copied().unwrap_or(first)
+        } else if let Some(next) = borrowed {
+            next
+        } else if windows {
+            members.last().copied().unwrap_or(first)
         } else {
             first_shown
         };
-        let leaves_nothing = before_table
+        let leaves_nothing = (before_table || borrowed.is_some())
             && !members
                 .iter()
                 .any(|member| shows_text(member, options) && self.shows_unhidden_text(member));
@@ -335,6 +369,10 @@ where
             spacing.after_auto_setting = Some(false);
         }
         if let Some(props) = properties.as_mut() {
+            if !joined_by_hidden_text && borrowed.is_some() {
+                props.page_break_before = None;
+                props.section = None;
+            }
             props.mark_revision = None;
             props.mark_run_properties = members
                 .last()
@@ -427,6 +465,7 @@ where
             member_hashes,
             counted_numbering,
             leaves_nothing,
+            borrows_number: !joined_by_hidden_text && borrowed.is_some(),
             repeats_first_lines,
             earlier_line,
         });
@@ -540,6 +579,7 @@ where
                     .map(|(height, _)| height)
             }),
         });
+        let counted_by_next = join.borrows_number.then(|| numbering_counter.clone());
         let result = self.render_paragraph_with_numbering(
             &join.merged,
             options,
@@ -550,6 +590,9 @@ where
             body_element_index,
             section_index,
         );
+        if let Some(counter) = counted_by_next {
+            *numbering_counter = counter;
+        }
         let joined = self.joined_render.take();
         if let Err(error) = result {
             return Some(Err(error));
