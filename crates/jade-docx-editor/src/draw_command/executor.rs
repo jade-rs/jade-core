@@ -874,7 +874,11 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    if text.requires_windows_control_paint() {
+    if text.requires_windows_control_paint()
+        || (style.literal_soft_hyphen
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+    {
         return execute_windows_control_text(context, text, x, y, style, fonts, glyphs, font_state);
     }
     execute_text_run_with_font_state(
@@ -910,7 +914,7 @@ fn execute_windows_control_text<P: Painter>(
     // Word paints only the separate line-end dash when that break is used.
     // Passing U+00AD to Skia's glyph batch paints its font glyph as another
     // dash, including on lines where no discretionary break was taken.
-    let has_soft_hyphen = text.has_soft_hyphen();
+    let has_soft_hyphen = text.has_soft_hyphen() || style.literal_soft_hyphen;
     let has_zero_width_controls = text.has_zero_width_controls();
     let has_arabic = text.has_arabic();
     let text: &str = text;
@@ -926,10 +930,9 @@ fn execute_windows_control_text<P: Painter>(
         let mut normalized = String::with_capacity(text.len());
         for (offset, character) in text.char_indices() {
             remap[offset] = normalized.len();
-            normalized.push(if character == '\u{ad}' {
-                '-'
-            } else {
-                character
+            normalized.push(match character {
+                '\u{ad}' | '\u{2011}' => '-',
+                character => character,
             });
             remap[offset + character.len_utf8()] = normalized.len();
         }

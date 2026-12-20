@@ -626,6 +626,8 @@ mod section_tests;
 mod structure;
 mod table;
 #[cfg(test)]
+mod windows_layout_rule_tests;
+#[cfg(test)]
 mod windows_line_box_tests;
 pub(crate) use table::windows_nested_resize_grid;
 #[cfg(test)]
@@ -3767,26 +3769,18 @@ fn resolve_paragraph_borders(
             return None;
         }
         let kind = parse_border_kind(edge.val.as_ref());
-        let width_px = match (windows, kind) {
-            (true, kind)
-                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
-            {
-                edge.size_eighths
-                    .map_or(0.0, |size| points_to_px(size.max(2) as f32 / 8.0))
+        let width_px = if windows {
+            let width =
+                points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge));
+            // Word's vertical double rules occupy three separately
+            // quantized lanes: two strokes and their gap.
+            if kind == BorderKind::Double && vertical_side && width > 0.0 {
+                3.0 * windows_word_dash_width_px(width / 3.0)
+            } else {
+                width
             }
-            (true, BorderKind::Double) => {
-                let width = points_to_px(
-                    jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge),
-                );
-                // Word's vertical double rules occupy three separately
-                // quantized lanes: two strokes and their gap.
-                if vertical_side && width > 0.0 {
-                    3.0 * windows_word_dash_width_px(width / 3.0)
-                } else {
-                    width
-                }
-            }
-            _ => border_edge_width_px(edge.size_eighths),
+        } else {
+            border_edge_width_px(edge.size_eighths)
         };
         Some(ResolvedBorderEdge {
             width_px,
@@ -26819,6 +26813,7 @@ where
         let render_deleted_number = render_changes && paragraph_deleted;
         let mut numbering_first_line_offset = 0.0_f64;
         let mut pending_numbering: Option<PendingNumberingRender> = None;
+        let mut windows_tall_label = false;
 
         if let Some(props) = &paragraph.properties {
             if let Some(numbering) = &props.numbering {
@@ -26882,6 +26877,17 @@ where
                             level_info.as_ref().and_then(|info| info.run_props.clone()),
                             paragraph_fallback_run_props.as_ref(),
                         );
+                        windows_tall_label = paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                            && level_info
+                                .as_ref()
+                                .and_then(|info| info.run_props.as_ref()?.font_size)
+                                .is_some_and(|label| {
+                                    paragraph_fallback_run_props
+                                        .as_ref()
+                                        .and_then(|props| props.font_size)
+                                        .is_none_or(|text| label > text)
+                                });
                         let suffix_space = level_info
                             .as_ref()
                             .is_some_and(|info| info.suffix.as_deref() == Some("space"));
@@ -26889,6 +26895,18 @@ where
                             .runs
                             .iter()
                             .find_map(|run| Self::first_grapheme(&run.text));
+                        let level_indent =
+                            level_info.as_ref().and_then(|info| info.indent.as_ref());
+                        if let Some(first_line) =
+                            jade_docx_layout::line_wrap::numbering_level_first_line_px(
+                                &paragraph_style,
+                                props.indent.as_ref(),
+                                level_indent.and_then(|indent| indent.first_line),
+                                level_indent.and_then(|indent| indent.hanging),
+                            )
+                        {
+                            paragraph_style.first_line_indent = first_line;
+                        }
                         let numbering_context = NumberingTextContext {
                             margin_line_number: false,
                             paragraph_style: Some(&paragraph_style),
@@ -26904,8 +26922,6 @@ where
                             }
                         }
 
-                        let level_indent =
-                            level_info.as_ref().and_then(|info| info.indent.as_ref());
                         let tab_base_x = x;
                         let origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
                             x,
@@ -26984,6 +27000,11 @@ where
                             } else {
                                 old_number_text.clone().unwrap_or_default()
                             };
+                            let display_text = Self::numbering_label_with_suffix(
+                                display_text,
+                                suffix_space,
+                                &paragraph_style,
+                            );
                             let mut numbering_span_width = 0.0;
                             if let Some(old_text) = deleted_text.as_deref() {
                                 let mut deleted_props =
@@ -27105,6 +27126,22 @@ where
                 )?;
                 paragraph_style.numbering_border_box =
                     Some(((-top).max(0.0), (top + height).max(0.0)));
+            }
+            // Grid and minimum spacing take the label's ascent on their own
+            // paths.
+            if windows_tall_label
+                && paragraph_style.numbering_border_box.is_none()
+                && paragraph_style.word_grid_line_sizing.is_none()
+                && paragraph_style.word_proportional_line_sizing.is_none()
+            {
+                if let Some(numbering) = pending_numbering
+                    .as_ref()
+                    .filter(|numbering| numbering.picture.is_none())
+                {
+                    paragraph_style.numbering_border_box = self
+                        .windows_tall_label_ascent(paragraph, numbering)
+                        .map(|(label, extra)| (label, (line_height + extra - label).max(0.0)));
+                }
             }
         }
 
@@ -29961,7 +29998,12 @@ where
                     .unwrap_or(content_height)
                     .max(line_height)
             } else {
-                line_height
+                // A bare label taller than the mark: see
+                // `windows_tall_label_ascent`.
+                paragraph_style
+                    .numbering_border_box
+                    .filter(|_| windows_tall_label && !framed_numbering)
+                    .map_or(line_height, |(above, below)| above + below)
             };
             // An empty paragraph still owns a real line box. When it carries
             // `w:keepNext`, Word moves that line with the following paragraph's
@@ -34612,14 +34654,16 @@ where
 
                 let mut opportunities = BumpVec::new_in(&render_pass_arena);
                 for (segment_index, prepared) in prepared_segments.iter().enumerate() {
-                    if prepared.segment.start < from_offset {
+                    if prepared.segment.end <= from_offset {
                         continue;
                     }
                     for (glyph_index, step) in prepared.glyph_steps.iter().enumerate() {
-                        if jade_docx_layout::line_wrap::is_justification_space(
-                            step.text(&prepared.segment.text),
-                            paragraph_style.word_platform,
-                        ) {
+                        if prepared.segment.start + step.text_start as usize >= from_offset
+                            && jade_docx_layout::line_wrap::is_justification_space(
+                                step.text(&prepared.segment.text),
+                                paragraph_style.word_platform,
+                            )
+                        {
                             opportunities.push((segment_index, glyph_index));
                         }
                     }
@@ -36094,9 +36138,14 @@ where
                                 borders
                                     .closing_edge_extent()
                                     .filter(|_| {
+                                        // Word for Windows fits the bottom
+                                        // rule and its space with the last
+                                        // line of any bordered paragraph.
                                         borders.incoming.is_some()
                                             || flexible_fit_line.is_some()
                                             || manual_line_picture_borders.is_some()
+                                            || paragraph_style.word_platform
+                                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                                     })
                                     .map(|extent| {
                                         // Reserve the closing edge with the fitting
@@ -36172,7 +36221,6 @@ where
                                     && mixed_picture_breaks
                                     && is_picture_break(break_kind)
                                     || !before_content
-                                        && self.column_layout.count() > 1
                                         && paragraph_style.word_platform
                                             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows))
                     {
@@ -36949,6 +36997,23 @@ where
                 justify,
             );
             line_layout.start_x = line_start_x;
+            // A centred or right-aligned line moves its tabs with it.
+            let shifted_leaders = (pending_leaders.peek().is_some()
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !paragraph_style.bidi)
+                .then_some(line_start_x - (base_x + first_line_offset))
+                .filter(|offset| offset.abs() > 1e-6)
+                .map(|offset| {
+                    wrapped_line
+                        .leaders
+                        .iter()
+                        .map(|leader| leader.shifted(offset))
+                        .collect::<Vec<_>>()
+                });
+            if let Some(leaders) = &shifted_leaders {
+                pending_leaders = leaders.iter().peekable();
+            }
 
             let mut positions = Vec::with_capacity(segment_count);
             let mut inline_image_draws: Vec<(usize, &RunImage, f64, f64, f64, f64)> = Vec::new();
@@ -37164,7 +37229,16 @@ where
                     };
                 let remaining_extra =
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
-                let extra_per_gap = if justify && segment_count > 1 && justification_start == 0 {
+                // Word for Windows leaves a Western line without an ordinary
+                // space at its natural width, whatever runs it is made of.
+                let windows_western_line = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && !paragraph_style.enable_line_break_rules;
+                let extra_per_gap = if justify
+                    && segment_count > 1
+                    && justification_start == 0
+                    && !windows_western_line
+                {
                     remaining_extra / (segment_count - 1) as f64
                 } else {
                     0.0
@@ -42646,6 +42720,17 @@ where
             return Ok(None);
         };
         let tab_base_x = x;
+        if let Some(first_line) = jade_docx_layout::line_wrap::numbering_level_first_line_px(
+            paragraph_style,
+            props.indent.as_ref(),
+            level_info
+                .indent
+                .as_ref()
+                .and_then(|indent| indent.first_line),
+            level_info.indent.as_ref().and_then(|indent| indent.hanging),
+        ) {
+            paragraph_style.first_line_indent = first_line;
+        }
         let origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
             x,
             paragraph_style.first_line_indent,
@@ -42680,6 +42765,8 @@ where
             Self::merge_numbering_run_props(level_info.run_props.clone(), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
         let suffix_space = level_info.suffix.as_deref() == Some("space");
+        let display_text =
+            Self::numbering_label_with_suffix(display_text, suffix_space, paragraph_style);
         let following_grapheme = paragraph
             .runs
             .iter()
@@ -48037,6 +48124,35 @@ where
         ascent
     }
 
+    /// The ascent of a list label that stands taller than the text, and how
+    /// much taller it is. Word for Windows 16.0.19127 lowers the baseline by
+    /// that difference and adds it once to the line, whatever its `w:line`
+    /// multiple; the label's descent adds nothing. 12pt text moves down 1.9,
+    /// 5.7 and 11.2pt beside 14, 18 and 24pt labels.
+    fn windows_tall_label_ascent(
+        &self,
+        paragraph: &Paragraph,
+        numbering: &PendingNumberingRender,
+    ) -> Option<(f64, f64)> {
+        let label = self.numbering_first_line_ascent(numbering)?;
+        let run = paragraph.runs.iter().find(|run| !run.text.is_empty());
+        let props = match run {
+            Some(run) => self.effective_run_properties(paragraph, run.properties.as_ref()),
+            None => self.paragraph_numbering_fallback_props(paragraph),
+        };
+        let style = self.resolve_applied_run_style_cached(props.as_ref());
+        let grapheme = run
+            .and_then(|run| Self::first_grapheme(&run.text))
+            .unwrap_or("0");
+        let descriptor = style.resolved.descriptor_for_grapheme(
+            grapheme,
+            jade_docx_layout::line_wrap::classify_script(grapheme),
+        );
+        let text = jade_docx_layout::line_metrics::word_numbering_font_ascent_px(descriptor)?;
+        let extra = label - text;
+        (extra > 0.0).then_some((label, extra))
+    }
+
     /// Content top offset and height of an empty paragraph's line. A numbered
     /// one holds its label; where text lines take Word's line box per face
     /// (`word_line_box`), so does the label, over every glyph including its
@@ -48390,6 +48506,23 @@ where
             Some("right" | "end") => anchor_x - marker_width,
             _ => anchor_x,
         }
+    }
+
+    /// Word for Windows separates the text with the level's `w:suff` space
+    /// even where the label itself is empty (`w:numFmt w:val="none"`).
+    fn numbering_label_with_suffix(
+        label: String,
+        suffix_space: bool,
+        paragraph_style: &ParagraphStyle,
+    ) -> String {
+        if suffix_space
+            && label.is_empty()
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return " ".to_owned();
+        }
+        label
     }
 
     fn numbering_text_for_tab_measurement<'a>(
@@ -57462,7 +57595,8 @@ impl ElementIndexSet {
 ///   paragraph).
 ///
 /// Only directly consecutive `Paragraph` elements are considered "adjacent";
-/// an intervening table breaks adjacency. Style identity compares the resolved
+/// an intervening table breaks adjacency, except in Word for Windows
+/// ([`windows_contextual_spacing_beside_table`]). Style identity compares the resolved
 /// `w:pStyle` (two default/`None` paragraphs count as identical).
 /// Body element indices whose paragraph shares a border box with the
 /// paragraph right after it ([`word_paragraphs_share_border_box`]).
@@ -57561,29 +57695,78 @@ fn contextual_spacing_suppression_at(
     html_auto_spacing: bool,
 ) -> (bool, bool) {
     let Some((upper, lower)) = adjacent_paragraphs(elements, upper_index) else {
-        return (false, false);
+        return windows_contextual_spacing_beside_table(elements, upper_index);
     };
     let (html_before, html_after) = if html_auto_spacing {
         html_auto_spacing_suppression(upper, lower)
     } else {
         (false, false)
     };
-    let upper_style = upper.properties.as_ref().and_then(|p| p.style.as_deref());
-    let lower_style = lower.properties.as_ref().and_then(|p| p.style.as_deref());
-    if upper_style != lower_style {
+    if !same_paragraph_style(upper, lower) {
         return (html_before, html_after);
     }
-    let contextual = |paragraph: &Paragraph| {
-        paragraph
-            .properties
-            .as_ref()
-            .and_then(|p| p.contextual_spacing)
-            .unwrap_or(false)
-    };
     (
-        contextual(lower) || html_before,
-        contextual(upper) || html_after,
+        paragraph_is_contextual(lower) || html_before,
+        paragraph_is_contextual(upper) || html_after,
     )
+}
+
+fn paragraph_style_id(paragraph: &Paragraph) -> Option<&str> {
+    paragraph.properties.as_ref()?.style.as_deref()
+}
+
+fn same_paragraph_style(upper: &Paragraph, lower: &Paragraph) -> bool {
+    paragraph_style_id(upper) == paragraph_style_id(lower)
+}
+
+/// Whether `paragraph` declares `w:contextualSpacing`.
+fn paragraph_is_contextual(paragraph: &Paragraph) -> bool {
+    paragraph
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.contextual_spacing)
+        .unwrap_or(false)
+}
+
+/// Word for Windows takes the neighbours of `w:contextualSpacing` in document
+/// order across table edges: the paragraph above a table is followed by the
+/// first paragraph of its first cell. The one below it follows the mark that
+/// ends the last row, which has the default style.
+fn windows_contextual_spacing_beside_table(
+    elements: &[BodyElement],
+    upper_index: usize,
+) -> (bool, bool) {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return (false, false);
+    }
+    // Paragraphs outside the body have no element index of their own.
+    let Some(lower_index) = upper_index.checked_add(1) else {
+        return (false, false);
+    };
+    match (elements.get(upper_index), elements.get(lower_index)) {
+        (Some(BodyElement::Paragraph(upper)), Some(BodyElement::Table(lower))) => (
+            false,
+            paragraph_is_contextual(upper)
+                && table_first_paragraph(lower)
+                    .is_some_and(|lower| same_paragraph_style(upper, lower)),
+        ),
+        (Some(BodyElement::Table(_)), Some(BodyElement::Paragraph(lower))) => (
+            paragraph_is_contextual(lower) && paragraph_style_id(lower).is_none(),
+            false,
+        ),
+        _ => (false, false),
+    }
+}
+
+/// The first paragraph of a table in document order.
+fn table_first_paragraph(table: &Table) -> Option<&Paragraph> {
+    match table.rows.first()?.cells.first()?.blocks.first()? {
+        BodyElement::Paragraph(paragraph) => Some(paragraph),
+        BodyElement::Table(nested) => table_first_paragraph(nested),
+        BodyElement::Math(_) => None,
+    }
 }
 
 /// The paragraph's spacing, when it has any.
@@ -70905,6 +71088,7 @@ mod tests {
             properties: None,
             glyph_advance: 4.0,
             glyph_positions: jade_docx_layout::line_wrap::tab_leader_positions(start_x, end_x, 4.0),
+            page_grid_end_x: None,
         }
     }
 

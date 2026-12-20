@@ -301,6 +301,9 @@ struct LineLayout {
     /// Automatic hyphenation ended the line with a hyphen this wide, already
     /// part of its last glyph's advance (as in body paragraphs).
     hyphen: Option<f64>,
+    /// Tab leaders as Word for Windows paints them, measured from the start
+    /// of the line's text.
+    tab_leaders: Option<Rc<[TabLeaderSegment]>>,
 }
 
 impl LineLayout {
@@ -650,6 +653,9 @@ struct CollectedCellFloats {
 #[derive(Clone, Debug)]
 struct CellNumbering {
     left_inset: f64,
+    /// How far a label taller than the text lowers the first line
+    /// ([`CanvasRenderer::windows_tall_label_ascent`]).
+    tall_label_extra: f64,
     style: ParagraphStyle,
     marker: PendingNumberingRender,
 }
@@ -2104,12 +2110,119 @@ struct LayoutConfig {
     word_modern_border_insets: bool,
     windows_legacy_spaced_text_margins: bool,
     word_mac_bidi_alignment: bool,
+    /// Word for Windows spreads a justified line that ends in a manual break
+    /// (no `doNotExpandShiftReturn`).
+    expands_shift_return: bool,
     /// Auto paragraph spacing collapses like HTML margins (no
     /// `doNotUseHTMLParagraphAutoSpacing`).
     html_auto_spacing: bool,
+    cell_contextual_spacing: CellContextualSpacing,
     override_table_style_font_size: bool,
     /// The document's automatic hyphenation, which cell text takes too.
     hyphenation: jade_docx_reader::HyphenationSettings,
+}
+
+/// The cell paragraphs whose space before or after Word for Windows drops for
+/// `w:contextualSpacing`, by paragraph address. Cells do not bound the
+/// comparison: the last paragraph of a cell is followed by the first one of
+/// the next cell. The last one of a row is followed by the mark that ends the
+/// row, which has the default style: `StyleA` paragraphs keep their space from
+/// one row to the next, paragraphs without `w:pStyle` drop it.
+#[derive(Default)]
+struct CellContextualSpacing {
+    before: rustc_hash::FxHashSet<usize>,
+    after: rustc_hash::FxHashSet<usize>,
+}
+
+/// What stands before a cell paragraph in document order.
+#[derive(Clone, Copy)]
+enum ContextualNeighbour<'a> {
+    Paragraph(&'a Paragraph),
+    RowEnd,
+}
+
+impl CellContextualSpacing {
+    /// `above` is the block before the table in its story.
+    fn for_table(table: &Table, above: Option<&BodyElement>) -> Self {
+        let mut spacing = Self::default();
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            let mut previous = above.and_then(|block| match block {
+                BodyElement::Paragraph(paragraph) => {
+                    Some(ContextualNeighbour::Paragraph(paragraph))
+                }
+                BodyElement::Table(_) => Some(ContextualNeighbour::RowEnd),
+                BodyElement::Math(_) => None,
+            });
+            spacing.visit_table(table, &mut previous);
+        }
+        spacing
+    }
+
+    fn visit_table<'a>(
+        &mut self,
+        table: &'a Table,
+        previous: &mut Option<ContextualNeighbour<'a>>,
+    ) {
+        for row in &table.rows {
+            for block in row.cells.iter().flat_map(|cell| &cell.blocks) {
+                match block {
+                    BodyElement::Paragraph(paragraph) => {
+                        self.visit_pair(*previous, paragraph);
+                        *previous = Some(ContextualNeighbour::Paragraph(paragraph));
+                    }
+                    BodyElement::Table(nested) => self.visit_table(nested, previous),
+                    BodyElement::Math(_) => *previous = None,
+                }
+            }
+            if let Some(ContextualNeighbour::Paragraph(last)) = previous {
+                if super::paragraph_is_contextual(last) && super::paragraph_style_id(last).is_none()
+                {
+                    self.after.insert(*last as *const Paragraph as usize);
+                }
+            }
+            *previous = Some(ContextualNeighbour::RowEnd);
+        }
+    }
+
+    fn visit_pair(&mut self, upper: Option<ContextualNeighbour<'_>>, lower: &Paragraph) {
+        let lower_drops = super::paragraph_is_contextual(lower);
+        match upper {
+            Some(ContextualNeighbour::Paragraph(upper)) => {
+                let upper_drops = super::paragraph_is_contextual(upper);
+                if !(upper_drops || lower_drops) || !super::same_paragraph_style(upper, lower) {
+                    return;
+                }
+                if upper_drops {
+                    self.after.insert(upper as *const Paragraph as usize);
+                }
+                if lower_drops {
+                    self.before.insert(lower as *const Paragraph as usize);
+                }
+            }
+            Some(ContextualNeighbour::RowEnd) => {
+                if lower_drops && super::paragraph_style_id(lower).is_none() {
+                    self.before.insert(lower as *const Paragraph as usize);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn drops_before(&self, paragraph: &Paragraph) -> bool {
+        !self.before.is_empty()
+            && self
+                .before
+                .contains(&(paragraph as *const Paragraph as usize))
+    }
+
+    fn drops_after(&self, paragraph: &Paragraph) -> bool {
+        !self.after.is_empty()
+            && self
+                .after
+                .contains(&(paragraph as *const Paragraph as usize))
+    }
 }
 
 /// Rendered reference marks ("1", "ⅰ", …) keyed by note id, one map per note
@@ -2202,6 +2315,8 @@ impl LayoutConfig {
                 .properties
                 .as_ref()
                 .and_then(|properties| properties.text_alignment.clone()),
+            expand_lines_ending_in_breaks: self.expands_shift_return,
+            in_table_cell: true,
             ..Default::default()
         };
         if let Some(alignment) = paragraph
@@ -2493,6 +2608,10 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
             paragraph_style
                 .use_hanging_indent_tab_stop
                 .hash(&mut style_hasher);
+            paragraph_style
+                .expand_lines_ending_in_breaks
+                .hash(&mut style_hasher);
+            paragraph_style.in_table_cell.hash(&mut style_hasher);
             for stop in &paragraph_style.tab_stops {
                 stop.position_pt.to_bits().hash(&mut style_hasher);
             }
@@ -2528,7 +2647,7 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
             base_offset,
             max_width.max(1.0),
         )?;
-        justify_table_wrapped_lines(&mut lines, max_width, paragraph_style);
+        align_table_wrapped_lines(&mut lines, max_width, paragraph_style);
         let lines: Rc<[WrappedLine]> = lines.into();
         if let (Some(cache), Some(key)) = (cache, key) {
             cache.borrow_mut().insert(key, Rc::clone(&lines));
@@ -2537,7 +2656,7 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
     }
 }
 
-fn justify_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style: &ParagraphStyle) {
+fn align_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style: &ParagraphStyle) {
     if jade_docx_layout::line_wrap::is_justified_alignment(&style.alignment) {
         for index in 0..lines.len() {
             if lines
@@ -2548,10 +2667,11 @@ fn justify_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style:
             }
             lines[index].justify_word_spaces_to_width_with(
                 (max_width - style.line_indent(index) - style.right_indent).max(1.0),
-                style.expand_lines_ending_in_breaks,
+                style,
             );
         }
     }
+    jade_docx_layout::line_wrap::align_lines_on_cell_decimal_stop(lines, max_width, style);
 }
 
 fn layout_cached_horizontal_table_paragraph<P: Painter<Error: PainterError>>(
@@ -3002,10 +3122,36 @@ where
                             left_inset,
                             &mut style,
                         )? {
+                            let label_size = props
+                                .numbering
+                                .as_ref()
+                                .and_then(|numbering| {
+                                    numbering_part
+                                        .get_level_info(numbering.list_id()?, numbering.level?)
+                                })
+                                .and_then(|level| level.run_props.as_ref()?.font_size);
+                            let tall_label_extra = if label_size.is_some()
+                                && style.word_platform
+                                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                                && !style.exact_line_spacing
+                                && style.word_grid_line_sizing.is_none()
+                                && style.word_proportional_line_sizing.is_none()
+                                && style.word_minimum_cell_line_height_px.is_none()
+                                && self
+                                    .paragraph_numbering_fallback_props(paragraph)
+                                    .and_then(|props| props.font_size)
+                                    .is_none_or(|text| label_size.is_some_and(|size| size > text))
+                            {
+                                self.windows_tall_label_ascent(paragraph, &marker)
+                                    .map_or(0.0, |(_, extra)| extra)
+                            } else {
+                                0.0
+                            };
                             config.paragraph_numbering.insert(
                                 paragraph.as_ref() as *const Paragraph as usize,
                                 Rc::new(CellNumbering {
                                     left_inset,
+                                    tall_label_extra,
                                     style,
                                     marker,
                                 }),
@@ -3077,7 +3223,10 @@ where
             ),
             windows_legacy_spaced_text_margins: false,
             word_mac_bidi_alignment: platform == WordLayoutPlatform::Mac,
+            expands_shift_return: platform == WordLayoutPlatform::Windows
+                && self.document_expands_shift_return,
             html_auto_spacing: self.document_html_auto_spacing,
+            cell_contextual_spacing: CellContextualSpacing::for_table(table, None),
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
         };
@@ -3311,6 +3460,21 @@ where
         // paragraph. Without this a footnote inserted in a cell was invisible
         // and its reserved body paragraph had nowhere to render.
         let note_markers = self.provisional_table_note_markers(table, options);
+        // A header or footer story is not at hand here; its tables compare
+        // their cells with each other only.
+        let cell_contextual_spacing = {
+            let body = if self.spacing_scan_from_story {
+                &[]
+            } else {
+                self.spacing_scan_body_elements()
+            };
+            CellContextualSpacing::for_table(
+                table,
+                body_element_index
+                    .checked_sub(1)
+                    .and_then(|above| body.get(above)),
+            )
+        };
         let mut layout_config = LayoutConfig {
             padding_x,
             padding_y,
@@ -3340,11 +3504,15 @@ where
             document_uses_east_asian_layout: self.document_east_asian_rules.use_east_asian_layout,
             word_mac_bidi_alignment: jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
+            expands_shift_return: jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && self.document_expands_shift_return,
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: word_modern_nested_border_frame_enabled(
                 self.document_east_asian_rules.compatibility_mode,
             ),
             html_auto_spacing: self.document_html_auto_spacing,
+            cell_contextual_spacing,
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
         };
@@ -3682,6 +3850,15 @@ where
             }
         };
         let sizing_width = section_frame_width(width_for_sizing);
+        let windows_percentage_inset = (self.column_layout.count() == 1
+            && !windows_legacy_fixed_percentage_table
+            && !windows_rtl_spaced_percentage_grid)
+            .then(|| windows_percentage_frame_inset_px(table))
+            .flatten();
+        let sizing_width = sizing_width - windows_percentage_inset.unwrap_or(0.0);
+        let windows_percentage_grid = windows_percentage_inset.is_some()
+            && (resolve_table_layout_mode(table) == TableLayoutMode::Fixed
+                || table_cells_have_absolute_widths(table));
         let mut column_widths = compute_column_widths(table, column_count, sizing_width);
         let mut windows_fixed_preferred_resized_grid = false;
         let windows_fixed_preferred_width = jade_docx_layout::line_metrics::word_layout_platform()
@@ -3693,6 +3870,7 @@ where
             || windows_legacy_rtl_merged_percentage_grid
             || windows_legacy_fixed_percentage_table
             || windows_fixed_preferred_width
+            || windows_percentage_grid
             || windows_legacy_rtl_percentage_header_grid
             || windows_legacy_autofit_column_table
         {
@@ -4198,6 +4376,14 @@ where
             &mut row_heights,
             true,
         );
+        if !self.spacing_scan_from_story && !at_table_frame_top(self) {
+            if let Some(BodyElement::Table(above)) = body_element_index
+                .checked_sub(1)
+                .and_then(|above| self.spacing_scan_body_elements().get(above))
+            {
+                self.current_y -= windows_shared_table_rule(above, table, compatibility_mode);
+            }
+        }
         let first_visible_row = hidden_rows.iter().position(|hidden| !hidden);
         let table_anchor_page = self.current_page_number;
         let keep_leading_rows = !self.pageless_mode
@@ -6599,6 +6785,16 @@ where
                                         },
                                         false,
                                     );
+                                    self.capture_cell_tab_leaders(
+                                        line,
+                                        paragraph_index,
+                                        line_index,
+                                        CellLinePlacement {
+                                            start_x: text_x,
+                                            top: line_top,
+                                            height: line_height,
+                                        },
+                                    )?;
                                 }
                             }
                             if draw_enabled
@@ -7964,6 +8160,16 @@ where
                                 },
                                 false,
                             );
+                            self.capture_cell_tab_leaders(
+                                line,
+                                capture_paragraph,
+                                line_index,
+                                CellLinePlacement {
+                                    start_x: text_x,
+                                    top: line_top,
+                                    height: line_height,
+                                },
+                            )?;
                         }
                     }
                     if !matches!(cell.text_direction, Some(TextDirection::LrTbV)) {
@@ -8800,8 +9006,22 @@ where
         if guides.is_empty() {
             return;
         }
+        let line = self.cell_guide_line(placement, vertical);
+        for guide in guides {
+            self.capture_ruby_guide(
+                guide.baseline,
+                &guide.glyphs,
+                paragraph_index,
+                line_index,
+                &line,
+            );
+        }
+    }
+
+    /// The line that carries generated text of a cell line in a capture.
+    fn cell_guide_line(&self, placement: CellLinePlacement, vertical: bool) -> SelectionLineLayout {
         let absolute_top = self.page_offset_y + placement.top;
-        let line = SelectionLineLayout {
+        SelectionLineLayout {
             top: placement.top,
             absolute_top,
             height: placement.height,
@@ -8819,15 +9039,6 @@ where
             column_index: self.column_index,
             vertical,
             vertical_reversed: false,
-        };
-        for guide in guides {
-            self.capture_ruby_guide(
-                guide.baseline,
-                &guide.glyphs,
-                paragraph_index,
-                line_index,
-                &line,
-            );
         }
     }
 
@@ -9188,10 +9399,74 @@ where
                 decorations,
             )?;
         }
+        self.draw_cell_tab_leaders(context, paragraph, line, start_x, text_y, default_color)?;
         let guides =
             self.draw_horizontal_cell_ruby(paragraph, line, start_x, text_y, default_color)?;
         self.draw_line_hyphen(context, paragraph, line, start_x, text_y, default_color)?;
         Ok(guides)
+    }
+
+    fn draw_cell_tab_leaders<P: Painter<Error: PainterError>>(
+        &self,
+        context: &P,
+        paragraph: &CellParagraph,
+        line: &LineLayout,
+        start_x: f64,
+        text_y: f64,
+        default_color: &str,
+    ) -> Result<(), JsValue> {
+        let Some(leaders) = line.tab_leaders.as_deref() else {
+            return Ok(());
+        };
+        for leader in leaders {
+            let properties = leader.properties.as_deref();
+            let style = self.resolve_applied_run_style_cached(properties);
+            context.set_font(&style.resolved.font_descriptor_latin_ascii);
+            self.reset_font_state();
+            let background = table_run_background(properties);
+            let color = self.resolve_text_fill_color_on_background(
+                properties
+                    .and_then(|properties| properties.color.as_deref())
+                    .unwrap_or(default_color),
+                background.as_deref().or(paragraph.background.as_deref()),
+            );
+            context.set_fill_style_str(color.as_ref());
+            self.draw_tab_leader(context, &leader.shifted(start_x), text_y, &style)?;
+            self.reset_font_state();
+            self.reset_fill_style_state();
+        }
+        Ok(())
+    }
+
+    fn capture_cell_tab_leaders(
+        &mut self,
+        line: &LineLayout,
+        paragraph_index: usize,
+        line_index: usize,
+        placement: CellLinePlacement,
+    ) -> Result<(), JsValue> {
+        let Some(leaders) = line
+            .tab_leaders
+            .as_ref()
+            .filter(|_| self.auxiliary_story_capture_mode.enabled())
+        else {
+            return Ok(());
+        };
+        let leaders = Rc::clone(leaders);
+        let selection_line = self.cell_guide_line(placement, false);
+        let baseline = placement.top + line.word_baseline_offset.unwrap_or(placement.height);
+        for leader in leaders.iter() {
+            let style = self.resolve_applied_run_style_cached(leader.properties.as_deref());
+            self.capture_tab_leader(
+                &leader.shifted(placement.start_x),
+                &style,
+                baseline,
+                paragraph_index,
+                line_index,
+                &selection_line,
+            )?;
+        }
+        Ok(())
     }
 
     /// Paint one guide across all runs of its base, using the shared ruby
@@ -9864,6 +10139,7 @@ where
         let lines = if paragraph.lines.is_empty() {
             vec![LineLayout {
                 hyphen: None,
+                tab_leaders: None,
                 min_advance: 0.0,
                 shorter_line_advance: 0.0,
                 left_inset: 0.0,
@@ -11420,15 +11696,7 @@ fn table_default_horizontal_padding_px(
     use jade_docx_layout::line_metrics::WordLayoutPlatform;
     let authored = match platform {
         WordLayoutPlatform::Mac => table.node_id.is_some(),
-        WordLayoutPlatform::Windows => {
-            // The Windows percentage-grid path measures against a text frame
-            // that includes the original fallback margins.
-            table.style.contains_key("ooxml-table")
-                && !table
-                    .style
-                    .get("width")
-                    .is_some_and(|width| width.trim().ends_with('%'))
-        }
+        WordLayoutPlatform::Windows => table.style.contains_key("ooxml-table"),
     };
     if table.resolved_style.is_none() && authored {
         return points_to_px(UNSTYLED_CELL_HORIZONTAL_PADDING_PT);
@@ -13253,6 +13521,26 @@ impl WindowsPositiveSpacingGrid {
         })
     }
 
+    /// The width of a table whose cells keep `widths` between the gutters.
+    fn widened_width(&self, widths: &[f64]) -> f64 {
+        widths.iter().sum::<f64>() + 2.0 * (widths.len() + 1) as f64 * self.spacing
+    }
+
+    /// Without a `w:tblW` to share, every cell keeps its own width and the
+    /// gutters widen the table: 156pt cells with 3pt spacing stand 162pt
+    /// apart, and 75 and 150pt ones with 6pt spacing 87 and 162pt.
+    fn widen(&self, widths: &mut [f64]) -> f64 {
+        let width = self.widened_width(widths);
+        let slot_scale = spacing_slot_scale(width, self.spacing, 0.0, 0.0, 0.0, 0.0);
+        if !width.is_finite() || slot_scale <= f64::EPSILON {
+            return widths.iter().sum();
+        }
+        for column in widths.iter_mut() {
+            *column = (*column + 2.0 * self.spacing) / slot_scale;
+        }
+        width
+    }
+
     fn adjust(&self, widths: &mut [f64], unbreakable: Option<&[f64]>) {
         let width: f64 = widths.iter().sum();
         if !width.is_finite() || width <= f64::EPSILON || widths.len() != self.chrome.len() {
@@ -14031,7 +14319,7 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
     if matches!(mode, TableLayoutMode::Fixed) {
         // Fixed layout deliberately ignores cell contents. Avoid a full-table
         // measurement pass that cannot affect the declared grid.
-        let table_width = apply_table_layout_width_with_content_constraints(
+        let mut table_width = apply_table_layout_width_with_content_constraints(
             column_widths,
             available_width,
             mode,
@@ -14041,7 +14329,11 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
         if let Some(grid) =
             WindowsPositiveSpacingGrid::resolve(table, column_widths.len(), default_padding_x)
         {
-            grid.adjust(column_widths, None);
+            if table_has_automatic_width(table) {
+                table_width = grid.widen(column_widths);
+            } else {
+                grid.adjust(column_widths, None);
+            }
         }
         return Ok((table_width, NaturalParagraphLayoutCache::default()));
     }
@@ -14211,6 +14503,13 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
         &content_widths.preferred,
     );
     if let Some(grid) = &content_widths.positive_spacing_grid {
+        if table_has_automatic_width(table)
+            && table_cells_have_absolute_widths(table)
+            && grid.widened_width(column_widths) <= available_width
+        {
+            let table_width = grid.widen(column_widths);
+            return Ok((table_width, content_widths.natural_paragraph_layouts));
+        }
         grid.adjust(column_widths, Some(&content_widths.unbreakable));
     }
     Ok((table_width, content_widths.natural_paragraph_layouts))
@@ -14283,10 +14582,18 @@ fn word_mac_shrink_autofit_to_words(
 /// word-compat-comprehensive columns, printing a 3312-twip
 /// grid as its cells' 2160, 3744 and 3744 twips. Returns those widths in px.
 fn word_stale_grid_cell_widths(table: &Table, column_count: usize) -> Option<Vec<f64>> {
-    if !matches!(resolve_table_layout_mode(table), TableLayoutMode::Autofit)
-        || table.columns.len() != column_count
-        || column_count == 0
-    {
+    // Word for Windows 16.0.19127 does the same in a fixed-layout table of
+    // automatic width: cells of 1500, 3000 and 1500 twips over a 3120-twip
+    // grid are 75, 150 and 75pt wide.
+    let cells_size_layout = match resolve_table_layout_mode(table) {
+        TableLayoutMode::Autofit => true,
+        TableLayoutMode::Fixed => {
+            jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && absolute_table_width(table).is_none()
+        }
+    };
+    if !cells_size_layout || table.columns.len() != column_count || column_count == 0 {
         return None;
     }
     let mut cell_widths: Vec<Option<f64>> = vec![None; column_count];
@@ -14324,6 +14631,48 @@ fn word_stale_grid_cell_widths(table: &Table, column_count: usize) -> Option<Vec
                 .is_none_or(|grid| (grid - cell).abs() > cell * 0.05)
         });
     stale.then_some(cell_widths)
+}
+
+/// Whether `table` declares neither an absolute nor a percentage `w:tblW`.
+fn table_has_automatic_width(table: &Table) -> bool {
+    table.style.get("width").is_none_or(|width| {
+        let width = width.trim();
+        !width.ends_with("pt") && !width.ends_with('%')
+    })
+}
+
+/// How much Word for Windows 16.0.19127 takes off the text width before it
+/// resolves a percentage `w:tblW`, in px: the halves of the leading and
+/// trailing rules outside the grid. At 100% of 468pt, three equal columns are
+/// 155pt wide with 3pt rules and 154pt with 6pt ones; at 50% of it, 77pt.
+/// Inner rules and the compatibility mode change nothing. `None` where the
+/// grid was not measured.
+fn windows_percentage_frame_inset_px(table: &Table) -> Option<f64> {
+    let percentage = table.style.get("width")?.trim();
+    percentage.strip_suffix('%')?;
+    let fraction = preferred_width_px(percentage, 1.0)?;
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        || !(fraction > 0.0 && fraction <= 1.0)
+        || table.bidi_visual
+        || table_floats(table)
+        || table
+            .rows
+            .iter()
+            .any(|row| row_uses_separate_cell_borders(row, table))
+    {
+        return None;
+    }
+    Some(leading_cell_border_half_px(table, false) + trailing_cell_border_half_px(table))
+}
+
+/// Whether every cell of `table` gives an absolute `w:tcW`.
+fn table_cells_have_absolute_widths(table: &Table) -> bool {
+    table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .all(cell_has_absolute_preferred_width)
 }
 
 fn word_mac_sizes_without_grid(table: &Table, column_count: usize) -> bool {
@@ -15822,6 +16171,70 @@ fn add_border_extents_with(
         previous = Some((index, last_visible, row_grows_for_borders(row)));
     }
     last_visible
+}
+
+/// The rule two tables in direct succession share in Word for Windows
+/// 16.0.19127, in px: the lower one's top rule lies over the upper one's
+/// bottom rule, and the join is as tall as the wider of the two (3pt for 3pt
+/// and 0.5pt rules in either order, and for two 3pt ones; 6pt for 6pt and
+/// 1pt), whatever the tables' indents, cell margins and row height rules.
+fn windows_shared_table_rule(upper: &Table, lower: &Table, mode: Option<u32>) -> f64 {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        || [upper, lower]
+            .into_iter()
+            .any(|table| table_floats(table) || table.style.contains_key("margin-bottom"))
+    {
+        return 0.0;
+    }
+    let rule = |table: &Table, side: TableBorderSide| -> Option<f64> {
+        let visible = || table.rows.iter().filter(|row| !table_row_is_hidden(row));
+        let row_count = visible().count();
+        let (row_index, row) = if side == TableBorderSide::Top {
+            (0, visible().next()?)
+        } else {
+            (row_count - 1, visible().next_back()?)
+        };
+        if row_uses_separate_cell_borders(row, table)
+            || side == TableBorderSide::Bottom
+                && !row_grows_for_borders(row)
+                && !word_exact_row_hangs_bottom_border(mode)
+        {
+            return None;
+        }
+        let cell_count = row.cells.len();
+        row.cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.vertical_merge.as_deref() != Some("continue"))
+            .map(|(index, cell)| {
+                let format = table.table_style_cell_format(table_style_cell_position(
+                    row, row_index, row_count, index,
+                ));
+                let edges = [
+                    row_index == 0,
+                    row_index + 1 == row_count,
+                    index == 0,
+                    index + 1 == cell_count,
+                ];
+                let name = if side == TableBorderSide::Top {
+                    "top"
+                } else {
+                    "bottom"
+                };
+                visible_border_width(&resolve_cell_border_side(
+                    cell, row, table, &format, name, side, edges, 0.0,
+                ))
+            })
+            .reduce(f64::max)
+    };
+    match (
+        rule(upper, TableBorderSide::Bottom),
+        rule(lower, TableBorderSide::Top),
+    ) {
+        (Some(bottom), Some(top)) => bottom.min(top),
+        _ => 0.0,
+    }
 }
 
 /// Moves a row out of the prepared table for drawing: later rows never read
@@ -18285,7 +18698,7 @@ fn mark_vertical_border_joins(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum TableBorderSide {
     Top,
     Bottom,
@@ -18854,8 +19267,12 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
     let cell_spacing = resolve_cell_spacing_px(row, table);
     let separated = row_uses_separate_cell_borders(row, table);
     let total_columns = column_widths.len();
-    let fit_on_glyph_advances =
-        windows_absolute_width_table(table) || natural_paragraph_layouts.fit_on_glyph_advances;
+    // Word for Windows fits cell text by its advances: a glyph's ink past its
+    // advance does not wrap the word (`Single gamma kappa rho omega`, 154.6pt,
+    // stays on one line in a 156pt cell).
+    let fit_on_glyph_advances = natural_paragraph_layouts.fit_on_glyph_advances
+        || jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     let slot_scale = table_row_slot_scale(table, row, row_index, row_count, column_widths);
     if column_index > total_columns {
         column_index = total_columns;
@@ -19515,29 +19932,34 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             || cell
                                 .text_direction
                                 .is_some_and(direction_requires_vertical_stack);
-                        let before =
-                            if !uses_paragraph_spacing || suppress_before.contains(&block_index) {
-                                0.0
-                            } else {
-                                jade_docx_layout::text_extract::spacing_before_px_on_grid(
-                                    paragraph,
-                                    line_height_points,
-                                    config.spacing_grid_pitch_pt,
-                                )
-                            };
-                        let after =
-                            if !uses_paragraph_spacing || suppress_after.contains(&block_index) {
-                                0.0
-                            } else {
-                                jade_docx_layout::text_extract::spacing_after_px_on_grid(
-                                    paragraph,
-                                    line_height_points,
-                                    config.spacing_grid_pitch_pt,
-                                )
-                            };
+                        let before = if !uses_paragraph_spacing
+                            || suppress_before.contains(&block_index)
+                            || config.cell_contextual_spacing.drops_before(paragraph)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_before_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                config.spacing_grid_pitch_pt,
+                            )
+                        };
+                        let after = if !uses_paragraph_spacing
+                            || suppress_after.contains(&block_index)
+                            || config.cell_contextual_spacing.drops_after(paragraph)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                config.spacing_grid_pitch_pt,
+                            )
+                        };
                         // Adjacent paragraph margins collapse to their maximum;
                         // the preceding block has already reserved its after space.
-                        cell_paragraph.spacing_before = (before - previous_after).max(0.0);
+                        cell_paragraph.spacing_before = (before - previous_after).max(0.0)
+                            + numbering.map_or(0.0, |numbering| numbering.tall_label_extra);
                         cell_paragraph.spacing_after = after;
                         if let Some(borders) = paragraph
                             .properties
@@ -19767,9 +20189,21 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
         column_index = (start + span).min(total_columns);
     }
 
-    if !separated
+    // Word for Windows 16.0.19127: one cell's `w:tcMar` top of 10pt moves
+    // the first line of every cell in the row down 10pt, and a bottom of 15pt
+    // adds 15pt to the row even under a cell that is not the tallest.
+    let windows_row_margins = !separated
         && jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && row.cells.iter().any(|cell| {
+            cell.margins
+                .as_ref()
+                .is_some_and(|margins| margins.top.is_some() || margins.bottom.is_some())
+        });
+    if !separated
+        && (windows_row_margins
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
         && layouts.iter().all(|cell| {
             cell.vertical_merge.is_none()
                 && !cell.text_direction.is_some_and(|direction| {
@@ -19873,7 +20307,16 @@ pub(crate) fn windows_nested_resize_grid(
         };
         let default_x = table_default_horizontal_padding_px(table, WordLayoutPlatform::Windows);
         if let Some(spaced) = WindowsPositiveSpacingGrid::resolve(table, count, default_x) {
-            spaced.adjust(&mut widths, None);
+            if depth == 0
+                && table_has_automatic_width(table)
+                && (resolve_table_layout_mode(table) == TableLayoutMode::Fixed
+                    || table_cells_have_absolute_widths(table)
+                        && spaced.widened_width(&widths) <= available)
+            {
+                spaced.widen(&mut widths);
+            } else {
+                spaced.adjust(&mut widths, None);
+            }
         }
         let row = &table.rows[row_index];
         let cell = &row.cells[cell_index];
@@ -21673,6 +22116,7 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
 
     LineLayout {
         hyphen: line.hyphen.map(|hyphen| hyphen.width),
+        tab_leaders: None,
         left_inset: 0.0,
         right_inset: 0.0,
         text,
@@ -22190,7 +22634,7 @@ fn layout_horizontal_paragraph_with_run_styles_context_offset<C: LineWrapContext
         base_offset,
         max_width.max(1.0),
     )?;
-    justify_table_wrapped_lines(&mut wrapped, max_width, paragraph_style);
+    align_table_wrapped_lines(&mut wrapped, max_width, paragraph_style);
     Ok(horizontal_cell_paragraph_from_wrapped_lines(
         text,
         line_height,
@@ -22464,6 +22908,18 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
             }
             line.left_inset = paragraph_style.line_indent(index);
             line.right_inset = paragraph_style.right_indent;
+            if !wrapped.leaders.is_empty()
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                line.tab_leaders = Some(
+                    wrapped
+                        .leaders
+                        .iter()
+                        .map(|leader| leader.shifted(-line.left_inset))
+                        .collect(),
+                );
+            }
             let leading_share = match paragraph_style.text_alignment.as_deref() {
                 Some("top") => Some(0.0),
                 Some("center") => Some(0.5),
@@ -22553,6 +23009,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
     if lines.is_empty() {
         lines.push(LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: paragraph_style.line_indent(0),
@@ -22621,6 +23078,7 @@ fn empty_cell_paragraph(line_height: f64) -> CellParagraph {
         align: None,
         lines: Rc::new(vec![LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: 0.0,
@@ -23572,6 +24030,7 @@ mod tests {
         // Retained Windows Word16.0.19127.20936 origins: 50%=128.06pt,
         // 100%=72.024pt. Independent Mac originals are128.16pt and72.0pt.
         // The authored grid does not determine the percentage.
+        // The originals take their cell margins from the `TableNormal` style.
         for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
             set_word_layout_platform(platform);
             for (percentage, spacing, windows_x, mac_x) in [
@@ -23596,7 +24055,7 @@ mod tests {
                         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
                         <w:tbl><w:tblPr><w:tblW w:w="{percentage}" w:type="pct"/><w:jc w:val="center"/><w:tblCellSpacing w:w="{spacing}" w:type="dxa"/>
                         {borders}
-                        <w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="{saved_grid}"/></w:tblGrid>
+                        <w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="{saved_grid}"/></w:tblGrid>
                         <w:tr><w:trPr><w:trHeight w:val="620" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>
                         <w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr><w:pgSz w:w="11906" w:h="8000"/>
                         <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="480"/>
@@ -24610,7 +25069,9 @@ mod tests {
                 windows_legacy_spaced_text_margins: false,
                 word_modern_border_insets: false,
                 word_mac_bidi_alignment: false,
+                expands_shift_return: false,
                 html_auto_spacing: true,
+                cell_contextual_spacing: CellContextualSpacing::default(),
                 override_table_style_font_size: false,
                 hyphenation: Default::default(),
                 styles_part: None,
@@ -24725,7 +25186,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -24754,6 +25217,105 @@ mod tests {
             )
             .unwrap();
             assert_eq!(layout.lines[0].text, expected_first_line, "{alignment}");
+        }
+    }
+
+    #[test]
+    fn windows_cells_spread_justified_lines_that_end_in_a_manual_break() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let context = FixedWidthWrapContext::new();
+        let text = "ab cd\nef gh";
+        for expand in [true, false] {
+            let style = ParagraphStyle {
+                alignment: "both".into(),
+                word_platform: WordLayoutPlatform::Windows,
+                expand_lines_ending_in_breaks: expand,
+                ..ParagraphStyle::default()
+            };
+            let layout = layout_horizontal_paragraph_with_run_styles_context(
+                &context,
+                text,
+                90.0,
+                20.0,
+                &plain_text_run_styles(text),
+                &style,
+            )
+            .unwrap();
+            let ends = layout
+                .lines
+                .iter()
+                .map(|line| {
+                    line.glyphs
+                        .last()
+                        .map_or(0.0, |glyph| glyph.x + glyph.width)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ends.len(), 2, "{expand}");
+            assert_eq!((ends[0] - 90.0).abs() < 0.001, expand, "{ends:?}");
+            assert!(ends[1] < 60.0, "{expand}: {ends:?}");
+        }
+    }
+
+    #[test]
+    fn windows_cells_align_lines_on_their_only_decimal_tab_stop() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let context = FixedWidthWrapContext::new();
+        let stop = |kind: &str, points: f32| TabStop {
+            position: Some(points),
+            kind: Some(kind.into()),
+            leader: None,
+        };
+        // Digits are 10px wide; the stop stands at 60px.
+        let starts = |text: &str, stops: &[TabStop], alignment: &str, in_table_cell| {
+            let style = ParagraphStyle {
+                alignment: alignment.into(),
+                word_platform: WordLayoutPlatform::Windows,
+                tab_stops: resolve_tab_stops(stops),
+                in_table_cell,
+                ..ParagraphStyle::default()
+            };
+            let layout = layout_horizontal_paragraph_with_run_styles_context(
+                &context,
+                text,
+                100.0,
+                20.0,
+                &plain_text_run_styles(text),
+                &style,
+            )
+            .unwrap();
+            layout
+                .lines
+                .iter()
+                .map(|line| {
+                    line.glyphs
+                        .iter()
+                        .find(|glyph| text.get(glyph.start..glyph.end) != Some("\t"))
+                        .unwrap()
+                        .x
+                })
+                .collect::<Vec<_>>()
+        };
+        let decimal = [stop("decimal", 45.0)];
+        // A comma continues the number, a hyphen ends it.
+        assert!(starts("12,5", &decimal, "left", true)[0] < 30.0);
+        for (text, expected) in [
+            ("1.5", vec![50.0]),
+            ("12", vec![40.0]),
+            ("12-5", vec![40.0]),
+            ("\t1.5", vec![60.0]),
+            ("1.5\tx", vec![50.0]),
+            // The text never passes the cell's edge.
+            (".234567", vec![30.0]),
+            ("1.5\n12.5", vec![50.0, 40.0]),
+            ("1234567.5", vec![0.0]),
+        ] {
+            assert_eq!(starts(text, &decimal, "left", true), expected, "{text:?}");
+        }
+        assert_eq!(starts("1.5", &decimal, "left", false), [0.0]);
+        assert_eq!(starts("1.5", &decimal, "right", true), [0.0]);
+        for other in ["left", "decimal", "bar"] {
+            let stops = [stop(other, 15.0), stop("decimal", 45.0)];
+            assert_eq!(starts("1.5", &stops, "left", true), [0.0], "{other}");
         }
     }
 
@@ -26996,7 +27558,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -27502,6 +28066,7 @@ mod tests {
     fn line_range_width_handles_partial_overlap() {
         let line = LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: 0.0,
@@ -27543,6 +28108,7 @@ mod tests {
         };
         let line = LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             text: "AB ".into(),
@@ -27605,6 +28171,7 @@ mod tests {
     fn line_layout_visual_end_x_uses_visual_width() {
         let line = LineLayout {
             hyphen: None,
+            tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             left_inset: 0.0,
@@ -28656,7 +29223,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -30268,7 +30837,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -31855,7 +32426,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: true,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -31993,7 +32566,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32132,7 +32707,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32389,7 +32966,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32537,7 +33116,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32722,7 +33303,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -34064,8 +34647,10 @@ mod tests {
             document_uses_east_asian_layout: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             windows_legacy_spaced_text_margins: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             available_width: 453.5,
@@ -34083,7 +34668,13 @@ mod tests {
         // The fixed-width context measures 10px per glyph and 5px per space.
         // Center and decimal stops follow Word's centring of the measured
         // run, a couple of px off the plain arithmetic, hence the tolerance;
-        // the default-stop fallback would land ~200px earlier.
+        // the default-stop fallback would land ~200px earlier. On Windows the
+        // lone decimal stop aligns the line's first text, and the tab after
+        // it has no width.
+        let decimal_x = match jade_docx_layout::line_metrics::word_layout_platform() {
+            jade_docx_layout::line_metrics::WordLayoutPlatform::Windows => points_to_px(216.0),
+            jade_docx_layout::line_metrics::WordLayoutPlatform::Mac => points_to_px(216.0) - 20.0,
+        };
         let cases: [(&str, f32, &str, f64, f64); 4] = [
             // (kind, position pt, text, expected x after the tab, tolerance)
             (
@@ -34095,7 +34686,7 @@ mod tests {
             ),
             ("left", 144.0, "a\tb", points_to_px(144.0), 0.01),
             ("center", 216.0, "a\tabcd", points_to_px(216.0) - 20.0, 3.0),
-            ("decimal", 216.0, "a\t12.5", points_to_px(216.0) - 20.0, 3.0),
+            ("decimal", 216.0, "a\t12.5", decimal_x, 3.0),
         ];
         for (kind, position, text, expected_x, tolerance) in cases {
             let paragraph = Paragraph {
@@ -34150,7 +34741,9 @@ mod tests {
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
+            expands_shift_return: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             available_width: 120.0,

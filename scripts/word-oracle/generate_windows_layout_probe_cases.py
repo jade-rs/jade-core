@@ -9,6 +9,9 @@ import re
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from generate_windows_layout_document_cases import (
+    business_document_cases, floating_table_cases, japanese_text_cases, nested_table_cases, page_table_cases,
+    section_cases, style_cases)
 from generate_windows_layout_feature_cases import (
     CONTENT, PREFIX, R, REL, ROOT, W, field, lines, package, para, reference, run, section, section_break, words)
 from generate_windows_layout_feature_cases import write as write_parts
@@ -2486,6 +2489,457 @@ def hyphen_element_cases():
             ('nbh element j', elements('noBreakHyphen'), BOTH), ('soft text j', characters('\u00ad'), BOTH))))
 
 
+# --- round 4: leaders, decimal stops in cells, spaces in justified lines, long words, hyphens
+
+LEADERS = ('dot', 'hyphen', 'underscore', 'middleDot')
+NBSP = '\u00a0'
+HALVES = (4680, 4680)
+SPREAD = '<w:jc w:val="distribute"/>'
+CELL_108 = '<w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>'
+
+
+def settings_for(mode=15, stop=720, extra=''):
+    """Settings with a compatibility element before the one `package` adds."""
+    return (f'<w:defaultTabStop w:val="{stop}"/><w:compat>{extra}<w:compatSetting w:name="compatibilityMode" '
+            f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+
+
+def cell_table(rows, widths=HALVES, **options):
+    """A table from rows of cell contents."""
+    return tbl(''.join(tr(''.join(tc(content, width) for content, width in zip(row, widths))) for row in rows), widths, **options)
+
+
+def tabbed(content):
+    """Runs in which `|` stands for a tab and `/` for a line break."""
+    return ''.join({'|': TAB, '/': LINE_BREAK}.get(piece) or run(piece) for piece in re.findall(r'[^|/]+|[|/]', content))
+
+
+def decimal_leader_table():
+    def cell(content, leader):
+        return para(content, tabs(('decimal', 1440, leader)))
+
+    return around(cell_table([(cell(value, leader), cell(TAB + run(value), leader))
+                              for value, leader in zip(('1.5', '123.45', 'abc', '7'), LEADERS)]))
+
+
+def tab_leader_cases():
+    """Leader characters: their pitch and origin in many fonts and places."""
+    def entry(index, position, font='', leader=None, **properties):
+        tab = f'<w:r><w:rPr>{font}</w:rPr><w:tab/></w:r>' if font else TAB
+        return para(run(text(f'Entry {index}', index % 4, index)) + tab + run(str(index * 37 + 5)),
+                    ppr(tabs=tabs(('right', position, leader or LEADERS[index % 4])), **properties))
+
+    def entries(count, position, **properties):
+        return ''.join(entry(index, position, **properties) for index in range(count))
+
+    def fonts(*values):
+        pairs = [(font, leader) for font in values for leader in LEADERS]
+        return package(''.join(entry(index, 9360, font, leader) for index, (font, leader) in enumerate(pairs)))
+
+    def sizes(font, *values):
+        return fonts(*(f'{font}<w:sz w:val="{size}"/>' for size in values))
+
+    yield 'spaced-tab', fonts(*(f'<w:spacing w:val="{value}"/>' for value in (20, -10, 7)))
+    yield 'scaled-tab', fonts(*(f'<w:w w:val="{value}"/>' for value in (150, 80)))
+    yield 'sizes-times', sizes('', 14, 18, 20, 22, 26, 29, 44)
+    yield 'sizes-arial', sizes(ARIAL, 14, 18, 20, 22, 26, 29)
+    yield 'sizes-courier', sizes(COURIER, 14, 18, 20, 22, 26, 29)
+    yield 'bold-italic', fonts('<w:b/>', '<w:i/>', '<w:b/><w:i/>', ARIAL + '<w:b/>', COURIER + '<w:i/>')
+    yield 'vertical-align', fonts(SUPERSCRIPT, '<w:position w:val="6"/>', '<w:caps/>', '<w:smallCaps/>')
+    yield 'indents', package(''.join(
+        entry(index, 9000, ind=ind(left=360 * index + 10, hanging=100 * index)) for index in range(8)))
+    yield 'aligned-paragraphs', package(''.join(
+        para(run(f'Aligned {align} {index}') + TAB + run('12'), tabs(('left', 4000 + 111 * index, LEADERS[index])) + jc(align))
+        for align in ('center', 'right', 'both') for index in range(4)))
+    yield 'justified-wrap', package(''.join(
+        para(run(f'Lead {index}') + TAB + run(words(30, index)), tabs(('left', 4000 + 111 * index, LEADERS[index])) + BOTH)
+        for index in range(4)))
+    yield 'columns', package(entries(60, 4000), section('<w:cols w:num="2" w:space="723"/>'))
+    yield 'furniture', package(
+        para('Body'), section(references=reference('header', 'header1') + reference('footer', 'footer1')),
+        stories={'header1': ('header', entries(4, 9000)), 'footer1': ('footer', entries(4, 9100))})
+    yield 'cells', package(around(cell_table(
+        [(entries(5, 2500), entries(5, 2600, jc=CENTER), entries(5, 2611, jc=BOTH))], (3001, 3177, 3000))))
+    inner = cell_table([(entries(5, 1500), entries(5, 1600))], (2000, 2111))
+    yield 'cells-nested-margins', package(around(cell_table(
+        [(inner + para('after'), entries(5, 3500, jc=RIGHT))], cell_margins=CELL_108)))
+    indented = ''.join(entry(index, 4000, ind=ind(left=100 * index, firstLine=77)) for index in range(5))
+    wrapped = ''.join(para(run(f'w{index}') + TAB + run(words(20, index)), tabs(('left', 1500, LEADERS[index])))
+                      for index in range(4))
+    yield 'cells-indented', package(around(cell_table([(indented, wrapped)])))
+    styled = ''.join(entry(index, 4000, font) for index, font in enumerate((
+        '<w:b/>', '<w:color w:val="FF0000"/>', ARIAL + '<w:sz w:val="32"/>', COURIER, '<w:u w:val="single"/>', '<w:strike/>',
+        '<w:position w:val="8"/>', SUPERSCRIPT)))
+    yield 'cells-styled', package(around(cell_table([(styled, 'side')])))
+    yield 'narrow-gaps', package(''.join(
+        para(run('x' * 10) + TAB + run('end'), tabs(('left', 1200 + 13 * index, LEADERS[index % 4]))) for index in range(40)))
+    yield 'cell-decimal-leader', package(decimal_leader_table())
+    yield 'ptab', package(''.join(
+        para(run(f'P{index}') + f'<w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="{leader}"/></w:r>' + run('99'))
+        for index, leader in enumerate(LEADERS)))
+
+
+def cell_decimal_cases():
+    """The decimal stop that aligns the text of a table cell without a tab."""
+    values = ('1.5', '123.456', 'abc', '1,000.25 kg', '-3.5', '12 34.5')
+    stop = ('decimal', 1440)
+    one = tabs(stop)
+
+    def table(make, **options):
+        return package(around(cell_table([[make(value, column) for column in range(2)] for value in values])), **options)
+
+    for label, stops in (('decimal-left', (stop, ('left', 2160))), ('decimal-decimal', (stop, ('decimal', 2880))),
+                         ('decimal-right', (stop, ('right', 3000))), ('right-decimal', (('right', 700), stop)),
+                         ('bar-decimal', (('bar', 400), stop))):
+        yield f'stops-{label}', table(lambda value, column: para(tabbed(value + '|7.25' * column), tabs(*stops)))
+    yield 'tabs-after', table(lambda value, column: para(tabbed(value + '|x' + '|9.5' * column), one))
+    yield 'two-leading-tabs', table(
+        lambda value, column: para(tabbed('|' * (1 + column) + value + '|end'), tabs(stop, ('left', 2600))))
+    for align in ('both', 'distribute', 'end', 'start'):
+        yield f'jc-{align}', table(lambda value, column: para(value + f' {words(14, 2)}' * column, one + jc(align)))
+    yield 'wrapped', table(lambda value, column: para(f'{words(3 + column * 5, 1)} {value} {words(12, 3)}', one))
+    yield 'short-lines', table(lambda value, column: para(tabbed(value + '/2.75/word' + '/99' * column), one))
+    yield 'breaks-centered', table(lambda value, column: para(tabbed(value + '/2.75/word'), one + CENTER))
+    yield 'indent-beyond', table(lambda value, column: para(value, tabs(('decimal', 400 + column * 300)) + ind(left=720)))
+    yield 'indent-hanging', table(
+        lambda value, column: para(value, one + (ind(left=720, hanging=360) if column else ind(firstLine=500))))
+    yield 'indent-right-center', table(
+        lambda value, column: para(value, one + (ind(left=720, right=300) if column else ind(firstLine=500)) + CENTER))
+    yield 'beyond-cell', table(lambda value, column: para(value, tabs(('decimal', 4600 + 300 * column))))
+    yield 'leading-space', table(lambda value, column: para(' ' * (1 + column) + value + '  ', one))
+    yield 'mixed-runs', table(
+        lambda value, column: para(run(value[:2], ARIAL if column else '<w:b/>') + run(value[2:]), one))
+    yield 'cell-margins', package(around(cell_table(
+        [(para(value, one), para(value, one + CENTER)) for value in values], cell_margins=CELL_108)))
+    yield 'empty-and-spaces', package(around(cell_table([(para('', one), para(run('a') + TAB, one))])))
+    levels = ('<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+              '<w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr></w:lvl>'
+              '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+    yield 'numbered', table(
+        lambda value, column: para(value, num_pr(0) + tabs(('decimal', 1440 + 720 * column))), numbering=levels)
+    yield 'body', package(''.join(para(value, one) for value in values))
+
+
+def cell_decimal_tab_cases():
+    """Cells with a decimal stop whose text has tabs, and forms of numbers."""
+    texts = ('1.5|x', '|1.5|x', '||1.5', 'a|bb|ccc', '1.5||x', '1.5|22.75|3.125', 'ab|', '12345678901234.5|x')
+    one = tabs(('decimal', 1440))
+
+    def table(properties, tail=lambda column: '', **options):
+        return package(around(cell_table(
+            [[para(tabbed(content) + tail(column), properties(column)) for column in range(2)] for content in texts])), **options)
+
+    def stepped(column):
+        return tabs(('decimal', 1440 + 1440 * column))
+
+    yield 'tabs-1440-2880', table(stepped)
+    yield 'tabs-default-360', table(lambda column: tabs(('decimal', 1000 + 1000 * column)), settings=settings_for(stop=360))
+    yield 'tabs-indented', table(lambda column: stepped(column) + ind(left=500, firstLine=100 * column))
+    yield 'tabs-centered', table(lambda column: one + (CENTER if column else RIGHT))
+    yield 'tabs-wrapped', table(lambda column: one + (BOTH if column else jc('left')),
+                                lambda column: run(' ' + words(14, column)))
+    forms = ('abc. de', 'x5y.2', '$12.50', '(3.5)', '1.234.567', '50%', 'No 7a', '.75', '1,234', 'a,b.c', '12-34', '1 ')
+    yield 'number-forms', package(around(cell_table([(para(form, one), para(form[::-1], one)) for form in forms])))
+    yield 'jc-distribute', table(lambda column: one + (SPREAD if column else BOTH))
+    yield 'compat-12', table(stepped, settings=settings_for(12))
+
+
+def decimal_table(rows, positions=(1440, 1440, 1440)):
+    """A document with a table whose columns each have one decimal stop."""
+    count = len(rows[0])
+    return package(around(cell_table(
+        [[para(tabbed(content), tabs(('decimal', position))) for content, position in zip(row, positions)] for row in rows],
+        (9360 // count,) * count)))
+
+
+def cell_decimal_count_cases():
+    """One to three tabs, and line breaks, against two decimal stops."""
+    for name, texts in (
+            ('one-tab', ('|a', '|1.5', 'a|b', '1.5|', '|', ' |a', '1|', '|' + words(16, 2), '|a b c', '|.5', 'abc def|g')),
+            ('two-tabs', ('|a|', '|a|b', '||a', 'a||b', 'a|b|', '|1.5|22.5', '||', '|1.5 |x')),
+            ('three-tabs', ('|a|b|c', '|||a', 'a|||b', 'a|b|c|d')),
+            ('breaks', ('|a/|b', 'a/|b', '|a/b', 'a|b/|c', '|a/b|c', '|a|b/|c', '||a/|b/c'))):
+        yield name, decimal_table([(content, content) for content in texts], (1440, 1000))
+
+
+def cell_decimal_neighbour_cases():
+    """Decimal stops in rows where some cells start with a tab."""
+    yield 'none-tab', decimal_table((('1.5', '|1.5'),) * 3)
+    yield 'tab-none', decimal_table((('|1.5', '1.5'),) * 3)
+    yield 'tab-tab', decimal_table((('|1.5', '|1.5'),) * 3)
+    yield 'tab-only', decimal_table((('|1.5',),) * 3)
+    yield 'tab-tab-1000', decimal_table((('|1.5', '|1.5'),) * 3, (1440, 1000))
+    yield 'none-tab-letters', decimal_table((('a', '|a'), ('abc', '|abc'), ('1.5', '|.5')))
+    yield 'none-tab-x', decimal_table((('1.5', '|1.5|x'), ('1.5', '1.5|x'), ('1.5', '||x')))
+    yield 'plain-first-tab-tab', decimal_table((('x', '|1.5', '|1.5'), ('x', '|1.5', '1.5|x')))
+    yield 'one-row', decimal_table((('|1.5', '|1.5'),))
+
+
+def cell_decimal_variant_cases():
+    """Documents of other cohorts with one property changed. The program that
+    changed them packed the parts in name order with the time of its run."""
+    with_tab = dict(text_boundary_cases())['cell-decimal-with-tab']
+    for name, parts, pattern, replacement in (
+            ('w-noborder', with_tab, '<w:tblBorders>.*?</w:tblBorders>', ''),
+            ('w-onerow', with_tab, '(<w:tr>.*?</w:tr>).*</w:tr>', r'\1'),
+            ('w-row2', with_tab, '(<w:tr>.*?</w:tr>){2}.*</w:tr>', r'\1'),
+            ('l-noleader', package(decimal_leader_table()), r' w:leader="\w+"', ''),
+            ('n-leader', decimal_table((('1.5', '|1.5'),) * 3), 'w:val="decimal"', 'w:val="decimal" w:leader="dot"')):
+        parts = dict(sorted(parts.items()))
+        parts['word/document.xml'] = re.sub(pattern, replacement, parts['word/document.xml'])
+        yield name, Captured(parts, [(2026, 12, 20, 20, 28, 12)] * len(parts))
+
+
+def justified_space_cases():
+    """Leading and fixed-width spaces in justified and distributed lines."""
+    def joined(count, separator):
+        return separator.join(words(1, index) for index in range(count))
+
+    for label, lead in (('space', ' '), ('three-spaces', '   '), ('nbsp', NBSP), ('two-nbsp', NBSP * 2), ('emspace', '\u2003'),
+                        ('tab-space', '| ')):
+        def line(count, seed):
+            return tabbed(lead + text('Line', count, seed))
+
+        first = run(text('First', 5)) + LINE_BREAK
+        yield f'lead-{label}', package(
+            para(line(26, 1), BOTH) + para(first + line(26, 3), BOTH)
+            + para(first + line(6, 3) + LINE_BREAK + run(text('Last', 20)), BOTH)
+            + para(run(text('Distribute', 5)) + LINE_BREAK + line(26, 3), SPREAD))
+    for label, space in (('emspace', '\u2003'), ('enspace', '\u2002'), ('thin', '\u2009'), ('figure', '\u2007'),
+                         ('narrow', '\u202f'), ('ideographic', '\u3000'), ('nbsp', NBSP)):
+        mixed = ' '.join(f'{words(1, index)}{" " if index % 3 else space}{words(1, index + 3)}' for index in range(30))
+        yield f'inner-{label}', package(
+            para(mixed, BOTH) + para(mixed, SPREAD) + para(f'{mixed} {mixed}', ind(left=900, right=777) + BOTH))
+        if label in ('emspace', 'enspace', 'nbsp'):
+            yield f'only-{label}', package(para(joined(60, space), BOTH) + para(f'Lead {joined(40, space)} tail', BOTH))
+    yield 'nbsp-space-pairs', package(''.join(
+        para(joined(40, separator), BOTH) for separator in (NBSP + ' ', ' ' + NBSP, f' {NBSP} ', '  ')))
+    cell = (para(tabbed(f'{text("Break", 4)}/ {text("next", 20, 2)}'), BOTH) + para('  ' + text('Lead', 20, 3), BOTH)
+            + para(' '.join(words(1, index) + NBSP + words(1, index + 2) for index in range(16)), BOTH)
+            + para(tabbed(f'Tab|{text("next", 20, 2)}'), BOTH)
+            + para(tabbed(f'A b|{text("next", 3, 2)}/{text("more", 20)}'), BOTH)
+            + para(f'{text("Ends", 3)}-{text("More", 20)}', BOTH))
+    widths = (6000, 3360)
+    yield 'cells', package(around(cell_table([(cell, cell.replace(BOTH, SPREAD))], widths)))
+    yield 'cells-no-expand', package(around(cell_table([(cell, 'x')], widths)),
+                                     settings=settings_for(extra='<w:doNotExpandShiftReturn/>'))
+
+
+def long_word_cases():
+    """Words longer than the line."""
+    letters = 'X' * 120
+
+    def document(word, properties=BOTH):
+        return (para(f'Lead words then {word} tail words', properties) + para(text('Plain', 20), properties)
+                + para(word, properties) + para(f'A {word} {word[:70]} b c d {text("more", 20)}', properties))
+
+    yield 'letters', package(document(letters))
+    yield 'digits', package(document('1234567890' * 14))
+    yield 'url', package(document('https://example.com/' + 'abc.def/123-' * 12))
+    yield 'url-plain', package(document('https://example.com/' + 'abc.def/123?x=' * 10))
+    yield 'distribute', package(document(letters, SPREAD))
+    yield 'left', package(document(letters, ''))
+    mixed = ''.join(run('X' * 15, properties) for properties in ('', '<w:b/>', ARIAL, '<w:i/>') * 2)
+    yield 'mixed-runs', package(para(run('Lead words then ') + mixed + run(' tail words'), BOTH) + para(mixed, BOTH)
+                                + para(run('A ') + mixed + run(' ') + mixed + run(' b c'), BOTH))
+    yield 'cells', package(around(cell_table([(document('X' * 60), document('Yy' * 25, SPREAD))])))
+    yield 'indents', package(document(letters, ind(left=720, right=500, firstLine=360) + BOTH))
+    yield 'breaks', package(para(tabbed(f'Lead words then {letters} tail words/again {letters} tail/end'), BOTH))
+
+
+def hyphen_font_cases():
+    """Non-breaking and soft hyphens between words in four fonts."""
+    for label, font in (('times', ''), ('arial', ARIAL), ('courier', COURIER), ('times-bold', '<w:b/>')):
+        hyphen = f'<w:r>{f"<w:rPr>{font}</w:rPr>" if font else ""}<w:noBreakHyphen/></w:r>'
+        elements = run('Element ', font) + ''.join(
+            run(words(1, index), font) + hyphen + run(words(1, index + 5) + ' ', font) for index in range(26))
+        yield f'element-{label}', package(para(elements) + para(elements, BOTH))
+        for name, character in (('u2011', '\u2011'), ('u00ad', '\u00ad')):
+            literal = run('Literal ' + ' '.join(words(1, index) + character + words(1, index + 5) for index in range(26)), font)
+            yield f'{name}-{label}', package(para(literal) + para(literal, BOTH))
+
+
+# --- round 4: list start overrides, adjacent tables, percent widths, cell spacing, label sizes, border styles
+
+CELL_MARGINS = margin(0, 108, 0, 108, 'tblCellMar')
+THIRDS = (3120, 3120, 3120)
+
+
+def table_width(value, kind='pct'):
+    return f'<w:tblW w:w="{value}" w:type="{kind}"/>'
+
+
+def table_borders(*arguments):
+    return f'<w:tblBorders>{edges(*arguments)}</w:tblBorders>'
+
+
+def list_starts(number, *starts):
+    """A list on the shared levels with (level, start) overrides."""
+    return f'<w:num w:numId="{number}"><w:abstractNumId w:val="0"/>' + ''.join(
+        f'<w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride>' for level, start in starts) + '</w:num>'
+
+
+def list_sequence(second_label, order, *overridden):
+    """Items of (list, level); list 1 has no overrides."""
+    body = para(text('Before the lists', 6)) + ''.join(
+        para(text(f'Item {index} of list {number}', 4, index), num_pr(level, number)) for index, (number, level) in enumerate(order))
+    levels = lvl(0, 'decimal', '%1.') + lvl(1, 'lowerLetter', second_label)
+    return package(body, numbering=numbering(levels, list_starts(1) + ''.join(overridden)))
+
+
+def contextual_paragraph(label):
+    return para(label, spacing(before=240, after=240) + CONTEXTUAL)
+
+
+def list_start_and_border_cases():
+    """List start overrides, tables that touch and borders that fill a page."""
+    yield 'list-start-up', list_sequence('%2)', ((1, 0), (2, 0), (3, 0), (2, 0), (1, 0), (3, 0), (2, 0)),
+                                         list_starts(2, (0, 4)), list_starts(3, (0, 8)))
+    yield 'list-start-down', list_sequence('%2)', ((2, 0), (2, 0), (3, 0), (2, 0), (3, 0), (1, 0), (2, 0)),
+                                           list_starts(2, (0, 5)), list_starts(3, (0, 2)))
+    yield 'list-start-level1', list_sequence(
+        '%2)', ((1, 0), (1, 1), (1, 1), (2, 1), (2, 1), (1, 1), (2, 1), (1, 0), (2, 1), (1, 1), (2, 1)), list_starts(2, (1, 5)))
+    yield 'list-start-seeded', list_sequence('%2)', ((1, 0), (2, 1), (2, 0), (1, 0), (2, 0)), list_starts(2, (0, 9)))
+    yield 'ctx-body-table', package(
+        para('Plain first') + contextual_paragraph('Contextual before the table')
+        + cell_table((('Cell A', 'Cell B'), ('Cell C', 'Cell D')))
+        + contextual_paragraph('Contextual after the table') + contextual_paragraph('Contextual second') + para('Plain last'))
+    for sizes in ((24, 4), (4, 24), (24, 24), (48, 8)):
+        yield 'adj-{}-{}'.format(*sizes), package(
+            para('Before the tables') + ''.join(tbl(rows3(), THIRDS, borders=table_borders(size)) for size in sizes)
+            + para('After the tables'))
+
+    def ruled(borders):
+        return ''.join(para(f'Ruled {index:03d}', borders) + para(f'Plain {index:03d}') for index in range(1, 51))
+
+    yield 'border-page-fill-box', package(ruled(box(12, 4)))
+    for bottom in (1420, 1430):
+        yield f'border-page-fill-top-margin-{bottom}', package(
+            ruled(box(12, 4, ('top',))), section(margins=margins(bottom=bottom)))
+
+
+def list_restart_cases():
+    """Start overrides when the second level restarts or names the first."""
+    yield 'list-start-own-restart', list_sequence(
+        '%1%2)', ((2, 0), (2, 1), (2, 1), (2, 0), (2, 1), (1, 0), (1, 1), (2, 1), (2, 0), (2, 1)), list_starts(2, (1, 5)))
+    yield 'list-start-seeded-label', list_sequence(
+        '%1%2)', ((1, 0), (2, 1), (2, 1), (2, 0), (2, 1), (1, 0), (2, 0), (2, 1)), list_starts(2, (0, 9)))
+    yield 'list-start-both-levels', list_sequence(
+        '%1%2)', ((1, 0), (1, 1), (2, 0), (2, 1), (2, 1), (1, 1), (2, 0), (2, 1), (1, 0), (1, 1), (2, 1)),
+        list_starts(2, (0, 4), (1, 3)))
+
+
+def table_and_label_cases():
+    """Contextual spacing in cells, tables that touch, percent widths, cell
+    spacing and the height of list labels."""
+    context = contextual_paragraph
+    rows = (tr(tc('Merged owner', 3120, '<w:vMerge w:val="restart"/>') + tc(context('Normal r0c1'), 3120)
+               + tc(context('Normal r0c2'), 3120))
+            + tr(tc(para('<w:r/>', style('StyleA')), 3120, '<w:vMerge/>') + tc(context('Normal r1c1'), 3120)
+                 + tc(context('Normal r1c2'), 3120))
+            + tr(tc('Plain r2c0', 3120) + tc(context('Normal r2c1'), 3120) + tc('Plain r2c2', 3120)))
+    yield 'ctx-vmerge', package(around(tbl(rows, THIRDS)), styles=STYLES)
+    inner = cell_table([(context('Inner A'), context('Inner B'))], (2000, 2000))
+    yield 'ctx-nested', package(around(cell_table(
+        [(context('Outer above') + inner + context('Outer below'), context('Outer right'))])))
+
+    def bordered(size, exact=None, **options):
+        return tbl(rows3(row=lambda index: height(700, 'exact') if index == exact else ''), THIRDS,
+                   borders=table_borders(size), **options)
+
+    def spaced(value):
+        return f'<w:tblCellSpacing w:w="{value}" w:type="dxa"/>'
+
+    uneven, narrow = (1500, 3000, 2000), (2000, 2000, 2000)
+    for mode in (12, 15):
+        for name, tables in (
+                ('exact-last', bordered(24, 2) + bordered(24)), ('exact-first', bordered(24) + bordered(24, 0)),
+                ('exact-both', bordered(24, 2) + bordered(24, 0)),
+                ('margins', bordered(24, cell_margins=CELL_MARGINS) + bordered(8, cell_margins=CELL_MARGINS) * 2),
+                ('spaced', bordered(24) + bordered(24, cell_spacing=spaced(60)))):
+            yield f'adj-{name}-m{mode}', package(para('Before') + tables + para('After'), settings=settings_for(mode))
+
+        def single(widths=THIRDS, **options):
+            return package(around(tbl(rows3(widths), widths, **options)), settings=settings_for(mode))
+
+        for value in (1500, 2500, 5000):
+            for layout, name in ((FIXED, 'fixed'), ('', 'auto')):
+                yield f'pct-{value}-{name}-m{mode}', single(width=table_width(value), layout=layout, cell_margins=CELL_MARGINS)
+        yield f'pct-5000-fixed-uneven-m{mode}', single(uneven, width=table_width(5000), cell_margins=CELL_MARGINS)
+        yield f'pct-4000-fixed-ind-m{mode}', single(width=table_width(4000), cell_margins=CELL_MARGINS,
+                                                    indent='<w:tblInd w:w="720" w:type="dxa"/>')
+        yield f'pct-4000-fixed-center-m{mode}', single(width=table_width(4000), cell_margins=CELL_MARGINS, align=CENTER)
+        yield f'pct-5000-fixed-nomargin-m{mode}', single(width=table_width(5000))
+        yield f'space-60-m{mode}', single(cell_spacing=spaced(60), cell_margins=CELL_MARGINS)
+        yield f'space-20-m{mode}', single(cell_spacing=spaced(20))
+        yield f'space-120-uneven-m{mode}', single(uneven, cell_spacing=spaced(120))
+        yield f'space-60-dxa-m{mode}', single(narrow, width=table_width(6000, 'dxa'), cell_spacing=spaced(60))
+        yield f'space-60-auto-m{mode}', single(narrow, layout='', cell_spacing=spaced(60))
+        yield f'space-60-nomargin-m{mode}', single(cell_spacing=spaced(60))
+    for font, name in (('', 'tnr'), (ARIAL, 'arial')):
+        for size in (28, 48):
+            yield f'label-{name}-{size}', listed(outline(properties=f'{font}<w:sz w:val="{size}"/>'))
+    big = outline(properties=ARIAL + '<w:sz w:val="36"/>')
+    yield 'label-exact', listed(big, spacing=spacing(line=280, lineRule='exact'))
+    yield 'label-atleast', listed(big, spacing=spacing(line=480, lineRule='atLeast'))
+    yield 'label-auto-360', listed(big, spacing=spacing(line=360, lineRule='auto'))
+    yield 'label-before-after', listed(big, spacing=spacing(before=120, after=120))
+    yield 'label-empty-text', package(para('Before') + para('<w:r/>', num_pr(0)) * 3 + para('After'), numbering=numbering(big))
+    yield 'label-in-cell', package(around(cell_table([(items((0, 1, 0), 8), 'N')])), numbering=numbering(big))
+    yield 'label-lowered', listed(outline(properties='<w:position w:val="-12"/><w:sz w:val="36"/>'))
+    yield 'label-bullet-40', listed(''.join(
+        lvl(index, 'bullet', '\u2022', properties=ARIAL + '<w:sz w:val="40"/>') for index in range(3)))
+
+
+def border_style_cases():
+    """Paragraph boxes in 25 border styles at nine widths."""
+    groups = (('single', 'double', 'triple', 'dashed', 'dashSmallGap', 'dotDotDash', 'dashDotStroked', 'thinThickSmallGap',
+               'thickThinSmallGap', 'thinThickThinSmallGap'),
+              ('thinThickMediumGap', 'thickThinMediumGap', 'thinThickThinMediumGap', 'thinThickLargeGap', 'thickThinLargeGap',
+               'thinThickThinLargeGap'),
+              ('wave', 'doubleWave', 'dotted', 'dotDash', 'threeDEmboss', 'threeDEngrave', 'outset', 'inset', 'thick'))
+    for size in (2, 4, 6, 8, 12, 18, 24, 36, 48):
+        for part, kinds in enumerate(groups):
+            yield f'border-{size:02d}-{part}', package(para('Lead paragraph') + ''.join(
+                para(f'{kind} {size}', box(size, 1, kind=kind)) + para(f'Plain after {kind}') for kind in kinds))
+
+
+def percent_width_cases():
+    """Percent table widths against borders, margins, modes and table styles."""
+    table_grid = (
+        '<w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:tblPr>'
+        f'<w:tblInd w:w="0" w:type="dxa"/>{CELL_MARGINS}</w:tblPr></w:style>'
+        '<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:basedOn w:val="TableNormal"/>'
+        f'<w:tblPr>{table_borders(4)}</w:tblPr></w:style>')
+    stepped = (1500, 3000, 1500)
+    for mode in (12, 14, 15):
+        def table(percent=5000, *, cells=THIRDS, columns=THIRDS, kind='dxa', styles='', **options):
+            content = tbl(rows3(cells, kind=kind, content=lambda row, column: f'R{row}C{column} x'), columns,
+                          width=table_width(percent), **options)
+            if styles:
+                content = content.replace('<w:tblPr>', '<w:tblPr><w:tblStyle w:val="TableGrid"/>')
+            return package(around(content), styles=styles, settings=settings_for(mode))
+
+        def styled(percent=5000, **options):
+            return table(percent, styles=table_grid, borders='', **options)
+
+        for size in (0, 24, 48):
+            for percent in (2500, 5000):
+                yield f'b{size}-{percent}-m{mode}', table(
+                    percent, borders=table_borders(size) if size else '', cell_margins=CELL_MARGINS)
+        for name, sides in (('outer', ('top', 'left', 'bottom', 'right')), ('inner', ('insideH', 'insideV')), ('left', ('left',))):
+            yield f'{name}48-5000-m{mode}', table(borders=table_borders(48, sides), cell_margins=CELL_MARGINS)
+        yield f'nomargin-b24-5000-m{mode}', table(borders=table_borders(24))
+        yield f'nomargin-b0-5000-m{mode}', table(borders='')
+        for layout, name in ((FIXED, 'fixed'), ('', 'auto')):
+            for percent in (2500, 5000):
+                yield f'styled-{name}-{percent}-dxa-m{mode}', styled(percent, layout=layout)
+                yield f'styled-{name}-{percent}-pct-m{mode}', styled(percent, cells=(1666, 1667, 1667), kind='pct', layout=layout)
+        yield f'styled-fixed-5000-narrowgrid-m{mode}', styled(cells=stepped, columns=stepped)
+        yield f'styled-auto-5000-narrowgrid-m{mode}', styled(cells=stepped, columns=stepped, layout='')
+        yield f'styled-fixed-5000-stalegrid-m{mode}', styled(cells=stepped)
+
+
 def stems(label, build):
     """The cases of `build` under the file stems of their capture."""
     return lambda: ((f'{label}{name}', parts) for name, parts in build())
@@ -2547,6 +3001,20 @@ COHORTS = {
     'probe-r3b-justbreak': ('agent-r3b/p-justbreak', stems('probe-justbreak-', justified_break_cases)),
     'probe-r3b-marks': ('agent-r3b/p-marks', stems('marks-', note_mark_font_cases)),
     'probe-r3b-nbh': ('agent-r3b/p-nbh', stems('probe-nbh-', hyphen_element_cases)),
+    'probe-r4a-decimal': ('agent-r4a/p-decimal', stems('decimal-', cell_decimal_cases)),
+    'probe-r4a-decimal2': ('agent-r4a/p-decimal2', stems('decimal2-', cell_decimal_tab_cases)),
+    'probe-r4a-decimal3': ('agent-r4a/p-decimal3', stems('decimal3-', cell_decimal_count_cases)),
+    'probe-r4a-decimal4': ('agent-r4a/p-decimal4', stems('decimal4-', cell_decimal_neighbour_cases)),
+    'probe-r4a-hyph': ('agent-r4a/p-hyph', stems('hyph-', hyphen_font_cases)),
+    'probe-r4a-just': ('agent-r4a/p-just', stems('just-', justified_space_cases)),
+    'probe-r4a-leaders': ('agent-r4a/p-leaders', stems('leaders-', tab_leader_cases)),
+    'probe-r4a-long': ('agent-r4a/p-long', stems('long-', long_word_cases)),
+    'probe-r4a-recap': ('agent-r4a/p-recap', cell_decimal_variant_cases),
+    'probe-r4b-p1': ('agent-r4b/p1', stems('p1-', list_start_and_border_cases)),
+    'probe-r4b-p2': ('agent-r4b/p2', stems('p2-', list_restart_cases)),
+    'probe-r4b-p3': ('agent-r4b/p3', stems('p3-', table_and_label_cases)),
+    'probe-r4b-p4': ('agent-r4b/p4', stems('p4-', border_style_cases)),
+    'probe-r4b-p5': ('agent-r4b/p5', stems('p5-', percent_width_cases)),
     'probe-tabs-justtab': ('agent-tabs/p-justtab', justified_tab_cases),
     'probe-tabs-linenum': ('agent-tabs/p-linenum', column_line_number_cases),
     'probe-tabs-ordinal': ('agent-tabs/p-ordinal', ordinal_cases),
@@ -2565,6 +3033,13 @@ COHORTS = {
     'probe-w3-spacing': ('agent-w3/w3-spacing', stems('w3-spacing-', paragraph_spacing_cases)),
     'probe-w3-tables': ('agent-w3/w3-tables', stems('w3-table-', table_geometry_cases)),
     'probe-w3-text': ('agent-w3/w3-text', stems('w3-text-', text_boundary_cases)),
+    'probe-w5-cjk': ('agent-w5/w5-cjk', stems('w5-cjk-', japanese_text_cases)),
+    'probe-w5-floattables': ('agent-w5/w5-floattables', stems('w5-floattables-', floating_table_cases)),
+    'probe-w5-mixed': ('agent-w5/w5-mixed', stems('w5-mixed-', business_document_cases)),
+    'probe-w5-nested': ('agent-w5/w5-nested', stems('w5-nested-', nested_table_cases)),
+    'probe-w5-sections': ('agent-w5/w5-sections', stems('w5-sections-', section_cases)),
+    'probe-w5-styles': ('agent-w5/w5-styles', stems('w5-styles-', style_cases)),
+    'probe-w5-tablepages': ('agent-w5/w5-tablepages', stems('w5-tablepages-', page_table_cases)),
 }
 SOURCES = {cohort: folder for cohort, (folder, _) in COHORTS.items()}
 

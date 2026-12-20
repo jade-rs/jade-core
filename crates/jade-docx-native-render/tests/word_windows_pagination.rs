@@ -485,3 +485,29 @@ fn balanced_columns_share_every_line_of_wrapped_paragraphs() {
         "tail",
     );
 }
+
+#[test]
+fn cell_text_fits_by_its_advances() {
+    // The ink of an italic `f` reaches past its advance. Word keeps the word
+    // on the line of a cell that holds the advances: 154.6pt of text stays on
+    // one line in a 156pt cell.
+    let words = r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">half of half</w:t></w:r>"#;
+    let mut document = open(&para("", words), &section("", MARGINS));
+    let start = document.place_caret(0, 0).expect("a caret").x;
+    let twips = ((x_of(&mut document, 0) - start) * 15.0).ceil() as u32;
+    let line_count = |text_twips: u32| {
+        // An unstyled cell has 0.5pt margins.
+        let table = format!(
+            r#"<w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="{0}"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="{0}" w:type="dxa"/></w:tcPr>{1}</w:tc></w:tr></w:tbl>"#,
+            text_twips + 20,
+            para("", words),
+        );
+        let mut document = open(&(table + &para("", "")), &section("", MARGINS));
+        let first = document.place_caret(0, 0).expect("a caret").document_y;
+        let end = document.caret_text(0).unwrap().chars().count();
+        let last = document.place_caret(0, end).expect("a caret").document_y;
+        1 + ((last - first) / LINE_PX).round() as usize
+    };
+    assert_eq!(line_count(twips + 1), 1);
+    assert_eq!(line_count(twips - 20), 2);
+}

@@ -2866,7 +2866,7 @@ impl DocumentParser {
                             current_run_is_instruction_operand,
                         ) {
                             if let Some(ref mut run) = current_run {
-                                run.text.push('\u{2011}');
+                                run.append_no_break_hyphen();
                                 paragraph_text_len += '\u{2011}'.len_utf8();
                             }
                         } else if current_run.is_some() {

@@ -2105,6 +2105,7 @@ fn custom_numbering_levels(values: &[HeadlessCustomNumberingLevel]) -> Vec<Numbe
             indent: Some(NumberingIndent {
                 left: Some(value.indent_left as f32 / 20.0),
                 hanging: Some(value.hanging.unwrap_or(360) as f32 / 20.0),
+                first_line: None,
             }),
             paragraph_style: None,
             paragraph_props: None,

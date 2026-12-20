@@ -507,6 +507,7 @@ mod tests {
                     indent: Some(crate::numbering::NumberingIndent {
                         left: Some(indent_twips as f32 / 20.0),
                         hanging: Some(hanging_twips as f32 / 20.0),
+                        first_line: None,
                     }),
                     paragraph_style: None,
                     paragraph_props: None,
@@ -720,6 +721,7 @@ mod tests {
                     levels[0].indent = Some(crate::numbering::NumberingIndent {
                         left: Some(if seed % 2 == 0 { -0.05 } else { 1_584.05 }),
                         hanging: Some(18.0),
+                        first_line: None,
                     });
                 }
             }

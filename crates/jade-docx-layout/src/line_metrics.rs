@@ -66,6 +66,43 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     Some(advance * 96.0 / 600.0)
 }
 
+/// The tab leader pitch of a face without measured advances above, from the
+/// natural advance of its leader glyph, on the same 600 dpi grid.
+pub(crate) fn word_windows_measured_tab_leader_advance_px(
+    font_descriptor: &str,
+    leader: &str,
+    natural_px: f64,
+) -> Option<f64> {
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    let size_pt = f64::from(size_pt);
+    if !size_pt.is_finite() || size_pt <= 0.0 || !natural_px.is_finite() || natural_px <= 0.0 {
+        return None;
+    }
+    let em = (size_pt * 600.0 / 72.0).round();
+    let dots = if leader == "-"
+        && em == 92.0
+        && family.trim_matches(['\'', '"']) == "Times New Roman"
+        && font_descriptor_style(font_descriptor) == (false, false)
+    {
+        // Word's 11 pt captures use 30 dots; the outline advance rounds to 31.
+        30.0
+    } else {
+        (natural_px / (size_pt * 96.0 / 72.0) * em).round()
+    };
+    (dots >= 1.0).then_some(dots * 96.0 / 600.0)
+}
+
+/// `w:w` and `w:spacing` of the tab's run, each rounded to the 600 dpi grid.
+pub(crate) fn word_windows_styled_tab_leader_advance_px(
+    advance_px: f64,
+    text_scale_x: f64,
+    letter_spacing_px: f64,
+) -> f64 {
+    let dot = 96.0 / 600.0;
+    let scaled = ((advance_px / dot).round() * text_scale_x).round();
+    (scaled + (letter_spacing_px / dot).round()).max(1.0) * dot
+}
+
 /// Advance to an explicit decimal anchor after an unformatted Arial digit run.
 pub(crate) fn word_windows_arial_decimal_prefix_dots(
     font_descriptor: &str,
@@ -4908,17 +4945,50 @@ pub fn word_paragraph_invisible_border_padding_pt(edge: Option<&BorderEdge>) -> 
 
 /// Painted width of a paragraph border, excluding its spacing.
 pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
-    if word_layout_platform() == WordLayoutPlatform::Windows
-        && edge
-            .val
-            .as_deref()
-            .is_some_and(|value| value.eq_ignore_ascii_case("double"))
-    {
-        // The authored width applies to each stroke and to the gap.
-        edge.size_eighths
-            .map_or(0.0, |size| 3.0 * size.max(2) as f32 / 8.0)
-    } else {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0
+    if word_layout_platform() != WordLayoutPlatform::Windows {
+        return edge.size_eighths.unwrap_or(0) as f32 / 8.0;
+    }
+    let Some(size) = edge.size_eighths else {
+        return 0.0;
+    };
+    let rule = size.max(2) as f32 / 8.0;
+    match edge.val.as_deref() {
+        None | Some("single") => rule,
+        Some(value) => crate::border_styles::BorderLineStyle::parse(value).map_or(rule, |style| {
+            word_windows_paragraph_border_band_pt(style, rule)
+        }),
+    }
+}
+
+/// How thick Word for Windows 16.0.19127 draws a paragraph border of authored
+/// width `rule` (pt), measured for every style at `w:sz` 2 to 48. The thin
+/// rules and gaps of the small- and large-gap families have fixed widths; the
+/// other families repeat the authored one.
+fn word_windows_paragraph_border_band_pt(
+    style: crate::border_styles::BorderLineStyle,
+    rule: f32,
+) -> f32 {
+    use crate::border_styles::BorderLineStyle::*;
+    match style {
+        Single | Thick | Dashed | DashSmallGap | Dotted | DotDash | DotDotDash | Outset | Inset => {
+            rule
+        }
+        Double | ThinThickThinMediumGap => 3.0 * rule,
+        Triple => 5.0 * rule,
+        ThinThickMediumGap | ThickThinMediumGap => 2.0 * rule,
+        ThinThickSmallGap | ThickThinSmallGap => rule + 1.5,
+        ThinThickThinSmallGap => rule + 3.0,
+        ThinThickLargeGap | ThickThinLargeGap => rule + 2.25,
+        ThinThickThinLargeGap => 2.0 * rule + 3.0,
+        // The edges of the 3-D styles double from 3pt on (3.75pt at 2.25pt,
+        // 6pt at 3pt).
+        ThreeDEmboss | ThreeDEngrave if rule < 3.0 => rule + 1.5,
+        ThreeDEmboss | ThreeDEngrave => rule + 3.0,
+        DashDotStroked => 3.0,
+        // Only the 1.5pt wave is drawn heavier.
+        Wave if rule == 1.5 => 3.75,
+        Wave => 3.0,
+        DoubleWave => 5.25,
     }
 }
 
@@ -5706,6 +5776,52 @@ mod monospace_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_tab_leader_pitch_matches_word_captures() {
+        // Printer dots between leader glyphs in Word's print layout.
+        let dots = |px: f64| (px / 0.16).round();
+        for (size, natural_em, expected) in [
+            (7.0, 0.25, 15.0),
+            (9.0, 0.25, 19.0),
+            (11.0, 0.25, 23.0),
+            (12.0, 0.5, 50.0),
+            (14.5, 0.25, 30.0),
+            (22.0, 0.5, 92.0),
+        ] {
+            let descriptor = format!("{size}pt 'Times New Roman'");
+            let natural = natural_em * size * 96.0 / 72.0;
+            let advance =
+                super::word_windows_measured_tab_leader_advance_px(&descriptor, ".", natural)
+                    .unwrap();
+            assert_eq!(dots(advance), expected, "{size}");
+        }
+        let hyphen = |descriptor: &str| {
+            let natural = 11.0 * 96.0 / 72.0 * 682.0 / 2048.0;
+            dots(
+                super::word_windows_measured_tab_leader_advance_px(descriptor, "-", natural)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(hyphen("11pt 'Times New Roman'"), 30.0);
+        assert_eq!(hyphen("bold 11pt 'Times New Roman'"), 31.0);
+        // `w:w` scales whole dots; `w:spacing` adds its own rounded advance.
+        for (base, scale, spacing_pt, expected) in [
+            (25.0, 1.5, 0.0, 38.0),
+            (33.0, 0.8, 0.0, 26.0),
+            (33.0, 1.5, 0.0, 50.0),
+            (25.0, 1.0, 1.0, 33.0),
+            (50.0, 1.0, -0.5, 46.0),
+            (33.0, 1.0, 0.35, 36.0),
+        ] {
+            let advance = super::word_windows_styled_tab_leader_advance_px(
+                base * 0.16,
+                scale,
+                spacing_pt * 96.0 / 72.0,
+            );
+            assert_eq!(dots(advance), expected);
+        }
+    }
+
     #[test]
     fn windows_control_line_box_preserves_platform_and_regular_face_boundaries() {
         use super::*;
@@ -8917,6 +9033,46 @@ mod tests {
             word_font_vertical_metrics_px("13pt 'Aptos Display'"),
             Some(canonical)
         );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_paragraph_borders_are_as_thick_as_their_compound_rules() {
+        use super::*;
+        let previous = word_layout_platform();
+        let width = |style: &str, size| {
+            word_paragraph_border_width_pt(&BorderEdge {
+                val: Some(style.into()),
+                size_eighths: Some(size),
+                ..Default::default()
+            })
+        };
+        // Thickness (pt) at w:sz 8 and 24 in Word 16.0.19127.
+        let styles = [
+            ("single", 1.0, 3.0),
+            ("dashed", 1.0, 3.0),
+            ("double", 3.0, 9.0),
+            ("triple", 5.0, 15.0),
+            ("thinThickSmallGap", 2.5, 4.5),
+            ("thickThinMediumGap", 2.0, 6.0),
+            ("thinThickLargeGap", 3.25, 5.25),
+            ("thinThickThinSmallGap", 4.0, 6.0),
+            ("thinThickThinLargeGap", 5.0, 9.0),
+            ("threeDEmboss", 2.5, 6.0),
+            ("wave", 3.0, 3.0),
+            ("doubleWave", 5.25, 5.25),
+            ("dashDotStroked", 3.0, 3.0),
+            ("inset", 1.0, 3.0),
+        ];
+        for (style, thin, wide) in styles {
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            assert_eq!((width(style, 8), width(style, 24)), (thin, wide), "{style}");
+            set_word_layout_platform(WordLayoutPlatform::Mac);
+            assert_eq!((width(style, 8), width(style, 24)), (1.0, 3.0), "{style}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(width("wave", 12), 3.75);
+        assert_eq!(width("single", 1), 0.25);
         set_word_layout_platform(previous);
     }
 }

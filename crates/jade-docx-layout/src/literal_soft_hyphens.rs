@@ -5,6 +5,10 @@ use crate::line_wrap::RunStyle;
 use jade_docx_reader::Run;
 use std::rc::Rc;
 
+/// A typed U+00AD and a `w:noBreakHyphen` (U+2011): both take the run font's
+/// own hyphen.
+const HYPHENS: [char; 2] = ['\u{ad}', '\u{2011}'];
+
 #[inline(always)]
 pub fn mark_literal_soft_hyphens(
     run: &Run,
@@ -31,12 +35,12 @@ fn mark_literal_soft_hyphens_present(
 ) {
     let source: Vec<_> = run
         .text
-        .match_indices('\u{ad}')
-        .map(|(offset, _)| run.is_literal_soft_hyphen(offset))
+        .match_indices(HYPHENS)
+        .map(|(offset, _)| run.is_font_hyphen(offset))
         .collect();
     let rendered: Vec<_> = rendered_text
-        .match_indices('\u{ad}')
-        .map(|(offset, _)| offset)
+        .match_indices(HYPHENS)
+        .map(|(offset, hyphen)| (offset, hyphen.len()))
         .collect();
     // Case conversion may change UTF-8 lengths before a control. Its ordinal
     // identity survives; a computed field with a different set of controls is
@@ -47,7 +51,7 @@ fn mark_literal_soft_hyphens_present(
     let literals: Vec<_> = source
         .into_iter()
         .zip(rendered)
-        .filter_map(|(literal, offset)| literal.then_some(start + offset))
+        .filter_map(|(literal, (offset, len))| literal.then_some((start + offset, len)))
         .collect();
     if literals.is_empty() {
         return;
@@ -58,9 +62,10 @@ fn mark_literal_soft_hyphens_present(
             continue;
         }
         let mut cursor = original.start;
-        for &literal in literals.iter().filter(|&&offset| {
-            offset >= original.start && offset + '\u{ad}'.len_utf8() <= original.end
-        }) {
+        for &(literal, len) in literals
+            .iter()
+            .filter(|&&(offset, len)| offset >= original.start && offset + len <= original.end)
+        {
             if cursor < literal {
                 let mut prefix = original.clone();
                 prefix.start = cursor;
@@ -69,7 +74,7 @@ fn mark_literal_soft_hyphens_present(
             }
             let mut marker = original.clone();
             marker.start = literal;
-            marker.end = literal + '\u{ad}'.len_utf8();
+            marker.end = literal + len;
             Rc::make_mut(marker.properties.get_or_insert_with(Rc::default)).literal_soft_hyphen =
                 true;
             cursor = marker.end;
@@ -309,6 +314,52 @@ mod tests {
                 "mn\u{2011}op"
             ]
         );
+    }
+
+    #[test]
+    fn no_break_hyphen_elements_take_the_run_font_hyphen() {
+        struct Hyphens;
+        impl LineWrapContext for Hyphens {
+            type Error = ();
+            fn resolve_run_style(
+                &self,
+                properties: Option<&RunProperties>,
+            ) -> Result<Rc<ResolvedRunStyle>, ()> {
+                Fixed.resolve_run_style(properties)
+            }
+            fn measure_text(&self, text: &str, _: &str) -> Result<f64, ()> {
+                Ok(text
+                    .graphemes(true)
+                    .map(|g| if g == "\u{2011}" { 4.0 } else { 10.0 })
+                    .sum())
+            }
+        }
+        let xml="<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>ab</w:t><w:noBreakHyphen/><w:t>c\u{2011}d\u{ad}e</w:t></w:r></w:p></w:body></w:document>";
+        let doc = DocumentParser::new().parse_document_xml(xml).unwrap();
+        let body = doc.body.unwrap();
+        let BodyElement::Paragraph(paragraph) = &body.elements[0] else {
+            panic!("paragraph")
+        };
+        let run = &paragraph.runs[0];
+        assert_eq!(run.text, "ab\u{2011}c\u{2011}d\u{ad}e");
+        for (platform, element) in [
+            (WordLayoutPlatform::Windows, 10.0),
+            (WordLayoutPlatform::Mac, 4.0),
+        ] {
+            let mut styles = vec![style(0, run.text.len())];
+            mark_literal_soft_hyphens(run, &run.text, 0, 0, &mut styles, platform);
+            let paragraph = ParagraphStyle {
+                word_platform: platform,
+                ..Default::default()
+            };
+            let lines =
+                wrap_text_into_lines(&Hyphens, &run.text, &styles, 0.0, &paragraph, 0, 500.0)
+                    .unwrap();
+            let widths: Vec<_> = lines[0].clusters.iter().map(|c| c.width).collect();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(widths[..6], [10.0, 10.0, element, 10.0, 4.0, 10.0]);
+            assert_eq!(widths[7], 10.0);
+        }
     }
 
     #[test]
