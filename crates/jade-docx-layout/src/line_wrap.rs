@@ -9537,6 +9537,33 @@ pub fn numbering_first_line_offset(
             offset
         };
         previous_offset.max(offset)
+    } else if previous_offset <= 0.0
+        && matches!(suffix, None | Some("tab"))
+        && !paragraph_style.bidi
+        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+    {
+        // Word for Windows 16.0.19127.20936 ends the suffix tab of a hanging
+        // label at a declared stop between the label and the left indent: a
+        // label ending 2.6pt before a 1600-twip stop under a 1782-twip indent
+        // starts its text at the stop, and one ending 1pt after it at the
+        // indent.
+        let tab_origin = tab_base_x + paragraph_style.tab_origin_offset;
+        let declared = |position_pt: f32, bar: bool| {
+            let position = tab_origin + points_to_px(position_pt);
+            (!bar && position > marker_end + 0.5 && position < body_start - 0.5).then_some(position)
+        };
+        let stop = match tabs.filter(|(level, _)| !level.is_empty()) {
+            Some((level, paragraph)) => normalize_tab_stops(level.iter().chain(paragraph))
+                .iter()
+                .filter_map(|stop| declared(stop.position_pt, stop.alignment == TabAlignment::Bar))
+                .min_by(f64::total_cmp),
+            None => paragraph_style
+                .tab_stops
+                .iter()
+                .filter_map(|stop| declared(stop.position_pt, stop.alignment == TabAlignment::Bar))
+                .min_by(f64::total_cmp),
+        };
+        stop.map_or(previous_offset, |stop| stop - body_start)
     } else {
         previous_offset
     }
@@ -17115,6 +17142,28 @@ mod float_exclusion_tests {
             assert_eq!(offset(101.0, 3.0, suffix, &style), 44.0);
         }
         assert_eq!(offset(120.0, 3.0, Some("unknown"), &style), 20.0);
+        // A declared stop between a hanging label and the indent ends the
+        // suffix tab on Windows.
+        let mut stopped = style.clone();
+        stopped.tab_stops = vec![
+            ParagraphTabStop {
+                position_pt: 60.0,
+                alignment: TabAlignment::Left,
+                leader: TabLeader::None,
+            },
+            ParagraphTabStop {
+                position_pt: 67.5,
+                alignment: TabAlignment::Left,
+                leader: TabLeader::None,
+            },
+        ]
+        .into();
+        assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), -20.0);
+        assert_eq!(offset(85.0, 0.0, Some("tab"), &stopped), -10.0);
+        assert_eq!(offset(95.0, 0.0, Some("tab"), &stopped), 0.0);
+        assert_eq!(offset(70.0, 0.0, Some("space"), &stopped), -30.0);
+        stopped.word_platform = crate::line_metrics::WordLayoutPlatform::Mac;
+        assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), 0.0);
         style.bidi = true;
         assert_eq!(offset(120.0, 3.0, Some("tab"), &style), 20.0);
         style.bidi = false;
