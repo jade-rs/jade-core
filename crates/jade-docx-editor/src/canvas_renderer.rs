@@ -571,6 +571,7 @@ mod border_styles;
 mod break_clear;
 #[cfg(test)]
 mod break_clear_tests;
+mod column_balance;
 #[cfg(test)]
 mod compat_tests;
 #[cfg(test)]
@@ -1118,6 +1119,20 @@ fn windows_section_mark_collapses(
         && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
             if is_empty_section_mark(paragraph))
         && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
+}
+
+/// Whether Word for Windows balances a section's columns without its last
+/// paragraph: one that only carries the section break.
+fn windows_section_mark_is_unbalanced(
+    elements: &[BodyElement],
+    section_start: usize,
+    index: usize,
+) -> bool {
+    jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && index > section_start
+        && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
+            if is_empty_section_mark(paragraph))
 }
 
 /// Whether a section-break paragraph carries nothing but its section
@@ -5566,6 +5581,11 @@ where
     /// its last page, as Word balances it: on `page`, a column moves on to
     /// the next once a line would start at or below `limit`.
     column_balance: Option<(usize, f64)>,
+    /// Word for Windows' form of [`Self::column_balance`]: the foot every
+    /// column of `page` but the last has.
+    column_balance_foot: Option<(usize, f64)>,
+    /// Set while [`Self::balance_columns_from`] measures what it shares out.
+    balance_log: Option<Box<column_balance::BalanceLog>>,
     /// The page and column top whose separators were last drawn.
     column_separators_drawn: Option<(usize, u64)>,
     /// The page whose balance was last worked out.
@@ -11895,6 +11915,7 @@ where
         }
         self.column_balance_page = Some(self.current_page_number);
         self.column_balance = None;
+        self.column_balance_foot = None;
         // The single-column height probe does not model authored column
         // breaks. Leave their placement and natural overflow to body flow.
         if rest
@@ -11914,9 +11935,9 @@ where
         let room = (self.effective_body_bottom() - top).max(0.0) * columns as f64;
         let past = room - used;
         // Word for Windows shares out every line of a wrapped paragraph.
-        let measure = if jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-        {
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let measure = if windows {
             keep_next::Measure::EveryLine { past }
         } else {
             keep_next::Measure::Whole { past }
@@ -11932,7 +11953,17 @@ where
             measure,
         )?;
         let total = used + height;
-        if total <= room {
+        if windows {
+            if let Some(log) = self.balance_log.take().filter(|_| height <= past) {
+                self.column_balance_foot = column_balance::balanced_height(
+                    &log.items,
+                    used,
+                    columns,
+                    room / columns as f64,
+                )
+                .map(|height| (self.current_page_number, top + height));
+            }
+        } else if total <= room {
             self.column_balance = Some((self.current_page_number, top + total / columns as f64));
         }
         Ok(())
@@ -12574,6 +12605,8 @@ where
             label_page_owners: None,
             measuring_keep_next: false,
             column_balance: None,
+            column_balance_foot: None,
+            balance_log: None,
             column_separators_drawn: None,
             column_balance_page: None,
             keep_next_tail_pending: None,
@@ -21550,6 +21583,7 @@ where
                 // Word balances a section's columns on its last page when a
                 // continuous section follows (§17.18.77 `continuous`).
                 self.column_balance = None;
+                self.column_balance_foot = None;
                 self.column_balance_page = None;
                 let balances_columns = sections.get(index + 1).is_some_and(|next| {
                     next.properties
@@ -21583,9 +21617,10 @@ where
                         self.active_keep_next_group_end = None;
                     }
                     if balances_columns {
-                        // A section mark without a line adds no height.
+                        // The section mark's own line, if it has one, takes
+                        // no part in the balance.
                         let balanced_end =
-                            if windows_section_mark_collapses(&body.elements, start, end - 1) {
+                            if windows_section_mark_is_unbalanced(&body.elements, start, end - 1) {
                                 (end - 1).max(body_element_index)
                             } else {
                                 end
@@ -21827,7 +21862,15 @@ where
                     if (empty_section_mark || collapsed_section_mark)
                         && flow_before == (self.current_page_number, self.column_index)
                     {
-                        if empty_section_mark {
+                        // Below a table, Word for Windows gives the mark its
+                        // line whatever columns follow.
+                        let below_table = hanging_section_mark
+                            && body_element_index > start
+                            && matches!(
+                                body.elements.get(body_element_index - 1),
+                                Some(BodyElement::Table(_))
+                            );
+                        if empty_section_mark && !below_table {
                             section_mark_top = Some(y_before);
                         }
                         if collapsed_section_mark {
@@ -26705,7 +26748,9 @@ where
                     body_element_index,
                     section_index,
                     requested_before,
-                    if Self::windows_text_after_leading_break_collapses(paragraph) {
+                    if self.column_balance_foot.is_some()
+                        || Self::windows_text_after_leading_break_collapses(paragraph)
+                    {
                         preceding_spacing_after
                     } else {
                         0.0
@@ -33483,6 +33528,7 @@ where
             && self.keep_next_tail_pending.is_none()
             && self.section_mark_flow_page.is_none()
             && self.column_balance.is_none()
+            && self.column_balance_foot.is_none()
             && self
                 .column_layout
                 .section_top
@@ -36228,6 +36274,9 @@ where
                 if !(keeps_fixed_anchor_line
                     || line_index == 0 && first_bordered_band_starts_fresh_page)
                 {
+                    if let Some(log) = self.balance_log.as_mut() {
+                        log.lines.push((self.current_y, fit_height));
+                    }
                     self.ensure_space(fit_height)?;
                 }
                 if line_index == 0 && leading_page_breaks == 0 {
@@ -51530,6 +51579,23 @@ where
     /// height is the HeaderLine estimate so pagination stays deterministic
     /// across layout passes.
     pub fn effective_body_bottom(&self) -> f64 {
+        let bottom = self.page_flow_bottom();
+        match self.column_balance_foot {
+            Some((page, foot))
+                if page == self.current_page_number
+                    && self.column_index + 1 < self.column_layout.count()
+                    && !self.rendering_header_footer_story
+                    && !self.rendering_page_footnotes
+                    && !self.rendering_note_story =>
+            {
+                bottom.min(foot)
+            }
+            _ => bottom,
+        }
+    }
+
+    /// [`Self::effective_body_bottom`] whatever height the columns have.
+    fn page_flow_bottom(&self) -> f64 {
         let bottom = self.unreserved_body_bottom();
         if self.pageless_mode
             || self.rendering_page_footnotes
@@ -53293,7 +53359,13 @@ where
             // starts the next paragraph at the top of the next page without
             // it, and opens no page for it after the last paragraph. The
             // next line's `ensure_space` makes the page advance.
-            let bottom_limit = self.effective_body_bottom();
+            // A balanced column's foot cuts nothing off: what follows the
+            // columns starts below the space.
+            let bottom_limit = if self.column_balance_foot.is_some() {
+                self.page_flow_bottom()
+            } else {
+                self.effective_body_bottom()
+            };
             self.current_y = (self.current_y + spacing_after).min(bottom_limit.max(self.current_y));
         }
         Ok(())

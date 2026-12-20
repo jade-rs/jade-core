@@ -4451,6 +4451,21 @@ where
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && first_visible_row.is_some_and(|index| table_row_keeps_with_next(&table.rows[index]));
+        if self.balance_log.is_some() {
+            self.current_y += row_heights.iter().sum::<f64>();
+            let balanced = BalanceTable::new(
+                table,
+                prepared_rows,
+                row_heights,
+                &hidden_rows,
+                layout_config.line_height,
+                self.table_full_page_content_height(),
+            );
+            if let Some(log) = self.balance_log.as_mut() {
+                log.table = Some(balanced);
+            }
+            return Ok(());
+        }
         if measure_keep_next_prefix || keep_leading_rows {
             let mut height = 0.0;
             for ((row, height_px), hidden) in table.rows.iter().zip(&row_heights).zip(&hidden_rows)
@@ -15902,6 +15917,143 @@ fn merged_cell_owners(rows: &[&[PreparedCell]], spans: &[Vec<usize>]) -> Vec<(us
 /// Whether cell `cell_index` of a row owns a vertical merge over more rows.
 fn spans_merged_owner(row_spans: &[usize], cell_index: usize) -> bool {
     row_spans.get(cell_index).is_some_and(|&span| span > 1)
+}
+
+/// A table's visible rows as the columns of a balanced section share them.
+pub(super) struct BalanceTable {
+    rows: Vec<BalanceRow>,
+    header_rows: usize,
+    line_height: f64,
+    full_page_height: f64,
+}
+
+struct BalanceRow {
+    cells: Vec<PreparedCell>,
+    height: f64,
+    opening_rule: f64,
+    splits: bool,
+    keeps_with_next: bool,
+}
+
+impl BalanceTable {
+    fn new(
+        table: &Table,
+        rows: Vec<Vec<PreparedCell>>,
+        heights: Vec<f64>,
+        hidden: &[bool],
+        line_height: f64,
+        full_page_height: f64,
+    ) -> Self {
+        let rows = rows
+            .into_iter()
+            .zip(heights)
+            .zip(&table.rows)
+            .zip(hidden)
+            .filter(|(_, hidden)| !**hidden)
+            .map(|(((cells, height), row), _)| BalanceRow {
+                height,
+                opening_rule: cells
+                    .iter()
+                    .filter(|cell| !cell.skip_render)
+                    .map(|cell| (cell.top_border_extent() - cell.page_top_inset).max(0.0))
+                    .fold(0.0, f64::max),
+                splits: !row_height_blocks_content_split(row, &cells)
+                    && !cant_split_blocks_row_split(row.cant_split, height, full_page_height),
+                keeps_with_next: table_row_keeps_with_next(row),
+                cells,
+            })
+            .collect();
+        Self {
+            rows,
+            header_rows: leading_header_row_count(&table.rows),
+            line_height,
+            full_page_height,
+        }
+    }
+
+    pub(super) fn first_row_height(&self) -> f64 {
+        self.rows.first().map_or(0.0, |row| row.height)
+    }
+
+    fn split(
+        &self,
+        cells: &[PreparedCell],
+        available: f64,
+        header: bool,
+    ) -> Option<SplitPreparedRow> {
+        (available > MIN_ROW_HEIGHT_PX)
+            .then(|| {
+                split_prepared_row_for_available_height(
+                    cells,
+                    available,
+                    self.line_height,
+                    self.full_page_height,
+                    header,
+                    true,
+                )
+            })
+            .flatten()
+    }
+
+    /// Fills columns with the rows, `None` when they run out.
+    pub(super) fn fill(&self, fill: &mut column_balance::ColumnFill) -> Option<()> {
+        let header: f64 = self.rows[..self.header_rows.min(self.rows.len())]
+            .iter()
+            .map(|row| row.height)
+            .sum();
+        for (index, row) in self.rows.iter().enumerate() {
+            let repeats = self.header_rows > 0 && index >= self.header_rows;
+            let top = if repeats { header } else { 0.0 };
+            let kept_above = index > 0 && self.rows[index - 1].keeps_with_next;
+            if row.keeps_with_next && !kept_above {
+                let after = self.rows[index..]
+                    .iter()
+                    .position(|row| !row.keeps_with_next)
+                    .map_or(self.rows.len(), |kept| index + kept + 1);
+                let group: f64 = self.rows[index..after].iter().map(|row| row.height).sum();
+                if group > fill.room() && group <= fill.full_height - top {
+                    if fill.y <= top + ROW_SPLIT_EPSILON {
+                        return None;
+                    }
+                    fill.advance()?;
+                    fill.y = if repeats { header } else { row.opening_rule };
+                    if group > fill.room() {
+                        return None;
+                    }
+                }
+            }
+            let mut rest = None::<(Vec<PreparedCell>, f64)>;
+            loop {
+                let (cells, height) = rest
+                    .as_ref()
+                    .map_or((&row.cells, row.height), |(cells, height)| (cells, *height));
+                if height <= fill.room() {
+                    fill.y += height;
+                    break;
+                }
+                let split = row
+                    .splits
+                    .then(|| self.split(cells, fill.room(), repeats))
+                    .flatten()
+                    .filter(|split| {
+                        rest.is_some()
+                            || height > self.full_page_height + ROW_SPLIT_EPSILON
+                            || split.starts_all_cells()
+                    });
+                if split.is_none() && fill.y <= top + row.opening_rule + ROW_SPLIT_EPSILON {
+                    return None;
+                }
+                fill.advance()?;
+                fill.y = if repeats { header } else { 0.0 };
+                if let Some(split) = split {
+                    rest = Some((split.tail_cells, split.tail_height));
+                } else if !repeats && rest.is_none() {
+                    fill.y = row.opening_rule;
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 /// The text of merged cells left for the page after a break inside their rows.

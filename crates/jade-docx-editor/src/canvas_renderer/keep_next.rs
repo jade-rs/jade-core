@@ -498,6 +498,7 @@ where
         let every_line = matches!(measure, Measure::EveryLine { .. });
         measurer.keep_next_tail_bottom = None;
         measurer.keep_next_wraps_authored_picture_field = false;
+        measurer.balance_log = every_line.then(Box::default);
         measurer.paragraph_join = None;
         measurer.paragraph_join_last = None;
         let result = (|| {
@@ -520,6 +521,7 @@ where
                 measurer.keep_next_table_prefix = group_head
                     && offset + 1 == elements.len()
                     && matches!(element, BodyElement::Table(_));
+                let element_top = measurer.current_y;
                 measurer.render_body_element(
                     element,
                     options,
@@ -529,6 +531,27 @@ where
                     first_element + offset,
                     section,
                 )?;
+                if let Some(log) = measurer.balance_log.as_mut() {
+                    let properties = element
+                        .as_paragraph()
+                        .and_then(|paragraph| paragraph.properties.as_ref());
+                    log.finish_element(
+                        element_top,
+                        measurer.current_y,
+                        column_balance::BalanceParagraph {
+                            widow_control: properties
+                                .and_then(|props| props.widow_control)
+                                .unwrap_or(true),
+                            keep_lines: properties
+                                .and_then(|props| props.keep_lines)
+                                .unwrap_or(false),
+                            keep_next: properties
+                                .and_then(|props| props.keep_next)
+                                .unwrap_or(false),
+                            ..Default::default()
+                        },
+                    );
+                }
                 if measurer.keep_next_tail_bottom.is_some() {
                     break;
                 }
@@ -538,6 +561,7 @@ where
             }
             measurer.keep_next_tail_pending = None;
             measurer.keep_next_table_prefix = false;
+            self.balance_log = measurer.balance_log.take();
             let bottom = measurer
                 .keep_next_tail_bottom
                 .take()

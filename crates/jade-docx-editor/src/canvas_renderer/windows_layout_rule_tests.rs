@@ -638,6 +638,50 @@ fn a_nested_tables_wide_rule_moves_its_text() {
     assert_near(&[x(WINDOWS, 36) - x(WINDOWS, 4)], &[3.75]);
 }
 
+/// Two columns share a table between its rows, and lines that stay together
+/// move together.
+#[test]
+fn balanced_columns_split_tables_and_keep_lines() {
+    let balanced = |content: &str| {
+        let section = |columns: &str| {
+            format!(
+                r#"<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>{columns}</w:sectPr>"#
+            )
+        };
+        format!(
+            "{content}<w:p><w:pPr>{}</w:pPr></w:p>{}{}",
+            section(r#"<w:cols w:num="2" w:space="720"/>"#),
+            paragraph(&section(""), "Z"),
+            paragraph("", "z"),
+        )
+    };
+    let rows: Vec<_> = "ABCD"
+        .chars()
+        .map(|mark| texts(&[2000], &mark.to_string()))
+        .collect();
+    let found = origins(WINDOWS, &balanced(&table("", 4, &rows)), "", "ABCD");
+    assert!(found[1].0 < 100.0 && found[2].0 > 300.0, "{found:?}");
+    assert_near(
+        &[found[0].1 - found[2].1, found[1].1 - found[3].1],
+        &[0.0, 0.0],
+    );
+
+    let kept = [
+        paragraph("", "A"),
+        paragraph("<w:keepNext/>", "B"),
+        paragraph("<w:keepNext/>", "C"),
+        paragraph("<w:keepNext/>", "D"),
+        paragraph("", "E"),
+    ]
+    .concat();
+    let found = origins(WINDOWS, &balanced(&kept), "", "ABE");
+    assert!(
+        found[0].0 < 100.0 && found[1].0 > 300.0 && found[2].0 > 300.0,
+        "{found:?}"
+    );
+    assert_near(&[found[0].1 - found[1].1], &[0.0]);
+}
+
 /// A numbering without a level prints no number and leaves the paragraph its
 /// own hanging indent.
 #[test]
