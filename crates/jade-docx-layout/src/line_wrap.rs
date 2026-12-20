@@ -13711,7 +13711,13 @@ fn compress_justified_word_spaces_to_available_width<
         }
         let mut natural_cache = None;
         if line.break_kind != LineBreakKind::Soft {
-            if line.break_kind != LineBreakKind::ParagraphEnd || !line.tab_stops.is_empty() {
+            // Word for Windows draws the spaces after the last tab of a
+            // paragraph's last line together as it does on the lines before.
+            if line.break_kind != LineBreakKind::ParagraphEnd
+                || (!line.tab_stops.is_empty()
+                    && paragraph_style.word_platform
+                        != crate::line_metrics::WordLayoutPlatform::Windows)
+            {
                 continue;
             }
             // A terminal line stays left aligned when its natural cluster
@@ -28005,6 +28011,41 @@ mod tests {
         let ratio = justified_word_space_shrink_ratio(&style(Windows));
         let capacity = justified_word_space_shrink_capacity(&clusters, &style(Windows));
         assert!((capacity - 10.0 * ratio).abs() < 1e-9);
+    }
+
+    #[test]
+    fn windows_justified_line_draws_the_spaces_after_a_tab_together() {
+        let ctx = TestContext::new(10.0);
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            default_tab_width: 60.0,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        // The tab ends at 60px and "bb cc dd ee ff" at 200px of a 196px
+        // line: the four spaces after the tab give up 1px each.
+        // The paragraph's last line is drawn together like the one before.
+        for text in [
+            "aaaa:\tbb cc dd ee ff gg hh ii jj kk ll mm nn",
+            "aaaa:\tbb cc dd ee ff",
+        ] {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 196.0).unwrap();
+            let first = &lines[0];
+            let content: String = first.clusters.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(content.trim_end(), "aaaa:\tbb cc dd ee ff");
+            let width: f64 = first
+                .clusters
+                .iter()
+                .map(|cluster| cluster.width)
+                .sum::<f64>()
+                - trailing_whitespace_width(&first.clusters);
+            assert!((width - 196.0).abs() < 1e-6, "{text:?} width={width}");
+        }
     }
 
     /// Word for Windows 16.0.19127: fourteen words end at 417pt of a 468pt
