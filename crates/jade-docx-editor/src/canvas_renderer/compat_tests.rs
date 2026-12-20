@@ -2,6 +2,9 @@
 
 use super::recording_host::recording_renderer;
 use super::*;
+use jade_docx_layout::line_metrics::{
+    set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+};
 use jade_docx_reader::settings::CompatOptions;
 use jade_painter::recording::Op;
 
@@ -214,11 +217,29 @@ fn auto_spacing_baselines(body_xml: &str, fixed: bool, marks: &[&str]) -> Vec<f6
     marks.iter().map(|mark| glyph_y(&ops, mark)).collect()
 }
 
+/// Restores the thread's platform when a test that set another one ends.
+struct RestorePlatform(WordLayoutPlatform);
+
+impl RestorePlatform {
+    fn after_setting(platform: WordLayoutPlatform) -> Self {
+        let restore = Self(word_layout_platform());
+        set_word_layout_platform(platform);
+        restore
+    }
+}
+
+impl Drop for RestorePlatform {
+    fn drop(&mut self) {
+        set_word_layout_platform(self.0);
+    }
+}
+
 const AUTO_SPACING: &str =
     r#"<w:spacing w:before="100" w:beforeAutospacing="1" w:after="100" w:afterAutospacing="1"/>"#;
 
 #[test]
 fn html_auto_spacing_leaves_no_space_between_list_items() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
     let item = |text: &str| {
         format!(
             r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{AUTO_SPACING}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
@@ -246,6 +267,7 @@ fn html_auto_spacing_leaves_no_space_between_list_items() {
 
 #[test]
 fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
     let cell_paragraph = |text: &str| {
         format!(r#"<w:p><w:pPr>{AUTO_SPACING}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
     };
@@ -269,6 +291,44 @@ fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
         (fixed[2] - html[2] - 2.0 * auto_px).abs() < 0.5,
         "{html:?} vs {fixed:?}"
     );
+}
+
+/// Word for Windows 16.0.19127.20936 with `doNotUseHTMLParagraphAutoSpacing`:
+/// the space after a paragraph and the space before the next one add up, and
+/// the auto flags give way to the numbers beside them, 0 when there are none.
+#[test]
+fn windows_paragraph_spacing_adds_up_without_html_auto_spacing() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let paragraph = |text: &str, spacing: &str| {
+        format!(r#"<w:p><w:pPr><w:spacing {spacing}/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
+    };
+    let paragraphs = [
+        paragraph("P", r#"w:before="0" w:after="300""#),
+        paragraph("Q", r#"w:before="150" w:after="0""#),
+        paragraph(
+            "R",
+            r#"w:before="450" w:beforeAutospacing="1" w:after="0" w:afterAutospacing="1""#,
+        ),
+        paragraph("S", r#"w:beforeAutospacing="1" w:after="0""#),
+        paragraph("T", r#"w:before="0" w:after="0""#),
+    ]
+    .concat();
+    let cell = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>{paragraphs}</w:tc></w:tr></w:tbl><w:p/>"#
+    );
+    let gaps = |body: &str, fixed: bool| {
+        let y = auto_spacing_baselines(body, fixed, &["P", "Q", "R", "S", "T"]);
+        let line = y[4] - y[3];
+        [1, 2, 3]
+            .map(|index| ((y[index] - y[index - 1] - line) * 72.0 / 96.0 * 10.0).round() / 10.0)
+    };
+    for body in [&paragraphs, &cell] {
+        assert_eq!(gaps(body, false), [15.0, 14.0, 14.0]);
+        assert_eq!(gaps(body, true), [22.5, 22.5, 0.0]);
+        assert_eq!(gaps(body, false), [15.0, 14.0, 14.0]);
+    }
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    assert_eq!(gaps(&paragraphs, true), [15.0, 14.0, 14.0]);
 }
 
 /// Character borders are drawn in table cells too, in their line style.

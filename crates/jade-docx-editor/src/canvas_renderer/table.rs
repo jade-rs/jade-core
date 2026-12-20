@@ -21017,8 +21017,11 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         };
                         // Adjacent paragraph margins collapse to their maximum;
                         // the preceding block has already reserved its after space.
-                        cell_paragraph.spacing_before = (before - previous_after).max(0.0)
-                            + numbering.map_or(0.0, |numbering| numbering.tall_label_extra);
+                        cell_paragraph.spacing_before =
+                            jade_docx_layout::line_metrics::collapsed_spacing_before(
+                                before,
+                                previous_after,
+                            ) + numbering.map_or(0.0, |numbering| numbering.tall_label_extra);
                         cell_paragraph.spacing_after = after;
                         if let Some(borders) = paragraph
                             .properties

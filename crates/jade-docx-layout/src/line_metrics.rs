@@ -347,8 +347,40 @@ pub fn word_east_asian_fe_font_size_floor(
 /// heading 12pt below the body; changing the after to 0pt leaves it there, 20pt
 /// moves it 8pt down, and after 20pt with before 30pt moves it 18pt — in both
 /// compatibility modes 12 and 15.
+///
+/// Word for Windows adds the two in a document that sets
+/// `w:doNotUseHTMLParagraphAutoSpacing`
+/// ([`set_document_fixed_paragraph_spacing`]).
 pub fn collapsed_spacing_before(before: f64, preceding_after: f64) -> f64 {
+    if document_fixed_paragraph_spacing() {
+        return before.max(0.0);
+    }
     (before - preceding_after.max(0.0)).max(0.0)
+}
+
+thread_local! {
+    /// See [`set_document_fixed_paragraph_spacing`].
+    static DOCUMENT_FIXED_PARAGRAPH_SPACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs, for this thread's layout, whether the current document spaces
+/// its paragraphs without HTML's margin rules. Word for Windows
+/// 16.0.19127.20936 then adds a paragraph's space before to the space after
+/// the one above it, and ignores `w:beforeAutospacing`/`w:afterAutospacing`
+/// for the numeric `w:before`/`w:after`, nothing when they are absent: in the
+/// body, in table cells and in headers, in compatibility modes 14 and 15.
+/// Returns whether it changed.
+pub fn set_document_fixed_paragraph_spacing(
+    compat: &jade_docx_reader::settings::CompatOptions,
+) -> bool {
+    let fixed = compat.do_not_use_html_paragraph_auto_spacing()
+        && word_layout_platform() == WordLayoutPlatform::Windows;
+    DOCUMENT_FIXED_PARAGRAPH_SPACING.with(|flag| flag.replace(fixed)) != fixed
+}
+
+/// See [`set_document_fixed_paragraph_spacing`].
+pub fn document_fixed_paragraph_spacing() -> bool {
+    DOCUMENT_FIXED_PARAGRAPH_SPACING.with(std::cell::Cell::get)
 }
 
 /// Windows Word keeps legacy paragraph spacing collapse across pageBreakBefore.

@@ -559,6 +559,7 @@ fn apply_document_settings(document: &mut Document, settings: &DocumentSettings)
     document.no_tab_hanging_indent = settings.no_tab_hanging_indent;
     document.adjust_line_height_in_table = settings.adjust_line_height_in_table;
     document.compat = settings.compat.clone();
+    crate::line_metrics::set_document_fixed_paragraph_spacing(&settings.compat);
     crate::font_resolver::set_document_opentype_features_enabled(
         crate::font_resolver::word_document_opentype_features_apply(
             settings.compatibility_mode,
@@ -674,6 +675,10 @@ impl ParagraphSpacingAmount {
 pub fn paragraph_spacing_before(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
+    if spacing.before_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+        let values = spacing.before_auto_fallback.unwrap_or_default();
+        return resolve_paragraph_spacing(values.points, values.lines);
+    }
     resolve_paragraph_spacing(spacing.before, spacing.before_lines)
 }
 
@@ -681,6 +686,10 @@ pub fn paragraph_spacing_before(
 pub fn paragraph_spacing_after(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
+    if spacing.after_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+        let values = spacing.after_auto_fallback.unwrap_or_default();
+        return resolve_paragraph_spacing(values.points, values.lines);
+    }
     resolve_paragraph_spacing(spacing.after, spacing.after_lines)
 }
 
