@@ -9540,6 +9540,32 @@ pub fn numbered_paragraph_origin(
     }
 }
 
+/// The first-line indent a numbering level's `w:ind w:firstLine` gives a
+/// paragraph in Word for Windows: the label starts at the level's left plus
+/// this indent and the text follows its suffix from there. A hanging indent
+/// on the level, or a first-line or hanging indent on the paragraph itself,
+/// supersedes it.
+pub fn numbering_level_first_line_px(
+    paragraph_style: &ParagraphStyle,
+    paragraph: Option<&Indent>,
+    level_first_line: Option<f32>,
+    level_hanging: Option<f32>,
+) -> Option<f64> {
+    let first_line = level_first_line.filter(|first_line| *first_line != 0.0)?;
+    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+        || level_hanging.is_some_and(|hanging| hanging != 0.0)
+        || paragraph.is_some_and(|indent| {
+            indent.first_line.is_some()
+                || indent.hanging.is_some()
+                || indent.first_line_chars.is_some_and(|chars| chars != 0)
+                || indent.hanging_chars.is_some_and(|chars| chars != 0)
+        })
+    {
+        return None;
+    }
+    Some(points_to_px(first_line))
+}
+
 /// Numbered first-line text follows a space/nothing marker directly. When
 /// a tab-suffixed label overruns its text indent, Word advances to
 /// the next tab stop. The tab grid still starts at the containing margin.
@@ -17746,6 +17772,67 @@ mod tests {
                 x + style.first_line_indent
             );
         }
+    }
+
+    /// Word for Windows 16.0.19127 with level `w:ind w:left="360"
+    /// w:firstLine="360"`: the label starts 36pt from the margin and the
+    /// continuation lines 18pt from it.
+    #[test]
+    fn numbering_level_first_line_moves_the_windows_label() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let mut style = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let first_line = numbering_level_first_line_px(&style, None, Some(18.0), None)
+            .expect("level first line");
+        assert!((first_line - points_to_px(18.0)).abs() < 1e-9);
+        style.first_line_indent = first_line;
+        let origin = numbered_paragraph_origin(
+            0.0,
+            style.first_line_indent,
+            None,
+            Some(18.0),
+            None,
+            false,
+            12.0,
+        );
+        assert!((origin.x - points_to_px(18.0)).abs() < 1e-9);
+        assert!((origin.number_x - points_to_px(36.0)).abs() < 1e-9);
+
+        // A hanging indent on the level, or the paragraph's own first-line
+        // or hanging indent, wins.
+        assert_eq!(
+            numbering_level_first_line_px(&style, None, Some(18.0), Some(18.0)),
+            None
+        );
+        for paragraph in [
+            Indent {
+                first_line: Some(6.0),
+                ..Indent::default()
+            },
+            Indent {
+                hanging: Some(6.0),
+                ..Indent::default()
+            },
+        ] {
+            assert_eq!(
+                numbering_level_first_line_px(&style, Some(&paragraph), Some(18.0), None),
+                None
+            );
+        }
+        let left_only = Indent {
+            left: Some(30.0),
+            ..Indent::default()
+        };
+        assert!(
+            numbering_level_first_line_px(&style, Some(&left_only), Some(18.0), None).is_some()
+        );
+        style.word_platform = WordLayoutPlatform::Mac;
+        assert_eq!(
+            numbering_level_first_line_px(&style, None, Some(18.0), None),
+            None
+        );
     }
 
     /// Word for Mac 16.114 indent probe over a numbering level with

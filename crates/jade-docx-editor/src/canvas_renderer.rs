@@ -26889,6 +26889,18 @@ where
                             .runs
                             .iter()
                             .find_map(|run| Self::first_grapheme(&run.text));
+                        let level_indent =
+                            level_info.as_ref().and_then(|info| info.indent.as_ref());
+                        if let Some(first_line) =
+                            jade_docx_layout::line_wrap::numbering_level_first_line_px(
+                                &paragraph_style,
+                                props.indent.as_ref(),
+                                level_indent.and_then(|indent| indent.first_line),
+                                level_indent.and_then(|indent| indent.hanging),
+                            )
+                        {
+                            paragraph_style.first_line_indent = first_line;
+                        }
                         let numbering_context = NumberingTextContext {
                             margin_line_number: false,
                             paragraph_style: Some(&paragraph_style),
@@ -26904,8 +26916,6 @@ where
                             }
                         }
 
-                        let level_indent =
-                            level_info.as_ref().and_then(|info| info.indent.as_ref());
                         let tab_base_x = x;
                         let origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
                             x,
@@ -42646,6 +42656,17 @@ where
             return Ok(None);
         };
         let tab_base_x = x;
+        if let Some(first_line) = jade_docx_layout::line_wrap::numbering_level_first_line_px(
+            paragraph_style,
+            props.indent.as_ref(),
+            level_info
+                .indent
+                .as_ref()
+                .and_then(|indent| indent.first_line),
+            level_info.indent.as_ref().and_then(|indent| indent.hanging),
+        ) {
+            paragraph_style.first_line_indent = first_line;
+        }
         let origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
             x,
             paragraph_style.first_line_indent,

@@ -103,6 +103,9 @@ impl NumberingLevel {
 pub struct NumberingIndent {
     pub left: Option<f32>,
     pub hanging: Option<f32>,
+    /// `w:firstLine` of the level's `w:ind`, in points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<f32>,
 }
 
 /// Associates a numbering instance with its referenced abstract definition.
@@ -464,6 +467,7 @@ impl NumberingPart {
                         let mut indent = level.indent.clone().unwrap_or(NumberingIndent {
                             left: None,
                             hanging: None,
+                            first_line: None,
                         });
 
                         if let Some(val) = attr_value(e, b"w:left") {
@@ -475,6 +479,12 @@ impl NumberingPart {
                         if let Some(val) = attr_value(e, b"w:hanging") {
                             if let Ok(parsed) = val.parse::<f32>() {
                                 indent.hanging = Some(parsed / 20.0);
+                            }
+                        }
+
+                        if let Some(val) = attr_value(e, b"w:firstLine") {
+                            if let Ok(parsed) = val.parse::<f32>() {
+                                indent.first_line = Some(parsed / 20.0);
                             }
                         }
 
@@ -955,6 +965,7 @@ impl NumberingPart {
                 indent: Some(NumberingIndent {
                     left: Some(36.0),
                     hanging: Some(18.0),
+                    first_line: None,
                 }),
                 paragraph_style: None,
                 paragraph_props: None,
@@ -1376,6 +1387,7 @@ fn multilevel_preset_levels(preset: MultilevelListPreset) -> Vec<NumberingLevel>
                 indent: Some(NumberingIndent {
                     left: Some(36.0 * (ilvl + 1) as f32),
                     hanging: Some(hanging),
+                    first_line: None,
                 }),
                 paragraph_style: None,
                 paragraph_props: None,
