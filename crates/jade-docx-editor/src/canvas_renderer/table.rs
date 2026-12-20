@@ -14412,10 +14412,18 @@ fn word_mac_shrink_autofit_to_words(
 /// word-compat-comprehensive columns, printing a 3312-twip
 /// grid as its cells' 2160, 3744 and 3744 twips. Returns those widths in px.
 fn word_stale_grid_cell_widths(table: &Table, column_count: usize) -> Option<Vec<f64>> {
-    if !matches!(resolve_table_layout_mode(table), TableLayoutMode::Autofit)
-        || table.columns.len() != column_count
-        || column_count == 0
-    {
+    // Word for Windows 16.0.19127 does the same in a fixed-layout table of
+    // automatic width: cells of 1500, 3000 and 1500 twips over a 3120-twip
+    // grid are 75, 150 and 75pt wide.
+    let cells_size_layout = match resolve_table_layout_mode(table) {
+        TableLayoutMode::Autofit => true,
+        TableLayoutMode::Fixed => {
+            jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && absolute_table_width(table).is_none()
+        }
+    };
+    if !cells_size_layout || table.columns.len() != column_count || column_count == 0 {
         return None;
     }
     let mut cell_widths: Vec<Option<f64>> = vec![None; column_count];

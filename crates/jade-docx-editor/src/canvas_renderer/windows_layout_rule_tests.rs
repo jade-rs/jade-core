@@ -345,3 +345,18 @@ fn one_cells_vertical_margins_apply_to_the_row() {
     assert_near(&line_steps(WINDOWS, &top, "", "ABC"), &[0.0, 13.8]);
     assert_near(&line_steps(WINDOWS, &bottom, "", "ABC"), &[0.0, 28.8]);
 }
+
+/// `w:tcW` sizes the columns of a fixed-layout table of automatic width where
+/// the saved grid disagrees.
+#[test]
+fn cell_widths_replace_a_stale_fixed_grid() {
+    let body = table("", 0, &[texts(&[1500, 3000, 1500], "ABC")]);
+    let steps = |platform| {
+        origins(platform, &body, "", "ABC")
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect::<Vec<_>>()
+    };
+    assert_near(&steps(WINDOWS), &[75.0, 150.0]);
+    assert_near(&steps(MAC), &[100.0, 100.0]);
+}
