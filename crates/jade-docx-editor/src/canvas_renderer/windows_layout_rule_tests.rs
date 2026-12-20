@@ -504,6 +504,33 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
 
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
+/// Text takes the space beside a floating table from 18pt on, and an anchor
+/// to the text column is one to the margins.
+#[test]
+fn text_beside_a_floating_table_needs_eighteen_points() {
+    let body = |anchor: &str, x: u32| {
+        let position = format!(
+            r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="{anchor}" w:tblpX="{x}" w:tblpY="1"/>"#
+        );
+        [
+            table(&position, 4, &[texts(&[2000], "T")]),
+            paragraph("", "A b c d e f g h i j k l m n o p q r s t u v w x y z"),
+        ]
+        .concat()
+    };
+    for anchor in ["margin", "text"] {
+        assert_near(
+            &[origins(WINDOWS, &body(anchor, 700), "", "A")[0].0],
+            &[72.0],
+        );
+        assert!(origins(WINDOWS, &body(anchor, 300), "", "A")[0].0 > 180.0);
+    }
+    assert_eq!(
+        origins(WINDOWS, &body("margin", 700), "", "T"),
+        origins(WINDOWS, &body("text", 700), "", "T"),
+    );
+}
+
 /// A numbering without a level prints no number and leaves the paragraph its
 /// own hanging indent.
 #[test]

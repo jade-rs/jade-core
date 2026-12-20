@@ -12954,6 +12954,10 @@ fn windows_floating_table_text_exclusion(
     displaced_by_overlap: bool,
 ) -> FloatExclusion {
     let mut bounds = floating_table_text_exclusion(table, frame);
+    // Text fills the same narrow gaps beside a table as beside a square
+    // wrapped drawing, and keeps its words whole there.
+    bounds.square_drawing = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     if let Some(alignment) = (!displaced_by_overlap)
         .then(|| windows_floating_cell_text_alignment(table, compatibility_mode))
         .flatten()
