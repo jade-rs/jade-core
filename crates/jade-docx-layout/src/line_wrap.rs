@@ -12709,7 +12709,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     // The final width repair can move a closing punctuation cluster to the
     // next line. Reapply kinsoku after that movement so a non-hanging character
     // does not leave its matching opening punctuation at the previous line end.
-    let mut kinsoku_moved = enforce_line_start_rules(paragraph_style, &mut lines);
+    let mut kinsoku_moved = enforce_line_start_rules_from(paragraph_style, &mut lines);
     drop_line_start_auto_space(&mut lines);
     // That repair can grow the next line past the edge: Word for Mac sets
     // `…場合に` | `は、…あつ` | `ては、…`, where one repair of each kind would
@@ -12717,8 +12717,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     // Word for Windows fills the lines after a repaired one the same way.
     if overfilled_line_refits(paragraph_style) {
         let mut rounds = 0;
-        while kinsoku_moved && rounds < MAX_KINSOKU_REFIT_ROUNDS {
-            ensure_lines_fit_available_width::<C, SHAPE_ARABIC>(
+        // Lines above the first one the repair changed still fit, except
+        // where borders or floating objects reshape every line again.
+        let restarts = character_borders || !paragraph_style.float_line_segments.is_empty();
+        while let Some(first) = kinsoku_moved.filter(|_| rounds < MAX_KINSOKU_REFIT_ROUNDS) {
+            ensure_lines_fit_available_width_from::<C, SHAPE_ARABIC>(
                 ctx,
                 character_borders,
                 &mut lines,
@@ -12726,8 +12729,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 paragraph_style,
                 source,
                 &mut snap_to_chars_cell_width_cache,
+                if restarts { 0 } else { first },
             )?;
-            kinsoku_moved = enforce_line_start_rules(paragraph_style, &mut lines);
+            kinsoku_moved = enforce_line_start_rules_from(paragraph_style, &mut lines);
             drop_line_start_auto_space(&mut lines);
             rounds += 1;
         }
@@ -15773,6 +15777,32 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
     source: Option<ArabicWrapSource<'_>>,
     snap_to_chars_cell_width_cache: &mut FxHashMap<SnapToCharsCacheKey, f64>,
 ) -> Result<(), C::Error> {
+    ensure_lines_fit_available_width_from::<C, SHAPE_ARABIC>(
+        ctx,
+        character_borders,
+        lines,
+        column,
+        paragraph_style,
+        source,
+        snap_to_chars_cell_width_cache,
+        0,
+    )
+}
+
+/// [`ensure_lines_fit_available_width`] from line `first`, when the lines
+/// before it already fit and nothing has changed them since: the repair only
+/// moves clusters on to later lines.
+#[allow(clippy::too_many_arguments)]
+fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC: bool>(
+    ctx: &C,
+    character_borders: bool,
+    lines: &mut Vec<WrappedLine>,
+    column: Range<f64>,
+    paragraph_style: &ParagraphStyle,
+    source: Option<ArabicWrapSource<'_>>,
+    snap_to_chars_cell_width_cache: &mut FxHashMap<SnapToCharsCacheKey, f64>,
+    first: usize,
+) -> Result<(), C::Error> {
     if lines.len() < 2 && !character_borders {
         return Ok(());
     }
@@ -15800,7 +15830,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
     let right_limit = column.end - paragraph_style.right_indent;
     let base_available = right_limit - column.start;
 
-    let mut line_index = 0;
+    let mut line_index = first;
     let mut detached = Vec::new();
     let windows_left_to_right = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
@@ -16263,10 +16293,19 @@ pub fn enforce_line_start_rules(
     paragraph_style: &ParagraphStyle,
     lines: &mut Vec<WrappedLine>,
 ) -> bool {
+    enforce_line_start_rules_from(paragraph_style, lines).is_some()
+}
+
+/// [`enforce_line_start_rules`], giving the first line it changed: the lines
+/// before it are as they were.
+fn enforce_line_start_rules_from(
+    paragraph_style: &ParagraphStyle,
+    lines: &mut Vec<WrappedLine>,
+) -> Option<usize> {
     if !paragraph_style.kinsoku_enabled() || lines.len() < 2 {
-        return false;
+        return None;
     }
-    let mut moved = false;
+    let mut first_changed = None;
 
     for idx in 1..lines.len() {
         if !matches!(lines[idx - 1].break_kind, LineBreakKind::Soft) {
@@ -16285,7 +16324,7 @@ pub fn enforce_line_start_rules(
         if prev_forbids_end && prev_line.clusters.len() > 1 {
             if let Some((cluster, segment)) = detach_trailing_cluster(prev_line) {
                 prepend_cluster_to_line(next_line, cluster, segment);
-                moved = true;
+                first_changed.get_or_insert(idx - 1);
                 continue;
             }
         }
@@ -16306,7 +16345,7 @@ pub fn enforce_line_start_rules(
             && paragraph_style.allows_hanging_punctuation_at(prev_line.break_kind)
             && hang_single_forbidden_line_start_cluster(prev_line, next_line)
         {
-            moved = true;
+            first_changed.get_or_insert(idx - 1);
             if next_line.clusters.is_empty() {
                 // Hanging the only cluster(s) of a terminal wrap line must not
                 // leave a phantom line box behind. Preserve the paragraph/hard
@@ -16334,14 +16373,14 @@ pub fn enforce_line_start_rules(
                     break;
                 };
                 prepend_cluster_to_line(next_line, cluster, segment);
-                moved = true;
+                first_changed.get_or_insert(idx - 1);
             }
             if prev_line.clusters.len() > 1 {
                 let Some((cluster, segment)) = detach_trailing_cluster(prev_line) else {
                     continue;
                 };
                 prepend_cluster_to_line(next_line, cluster, segment);
-                moved = true;
+                first_changed.get_or_insert(idx - 1);
             }
             // Moving the body character can expose an opening punctuation
             // character at the previous line end (for example `(a)` when the
@@ -16358,13 +16397,13 @@ pub fn enforce_line_start_rules(
                     break;
                 };
                 prepend_cluster_to_line(next_line, cluster, segment);
-                moved = true;
+                first_changed.get_or_insert(idx - 1);
             }
         }
     }
 
     lines.retain(|line| !line.clusters.is_empty() || line.break_range.is_some());
-    moved
+    first_changed
 }
 
 /// A wrapped line's first character has no East Asian neighbour before it:
