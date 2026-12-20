@@ -51829,12 +51829,16 @@ where
             // final space-after actually took (it is clamped at the page
             // foot) does not take part. The value seen at the latest element
             // start covers a page ended by pushing that element.
+            // Word for Windows keeps that space below the last line.
+            let keeps_space_after = jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
             if let Some((_, _, after)) = [
                 self.valign_spacing_after_consumed,
                 self.valign_element_space_after,
             ]
             .into_iter()
             .flatten()
+            .filter(|_| !keeps_space_after)
             .find(|(after_page, after_y, _)| *after_page == page && (after_y - y).abs() < 0.01)
             {
                 used = (used - after).max(0.0);

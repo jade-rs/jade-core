@@ -550,6 +550,25 @@ fn a_table_at_the_page_foot_leaves_the_next_page_alone() {
     assert_near(&[found[1].0], &[72.0]);
 }
 
+/// The space after the last paragraph counts when a page is justified.
+#[test]
+fn a_justified_page_keeps_the_last_space_after() {
+    let body = |after: u32| {
+        let section = format!(
+            r#"<w:spacing w:after="{after}"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:vAlign w:val="both"/></w:sectPr>"#
+        );
+        [
+            paragraph("", "A"),
+            paragraph(&section, "B"),
+            paragraph("", "C"),
+        ]
+        .concat()
+    };
+    let step = |platform, after| line_steps(platform, &body(after), "", "AB")[0];
+    assert_near(&[step(WINDOWS, 0) - step(WINDOWS, 400)], &[20.0]);
+    assert_near(&[step(MAC, 0) - step(MAC, 400)], &[0.0]);
+}
+
 /// A numbering without a level prints no number and leaves the paragraph its
 /// own hanging indent.
 #[test]
