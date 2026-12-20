@@ -2392,13 +2392,27 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     let glyph_width = if measured_width_is_oracle {
         measured_glyph_width
     } else {
-        adjusted_glyph_advance_width(
-            script,
-            requested_ascii_width
-                .or(observed_unicode_width)
-                .unwrap_or(measured_glyph_width),
-            text_scale_x,
-        )
+        let unscaled = requested_ascii_width
+            .or(observed_unicode_width)
+            .unwrap_or(measured_glyph_width);
+        // Check the rare character scale before anything else on this hot path.
+        let windows_scaled = if text_scale_x != 1.0
+            && paragraph_style.map_or_else(crate::line_metrics::word_layout_platform, |style| {
+                style.word_platform
+            }) == crate::line_metrics::WordLayoutPlatform::Windows
+        {
+            font_descriptor.and_then(|descriptor| {
+                crate::line_metrics::word_windows_scaled_advance_px(
+                    descriptor,
+                    unscaled,
+                    text_scale_x,
+                )
+            })
+        } else {
+            None
+        };
+        windows_scaled
+            .unwrap_or_else(|| adjusted_glyph_advance_width(script, unscaled, text_scale_x))
     };
     // Windows Word's fixed Japanese faces retain full cells. The old
     // heuristic 1% expansion / 18% punctuation reduction changes both the
@@ -26604,6 +26618,56 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Word 16.0.19127.20936 for Windows: a Times New Roman `n` (1024 units)
+    /// at 50% is 511 units wide and an `m` (1593 units) at 33% is 524; Word
+    /// for Mac keeps the exact scale.
+    #[test]
+    fn windows_character_scale_rounds_each_advance_to_the_scaled_average_width() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let units = |platform: WordLayoutPlatform, grapheme: &str, units: f64, scale: f64| {
+            let paragraph = ParagraphStyle {
+                word_platform: platform,
+                ..ParagraphStyle::default()
+            };
+            compute_grapheme_advance(GraphemeAdvanceContext {
+                snap_to_grid: false,
+                paragraph_style: Some(&paragraph),
+                grapheme,
+                script: ScriptCategory::Latin,
+                measured_glyph_width: units * 16.0 / 2048.0,
+                measured_width_is_oracle: false,
+                text_scale_x: scale,
+                extra_spacing: 0.0,
+                kerning_adjustment: 0.0,
+                is_line_start: false,
+                prev_prev_grapheme: None,
+                prev_grapheme: None,
+                next_grapheme: None,
+                prev_glyph_width: None,
+                snap_cell_width: None,
+                font_descriptor: Some("12.00pt 'Times New Roman'"),
+                prev_auto_space: None,
+                run_letter_spacing: 0.0,
+            })
+            .total_advance
+                * 2048.0
+                / 16.0
+        };
+        for (grapheme, advance, scale, windows, mac) in [
+            ("n", 1024.0, 0.5, 511.0, 512.0),
+            ("m", 1593.0, 0.33, 524.0, 525.69),
+            ("n", 1024.0, 1.0, 1024.0, 1024.0),
+        ] {
+            let actual = units(WordLayoutPlatform::Windows, grapheme, advance, scale);
+            assert!(
+                (actual - windows).abs() < 1e-6,
+                "{grapheme} {scale}: {actual}"
+            );
+            let actual = units(WordLayoutPlatform::Mac, grapheme, advance, scale);
+            assert!((actual - mac).abs() < 1e-6, "{grapheme} {scale}: {actual}");
         }
     }
 

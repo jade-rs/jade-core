@@ -1422,6 +1422,68 @@ pub fn word_windows_legacy_justification_origin_px(
     (origin_px * DEVICE_PIXELS_PER_CSS_PIXEL).round() / DEVICE_PIXELS_PER_CSS_PIXEL
 }
 
+/// The OS/2 `xAvgCharWidth` of a face in its 2048-unit em, for the faces
+/// whose original font programs were read.
+fn word_windows_average_width_units(descriptor: &str) -> Option<f64> {
+    let (_, family) = split_font_descriptor(descriptor)?;
+    let family = family.split(',').next()?.trim().trim_matches(['\'', '"']);
+    let family = windows_metric_family(family);
+    if family.eq_ignore_ascii_case("Courier New") {
+        return Some(1229.0);
+    }
+    if !matches!(
+        family,
+        "Arial"
+            | "Calibri"
+            | "Times New Roman"
+            | "Aptos"
+            | "Aptos Display"
+            | "Century"
+            | "Bookman Old Style"
+    ) {
+        return None;
+    }
+    word_windows_latin_auto_space_metrics(descriptor, false)
+        .map(|metrics| metrics.trailing_share * 1024.0)
+}
+
+/// The advance of a glyph in a run with a character scale (`w:w`) in Word
+/// for Windows, given its unscaled advance.
+///
+/// Word 16.0.19127.20936 requests the scaled face by its average character
+/// width, a whole number of font units: `floor(xAvgCharWidth * scale)`. Each
+/// advance is then the glyph's own advance times that width over the
+/// average, rounded to a whole unit. At 50% a Times New Roman (average 821)
+/// `n` of 1024 units is 511 units wide, not 512, and an `m` of 1593 units is
+/// 796; at 33% they are 337 and 524 (exact scaling gives 337.9 and 525.7).
+/// The widths are the same fraction of the em from 8pt to 20pt.
+///
+/// `None` for a face whose average is not known and for a scale that is not
+/// a whole percentage (a fitted width, not a `w:w` value).
+pub(crate) fn word_windows_scaled_advance_px(
+    descriptor: &str,
+    advance_px: f64,
+    scale: f64,
+) -> Option<f64> {
+    const UNITS_PER_EM: f64 = 2048.0;
+    let percent = (scale * 100.0).round();
+    if (scale * 100.0 - percent).abs() > 1e-4 || !advance_px.is_finite() {
+        return None;
+    }
+    let average = word_windows_average_width_units(descriptor)?;
+    let em_px = font_em_px(descriptor)?;
+    let width = (average * percent / 100.0 + 1e-9).floor();
+    if width < 1.0 {
+        return None;
+    }
+    let mut units = advance_px / em_px * UNITS_PER_EM;
+    // The measured advance is a whole number of units up to float error.
+    if (units - units.round()).abs() < 1e-3 {
+        units = units.round();
+    }
+    Some((units * width / average + 0.5 + 1e-9).floor() * em_px / UNITS_PER_EM)
+}
+
 /// The average width used by Windows Word's compatibility-mode-14 mixed
 /// justification. Reuse the original font-program metrics for known Latin
 /// faces; other faces and Mac retain their established allocation.
@@ -6082,6 +6144,52 @@ mod tests {
             None
         );
         set_word_layout_platform(previous);
+    }
+
+    /// Word 16.0.19127.20936 for Windows, single-letter lines at 8pt to 20pt:
+    /// the advances of a `w:w` run in 2048ths of the em.
+    #[test]
+    fn windows_scaled_advance_is_a_whole_unit_of_the_scaled_average_width() {
+        use super::*;
+        let units = |descriptor: &str, advance: f64, percent: f64| {
+            let em = font_em_px(descriptor).unwrap();
+            word_windows_scaled_advance_px(descriptor, advance * em / 2048.0, percent / 100.0)
+                .map(|px| px / em * 2048.0)
+        };
+        let times = "12.00pt 'Times New Roman'";
+        // n, i and m of Times New Roman (average 821).
+        for (percent, expected) in [
+            (33.0, [337.0, 187.0, 524.0]),
+            (50.0, [511.0, 284.0, 796.0]),
+            (80.0, [818.0, 455.0, 1273.0]),
+            (150.0, [1535.0, 853.0, 2389.0]),
+        ] {
+            for (advance, expected) in [1024.0, 569.0, 1593.0].into_iter().zip(expected) {
+                let actual = units(times, advance, percent).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "{percent}% {advance}: {actual}"
+                );
+            }
+        }
+        // The same fraction of the em at every size.
+        let actual = units("8.00pt 'Times New Roman'", 1024.0, 50.0).unwrap();
+        assert!((actual - 511.0).abs() < 1e-6);
+        // Arial (average 904): half units round up.
+        for (advance, expected) in [(1139.0, 570.0), (455.0, 228.0), (1706.0, 853.0)] {
+            let actual = units("12.00pt Arial", advance, 50.0).unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{advance}: {actual}");
+        }
+        assert!((units("12.00pt Arial", 1139.0, 33.0).unwrap() - 375.0).abs() < 1e-6);
+        // Courier New: every advance is the average, 1229 units.
+        for (percent, expected) in [(33.0, 405.0), (50.0, 614.0), (80.0, 983.0)] {
+            let actual = units("12.00pt 'Courier New'", 1229.0, percent).unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{percent}%: {actual}");
+        }
+        // A fitted width is not a whole percentage; an unknown face keeps
+        // the exact scale.
+        assert_eq!(units(times, 1024.0, 49.995), None);
+        assert_eq!(units("12.00pt Unknown Face", 1024.0, 50.0), None);
     }
 
     #[test]
