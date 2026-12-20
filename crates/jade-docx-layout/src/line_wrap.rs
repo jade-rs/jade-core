@@ -10700,6 +10700,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         && paragraph_style.float_line_segments.is_empty()
         && text.contains('\t')
         && paragraph_style.has_aligned_tab_fields();
+    // A justified line may still draw its spaces together for such a word.
+    let wraps_words_before_tabs = has_aligned_windows_tabs
+        || (windows_tabs
+            && (paragraph_style.uses_legacy_windows_tab_stops()
+                || !is_justified_alignment(&paragraph_style.alignment))
+            && paragraph_style.float_line_segments.is_empty()
+            && paragraph_style.hyphenation.is_none()
+            && text.contains('\t'));
     let cell_decimal_stop = paragraph_style
         .cell_decimal_stop_px()
         .filter(|_| positional_tab_stops.is_none());
@@ -11095,33 +11103,67 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     positional.and_then(|stop| positional_tab_at(stop.ordinal + 1));
                 let (mut target_x, mut alignment, mut leader_kind) =
                     tab_target(cursor_x, line_origin, lines.len());
-                // A right or decimal stop beyond the section's text margin
-                // aligns its text at the margin instead.
+                // A right, center or decimal stop beyond the section's text
+                // margin aligns its text at the margin instead.
+                let reaches_margin = windows_authored_tabs
+                    && !legacy_tabs
+                    && paragraph_style.right_tabs_end_at_column_edge;
                 let ends_at_margin = |target: f64, alignment: TabAlignment| {
-                    windows_authored_tabs
-                        && !legacy_tabs
-                        && paragraph_style.right_tabs_end_at_column_edge
-                        && matches!(alignment, TabAlignment::Right | TabAlignment::Decimal)
+                    reaches_margin
+                        && matches!(
+                            alignment,
+                            TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                        )
                         && target > frame_right_edge + WRAP_FIT_TOLERANCE_PX
+                };
+                // The text after a stop at or past the paragraph's right edge
+                // fits, wraps and is aligned as far as that margin.
+                let tab_available = |target: f64,
+                                     alignment: TabAlignment,
+                                     origin: f64,
+                                     available: f64| {
+                    if reaches_margin
+                        && paragraph_style.float_line_segments.is_empty()
+                        && target >= origin + available - WRAP_FIT_TOLERANCE_PX
+                        && match alignment {
+                            TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal => {
+                                target <= frame_right_edge + WRAP_FIT_TOLERANCE_PX
+                            }
+                            TabAlignment::Left => {
+                                target < frame_right_edge - WRAP_FIT_TOLERANCE_PX
+                                    && paragraph_style.is_authored_tab_target(frame_base_x, target)
+                            }
+                            TabAlignment::Bar => false,
+                        }
+                    {
+                        Some((frame_right_edge - origin).max(available))
+                    } else {
+                        None
+                    }
                 };
                 let stop_beyond_margin = ends_at_margin(target_x, alignment);
                 if stop_beyond_margin {
                     target_x = frame_right_edge;
                 }
+                let mut margin_available =
+                    tab_available(target_x, alignment, line_origin, current_available);
+                let line_available = margin_available.unwrap_or(current_available);
                 let normal_windows_tabs = windows_tabs
                     && (windows_authored_tabs || positional.is_some())
                     && paragraph_style.float_line_segments.is_empty();
                 let windows_position_tab = normal_windows_tabs && positional.is_some();
-                // A right position tab is anchored at the frame edge. Word
-                // fits the first complete words there before wrapping a field.
+                // A right position tab, or from compatibility mode 15 a stop,
+                // can be anchored at the frame edge. Word fits the first
+                // complete words there before wrapping a field.
                 let fits_stop_in_frame = |target: f64, right: f64| {
                     target < right
-                        || (positional.is_some() && target <= right + WRAP_FIT_TOLERANCE_PX)
+                        || ((positional.is_some() || (windows_authored_tabs && !legacy_tabs))
+                            && target <= right + WRAP_FIT_TOLERANCE_PX)
                 };
                 let capacity = if positional.is_some() && target_x <= cursor_x {
                     0.0
                 } else {
-                    current_available - current_width
+                    line_available - current_width
                 };
                 let tab_base = paragraph_style.line_base_x(frame_base_x, lines.len());
                 let authored_stop = windows_authored_tabs
@@ -11131,7 +11173,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         alignment,
                         TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                     )
-                    && fits_stop_in_frame(target_x, line_origin + current_available);
+                    && fits_stop_in_frame(target_x, line_origin + line_available);
                 let right_position_tab = windows_position_tab && alignment == TabAlignment::Right;
                 let negative_right_indent =
                     right_position_tab && paragraph_style.right_indent < -f64::EPSILON;
@@ -11158,11 +11200,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && current_width > 0.0
                     && !authored_stop
                     && alignment == TabAlignment::Left;
-                let implicit_capacity = (line_origin + current_available - target_x).max(0.0);
+                let implicit_capacity = (line_origin + line_available - target_x).max(0.0);
                 // Word keeps a tab to a default or left stop on its line when
                 // the first word after it fits there.
                 let left_stop_after_text = windows_tabs
-                    && !legacy_tabs
+                    && (!legacy_tabs || !authored_stop)
                     && positional.is_none()
                     && paragraph_style.float_line_segments.is_empty()
                     && current_width > 0.0
@@ -11202,9 +11244,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         trims_space_at_line_break: trims_position_tab_at_break,
                         trims_space_at_paragraph_end: right_position_tab_with_negative_indent,
                         continuation: Some(TabFieldLine {
-                            capacity: paragraph_style
-                                .available_width_for_line(frame_available, lines.len() + 1)
-                                .max(1.0),
+                            capacity: {
+                                let next = lines.len() + 1;
+                                let available = paragraph_style
+                                    .available_width_for_line(frame_available, next)
+                                    .max(1.0);
+                                let origin = paragraph_style.line_base_x(frame_base_x, next)
+                                    + paragraph_style.line_indent(next);
+                                tab_available(target_x, alignment, origin, available)
+                                    .unwrap_or(available)
+                            },
                             width: 0.0,
                             words_width: None,
                         }),
@@ -11464,7 +11513,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     target_x,
                     line_origin,
                     current_width,
-                    current_available,
+                    line_available,
                     alignment,
                     aligned_width,
                 );
@@ -11473,17 +11522,29 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 if stop_beyond_margin {
                     authored_field_end_x = None;
                 }
+                // Word moves the tab with the word after it when that word
+                // has no room on this line.
+                let first_word_overflows = left_stop_after_text
+                    && segment_width > 0.0
+                    && fitting_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.width == Some(0.0));
 
                 // Word keeps the text following a tab together when the
                 // complete tabbed segment does not fit on the current line but
                 // does fit at a declared stop on the continuation line. Moving
                 // only the overflowing glyphs leaves the tab on the previous
                 // line and incorrectly starts the remainder at the left edge.
-                let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
+                let effective_available = (line_available - WRAP_SAFETY_PX).max(1.0);
                 let restricted_by_float = (tab_base - frame_base_x).abs() > f64::EPSILON
                     || paragraph_style.line_base_width(frame_available, lines.len())
                         < frame_available - f64::EPSILON;
-                let beyond_frame = target_x > line_origin + effective_available;
+                // Before compatibility mode 15 a left stop at the right edge
+                // itself already lies beyond the line.
+                let beyond_frame = target_x > line_origin + effective_available
+                    || (legacy_tabs
+                        && alignment == TabAlignment::Left
+                        && target_x >= line_origin + effective_available - WRAP_FIT_TOLERANCE_PX);
                 // The ordinary authored tab following a right picture field
                 // can retain its text outside the paragraph's right edge.
                 if picture_field_successor
@@ -11536,6 +11597,13 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     if ends_at_margin(next_target_x, next_alignment) {
                         next_target_x = frame_right_edge;
                     }
+                    let next_margin_available = tab_available(
+                        next_target_x,
+                        next_alignment,
+                        next_line_origin,
+                        next_available,
+                    );
+                    let next_tab_available = next_margin_available.unwrap_or(next_available);
                     // A justified line drawn together to take its last word
                     // is full: a tab to the default grid starts the next line.
                     let follows_full_justified_line = windows_tabs
@@ -11549,11 +11617,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         next_target_x,
                         next_line_origin,
                         0.0,
-                        next_available,
+                        next_tab_available,
                         next_alignment,
                         next_line_field_width,
                     );
-                    let next_effective_available = (next_available - WRAP_SAFETY_PX).max(1.0);
+                    let next_effective_available = (next_tab_available - WRAP_SAFETY_PX).max(1.0);
                     // If the implicit successor of an aligned stop has no
                     // room for a complete word, retry the authored alignment
                     // from the start of the next line.
@@ -11564,7 +11632,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             next_alignment,
                             TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
                         )
-                        && fits_stop_in_frame(next_target_x, next_line_origin + next_available)
+                        && fits_stop_in_frame(next_target_x, next_line_origin + next_tab_available)
                         && continuation.is_some();
                     if move_tab_and_field || retry_aligned_stop {
                         let (target, alignment) = if retry_aligned_stop {
@@ -11608,6 +11676,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             && !word_fits_at_left_stop)
                         || at_float_edge
                         || (move_tab_to_own_line && !word_fits_at_left_stop)
+                        || first_word_overflows
                         || follows_full_justified_line
                     {
                         wraps_authored_picture_field = follows_split_picture_field
@@ -11633,6 +11702,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         current_line_indent = next_line_indent;
                         line_origin = next_line_origin;
                         desired_width = next_desired_width;
+                        margin_available = next_margin_available;
                         if !move_tab_and_field {
                             authored_field_end_x = next_authored_field_end_x;
                             target_x = next_target_x;
@@ -11640,6 +11710,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             leader_kind = next_leader_kind;
                         }
                     }
+                }
+
+                // The words after the field wrap at the margin too.
+                if margin_available.is_some_and(|available| available > current_available) {
+                    authored_field_end_x = Some(frame_right_edge);
                 }
 
                 let gap_start = line_origin + current_width;
@@ -12047,7 +12122,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         * text_scale_x
                 } else if float_word_width > 0.0 {
                     (float_word_width - candidate_width).max(0.0)
-                } else if has_aligned_windows_tabs
+                } else if wraps_words_before_tabs
                     && current_width > 0.0
                     && current_line_clusters
                         .last()
@@ -12056,7 +12131,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     // Wrap complete words before positioning subsequent tabs.
                     // Moving a partial word after tab placement changes its gap.
                     let start = grapheme_start_abs - base_offset;
-                    if let Some(end) = fitting_ascii_word_end(text, start) {
+                    // The widest Latin letter is under five times the
+                    // narrowest: far from the edge the word needs no measuring.
+                    let may_overflow = |end: usize| {
+                        current_width + (end - start) as f64 * 5.0 * candidate_width
+                            > effective_available
+                    };
+                    if let Some(end) = fitting_ascii_word_end(text, start).filter(|&end| {
+                        has_aligned_windows_tabs
+                            || (may_overflow(end) && text[end..].contains('\t'))
+                    }) {
                         let (word_width, _) = measure_tab_segment(
                             ctx,
                             &text[..end],
@@ -14729,7 +14813,7 @@ fn tab_fit_width(tabs: &[TabStopSegment], origin: f64, available: f64) -> f64 {
     if tabs
         .iter()
         .rev()
-        .any(|tab| tab.legacy_authored && tab.end_x > origin + available)
+        .any(|tab| tab.legacy_authored && tab.end_x >= origin + available - WRAP_FIT_TOLERANCE_PX)
     {
         return available.max(last.end_x - origin + metrics.width);
     }
@@ -14948,12 +15032,22 @@ struct TabFieldLine {
     words_width: Option<(f64, f64)>,
 }
 
+/// End of the ASCII word at `start` with the marks that close it, when a space,
+/// a tab or the text's end follows: Word never parts the two.
 fn fitting_ascii_word_end(text: &str, start: usize) -> Option<usize> {
     let bytes = &text.as_bytes()[start..];
-    let word_len = bytes
+    let letters = bytes
         .iter()
         .take_while(|byte| byte.is_ascii_alphanumeric())
         .count();
+    if letters == 0 {
+        return None;
+    }
+    let word_len = letters
+        + bytes[letters..]
+            .iter()
+            .take_while(|byte| matches!(byte, b'.' | b',' | b';' | b':' | b'!' | b'?' | b')'))
+            .count();
     (word_len > 1 && matches!(bytes.get(word_len), None | Some(b' ' | b'\t')))
         .then_some(start + word_len)
 }
@@ -28119,6 +28213,13 @@ mod tests {
         for compatibility_mode in [12, 14, 15] {
             for (kind, offset) in [("right", 50.0), ("center", 25.0), ("decimal", 30.0)] {
                 for position_pt in [81.0, 90.0, 112.5] {
+                    // From mode 15 a stop at the edge itself ends its text
+                    // there, like one just inside it.
+                    let last_inside = if compatibility_mode == 15 {
+                        120.0
+                    } else {
+                        119.0
+                    };
                     let paragraph = ParagraphStyle {
                         word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
                         east_asian_rules: EastAsianLineBreakingRules {
@@ -28144,7 +28245,7 @@ mod tests {
                     .unwrap();
                     assert_eq!(lines.len(), 1, "{compatibility_mode} {kind} {position_pt}");
                     let target = points_to_px(position_pt);
-                    let expected = if target < 120.0 {
+                    let expected = if target <= last_inside {
                         (target - offset).min(70.0)
                     } else {
                         target - offset
@@ -28162,6 +28263,11 @@ mod tests {
         for compatibility_mode in [12, 14, 15] {
             for (kind, offset) in [("right", 180.0), ("center", 90.0)] {
                 for position_pt in [90.0, 112.5] {
+                    // From mode 15 the text after a stop at the edge itself
+                    // wraps there.
+                    if compatibility_mode == 15 && position_pt == 90.0 {
+                        continue;
+                    }
                     let paragraph = ParagraphStyle {
                         word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
                         east_asian_rules: EastAsianLineBreakingRules {
@@ -32680,6 +32786,108 @@ mod tests {
             .map(|line| line.text.trim_end_matches(' '))
             .collect::<Vec<_>>();
         assert_eq!(texts, ["abcc dd", "ee ff gg"]);
+    }
+
+    /// Word for Windows 16.0.19127.20936: the text after a tab near the line
+    /// end wraps as other text does, and a first word without room there takes
+    /// the tab to the next line with it.
+    #[test]
+    fn windows_text_after_a_tab_near_the_line_end_wraps_by_words() {
+        let ctx = TestContext::new(10.0);
+        let wrap = |mode, stops: &[(&str, f32)], right_indent, text: &str| {
+            let paragraph = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    compatibility_mode: Some(mode),
+                    ..EastAsianLineBreakingRules::default()
+                },
+                tab_stops: resolve_tab_stops(
+                    &stops
+                        .iter()
+                        .map(|&(kind, position)| TabStop {
+                            kind: Some(kind.into()),
+                            position: Some(position),
+                            leader: None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                right_indent,
+                right_tabs_end_at_column_edge: true,
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 200.0)
+                    .unwrap();
+            lines
+                .iter()
+                .zip(collect_line_infos(&lines))
+                .map(|(line, info)| {
+                    let tabs = line
+                        .tab_stops
+                        .iter()
+                        .map(|tab| tab.end_x.round() as i32)
+                        .collect::<Vec<_>>();
+                    (info.text.trim_end().to_string(), tabs)
+                })
+                .collect::<Vec<_>>()
+        };
+        let lines = |expected: &[(&str, &[i32])]| {
+            expected
+                .iter()
+                .map(|(text, tabs)| (text.to_string(), tabs.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let long = "aaaaaaaaaaaa\tword cc dd ee ff gg hh";
+        // The stops are 30px and 170px; the line is 200px wide.
+        let left = [("left", 22.5), ("left", 127.5)];
+        for mode in [12, 14, 15] {
+            // "word" has no room after 170px, so its tab moves too.
+            assert_eq!(
+                wrap(mode, &left, 0.0, long),
+                lines(&[
+                    ("aaaaaaaaaaaa", &[]),
+                    ("word cc dd ee ff", &[30]),
+                    ("gg hh", &[])
+                ]),
+                "{mode}"
+            );
+            // A word before the tab that crosses the edge takes the tab along.
+            assert_eq!(
+                wrap(mode, &left, 0.0, "aaaa bbbb cccc ddddddd\tee"),
+                lines(&[("aaaa bbbb cccc", &[]), ("dddddddee", &[170])]),
+                "{mode}"
+            );
+        }
+        // A right stop at the edge takes the words that fit before it.
+        assert_eq!(
+            wrap(
+                15,
+                &[("right", 150.0)],
+                0.0,
+                "aaaaaaaa\tbbbb cccc dddd eeee"
+            ),
+            lines(&[("aaaaaaaabbbb cccc", &[110]), ("dddd eeee", &[])])
+        );
+        // Past a right indent the text runs to the margin.
+        assert_eq!(
+            wrap(
+                15,
+                &[("right", 150.0)],
+                40.0,
+                "aaaaaaaa\tbbbb cccc dddd eeee"
+            ),
+            lines(&[("aaaaaaaabbbb cccc", &[110]), ("dddd eeee", &[])])
+        );
+        // Before mode 15 a left stop on the edge itself lies past the line.
+        assert_eq!(
+            wrap(
+                14,
+                &[("left", 150.0)],
+                0.0,
+                "aaaaaaaa\tbbbb cccc dddd eeee ffff gggg"
+            ),
+            lines(&[("aaaaaaaabbbb cccc dddd eeee ffff gggg", &[200])])
+        );
     }
 
     #[test]
