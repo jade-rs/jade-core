@@ -1739,10 +1739,19 @@ pub fn windows_char_grid_pitch_pt(
 /// 001`, 42.96pt wide in 12pt Times New Roman, starts 3.82pt into four
 /// 12.6486pt pitches, and ` Latin words ` between kana starts 6.1pt into
 /// six. The stretch a line wraps in stays as it is, so every line of a
-/// wrapped paragraph but its last starts at the paragraph's edge. A tab that
-/// follows a stretch gives up the width added before it and still ends at
-/// its stop.
-fn centre_runs_in_char_pitches(lines: &mut [WrappedLine], pitch: f64) {
+/// wrapped paragraph but its last starts at the paragraph's edge.
+///
+/// A tab starts where the pitches of the text before it end and runs to a
+/// pitch: a left or default stop moves up to the next one, counted from the
+/// text margin, so with 14.18pt pitches the 36pt stop is at 42.55pt and the
+/// 72pt stop at 85.09pt. A centre, right or decimal stop stays where it is
+/// and aligns the text after it as that text is centred in its pitches.
+fn centre_runs_in_char_pitches(
+    lines: &mut [WrappedLine],
+    pitch: f64,
+    paragraph_style: &ParagraphStyle,
+    base_x: f64,
+) {
     if !(pitch.is_finite() && pitch > 0.0) {
         return;
     }
@@ -1753,61 +1762,137 @@ fn centre_runs_in_char_pitches(lines: &mut [WrappedLine], pitch: f64) {
                 .as_ref()
                 .is_some_and(|layout| layout.script != ScriptCategory::EastAsia)
     };
-    for line in lines {
+    for (line_index, line) in lines.iter_mut().enumerate() {
         let wraps = line.break_kind == LineBreakKind::Soft;
-        let mut start = 0;
-        while start < line.clusters.len() {
-            if !in_stretch(&line.clusters[start]) {
-                start += 1;
-                continue;
-            }
-            let end = line.clusters[start..]
+        let tab_base = paragraph_style.line_base_x(base_x, line_index);
+        let margin = tab_base + paragraph_style.tab_origin_offset;
+        // Where the line has come to, and where it had before any pitch.
+        let mut cursor = tab_base + paragraph_style.line_indent(line_index);
+        let mut natural = cursor;
+        // The space the pitches of the stretch after a tab add around it.
+        let padding_of = |clusters: &[InlineCluster], start: usize| -> (usize, f64, f64) {
+            let end = clusters[start..]
                 .iter()
                 .position(|cluster| !in_stretch(cluster))
-                .map_or(line.clusters.len(), |length| start + length);
-            let stretch_start = start;
-            start = end;
-            if wraps && end == line.clusters.len() {
-                break;
+                .map_or(clusters.len(), |length| start + length);
+            if end == start || (wraps && end == clusters.len()) {
+                return (end, 0.0, 0.0);
             }
-            let width: f64 = line.clusters[stretch_start..end]
+            let width: f64 = clusters[start..end]
                 .iter()
                 .map(|cluster| cluster.width)
                 .sum();
             let (leading, trailing) = centre_in_char_cells(width, pitch);
-            let added = leading + trailing;
-            if added <= 0.0 {
+            (end, leading, trailing)
+        };
+        // An absolute position tab keeps the place its own rules gave it.
+        let stops_tabs = paragraph_style
+            .positional_tabs
+            .as_ref()
+            .is_none_or(|tabs| tabs.is_empty());
+        let mut start = 0;
+        while start < line.clusters.len() {
+            if stops_tabs && line.clusters[start].kind == InlineClusterKind::Tab {
+                let width = line.clusters[start].width;
+                let natural_end = natural + width;
+                let (target, alignment, _) = find_next_tab_stop(
+                    paragraph_style,
+                    tab_base,
+                    cursor,
+                    &paragraph_style.tab_stops,
+                );
+                let (_, leading, trailing) = padding_of(&line.clusters, start + 1);
+                let end = match alignment {
+                    TabAlignment::Left => {
+                        margin + ((target - margin) / pitch - 1e-6).ceil() * pitch
+                    }
+                    TabAlignment::Right => natural_end - leading - trailing,
+                    _ => natural_end - leading,
+                }
+                .max(cursor);
+                let tab_start = line.clusters[start].start;
+                line.clusters[start].width = end - cursor;
+                let mut tab_end = tab_start + 1;
+                if let Some(stop) = line
+                    .tab_stops
+                    .iter_mut()
+                    .find(|stop| stop.start_offset == tab_start)
+                {
+                    stop.start_x = cursor;
+                    stop.end_x = end;
+                    tab_end = stop.end_offset;
+                }
+                // The text after a tab is drawn past the gap its segment leads with.
+                if let Some(segment) = line
+                    .segments
+                    .iter_mut()
+                    .find(|segment| segment.start >= tab_end)
+                {
+                    segment.leading_width += end - cursor - width;
+                }
+                cursor = end;
+                natural = natural_end;
+                start += 1;
                 continue;
             }
-            // A tab too narrow to give the width up keeps the text as it is.
-            if let Some(tab) = line.clusters.get(end) {
-                if tab.kind == InlineClusterKind::Tab {
-                    if tab.width < added {
-                        continue;
-                    }
-                    let tab_start = tab.start;
-                    line.clusters[end].width -= added;
-                    if let Some(stop) = line
-                        .tab_stops
-                        .iter_mut()
-                        .find(|stop| stop.start_offset == tab_start)
-                    {
-                        stop.start_x += added;
-                    }
+            if !in_stretch(&line.clusters[start]) {
+                cursor += line.clusters[start].width;
+                natural += line.clusters[start].width;
+                start += 1;
+                continue;
+            }
+            let (end, leading, trailing) = padding_of(&line.clusters, start);
+            let width: f64 = line.clusters[start..end]
+                .iter()
+                .map(|cluster| cluster.width)
+                .sum();
+            cursor += width + leading + trailing;
+            natural += width;
+            if leading + trailing > 0.0 {
+                let first = &mut line.clusters[start];
+                first.width += leading;
+                if let Some(layout) = first.layout.as_mut() {
+                    layout.leading_advance += leading;
+                }
+                let last = &mut line.clusters[end - 1];
+                last.width += trailing;
+                if let Some(layout) = last.layout.as_mut() {
+                    layout.glyph_box_width += trailing;
                 }
             }
-            let first = &mut line.clusters[stretch_start];
-            first.width += leading;
-            if let Some(layout) = first.layout.as_mut() {
-                layout.leading_advance += leading;
-            }
-            let last = &mut line.clusters[end - 1];
-            last.width += trailing;
-            if let Some(layout) = last.layout.as_mut() {
-                layout.glyph_box_width += trailing;
-            }
+            start = end;
         }
     }
+}
+
+/// Moves a paragraph's indents to the character pitch of a Word for Windows
+/// `snapToChars` grid. Word 16.0.19127.20936 starts every line at a pitch,
+/// the next one at or past the line's indent from the text margin: with 12pt
+/// pitches a 13pt left indent starts its lines at 24pt, and a 15pt left
+/// indent with a 15pt first-line indent starts the first line at 36pt.
+/// `x` is the paragraph's indented base as
+/// [`apply_paragraph_indent_with_char_unit`] left it.
+pub fn snap_paragraph_indent_to_char_pitch(
+    x: &mut f64,
+    paragraph_style: &mut ParagraphStyle,
+    pitch: f64,
+) {
+    if !(pitch.is_finite() && pitch > 0.0) {
+        return;
+    }
+    let snap = |indent: f64| {
+        if indent > 1e-6 {
+            (indent / pitch - 1e-6).ceil() * pitch
+        } else {
+            indent
+        }
+    };
+    let left = -paragraph_style.tab_origin_offset;
+    let first = left + paragraph_style.first_line_indent;
+    let snapped_left = snap(left);
+    *x += snapped_left - left;
+    paragraph_style.tab_origin_offset = -snapped_left;
+    paragraph_style.first_line_indent = snap(first) - snapped_left;
 }
 
 /// The space before and after an advance of `core_advance` centred in the
@@ -2323,34 +2408,40 @@ fn compute_grapheme_advance_with_ascii_width(
     }
 }
 
-// Tracking is uncommon; keep its Windows Yu Mincho policy out of the hot
-// untracked advance function so its state does not spill on every glyph.
+// Tracking is uncommon; keep its Windows policy out of the hot untracked
+// advance function so its state does not spill on every glyph.
+//
+// Word for Windows 16.0.19127.20936 leaves a quarter of the tracked East
+// Asian cell at a script boundary: each gap takes a quarter of what `w:spacing`
+// adds to an East Asian character, which is twice the tracking under
+// `w:balanceSingleByteDoubleByteWidth`. 12pt MS Mincho kana and Times New
+// Roman letters tracked by -1pt are 2.75pt and 2.15pt apart, by +2pt 3.5pt
+// and 2.9pt; balanced, 2.5pt and 4pt on both sides.
 #[cold]
 #[inline(never)]
-fn tracked_yu_mincho_gaps(
+fn windows_tracked_gap_extra(
     style: &ParagraphStyle,
     font_descriptor: Option<&str>,
     tracking: f64,
-    mut leading: f64,
-    mut trailing: f64,
-) -> (f64, f64) {
-    if style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-        && matches!(
-            font_descriptor.and_then(crate::line_metrics::word_ascii_metrics),
-            Some(
-                crate::line_metrics::WordAsciiMetrics::YuMincho(..)
-                    | crate::line_metrics::WordAsciiMetrics::YuMinchoBold(..)
-            )
-        )
-    {
-        if leading > 0.0 {
-            leading = (leading + tracking * 0.25).max(0.0);
-        }
-        if trailing > 0.0 {
-            trailing = (trailing + tracking * 0.25).max(0.0);
-        }
+) -> f64 {
+    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
+        return 0.0;
     }
-    (leading, trailing)
+    let yu_mincho = matches!(
+        font_descriptor.and_then(crate::line_metrics::word_ascii_metrics),
+        Some(
+            crate::line_metrics::WordAsciiMetrics::YuMincho(..)
+                | crate::line_metrics::WordAsciiMetrics::YuMinchoBold(..)
+        )
+    );
+    if !yu_mincho
+        && (style.east_asian_rules.balance_single_byte_double_byte_width
+            || style.doc_grid_balanced_numbering_marker)
+    {
+        tracking * 0.5
+    } else {
+        tracking * 0.25
+    }
 }
 
 fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
@@ -2504,16 +2595,29 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // zero extra_spacing. Cell snapping and non-grid paths retain
     // their ordinary between-character tracking. Windows fixed faces use
     // the same two tracking intervals inside a full grid cell.
-    let extra_spacing = if SNAP_TO_GRID
-        && extra_spacing != 0.0
+    //
+    // Word for Windows 16.0.19127.20936 gives a full-width character two
+    // tracking intervals under `w:balanceSingleByteDoubleByteWidth`, on a
+    // character grid or off it, and one without: 12pt MS Mincho kana tracked
+    // by -1pt are 10pt apart balanced and 11pt apart otherwise, and an 11pt
+    // full-width ellipsis on a 3pt grid takes 12pt balanced and 13pt
+    // otherwise, with `w:useFELayout` or without.
+    let extra_spacing = if extra_spacing != 0.0
         && full_grid_cell
         && paragraph_style.is_some_and(|style| {
-            (style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                || windows_fixed_cjk
-                || (grapheme == "…" && observed_unicode_width.is_some()))
-                && style.east_asian_rules.use_east_asian_layout
-                && !style.doc_grid_snap_to_chars
-                && style.doc_grid_char_space_px.is_some()
+            if style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+                (style.east_asian_rules.balance_single_byte_double_byte_width
+                    || style.doc_grid_balanced_numbering_marker)
+                    && !style.doc_grid_snap_to_chars
+            } else {
+                SNAP_TO_GRID
+                    && (style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                        || windows_fixed_cjk
+                        || (grapheme == "…" && observed_unicode_width.is_some()))
+                    && style.east_asian_rules.use_east_asian_layout
+                    && !style.doc_grid_snap_to_chars
+                    && style.doc_grid_char_space_px.is_some()
+            }
         }) {
         extra_spacing * 2.0
     } else {
@@ -2573,17 +2677,18 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                     resolved_style,
                     trailing,
                 );
-                // Windows Word's Yu Mincho mixed-script captures use a
-                // quarter of the tracked cell at both script boundaries.
-                // The 9.5–16pt sweeps include -0.5 through +30pt tracking.
+                // Windows Word's mixed-script captures use a quarter of
+                // the tracked cell at both script boundaries. The Yu Mincho
+                // 9.5–16pt sweeps include -0.5 through +30pt tracking.
                 if run_letter_spacing != 0.0 && (leading > 0.0 || trailing > 0.0) {
-                    (leading, trailing) = tracked_yu_mincho_gaps(
-                        style,
-                        font_descriptor,
-                        run_letter_spacing,
-                        leading,
-                        trailing,
-                    );
+                    let extra =
+                        windows_tracked_gap_extra(style, font_descriptor, run_letter_spacing);
+                    if leading > 0.0 {
+                        leading = (leading + extra).max(0.0);
+                    }
+                    if trailing > 0.0 {
+                        trailing = (trailing + extra).max(0.0);
+                    }
                 }
                 // Word for Mac leaves a 3.5pt gap after 14pt kanji before
                 // 18pt Arial in table-minimum-line-cjk-mac.
@@ -2628,23 +2733,41 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             })
             .unwrap_or(0.0)
     };
+    let implicit_numeric_gap = if run_letter_spacing != 0.0 && implicit_numeric_gap > 0.0 {
+        paragraph_style.map_or(implicit_numeric_gap, |style| {
+            (implicit_numeric_gap
+                + windows_tracked_gap_extra(style, font_descriptor, run_letter_spacing))
+            .max(0.0)
+        })
+    } else {
+        implicit_numeric_gap
+    };
     // On a Word for Mac character grid the auto spacing is a quarter of the
     // East Asian pitch rather than of the face's em: each boundary also takes
     // a quarter of what the grid and the tracking (twice per full cell) add to
     // it. indent-with-grid's 12pt text on 20pt cells is 5pt apart from its
     // digits; numbering-restart's 11pt + 3pt − 2 × 1pt pitch, 3pt.
-    let grid_auto_space = if measured_width_is_oracle {
+    // Word for Windows 16.0.19127.20936 adds a quarter of `w:charSpace` too,
+    // wider or narrower: with 3pt, 12pt kana and Times New Roman letters are
+    // 3.75pt and 3.15pt apart, with -0.5pt 2.9pt and 2.3pt.
+    let grid_auto_space = if measured_width_is_oracle
+        || (implicit_latin_gap <= 0.0
+            && implicit_latin_trailing_gap <= 0.0
+            && implicit_numeric_gap <= 0.0)
+    {
         0.0
     } else {
         paragraph_style
-            .filter(|style| {
-                SNAP_TO_GRID
-                    && style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                    && !style.doc_grid_snap_to_chars
+            .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
+            .and_then(|style| {
+                let space = style.doc_grid_char_space_px?;
+                if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+                    (space > 0.0).then_some((space + 2.0 * run_letter_spacing) * 0.25)
+                } else {
+                    Some(space * 0.25)
+                }
             })
-            .and_then(|style| style.doc_grid_char_space_px)
-            .filter(|space| *space > 0.0)
-            .map_or(0.0, |space| (space + 2.0 * run_letter_spacing) * 0.25)
+            .unwrap_or(0.0)
     };
     let widen = |gap: f64| {
         if gap > 0.0 {
@@ -4829,6 +4952,9 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                     &style.font_descriptor_latin_ascii,
                 )
                 .is_none()
+                    || crate::line_metrics::is_times_new_roman_descriptor(
+                        &style.font_descriptor_latin_ascii,
+                    )
             })
             && paragraph_style.is_none_or(|style| {
                 crate::line_metrics::word_default_hint_suppresses_numeric_auto_space(
@@ -9452,6 +9578,33 @@ pub fn numbering_first_line_offset(
             offset
         };
         previous_offset.max(offset)
+    } else if previous_offset <= 0.0
+        && matches!(suffix, None | Some("tab"))
+        && !paragraph_style.bidi
+        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+    {
+        // Word for Windows 16.0.19127.20936 ends the suffix tab of a hanging
+        // label at a declared stop between the label and the left indent: a
+        // label ending 2.6pt before a 1600-twip stop under a 1782-twip indent
+        // starts its text at the stop, and one ending 1pt after it at the
+        // indent.
+        let tab_origin = tab_base_x + paragraph_style.tab_origin_offset;
+        let declared = |position_pt: f32, bar: bool| {
+            let position = tab_origin + points_to_px(position_pt);
+            (!bar && position > marker_end + 0.5 && position < body_start - 0.5).then_some(position)
+        };
+        let stop = match tabs.filter(|(level, _)| !level.is_empty()) {
+            Some((level, paragraph)) => normalize_tab_stops(level.iter().chain(paragraph))
+                .iter()
+                .filter_map(|stop| declared(stop.position_pt, stop.alignment == TabAlignment::Bar))
+                .min_by(f64::total_cmp),
+            None => paragraph_style
+                .tab_stops
+                .iter()
+                .filter_map(|stop| declared(stop.position_pt, stop.alignment == TabAlignment::Bar))
+                .min_by(f64::total_cmp),
+        };
+        stop.map_or(previous_offset, |stop| stop - body_start)
     } else {
         previous_offset
     }
@@ -11675,6 +11828,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         current_width,
                         effective_available,
                         candidate_overflow,
+                        || crate::line_metrics::word_windows_average_character_width_px(font_desc),
                     );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
@@ -12282,7 +12436,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .doc_grid_char_pitch_px
         .filter(|_| paragraph_style.doc_grid_snap_to_chars)
     {
-        centre_runs_in_char_pitches(&mut lines, pitch);
+        centre_runs_in_char_pitches(&mut lines, pitch, paragraph_style, base_x);
     }
     compress_justified_word_spaces_to_available_width::<C, SHAPE_ARABIC>(
         ctx,
@@ -13354,17 +13508,22 @@ fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &Paragraph
 /// Word for Windows draws a justified line together to admit one more word
 /// only while each space gives up at most half the share it would gain were
 /// that word left for the next line. A distributed line would also widen
-/// its characters, which count for the line without the word: with Times
-/// New Roman and Arial each weighs 0.049 of a space against the half space
-/// a space may gain (twip steps of the line width at 10, 12 and 24pt;
-/// Courier New weighs 0.030). `overflow` is the excess of the line with
-/// the word, `line_width` the advance of `clusters`.
+/// its characters, which count for the line without the word: each weighs
+/// 0.0302 of the face's average character width (OS/2 `xAvgCharWidth`)
+/// against the half space a space may gain. Twip steps of the line width
+/// bracket that weight between 0.0301 and 0.0303 for Times New Roman at 12
+/// and 24pt, Arial at 10pt and Courier New at 12pt: 0.049, 0.048 and 0.030
+/// of their spaces. `average_character_width` gives that width (px) for
+/// the line's face; a face whose average is not known weighs a character
+/// at 0.049 of a space. `overflow` is the excess of the line with the
+/// word, `line_width` the advance of `clusters`.
 fn windows_space_shrink_beats_expansion(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
     line_width: f64,
     available: f64,
     overflow: f64,
+    average_character_width: impl FnOnce() -> Option<f64>,
 ) -> bool {
     if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
         return true;
@@ -13403,12 +13562,20 @@ fn windows_space_shrink_beats_expansion(
             .iter()
             .filter(|cluster| !cluster.is_whitespace)
             .count() as f64;
-        0.195 * letters * width / count
+        letters
+            * average_character_width().map_or(0.195 * width / count, |average| {
+                WINDOWS_DISTRIBUTED_CHARACTER_WEIGHT * average
+            })
     } else {
         0.0
     };
     overflow * (2.0 * earlier_spaces + characters) <= slack * spaces + WRAP_FIT_TOLERANCE_PX
 }
+
+/// Four times the share of the average character width a character of a
+/// distributed line weighs: `windows_space_shrink_beats_expansion` counts in
+/// quarters of what a space may gain.
+const WINDOWS_DISTRIBUTED_CHARACTER_WEIGHT: f64 = 0.1208;
 
 fn is_windows_distributed(paragraph_style: &ParagraphStyle) -> bool {
     paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
@@ -13697,7 +13864,13 @@ fn compress_justified_word_spaces_to_available_width<
         }
         let mut natural_cache = None;
         if line.break_kind != LineBreakKind::Soft {
-            if line.break_kind != LineBreakKind::ParagraphEnd || !line.tab_stops.is_empty() {
+            // Word for Windows draws the spaces after the last tab of a
+            // paragraph's last line together as it does on the lines before.
+            if line.break_kind != LineBreakKind::ParagraphEnd
+                || (!line.tab_stops.is_empty()
+                    && paragraph_style.word_platform
+                        != crate::line_metrics::WordLayoutPlatform::Windows)
+            {
                 continue;
             }
             // A terminal line stays left aligned when its natural cluster
@@ -15020,6 +15193,16 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                         line_width,
                         effective_available,
                         line_width - effective_available,
+                        || {
+                            let segment = lines[line_index]
+                                .segments
+                                .iter()
+                                .find(|segment| !segment.text.is_empty())?;
+                            let style = ctx.resolve_run_style_rc(segment.properties.as_ref()).ok()?;
+                            let (descriptor, ..) =
+                                style.descriptor_key_for_grapheme("a", ScriptCategory::Latin);
+                            crate::line_metrics::word_windows_average_character_width_px(descriptor)
+                        },
                     )
                 });
             // A line the wrap loop admitted by narrowing its punctuation or
@@ -17000,6 +17183,27 @@ mod float_exclusion_tests {
             assert_eq!(offset(101.0, 3.0, suffix, &style), 44.0);
         }
         assert_eq!(offset(120.0, 3.0, Some("unknown"), &style), 20.0);
+        // A declared stop between a hanging label and the indent ends the
+        // suffix tab on Windows.
+        let mut stopped = style.clone();
+        stopped.tab_stops = vec![
+            ParagraphTabStop {
+                position_pt: 60.0,
+                alignment: TabAlignment::Left,
+                leader: TabLeader::None,
+            },
+            ParagraphTabStop {
+                position_pt: 67.5,
+                alignment: TabAlignment::Left,
+                leader: TabLeader::None,
+            },
+        ];
+        assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), -20.0);
+        assert_eq!(offset(85.0, 0.0, Some("tab"), &stopped), -10.0);
+        assert_eq!(offset(95.0, 0.0, Some("tab"), &stopped), 0.0);
+        assert_eq!(offset(70.0, 0.0, Some("space"), &stopped), -30.0);
+        stopped.word_platform = crate::line_metrics::WordLayoutPlatform::Mac;
+        assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), 0.0);
         style.bidi = true;
         assert_eq!(offset(120.0, 3.0, Some("tab"), &style), 20.0);
         style.bidi = false;
@@ -23640,6 +23844,66 @@ mod tests {
     }
 
     #[test]
+    fn windows_distributed_characters_weigh_a_share_of_the_average_width() {
+        // Six 12pt Courier New words of four letters and "g": every advance
+        // is 7.2pt, the average character width too.
+        let text = "aaaa bbbb cccc dddd eeee ffff g";
+        let clusters: Vec<_> = text
+            .char_indices()
+            .map(|(offset, ch)| {
+                let mut buffer = [0; 4];
+                InlineCluster::grapheme(
+                    offset,
+                    offset + 1,
+                    7.2,
+                    ch.encode_utf8(&mut buffer),
+                    ch == ' ',
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        let paragraph = ParagraphStyle {
+            alignment: "distribute".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let line_width = 7.2 * clusters.len() as f64;
+        let admits = |overflow: f64, average: Option<f64>| {
+            windows_space_shrink_beats_expansion(
+                &clusters,
+                &paragraph,
+                line_width,
+                line_width - overflow,
+                overflow,
+                || average,
+            )
+        };
+        // Without "g" the line has 14.4 - overflow to spare. The six spaces
+        // may give 2 x 36 and the 24 letters 0.1208 x 24 x 7.2 = 20.9 per
+        // unit of overflow, against 43.2 per unit to spare: a word that is
+        // 4.4 too wide draws the line together and one 4.7 too wide does
+        // not (Word: between 4.54 and 4.59 at these widths).
+        assert!(admits(4.4, Some(7.2)));
+        assert!(!admits(4.7, Some(7.2)));
+        // A face of unknown average weighs a letter at 0.049 of a space.
+        assert!(!admits(4.4, None));
+        assert!(admits(4.1, None));
+        let justified = ParagraphStyle {
+            alignment: "both".into(),
+            ..paragraph.clone()
+        };
+        assert!(windows_space_shrink_beats_expansion(
+            &clusters,
+            &justified,
+            line_width,
+            line_width - 5.3,
+            5.3,
+            || unreachable!("a justified line does not widen its characters"),
+        ));
+    }
+
+    #[test]
     fn distributed_line_of_one_character_centres_it() {
         // Word for Mac 16.114 (squeeze probe sq4, `w:jc="distribute"`) sets a
         // last line holding only `も` midway across the line: 177.96pt in a
@@ -27923,6 +28187,41 @@ mod tests {
         assert!((capacity - 10.0 * ratio).abs() < 1e-9);
     }
 
+    #[test]
+    fn windows_justified_line_draws_the_spaces_after_a_tab_together() {
+        let ctx = TestContext::new(10.0);
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            default_tab_width: 60.0,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        // The tab ends at 60px and "bb cc dd ee ff" at 200px of a 196px
+        // line: the four spaces after the tab give up 1px each.
+        // The paragraph's last line is drawn together like the one before.
+        for text in [
+            "aaaa:\tbb cc dd ee ff gg hh ii jj kk ll mm nn",
+            "aaaa:\tbb cc dd ee ff",
+        ] {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 196.0).unwrap();
+            let first = &lines[0];
+            let content: String = first.clusters.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(content.trim_end(), "aaaa:\tbb cc dd ee ff");
+            let width: f64 = first
+                .clusters
+                .iter()
+                .map(|cluster| cluster.width)
+                .sum::<f64>()
+                - trailing_whitespace_width(&first.clusters);
+            assert!((width - 196.0).abs() < 1e-6, "{text:?} width={width}");
+        }
+    }
+
     /// Word for Windows 16.0.19127: fourteen words end at 417pt of a 468pt
     /// line and a tab follows. The tab goes to the default stop at 360pt
     /// and "delta lambda sigma" stays on the line, though the eight words
@@ -29717,6 +30016,113 @@ mod tests {
                 "{grapheme}: {untracked} -> {tracked}"
             );
         }
+    }
+
+    #[test]
+    fn windows_character_grid_and_tracking_widen_auto_spacing_by_a_quarter() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        // Word for Windows 16.0.19127.20936, 12pt MS Mincho kana beside 12pt
+        // Times New Roman: `あa` 3pt and `aあ` 2.4pt apart, `1あ` 2.4pt too;
+        // 3.75pt and 3.15pt on a 3pt `linesAndChars` grid, 2.9pt and 2.3pt
+        // on a -0.5pt one; 2.75pt and 2.15pt tracked by -1pt.
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let px = |pt: f64| pt * 96.0 / 72.0;
+        let advance = |grid: Option<f64>,
+                       balance: bool,
+                       tracking: f64,
+                       grapheme: &str,
+                       prev: &str,
+                       next: &str| {
+            let paragraph = ParagraphStyle {
+                enable_line_break_rules: true,
+                word_platform: WordLayoutPlatform::Windows,
+                doc_grid_char_space_px: grid,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    balance_single_byte_double_byte_width: balance,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let script = classify_script(grapheme);
+            compute_grapheme_advance(GraphemeAdvanceContext {
+                snap_to_grid: true,
+                paragraph_style: Some(&paragraph),
+                grapheme,
+                script,
+                measured_glyph_width: if script == ScriptCategory::EastAsia {
+                    px(12.0)
+                } else {
+                    px(6.0)
+                },
+                measured_width_is_oracle: false,
+                text_scale_x: 1.0,
+                extra_spacing: tracking,
+                kerning_adjustment: 0.0,
+                is_line_start: false,
+                prev_prev_grapheme: None,
+                prev_grapheme: Some(prev),
+                next_grapheme: Some(next),
+                prev_glyph_width: Some(px(12.0)),
+                snap_cell_width: None,
+                font_descriptor: Some(if script == ScriptCategory::EastAsia {
+                    "12.00pt 'MS Mincho'"
+                } else {
+                    "12.00pt 'Times New Roman'"
+                }),
+                prev_auto_space: (prev == "1")
+                    .then(|| {
+                        crate::line_metrics::word_windows_numeric_auto_space_metrics(
+                            "12.00pt 'Times New Roman'",
+                        )
+                    })
+                    .flatten(),
+                run_letter_spacing: tracking,
+            })
+        };
+        let leading = |advance: GraphemeAdvance| {
+            (advance.implicit_latin_gap + advance.implicit_numeric_gap) * 0.75
+        };
+        for (grid, tracking, before, after) in [
+            (None, 0.0, 3.0, 2.4),
+            (Some(3.0), 0.0, 3.75, 3.15),
+            (Some(-0.5), 0.0, 2.875, 2.275),
+            (None, -1.0, 2.75, 2.15),
+            (Some(3.0), 2.0, 4.25, 3.65),
+        ] {
+            let grid = grid.map(px);
+            let tracking = px(tracking);
+            let latin = advance(grid, false, tracking, "a", "あ", "あ");
+            assert!(
+                (leading(latin) - before).abs() < 0.03,
+                "{grid:?}/{tracking}: {latin:?}"
+            );
+            assert!(
+                (latin.implicit_latin_trailing_gap * 0.75 - after).abs() < 0.03,
+                "{grid:?}/{tracking}: {latin:?}"
+            );
+            let kana = advance(grid, false, tracking, "あ", "1", "あ");
+            assert!(
+                (leading(kana) - after).abs() < 0.03,
+                "{grid:?}/{tracking}: {kana:?}"
+            );
+            // The kana itself takes the grid space and one tracking interval,
+            // two when single-byte and double-byte widths are balanced.
+            let cell = 12.0 + (grid.unwrap_or(0.0) + tracking) * 0.75;
+            let plain = advance(grid, false, tracking, "あ", "あ", "あ");
+            assert!(
+                (plain.total_advance * 0.75 - cell).abs() < 1e-6,
+                "{plain:?}"
+            );
+            let balanced = advance(grid, true, tracking, "あ", "あ", "あ");
+            assert!(
+                (balanced.total_advance * 0.75 - cell - tracking * 0.75).abs() < 1e-6,
+                "{balanced:?}"
+            );
+        }
+        // Balanced, both gaps are a quarter em and take half the tracking.
+        let balanced = advance(None, true, px(-1.0), "a", "あ", "あ");
+        assert!((leading(balanced) - 2.5).abs() < 0.03, "{balanced:?}");
+        assert!((balanced.implicit_latin_trailing_gap * 0.75 - 2.5).abs() < 0.03);
     }
 
     #[test]
@@ -33964,8 +34370,19 @@ mod tests {
             word_platform: WordLayoutPlatform::Windows,
             ..style.clone()
         };
+        // Word for Windows gives the ellipsis one tracking interval, and two
+        // only with `w:balanceSingleByteDoubleByteWidth`.
         assert!(
-            (advance(&windows, "11pt 'MS Mincho'", false, 1.0, -1.0).total_advance * 0.75 - 12.0)
+            (advance(&windows, "11pt 'MS Mincho'", false, 1.0, -1.0).total_advance * 0.75 - 13.0)
+                .abs()
+                < 1e-9
+        );
+        let mut balanced = windows.clone();
+        balanced
+            .east_asian_rules
+            .balance_single_byte_double_byte_width = true;
+        assert!(
+            (advance(&balanced, "11pt 'MS Mincho'", false, 1.0, -1.0).total_advance * 0.75 - 12.0)
                 .abs()
                 < 1e-9
         );
@@ -34342,6 +34759,115 @@ mod tests {
         assert_eq!(wrapped.len(), 2);
         assert!((wrapped[0][0] - 6.0).abs() < 1e-9, "{wrapped:?}");
         assert_eq!(wrapped[1], [13.0, 6.0, 13.0]);
+    }
+
+    /// Word for Windows 16.0.19127.20936 on a `snapToChars` grid: a tab
+    /// starts after the pitches of the text before it, a left or default
+    /// stop moves up to a pitch, and a right stop keeps its place.
+    #[test]
+    fn windows_char_pitch_moves_tabs_to_the_pitch() {
+        let ctx = VariableWidthContext::new(6.0, 10.0);
+        let style = |pitch: f64, stops: &[(&str, f32)]| ParagraphStyle {
+            doc_grid_snap_to_chars: true,
+            doc_grid_char_pitch_px: Some(pitch),
+            default_tab_width: 48.0,
+            tab_stops: resolve_tab_stops(
+                &stops
+                    .iter()
+                    .map(|&(kind, position)| TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(position),
+                        leader: None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            ..ParagraphStyle::default()
+        };
+        let widths = |text: &str, style: &ParagraphStyle| -> Vec<f64> {
+            let runs = vec![make_run(text)];
+            let lines =
+                wrap_text_into_lines(&ctx, text, &runs, 0.0, style, 0, 400.0).expect("wrap");
+            assert_eq!(lines.len(), 1);
+            // The text after a tab is drawn past its segment's leading gap.
+            let tabs: f64 = lines[0]
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.kind == InlineClusterKind::Tab)
+                .map(|cluster| cluster.width)
+                .sum();
+            let gaps: f64 = lines[0]
+                .segments
+                .iter()
+                .map(|segment| segment.leading_width)
+                .sum();
+            assert!((tabs - gaps).abs() < 1e-9, "{tabs} {gaps}");
+            lines[0]
+                .clusters
+                .iter()
+                .map(|cluster| cluster.width)
+                .collect()
+        };
+        let close = |actual: Vec<f64>, expected: &[f64]| {
+            assert_eq!(actual.len(), expected.len(), "{actual:?}");
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-6, "{actual:?} {expected:?}");
+            }
+        };
+
+        // `abc` takes two 16px pitches; the tab runs from them to the 48px stop.
+        close(
+            widths("abc\tde", &style(16.0, &[])),
+            &[13.0, 6.0, 13.0, 16.0, 8.0, 8.0],
+        );
+        // 20px pitches: the 48px stop moves up to the third pitch, 60px.
+        close(
+            widths("abc\tde", &style(20.0, &[])),
+            &[7.0, 6.0, 7.0, 40.0, 10.0, 10.0],
+        );
+        // The four pitches of `abcdefghi` end past the 37.5pt stop (50px),
+        // which the tab then misses: it runs on to the default stop at 96px.
+        close(
+            widths("abcdefghi\tx", &style(16.0, &[("left", 37.5)]))[8..].to_vec(),
+            &[11.0, 32.0, 16.0],
+        );
+        // A right stop at 90pt (120px) stays: `bcd` ends its two pitches there.
+        close(
+            widths("a\tbcd", &style(16.0, &[("right", 90.0)])),
+            &[16.0, 72.0, 13.0, 6.0, 13.0],
+        );
+    }
+
+    /// Word for Windows 16.0.19127.20936 starts the lines of a paragraph on
+    /// a `snapToChars` grid at the pitch at or after their indent.
+    #[test]
+    fn windows_char_pitch_moves_indents_up_to_the_pitch() {
+        let snapped = |left: f64, first: f64, pitch: f64| {
+            let mut style = ParagraphStyle {
+                tab_origin_offset: -left,
+                first_line_indent: first,
+                ..ParagraphStyle::default()
+            };
+            let mut x = 100.0 + left;
+            snap_paragraph_indent_to_char_pitch(&mut x, &mut style, pitch);
+            (
+                ((x - 100.0) * 1e6).round() / 1e6,
+                ((x - 100.0 + style.first_line_indent) * 1e6).round() / 1e6,
+                (style.tab_origin_offset * 1e6).round() / 1e6,
+            )
+        };
+        // (left, first line) from the margin, and the tab origin's offset.
+        assert_eq!(snapped(0.0, 0.0, 12.0), (0.0, 0.0, 0.0));
+        assert_eq!(snapped(3.0, 0.0, 12.0), (12.0, 12.0, -12.0));
+        assert_eq!(snapped(36.0, 0.0, 12.0), (36.0, 36.0, -36.0));
+        assert_eq!(snapped(13.0, 0.0, 12.0), (24.0, 24.0, -24.0));
+        // The first line snaps as a whole: 15pt + 15pt is three pitches.
+        assert_eq!(snapped(15.0, 15.0, 12.0), (24.0, 36.0, -24.0));
+        assert_eq!(snapped(0.0, 5.0, 12.0), (0.0, 12.0, 0.0));
+        // A hanging first line: 36pt - 10pt is three pitches too.
+        assert_eq!(snapped(36.0, -10.0, 12.0), (36.0, 36.0, -36.0));
+        assert_eq!(snapped(26.0, -26.0, 12.0), (36.0, 0.0, -36.0));
+        // A negative indent stays where it is.
+        assert_eq!(snapped(-7.0, 0.0, 12.0), (-7.0, -7.0, 7.0));
     }
 
     #[test]

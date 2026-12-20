@@ -160,6 +160,63 @@ fn a_cap_in_the_margin_leaves_the_text_its_column() {
     }
 }
 
+/// `probe-dropcap-auto-spacing`: without the exact line height the 58.5pt
+/// letter's line is 1.15 x 58.5 = 67.3pt tall, and Word wraps the five 13.8pt
+/// lines that start above its bottom.
+#[test]
+fn a_dropped_cap_on_an_automatic_line_wraps_the_lines_beside_its_line() {
+    let plain = plain_lines();
+    let lead =
+        drop_cap("D", DROPPED, 827).replace(r#"<w:spacing w:line="827" w:lineRule="exact"/>"#, "");
+    assert!(!lead.contains("w:spacing"));
+    let (count, indent) = indented(&lines_after(&lead), &plain);
+    assert_eq!(count, 5);
+    assert!(indent > 40.0, "the lines beside the cap start after it");
+}
+
+/// `probe-dropcap-whole-paragraph`: a drop cap frame around running text is
+/// as wide as the column, so the paragraph sits where an ordinary one would
+/// and no letter is enlarged.
+#[test]
+fn a_drop_cap_frame_of_running_text_is_an_ordinary_paragraph() {
+    let text = "alpha theta omicron chi epsilon mu tau beta iota pi psi zeta nu upsilon gamma \
+                kappa rho omega eta xi phi delta lambda sigma alpha theta omicron chi epsilon";
+    let paragraph = |properties: &str| {
+        format!("<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    };
+    let framed = paragraph(&format!(
+        r#"<w:framePr {DROPPED} w:lines="3" w:wrap="around" w:vAnchor="text"/>"#
+    ));
+    let lines = lines_after(&framed);
+    let reference = lines_after(&paragraph(""));
+    assert!(
+        reference[0].1 > plain_lines()[0].1 + 20.0,
+        "two lines of text"
+    );
+    // The text after the frame starts below its wrap region, which ends a
+    // fraction of a twip under the frame.
+    for (line, reference) in lines.iter().zip(&reference) {
+        assert!(
+            (line.0 - reference.0).abs() < 0.01,
+            "{lines:?} {reference:?}"
+        );
+        assert!(
+            (line.1 - reference.1).abs() < 0.07,
+            "{lines:?} {reference:?}"
+        );
+    }
+    let start = |lead: &str| {
+        let mut document = open_bytes(&docx(lead));
+        let first = document.position_rect(0, 0).unwrap();
+        let second = document.position_rect(0, 1).unwrap();
+        (first.x, first.document_y, second.x - first.x)
+    };
+    let (framed, plain) = (start(&framed), start(&paragraph("")));
+    assert!((framed.0 - plain.0).abs() < 0.01, "{framed:?} {plain:?}");
+    assert!((framed.1 - plain.1).abs() < 0.01, "{framed:?} {plain:?}");
+    assert!((framed.2 - plain.2).abs() < 0.01, "{framed:?} {plain:?}");
+}
+
 #[test]
 fn word_for_mac_layout_keeps_its_in_flow_drop_cap() {
     set_word_layout_platform(WordLayoutPlatform::Mac);

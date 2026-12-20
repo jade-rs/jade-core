@@ -1,6 +1,11 @@
 //! Shared WordprocessingML counter formatting for display and text extraction.
 
 mod more_formats;
+mod number_words;
+
+pub use number_words::{
+    to_french_cardinal, to_french_ordinal_text, to_german_cardinal, to_german_ordinal_text,
+};
 
 /// Formats `value` with an `ST_NumberFormat` token (ECMA-376 Part 1
 /// §17.18.59). List levels, page numbers (`w:pgNumType/@w:fmt`) and note

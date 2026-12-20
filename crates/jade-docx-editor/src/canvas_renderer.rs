@@ -26560,6 +26560,27 @@ where
             snap_characters_to_grid,
         );
         paragraph_style.doc_grid_char_pitch_px = self.windows_char_grid_pitch_px(&paragraph_style);
+        if let Some(pitch) = paragraph_style.doc_grid_char_pitch_px {
+            // Word for Windows 16.0.19127.20936 sets every paragraph of a
+            // `snapToChars` grid from the left, whatever its alignment, and
+            // starts its lines at a character pitch.
+            if !paragraph_style.bidi {
+                paragraph_style.alignment.clear();
+                let numbered = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.numbering.as_ref())
+                    .and_then(Numbering::list_id)
+                    .is_some();
+                if !numbered {
+                    jade_docx_layout::line_wrap::snap_paragraph_indent_to_char_pitch(
+                        &mut x,
+                        &mut paragraph_style,
+                        pitch,
+                    );
+                }
+            }
+        }
         paragraph_style.word_grid_line_sizing =
             jade_docx_layout::line_metrics::WordGridLineSizing::new(
                 spacing_ref,
@@ -30900,21 +30921,17 @@ where
         props.frame
     }
 
-    /// The frame of a drop cap as Word for Windows writes one: a paragraph of
-    /// its own that holds the enlarged letters on a line of exact height. A
-    /// drop cap set on a paragraph of running text keeps the in-flow path,
-    /// which enlarges that paragraph's first letter.
+    /// The frame of a drop cap paragraph in Word for Windows, which lays
+    /// every `w:framePr w:dropCap` paragraph out as a frame as wide as its
+    /// text, whatever it holds: the enlarged letters on a line of exact
+    /// height that Word writes, the same letters at an automatic line
+    /// height (five 12pt lines wrap beside a 58.5pt letter's 67.3pt line),
+    /// or running text, whose frame takes the whole column and leaves the
+    /// paragraph where an ordinary one would be. `w:lines` only records what
+    /// the letters were sized for.
     fn word_drop_cap_frame(props: &ParagraphProperties) -> Option<ParagraphFrame> {
-        let exact_line = props.spacing.as_ref().is_some_and(|spacing| {
-            spacing.line.is_some()
-                && spacing
-                    .line_rule
-                    .as_deref()
-                    .is_some_and(|rule| rule.eq_ignore_ascii_case("exact"))
-        });
-        (exact_line
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+        (jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
             .then(|| {
                 jade_docx_layout::paragraph_frame::drop_cap_paragraph_frame(
                     props.drop_cap_frame.as_ref(),
@@ -34666,8 +34683,11 @@ where
                         opportunities.pop();
                     }
                 }
+                // The space a line ends with takes no extra. A line that
+                // Word for Windows breaks after a hyphen or a dash ends with
+                // none: its last space is widened like the others.
                 if matches!(opportunities.last(), Some(&(last_segment, last_glyph))
-                    if !mac && soft_break || only_whitespace_from(last_segment, last_glyph + 1))
+                    if only_whitespace_from(last_segment, last_glyph + 1))
                 {
                     opportunities.pop();
                 }
@@ -65501,9 +65521,14 @@ mod tests {
             // half-width characters take half the character space with the
             // setting where they take all of it without (Word 16.0.19127.20936:
             // "1." of a 3pt grid is 5.52pt apart with it, 7.08pt without).
+            // A full-width character takes a second tracking interval with
+            // the setting (an 11pt ideographic space tracked by -1pt on a
+            // 3pt grid is 12pt wide with it, 13pt without).
             let half_width = label.chars().filter(char::is_ascii).count() as f64;
+            let full_width = label.chars().filter(|ch| !ch.is_ascii()).count() as f64;
+            let tracking = 0.25 * 96.0 / 72.0;
             assert!(
-                (regular - balanced - 0.25 * half_width).abs() < 1e-9,
+                (regular - balanced - 0.25 * half_width + tracking * full_width).abs() < 1e-9,
                 "generated label {label}: {regular} {balanced}"
             );
             paragraph_style
