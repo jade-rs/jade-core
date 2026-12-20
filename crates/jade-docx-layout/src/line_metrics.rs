@@ -1552,6 +1552,16 @@ pub fn word_windows_legacy_justification_average_width_px(descriptor: &str) -> O
         .map(|metrics| 2.0 * metrics.trailing_gap_px(false))
 }
 
+/// Whether `descriptor` names Times New Roman or a face Word for Windows
+/// measures as it.
+pub(crate) fn is_times_new_roman_descriptor(descriptor: &str) -> bool {
+    split_font_descriptor(descriptor)
+        .and_then(|(_, family)| family.split(',').next())
+        .is_some_and(|family| {
+            windows_metric_family(family.trim().trim_matches(['\'', '"'])) == "Times New Roman"
+        })
+}
+
 /// Numeric boundaries independently observed beside a fixed Japanese face.
 /// The original Aptos metrics are shared with the independently captured
 /// Latin-letter boundaries. Mac policy remains separate.
@@ -1562,7 +1572,9 @@ pub(crate) fn word_windows_numeric_auto_space_metrics(descriptor: &str) -> Optio
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
     }
-    if matches!(family, "Arial" | "Calibri") {
+    // Times New Roman digits leave half their face's average width before
+    // MS Mincho kana, as its letters do: `1あ` at 12pt is 8.4pt apart.
+    if matches!(family, "Arial" | "Calibri" | "Times New Roman") {
         return word_windows_latin_auto_space_metrics(descriptor, false);
     }
     // Original Word 16.0.19127.20936 controls use the Aptos 2.01

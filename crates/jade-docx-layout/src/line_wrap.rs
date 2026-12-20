@@ -2408,34 +2408,40 @@ fn compute_grapheme_advance_with_ascii_width(
     }
 }
 
-// Tracking is uncommon; keep its Windows Yu Mincho policy out of the hot
-// untracked advance function so its state does not spill on every glyph.
+// Tracking is uncommon; keep its Windows policy out of the hot untracked
+// advance function so its state does not spill on every glyph.
+//
+// Word for Windows 16.0.19127.20936 leaves a quarter of the tracked East
+// Asian cell at a script boundary: each gap takes a quarter of what `w:spacing`
+// adds to an East Asian character, which is twice the tracking under
+// `w:balanceSingleByteDoubleByteWidth`. 12pt MS Mincho kana and Times New
+// Roman letters tracked by -1pt are 2.75pt and 2.15pt apart, by +2pt 3.5pt
+// and 2.9pt; balanced, 2.5pt and 4pt on both sides.
 #[cold]
 #[inline(never)]
-fn tracked_yu_mincho_gaps(
+fn windows_tracked_gap_extra(
     style: &ParagraphStyle,
     font_descriptor: Option<&str>,
     tracking: f64,
-    mut leading: f64,
-    mut trailing: f64,
-) -> (f64, f64) {
-    if style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-        && matches!(
-            font_descriptor.and_then(crate::line_metrics::word_ascii_metrics),
-            Some(
-                crate::line_metrics::WordAsciiMetrics::YuMincho(..)
-                    | crate::line_metrics::WordAsciiMetrics::YuMinchoBold(..)
-            )
-        )
-    {
-        if leading > 0.0 {
-            leading = (leading + tracking * 0.25).max(0.0);
-        }
-        if trailing > 0.0 {
-            trailing = (trailing + tracking * 0.25).max(0.0);
-        }
+) -> f64 {
+    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
+        return 0.0;
     }
-    (leading, trailing)
+    let yu_mincho = matches!(
+        font_descriptor.and_then(crate::line_metrics::word_ascii_metrics),
+        Some(
+            crate::line_metrics::WordAsciiMetrics::YuMincho(..)
+                | crate::line_metrics::WordAsciiMetrics::YuMinchoBold(..)
+        )
+    );
+    if !yu_mincho
+        && (style.east_asian_rules.balance_single_byte_double_byte_width
+            || style.doc_grid_balanced_numbering_marker)
+    {
+        tracking * 0.5
+    } else {
+        tracking * 0.25
+    }
 }
 
 fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
@@ -2589,16 +2595,29 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // zero extra_spacing. Cell snapping and non-grid paths retain
     // their ordinary between-character tracking. Windows fixed faces use
     // the same two tracking intervals inside a full grid cell.
-    let extra_spacing = if SNAP_TO_GRID
-        && extra_spacing != 0.0
+    //
+    // Word for Windows 16.0.19127.20936 gives a full-width character two
+    // tracking intervals under `w:balanceSingleByteDoubleByteWidth`, on a
+    // character grid or off it, and one without: 12pt MS Mincho kana tracked
+    // by -1pt are 10pt apart balanced and 11pt apart otherwise, and an 11pt
+    // full-width ellipsis on a 3pt grid takes 12pt balanced and 13pt
+    // otherwise, with `w:useFELayout` or without.
+    let extra_spacing = if extra_spacing != 0.0
         && full_grid_cell
         && paragraph_style.is_some_and(|style| {
-            (style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                || windows_fixed_cjk
-                || (grapheme == "…" && observed_unicode_width.is_some()))
-                && style.east_asian_rules.use_east_asian_layout
-                && !style.doc_grid_snap_to_chars
-                && style.doc_grid_char_space_px.is_some()
+            if style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+                (style.east_asian_rules.balance_single_byte_double_byte_width
+                    || style.doc_grid_balanced_numbering_marker)
+                    && !style.doc_grid_snap_to_chars
+            } else {
+                SNAP_TO_GRID
+                    && (style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                        || windows_fixed_cjk
+                        || (grapheme == "…" && observed_unicode_width.is_some()))
+                    && style.east_asian_rules.use_east_asian_layout
+                    && !style.doc_grid_snap_to_chars
+                    && style.doc_grid_char_space_px.is_some()
+            }
         }) {
         extra_spacing * 2.0
     } else {
@@ -2658,17 +2677,18 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                     resolved_style,
                     trailing,
                 );
-                // Windows Word's Yu Mincho mixed-script captures use a
-                // quarter of the tracked cell at both script boundaries.
-                // The 9.5–16pt sweeps include -0.5 through +30pt tracking.
+                // Windows Word's mixed-script captures use a quarter of
+                // the tracked cell at both script boundaries. The Yu Mincho
+                // 9.5–16pt sweeps include -0.5 through +30pt tracking.
                 if run_letter_spacing != 0.0 && (leading > 0.0 || trailing > 0.0) {
-                    (leading, trailing) = tracked_yu_mincho_gaps(
-                        style,
-                        font_descriptor,
-                        run_letter_spacing,
-                        leading,
-                        trailing,
-                    );
+                    let extra =
+                        windows_tracked_gap_extra(style, font_descriptor, run_letter_spacing);
+                    if leading > 0.0 {
+                        leading = (leading + extra).max(0.0);
+                    }
+                    if trailing > 0.0 {
+                        trailing = (trailing + extra).max(0.0);
+                    }
                 }
                 // Word for Mac leaves a 3.5pt gap after 14pt kanji before
                 // 18pt Arial in table-minimum-line-cjk-mac.
@@ -2713,23 +2733,41 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             })
             .unwrap_or(0.0)
     };
+    let implicit_numeric_gap = if run_letter_spacing != 0.0 && implicit_numeric_gap > 0.0 {
+        paragraph_style.map_or(implicit_numeric_gap, |style| {
+            (implicit_numeric_gap
+                + windows_tracked_gap_extra(style, font_descriptor, run_letter_spacing))
+            .max(0.0)
+        })
+    } else {
+        implicit_numeric_gap
+    };
     // On a Word for Mac character grid the auto spacing is a quarter of the
     // East Asian pitch rather than of the face's em: each boundary also takes
     // a quarter of what the grid and the tracking (twice per full cell) add to
     // it. indent-with-grid's 12pt text on 20pt cells is 5pt apart from its
     // digits; numbering-restart's 11pt + 3pt − 2 × 1pt pitch, 3pt.
-    let grid_auto_space = if measured_width_is_oracle {
+    // Word for Windows 16.0.19127.20936 adds a quarter of `w:charSpace` too,
+    // wider or narrower: with 3pt, 12pt kana and Times New Roman letters are
+    // 3.75pt and 3.15pt apart, with -0.5pt 2.9pt and 2.3pt.
+    let grid_auto_space = if measured_width_is_oracle
+        || (implicit_latin_gap <= 0.0
+            && implicit_latin_trailing_gap <= 0.0
+            && implicit_numeric_gap <= 0.0)
+    {
         0.0
     } else {
         paragraph_style
-            .filter(|style| {
-                SNAP_TO_GRID
-                    && style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                    && !style.doc_grid_snap_to_chars
+            .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
+            .and_then(|style| {
+                let space = style.doc_grid_char_space_px?;
+                if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+                    (space > 0.0).then(|| (space + 2.0 * run_letter_spacing) * 0.25)
+                } else {
+                    Some(space * 0.25)
+                }
             })
-            .and_then(|style| style.doc_grid_char_space_px)
-            .filter(|space| *space > 0.0)
-            .map_or(0.0, |space| (space + 2.0 * run_letter_spacing) * 0.25)
+            .unwrap_or(0.0)
     };
     let widen = |gap: f64| {
         if gap > 0.0 {
@@ -4914,6 +4952,9 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                     &style.font_descriptor_latin_ascii,
                 )
                 .is_none()
+                    || crate::line_metrics::is_times_new_roman_descriptor(
+                        &style.font_descriptor_latin_ascii,
+                    )
             })
             && paragraph_style.is_none_or(|style| {
                 crate::line_metrics::word_default_hint_suppresses_numeric_auto_space(
@@ -29979,6 +30020,113 @@ mod tests {
     }
 
     #[test]
+    fn windows_character_grid_and_tracking_widen_auto_spacing_by_a_quarter() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        // Word for Windows 16.0.19127.20936, 12pt MS Mincho kana beside 12pt
+        // Times New Roman: `あa` 3pt and `aあ` 2.4pt apart, `1あ` 2.4pt too;
+        // 3.75pt and 3.15pt on a 3pt `linesAndChars` grid, 2.9pt and 2.3pt
+        // on a -0.5pt one; 2.75pt and 2.15pt tracked by -1pt.
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let px = |pt: f64| pt * 96.0 / 72.0;
+        let advance = |grid: Option<f64>,
+                       balance: bool,
+                       tracking: f64,
+                       grapheme: &str,
+                       prev: &str,
+                       next: &str| {
+            let paragraph = ParagraphStyle {
+                enable_line_break_rules: true,
+                word_platform: WordLayoutPlatform::Windows,
+                doc_grid_char_space_px: grid,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    balance_single_byte_double_byte_width: balance,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let script = classify_script(grapheme);
+            compute_grapheme_advance(GraphemeAdvanceContext {
+                snap_to_grid: true,
+                paragraph_style: Some(&paragraph),
+                grapheme,
+                script,
+                measured_glyph_width: if script == ScriptCategory::EastAsia {
+                    px(12.0)
+                } else {
+                    px(6.0)
+                },
+                measured_width_is_oracle: false,
+                text_scale_x: 1.0,
+                extra_spacing: tracking,
+                kerning_adjustment: 0.0,
+                is_line_start: false,
+                prev_prev_grapheme: None,
+                prev_grapheme: Some(prev),
+                next_grapheme: Some(next),
+                prev_glyph_width: Some(px(12.0)),
+                snap_cell_width: None,
+                font_descriptor: Some(if script == ScriptCategory::EastAsia {
+                    "12.00pt 'MS Mincho'"
+                } else {
+                    "12.00pt 'Times New Roman'"
+                }),
+                prev_auto_space: (prev == "1")
+                    .then(|| {
+                        crate::line_metrics::word_windows_numeric_auto_space_metrics(
+                            "12.00pt 'Times New Roman'",
+                        )
+                    })
+                    .flatten(),
+                run_letter_spacing: tracking,
+            })
+        };
+        let leading = |advance: GraphemeAdvance| {
+            (advance.implicit_latin_gap + advance.implicit_numeric_gap) * 0.75
+        };
+        for (grid, tracking, before, after) in [
+            (None, 0.0, 3.0, 2.4),
+            (Some(3.0), 0.0, 3.75, 3.15),
+            (Some(-0.5), 0.0, 2.875, 2.275),
+            (None, -1.0, 2.75, 2.15),
+            (Some(3.0), 2.0, 4.25, 3.65),
+        ] {
+            let grid = grid.map(px);
+            let tracking = px(tracking);
+            let latin = advance(grid, false, tracking, "a", "あ", "あ");
+            assert!(
+                (leading(latin) - before).abs() < 0.03,
+                "{grid:?}/{tracking}: {latin:?}"
+            );
+            assert!(
+                (latin.implicit_latin_trailing_gap * 0.75 - after).abs() < 0.03,
+                "{grid:?}/{tracking}: {latin:?}"
+            );
+            let kana = advance(grid, false, tracking, "あ", "1", "あ");
+            assert!(
+                (leading(kana) - after).abs() < 0.03,
+                "{grid:?}/{tracking}: {kana:?}"
+            );
+            // The kana itself takes the grid space and one tracking interval,
+            // two when single-byte and double-byte widths are balanced.
+            let cell = 12.0 + (grid.unwrap_or(0.0) + tracking) * 0.75;
+            let plain = advance(grid, false, tracking, "あ", "あ", "あ");
+            assert!(
+                (plain.total_advance * 0.75 - cell).abs() < 1e-6,
+                "{plain:?}"
+            );
+            let balanced = advance(grid, true, tracking, "あ", "あ", "あ");
+            assert!(
+                (balanced.total_advance * 0.75 - cell - tracking * 0.75).abs() < 1e-6,
+                "{balanced:?}"
+            );
+        }
+        // Balanced, both gaps are a quarter em and take half the tracking.
+        let balanced = advance(None, true, px(-1.0), "a", "あ", "あ");
+        assert!((leading(balanced) - 2.5).abs() < 0.03, "{balanced:?}");
+        assert!((balanced.implicit_latin_trailing_gap * 0.75 - 2.5).abs() < 0.03);
+    }
+
+    #[test]
     fn compute_grapheme_advance_includes_numeric_gap_after_digit() {
         // Exact gap arithmetic (Word for Mac); Windows rounds it to pixels.
         crate::line_metrics::set_word_layout_platform(crate::line_metrics::WordLayoutPlatform::Mac);
@@ -34223,8 +34371,19 @@ mod tests {
             word_platform: WordLayoutPlatform::Windows,
             ..style.clone()
         };
+        // Word for Windows gives the ellipsis one tracking interval, and two
+        // only with `w:balanceSingleByteDoubleByteWidth`.
         assert!(
-            (advance(&windows, "11pt 'MS Mincho'", false, 1.0, -1.0).total_advance * 0.75 - 12.0)
+            (advance(&windows, "11pt 'MS Mincho'", false, 1.0, -1.0).total_advance * 0.75 - 13.0)
+                .abs()
+                < 1e-9
+        );
+        let mut balanced = windows.clone();
+        balanced
+            .east_asian_rules
+            .balance_single_byte_double_byte_width = true;
+        assert!(
+            (advance(&balanced, "11pt 'MS Mincho'", false, 1.0, -1.0).total_advance * 0.75 - 12.0)
                 .abs()
                 < 1e-9
         );
