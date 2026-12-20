@@ -4327,6 +4327,7 @@ where
         // text splits with that row instead of running past the page.
         let contained_row_heights;
         let has_merge_owners;
+        let mut merge_growth = Vec::new();
         // A `w:vMerge` owner spanning rows does not size its first row; the
         // rows take their other cells' heights and only what the owner needs
         // beyond all of them goes to the last row it spans.
@@ -4358,7 +4359,11 @@ where
                         cells,
                     );
                 }
+                merge_growth.clone_from(&row_heights);
                 grow_rows_for_vertical_merges(&mut row_heights, &owners);
+                for (growth, height) in merge_growth.iter_mut().zip(&row_heights) {
+                    *growth = height - *growth;
+                }
             }
         }
         for cells in &mut prepared_rows {
@@ -4405,6 +4410,32 @@ where
             &mut row_heights,
             true,
         );
+        if merge_growth.iter().any(|&growth| growth > 0.0)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            // The rules between the rows are part of the room a merged cell has.
+            for (height, growth) in row_heights.iter_mut().zip(&mut merge_growth) {
+                *height -= std::mem::take(growth);
+            }
+            let row_refs: Vec<&[PreparedCell]> = prepared_rows.iter().map(Vec::as_slice).collect();
+            let spans = compute_vertical_merge_row_spans(&row_refs);
+            for (row, cells) in prepared_rows.iter().enumerate() {
+                for (cell, &span) in cells.iter().zip(&spans[row]) {
+                    if span > 1 && row + span <= row_heights.len() {
+                        let last = row + span - 1;
+                        let before = row_heights[last];
+                        grow_rows_for_vertical_merges_to(
+                            &mut row_heights,
+                            row,
+                            span,
+                            cell.height + cell.bottom_border_extent(),
+                        );
+                        merge_growth[last] += row_heights[last] - before;
+                    }
+                }
+            }
+        }
         if !self.spacing_scan_from_story && !at_table_frame_top(self) {
             if let Some(BodyElement::Table(above)) = body_element_index
                 .checked_sub(1)
@@ -4450,7 +4481,7 @@ where
             }
         }
         let row_refs: Vec<&[PreparedCell]> = prepared_rows.iter().map(Vec::as_slice).collect();
-        let row_spans = compute_vertical_merge_row_spans(&row_refs);
+        let mut row_spans = compute_vertical_merge_row_spans(&row_refs);
 
         // `w:tblHeader` (ECMA-376 Part 1 §17.4.50): the contiguous block of
         // header rows at the very top of the table is repeated at the top of
@@ -4896,11 +4927,21 @@ where
         let mut last_visible_row_index = None;
         let mut previous_spaced_frame: Option<(usize, usize, f64)> = None;
         let mut first_floating_fragment_bottom = None;
+        let flows_merged_cells = has_merge_owners
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !is_floating_table
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let mut merged_tails: Option<MergedCellTails> = None;
         for row_index in 0..prepared_rows.len() {
             let row = &table.rows[row_index];
             if let Some(contained) = contained_row_heights
                 .as_ref()
                 .filter(|_| !self.pageless_mode)
+                .filter(|_| {
+                    !flows_merged_cells || flowing_merge_rows(row_index, &row_spans).is_none()
+                })
             {
                 let span = row_spans[row_index].iter().copied().max().unwrap_or(1);
                 let end = (row_index + span).min(row_heights.len());
@@ -4911,7 +4952,11 @@ where
                     row_heights[row_index..end].copy_from_slice(&contained[row_index..end]);
                 }
             }
-            let original_row_height = row_heights[row_index];
+            let original_row_height = merged_tails
+                .as_ref()
+                .filter(|tails| tails.row == row_index)
+                .map_or(row_heights[row_index], |tails| tails.height);
+            row_heights[row_index] = original_row_height;
             if let Some(info) = self.table_layouts.get_mut(table_index) {
                 info.row_heights.push(original_row_height);
             }
@@ -4980,7 +5025,58 @@ where
                 });
             }
 
+            let mut row_merge_tails = merged_tails.take_if(|tails| tails.row == row_index);
+            if let Some(tails) = row_merge_tails.take_if(|tails| !tails.splits) {
+                for (index, cell) in tails.cells {
+                    pending_cells[index] = cell;
+                }
+            }
+            let merged_header_height = if flows_merged_cells
+                && should_repeat_header_before_row(header_row_count, row_index, true)
+            {
+                repeated_header_height(&header_heights_snapshot, header_row_count)
+            } else {
+                0.0
+            };
+            // Lays the row's merged cells out from where the row now starts.
+            let flow_merges = |renderer: &Self,
+                               cells: &mut [PreparedCell],
+                               height: f64,
+                               rows: &[Vec<PreparedCell>],
+                               row_spans: &mut [Vec<usize>],
+                               row_heights: &mut [f64],
+                               growth: &mut [f64]| {
+                flow_merged_cells(
+                    table,
+                    row_index,
+                    cells,
+                    height,
+                    rows,
+                    row_spans,
+                    row_heights,
+                    growth,
+                    renderer.table_row_bottom_limit() - renderer.current_y,
+                    line_height,
+                    renderer.table_full_page_content_height() - merged_header_height,
+                )
+            };
+            let mut merges_flowed = !flows_merged_cells;
+
             loop {
+                if !merges_flowed && !kept_rows_move && !row_requires_page_break {
+                    if let Some(tails) = flow_merges(
+                        self,
+                        &mut pending_cells,
+                        pending_height,
+                        &prepared_rows,
+                        &mut row_spans,
+                        &mut row_heights,
+                        &mut merge_growth,
+                    ) {
+                        merged_tails = Some(tails);
+                        merges_flowed = true;
+                    }
+                }
                 // Word uses the body height for layout when a floating
                 // table starts above the top margin.
                 let opening_float = floating_table_frame.filter(|(frame, _, _)| {
@@ -5054,7 +5150,10 @@ where
                             full_page_content_height,
                         );
 
-                    if pending_height > available_height
+                    // Merged text runs over the page in a row that itself fits.
+                    let merged_text_splits =
+                        row_merge_tails.is_some() && pending_height <= available_height;
+                    if (pending_height > available_height || merged_text_splits)
                         && !disallow_split
                         && !row_requires_page_break
                         && !kept_rows_move
@@ -5098,7 +5197,11 @@ where
                                     0.0
                                 }
                             });
-                        let mut split = split_row(pending_cells.as_slice(), split_height);
+                        let mut split = if merged_text_splits {
+                            Some(split_row_below_content(&pending_cells, available_height))
+                        } else {
+                            split_row(pending_cells.as_slice(), split_height)
+                        };
 
                         if split.as_ref().is_some_and(|split| {
                             !prepared_row_note_anchors(&split.head_cells).is_empty()
@@ -5313,6 +5416,39 @@ where
                             }
                             pending_cells = split.tail_cells;
                             pending_height = split.tail_height;
+                            if flows_merged_cells {
+                                let tails = row_merge_tails.take();
+                                let span = match &tails {
+                                    Some(tails) => {
+                                        let mut span = 1;
+                                        for (index, cell) in &tails.cells {
+                                            pending_cells[*index] = cell.clone();
+                                            let below = prepared_rows[row_index + 1..]
+                                                .iter()
+                                                .take_while(|row| {
+                                                    vertical_merge_continuation_index(row, cell)
+                                                        .is_some()
+                                                })
+                                                .count();
+                                            row_spans[row_index][*index] = below + 1;
+                                            span = span.max(below + 1);
+                                        }
+                                        Some(span)
+                                    }
+                                    None => flowing_merge_rows(row_index, &row_spans),
+                                };
+                                if let Some(span) = span {
+                                    pending_height = size_continued_merge_rows(
+                                        &pending_cells,
+                                        row_index,
+                                        span,
+                                        &row_spans,
+                                        &mut row_heights,
+                                        &mut merge_growth,
+                                    );
+                                    merges_flowed = false;
+                                }
+                            }
                             row_start = false;
                             fresh_page_segment = None;
                             continue;
@@ -5483,6 +5619,25 @@ where
                     }
                 }
                 pending_height += continued_row_opening_rule;
+                if advanced && !merges_flowed {
+                    if let Some(tails) = flow_merges(
+                        self,
+                        &mut pending_cells,
+                        pending_height,
+                        &prepared_rows,
+                        &mut row_spans,
+                        &mut row_heights,
+                        &mut merge_growth,
+                    ) {
+                        merged_tails = Some(tails);
+                    }
+                }
+                if let Some(tails) = row_merge_tails.take() {
+                    // The row stayed whole after all; its text stays with it.
+                    for (index, cell) in tails.cells {
+                        pending_cells[index] = cell;
+                    }
+                }
                 if (rtl_repeated_header_auto_grid || unequal_auto_percentage.is_some())
                     && first_visible_row == Some(row_index)
                 {
@@ -15747,6 +15902,235 @@ fn merged_cell_owners(rows: &[&[PreparedCell]], spans: &[Vec<usize>]) -> Vec<(us
 /// Whether cell `cell_index` of a row owns a vertical merge over more rows.
 fn spans_merged_owner(row_spans: &[usize], cell_index: usize) -> bool {
     row_spans.get(cell_index).is_some_and(|&span| span > 1)
+}
+
+/// The text of merged cells left for the page after a break inside their rows.
+struct MergedCellTails {
+    /// The row the next page starts with, or whose rest it starts with.
+    row: usize,
+    /// The row starts on this page and continues on the next.
+    splits: bool,
+    /// The row's height before the part on this page was cut from it.
+    height: f64,
+    /// `(cell index in the row, the cell's remaining content)`.
+    cells: Vec<(usize, PreparedCell)>,
+}
+
+/// The rows below `row_index` its merged cells span, when they all span the
+/// same rows and no other merge touches those rows.
+fn flowing_merge_rows(row_index: usize, spans: &[Vec<usize>]) -> Option<usize> {
+    let row = spans.get(row_index)?;
+    let span = row.iter().copied().max().filter(|&span| span > 1)?;
+    (row.iter().all(|&cell| cell == 1 || cell == span)
+        && spans
+            .get(row_index + 1..row_index + span)?
+            .iter()
+            .flatten()
+            .all(|&cell| cell <= 1))
+    .then_some(span)
+}
+
+/// The rows' heights without the space a merged cell ending in them added.
+fn flowing_row_base(row_heights: &[f64], growth: &[f64], row: usize) -> f64 {
+    row_heights[row] - growth[row]
+}
+
+/// Lets the text of merged cells run down beside their rows and over a page
+/// break, as Word for Windows does: the first row keeps its own height, the
+/// text fills the rows standing on this page, and the rest starts beside the
+/// row that opens the next page. `row_height` is what is left of `row_index`
+/// and `available` the room for it and the rows below.
+#[allow(clippy::too_many_arguments)]
+fn flow_merged_cells(
+    table: &Table,
+    row_index: usize,
+    cells: &mut [PreparedCell],
+    row_height: f64,
+    rows: &[Vec<PreparedCell>],
+    row_spans: &mut [Vec<usize>],
+    row_heights: &mut [f64],
+    growth: &mut [f64],
+    available: f64,
+    line_height: f64,
+    full_page_height: f64,
+) -> Option<MergedCellTails> {
+    let span = flowing_merge_rows(row_index, row_spans)?;
+    let end = row_index + span;
+    if row_height + row_heights[row_index + 1..end].iter().sum::<f64>() <= available {
+        return None;
+    }
+    // Every row of the span, as tall as its other cells, that stands here.
+    let mut placed = row_height;
+    if placed > available {
+        return None;
+    }
+    let mut row = row_index + 1;
+    while row < end {
+        let height = flowing_row_base(row_heights, growth, row);
+        if placed + height > available {
+            break;
+        }
+        placed += height;
+        row += 1;
+    }
+    let (row, splits) = if row == end {
+        // Only the merged text is too tall: the last row, which holds what
+        // its rows do not, breaks with it.
+        placed -= flowing_row_base(row_heights, growth, end - 1);
+        (end - 1, true)
+    } else {
+        let height = flowing_row_base(row_heights, growth, row);
+        let splits = row_starts_in_space(
+            &table.rows[row],
+            &rows[row],
+            height,
+            available - placed,
+            line_height,
+            full_page_height,
+        );
+        (row, splits)
+    };
+    if row == row_index {
+        return None;
+    }
+    let limit = if splits { available } else { placed };
+    let mut tails = Vec::new();
+    for (cell_index, cell) in cells.iter_mut().enumerate() {
+        if row_spans[row_index][cell_index] != span {
+            continue;
+        }
+        let Some(tail_index) = vertical_merge_continuation_index(&rows[row], cell) else {
+            continue;
+        };
+        let tail = if cell.height + cell.bottom_border_extent() <= limit + ROW_SPLIT_EPSILON {
+            blank_merge_fragment(cell)
+        } else if let Some(split) = split_prepared_row_for_available_height(
+            std::slice::from_ref(cell),
+            limit,
+            line_height,
+            full_page_height,
+            false,
+            true,
+        ) {
+            let SplitPreparedRow {
+                mut head_cells,
+                mut tail_cells,
+                ..
+            } = split;
+            *cell = head_cells.remove(0);
+            tail_cells.remove(0)
+        } else {
+            let blank = blank_merge_fragment(cell);
+            std::mem::replace(cell, blank)
+        };
+        row_spans[row_index][cell_index] = row - row_index + usize::from(splits);
+        tails.push((tail_index, tail));
+    }
+    let height = flowing_row_base(row_heights, growth, row);
+    for index in row..end {
+        row_heights[index] -= growth[index];
+        growth[index] = 0.0;
+    }
+    if splits {
+        // What of the row stands on this page.
+        row_heights[row] = available - placed;
+    } else {
+        for (cell_index, tail) in &mut tails {
+            // The whole row moves below its opening rule, this cell with it.
+            tail.padding.top -= tail.page_top_inset;
+            tail.height -= tail.page_top_inset;
+            tail.page_top_inset = 0.0;
+            row_spans[row][*cell_index] = end - row;
+            let before = row_heights[end - 1];
+            grow_rows_for_vertical_merges_to(
+                row_heights,
+                row,
+                end - row,
+                tail.height + tail.bottom_border_extent(),
+            );
+            growth[end - 1] += row_heights[end - 1] - before;
+        }
+    }
+    Some(MergedCellTails {
+        row,
+        splits,
+        height: if splits { height } else { row_heights[row] },
+        cells: tails,
+    })
+}
+
+/// Breaks a row below its content: the next page holds only merged text.
+fn split_row_below_content(cells: &[PreparedCell], available: f64) -> SplitPreparedRow {
+    let mut head_cells = cells.to_vec();
+    for cell in &mut head_cells {
+        cell.closes_table = false;
+    }
+    SplitPreparedRow {
+        head_cells,
+        head_height: available,
+        tail_cells: cells
+            .iter()
+            .map(|cell| {
+                if cell.skip_render {
+                    cell.clone()
+                } else {
+                    blank_merge_fragment(cell)
+                }
+            })
+            .collect(),
+        tail_height: 0.0,
+    }
+}
+
+/// The height of the rest of a row on its next page. The merged cells in it
+/// span `span` rows from there, and the last of them holds what the rows do
+/// not.
+fn size_continued_merge_rows(
+    cells: &[PreparedCell],
+    row: usize,
+    span: usize,
+    row_spans: &[Vec<usize>],
+    row_heights: &mut [f64],
+    growth: &mut [f64],
+) -> f64 {
+    let height = |cell: &PreparedCell| cell.height + cell.bottom_border_extent();
+    let own = cells
+        .iter()
+        .enumerate()
+        .filter(|(index, cell)| !cell.skip_render && row_spans[row][*index] <= 1)
+        .map(|(_, cell)| height(cell))
+        .fold(MIN_ROW_HEIGHT_PX, f64::max);
+    if span <= 1 {
+        return own;
+    }
+    for index in row + 1..row + span {
+        row_heights[index] -= growth[index];
+        growth[index] = 0.0;
+    }
+    row_heights[row] = own;
+    for (index, cell) in cells.iter().enumerate() {
+        if row_spans[row][index] == span {
+            let last = row + span - 1;
+            let before = row_heights[last];
+            grow_rows_for_vertical_merges_to(row_heights, row, span, height(cell));
+            growth[last] += row_heights[last] - before;
+        }
+    }
+    own
+}
+
+/// A merged cell's frame without content.
+fn blank_merge_fragment(cell: &PreparedCell) -> PreparedCell {
+    let mut blank = cell.fragment(Vec::new());
+    blank.height = cell.padding.vertical() + 2.0 * cell.cell_spacing;
+    blank.logical_paragraph_count = 0;
+    blank.hidden_end_marker_paragraph_count = 0;
+    blank
+}
+
+fn grow_rows_for_vertical_merges_to(row_heights: &mut [f64], row: usize, span: usize, height: f64) {
+    let spanned: f64 = row_heights[row..row + span].iter().sum();
+    row_heights[row + span - 1] += (height - spanned).max(0.0);
 }
 
 /// Whether a row that does not fit in `available` starts there and continues

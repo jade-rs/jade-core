@@ -535,6 +535,37 @@ fn rows_keep_with_the_next_by_their_first_cell() {
     assert!(origins(WINDOWS, &second, "", "A")[0].1 > 670.0);
 }
 
+/// The text of a merged cell goes on beside the rows of the next page.
+#[test]
+fn a_merged_cell_continues_on_the_next_page_with_its_rows() {
+    let merged: String = "ABCDEF"
+        .chars()
+        .map(|mark| paragraph("", &mark.to_string()))
+        .collect();
+    let rows: Vec<_> = "12345"
+        .chars()
+        .map(|mark| {
+            let owner = if mark == '1' {
+                cell(2000, r#"<w:vMerge w:val="restart"/>"#, &merged)
+            } else {
+                cell(2000, "<w:vMerge/>", "<w:p/>")
+            };
+            vec![owner, cell(2000, "", &paragraph("", &mark.to_string()))]
+        })
+        .collect();
+    let body = [filled(30), table("", 4, &rows), paragraph("", "z")].concat();
+    let found = origins(WINDOWS, &body, "", "ACDF1345z");
+    let y = |index: usize| found[index].1;
+    assert!(y(1) > 690.0 && y(5) > 690.0, "three rows stay: {found:?}");
+    assert_near(&[y(0) - y(4), y(2) - y(6)], &[0.0, 0.0]);
+    assert!(y(2) < 100.0, "{found:?}");
+    // Two rows hold the last three lines: the last row grows for them.
+    assert_near(
+        &[y(3) - y(2), y(7) - y(6), y(8) - y(3)],
+        &[27.6, 14.3, 14.3],
+    );
+}
+
 /// Text takes the space beside a floating table from 18pt on, and an anchor
 /// to the text column is one to the margins.
 #[test]
