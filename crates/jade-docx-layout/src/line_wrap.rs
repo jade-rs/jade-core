@@ -12258,6 +12258,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         effective_available,
                         candidate_overflow,
                         hanging_mark,
+                        windows_last_dash_end(&current_line_clusters),
                         || crate::line_metrics::word_windows_average_character_width_px(font_desc),
                     );
                 let candidate_auto_space_leading =
@@ -14184,6 +14185,12 @@ fn windows_justified_text_start(clusters: &[InlineCluster]) -> usize {
 /// as it is for a line whose punctuation is narrowed
 /// ([`windows_squeeze_admits`]): twip sweeps with 3 to 13 spaces, last words
 /// of 5 to 35pt and marks of 3 and 5.3pt end within 0.1pt of that.
+/// Where the line could also end after a dash (`dash_end`, see
+/// [`windows_last_dash_end`]), the piece after the dash is what is left for
+/// the next line, and every space stays: half-point steps of the line width
+/// admit `six` (14pt) after a hyphen, an en or em dash or a zero width space
+/// up to 4.5pt too wide, `omega` (32pt) up to 10.5pt.
+#[allow(clippy::too_many_arguments)]
 fn windows_space_shrink_beats_expansion(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
@@ -14191,6 +14198,7 @@ fn windows_space_shrink_beats_expansion(
     available: f64,
     overflow: f64,
     hanging_mark: f64,
+    dash_end: Option<usize>,
     average_character_width: impl FnOnce() -> Option<f64>,
 ) -> bool {
     if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
@@ -14214,8 +14222,12 @@ fn windows_space_shrink_beats_expansion(
         .filter(|cluster| is_shrinkable_word_space(cluster))
         .map(|cluster| cluster.width)
         .sum();
-    // The line without the word ends before the space that precedes it.
-    let earlier_spaces = spaces - clusters[last_space].width;
+    // The line without the word ends before the space that precedes it, or
+    // after a later dash.
+    let (earlier_spaces, last_space) = match dash_end.filter(|&end| end > last_space) {
+        Some(end) => (spaces, end),
+        None => (spaces - clusters[last_space].width, last_space),
+    };
     if earlier_spaces <= f64::EPSILON {
         return true;
     }
@@ -14244,6 +14256,22 @@ fn windows_space_shrink_beats_expansion(
     };
     overflow * (2.0 * earlier_spaces + characters)
         <= slack * (spaces + hanging_mark / shrink_ratio) + WRAP_FIT_TOLERANCE_PX
+}
+
+/// The index after the last dash or zero width space of `clusters` a line of
+/// Western text can end at, where no space follows it.
+fn windows_last_dash_end(clusters: &[InlineCluster]) -> Option<usize> {
+    clusters
+        .iter()
+        .rposition(|cluster| {
+            cluster.is_whitespace
+                || matches!(
+                    cluster.text.as_str(),
+                    "-" | "\u{2013}" | "\u{2014}" | "\u{200b}"
+                )
+        })
+        .filter(|&index| !clusters[index].is_whitespace)
+        .map(|index| index + 1)
 }
 
 /// Four times the share of the average character width a character of a
@@ -16057,6 +16085,8 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         effective_available,
                         line_width - effective_available,
                         hanging_mark,
+                        // A dash that ends the line belongs to its last piece.
+                        windows_last_dash_end(&clusters[..interior_end.saturating_sub(1)]),
                         || {
                             let segment = lines[line_index]
                                 .segments
@@ -24864,6 +24894,7 @@ mod tests {
                 line_width - overflow,
                 overflow,
                 0.0,
+                None,
                 || average,
             )
         };
@@ -24888,6 +24919,7 @@ mod tests {
             line_width - 5.3,
             5.3,
             0.0,
+            None,
             || unreachable!("a justified line does not widen its characters"),
         ));
     }
@@ -32826,6 +32858,37 @@ mod tests {
 
     /// Word for Windows 16.0.19127.20936, 12pt Times New Roman: `abc ( value`
     /// and `omega ) value` across the right edge, for every mark.
+    #[test]
+    fn windows_justified_line_draws_together_for_the_piece_after_a_dash() {
+        let ctx = TestContext::new(10.0);
+        // Ten pixels a character: the line is 270px wide through "xxx", its
+        // eleven spaces can give 27.5px, and "xxx" leaves 30px.
+        let first = |dash: &str, overflow: f64, platform| {
+            let text = format!("a b c d e f g h i j k l{dash}xxx yyyyyy zzzzzz");
+            let paragraph = ParagraphStyle {
+                alignment: "both".into(),
+                word_platform: platform,
+                ..ParagraphStyle::default()
+            };
+            let width = 270.0 - overflow;
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &paragraph, 0, width)
+                    .unwrap();
+            collect_line_infos(&lines)[0].text.trim_end().to_string()
+        };
+        let windows = crate::line_metrics::WordLayoutPlatform::Windows;
+        let mac = crate::line_metrics::WordLayoutPlatform::Mac;
+        for dash in ["-", "\u{2013}", "\u{2014}"] {
+            let left = format!("a b c d e f g h i j k l{dash}");
+            let whole = format!("{left}xxx");
+            assert_eq!(first(dash, 9.5, windows), whole);
+            assert_eq!(first(dash, 10.5, windows), left);
+            assert_eq!(first(dash, 10.5, mac), whole);
+        }
+        // Left for the next line a word also takes its space along.
+        assert_eq!(first(" ", 10.5, windows), "a b c d e f g h i j k l xxx");
+    }
+
     #[test]
     fn windows_spaces_beside_kinsoku_marks_do_not_end_a_line() {
         let ctx = TestContext::new(10.0);
