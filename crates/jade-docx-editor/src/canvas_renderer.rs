@@ -1114,10 +1114,31 @@ fn windows_section_mark_collapses(
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         && index > section_start
         && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
-            if paragraph.runs.is_empty()
-                && paragraph.properties.as_ref().is_some_and(|props|
-                    props.section.is_some() && props.numbering.is_none()))
+            if is_empty_section_mark(paragraph))
         && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
+}
+
+/// Whether a section-break paragraph carries nothing but its section
+/// properties. Word for Windows takes a run without content, such as
+/// `<w:r><w:t/></w:r>`, for no run.
+fn is_empty_section_mark(paragraph: &Paragraph) -> bool {
+    let no_content = paragraph.runs.is_empty()
+        || (jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph.runs.iter().all(|run| {
+                run.text.is_empty()
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+                    && run.math.is_none()
+                    && run.field.is_none()
+                    && run.footnote_reference_ids.is_empty()
+                    && run.endnote_reference_ids.is_empty()
+            }));
+    no_content
+        && paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.section.is_some() && props.numbering.is_none())
 }
 
 /// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
@@ -21647,9 +21668,7 @@ where
                     let next_section = sections.get(index + 1);
                     let empty_boundary = body_element_index + 1 == end
                         && matches!(element, BodyElement::Paragraph(paragraph)
-                            if paragraph.runs.is_empty()
-                                && paragraph.properties.as_ref().is_some_and(|props|
-                                    props.section.is_some() && props.numbering.is_none()));
+                            if is_empty_section_mark(paragraph));
                     // Keep the boundary's editable paragraph surface. In Word
                     // for Windows the section-end notes and the following
                     // continuous section ignore its height.
@@ -96761,6 +96780,32 @@ mod tests {
             assert_eq!(page(4, 0), heading_page, "{case}");
             assert_eq!(page(4, 1), 1, "{case}");
         }
+    }
+
+    /// Word for Windows 16.0.19127 gives a section-break paragraph whose
+    /// only run is `<w:r><w:t/></w:r>` no line, like one without runs: the
+    /// next continuous section starts directly below the text before it.
+    #[test]
+    fn windows_section_mark_with_an_empty_run_collapses() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let elements = |mark: &str| {
+            let mut document = doc_with_paragraph_texts(&["before", mark, "after"]);
+            let body = document.body.as_mut().unwrap();
+            body.elements[1].as_paragraph_mut().unwrap().properties = Some(ParagraphProperties {
+                section: Some(SectionProperties::default()),
+                ..Default::default()
+            });
+            std::mem::take(&mut body.elements)
+        };
+        assert!(windows_section_mark_collapses(&elements(""), 0, 1));
+        assert!(!windows_section_mark_collapses(&elements("x"), 0, 1));
+        assert!(!windows_section_mark_collapses(&elements(""), 1, 1));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert!(!windows_section_mark_collapses(&elements(""), 0, 1));
     }
 
     #[test]
