@@ -2397,6 +2397,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             .unwrap_or(measured_glyph_width);
         // Check the rare character scale before anything else on this hot path.
         let windows_scaled = if text_scale_x != 1.0
+            && resolved_style.is_none_or(|style| !style.fits_text_width)
             && paragraph_style.map_or_else(crate::line_metrics::word_layout_platform, |style| {
                 style.word_platform
             }) == crate::line_metrics::WordLayoutPlatform::Windows

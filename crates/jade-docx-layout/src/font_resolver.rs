@@ -1421,6 +1421,9 @@ pub struct ResolvedRunStyle {
     requested_east_asia_font_is_distinct: bool,
     requested_east_asia_uses_latin_fallback: bool,
     requested_same_times_east_asia: bool,
+    /// `text_scale_x` fits the run to a `w:fitText` width: it is applied as
+    /// it is, where a `w:w` scale selects a face of a whole average width.
+    pub fits_text_width: bool,
     windows_hangul_font: Option<Rc<ScriptFallbackFont>>,
     /// Whether the descriptors ask for ligatures or contextual alternates
     /// (see [`descriptor_joins_characters`]): letter pairs are then measured
@@ -1446,6 +1449,7 @@ struct ScriptFallbackFont {
 impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
+        self.fits_text_width = properties.is_some_and(|props| props.fit_text.is_some());
         self.requested_east_asia_font_is_distinct = properties.is_some_and(|props| {
             let Some(fonts) = props.fonts.as_ref() else {
                 return false;
@@ -1600,6 +1604,7 @@ impl ResolvedRunStyle {
             requested_east_asia_font_is_distinct: false,
             requested_east_asia_uses_latin_fallback: false,
             requested_same_times_east_asia: false,
+            fits_text_width: false,
             windows_hangul_font: None,
             joins_characters,
             has_font_features,
