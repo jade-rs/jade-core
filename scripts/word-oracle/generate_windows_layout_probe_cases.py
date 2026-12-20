@@ -2262,6 +2262,230 @@ def furniture_cases():
     yield 'first-story-spacing', package(lines(100), section('<w:titlePg/>', references=refs), stories=spaced)
 
 
+# --- round 3: character grids with indents and tabs, number words, East Asian languages, breaks in justified lines
+
+EAST_ASIAN = '<w:rFonts w:eastAsia="MS Mincho"/>'
+KANA = '\u3042\u3044\u3046\u3048\u304a'
+LANGUAGE = '<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>'
+
+
+def snapped_grid_cases():
+    """Indents, alignment and tabs on a grid that snaps to characters."""
+    def kana(content, properties=''):
+        return para(run(content, EAST_ASIAN), properties)
+
+    first_lines = (dict(firstLine=100), dict(firstLine=200), dict(firstLine=300), dict(firstLine=400),
+                   dict(left=400, firstLine=200), dict(left=720, hanging=360), dict(left=720, hanging=200),
+                   dict(left=300, firstLine=300), dict(left=253, firstLine=253), dict(left=520, hanging=520))
+    aligned = ''
+    for value in ('center', 'right', 'both', 'distribute'):
+        align = jc(value)
+        aligned += (para('centre text', align) + kana(KANA, align) + kana(KANA[:3] + ' abc ' + KANA[3:], align)
+                    + para(text(value, 24), align) + kana(KANA * 12, align) + para('x', align) + kana('\u3042', align))
+    tabbed = (para('tab\there\tand there') + para('a\tbb\tccc\tdddd', tabs(('left', 1000), ('center', 3000), ('right', 6000)))
+              + kana('\u3042\t\u3044\u3046\tabc') + para('1.5\t22.75\tx', tabs(('decimal', 2000), ('left', 4100)))
+              + ''.join(para('a\tb', tabs(('left', position))) for position in (130, 300, 500))
+              + para('abcdefgh\tb', tabs(('left', 1100))) + para('\tlead') + para('\tlead', tabs(('left', 500)))
+              + para('x\ty\tz', ind(left=400) + tabs(('left', 1000), ('left', 2000))))
+    long = KANA * 12
+    bodies = {
+        'left': ''.join(para(text(f'L{value}', 24), ind(left=value))
+                        for value in (60, 120, 200, 260, 300, 400, 520, 600, 720, 900)),
+        'first': ''.join(para(text(f'F{index}', 24), ind(**values)) for index, values in enumerate(first_lines)),
+        'right': ''.join(para(text(f'R{value}', 24), ind(right=value)) for value in (0, 60, 120, 200, 300, 400, 600, 720)),
+        'jc': aligned,
+        'tab': tabbed,
+        'kana': (kana(long, ind(left=300)) + kana(long, ind(firstLine=200)) + kana(long, ind(right=300))
+                 + kana('abc ' + long, ind(left=300)) + kana(KANA, ind(left=300)) + para('abc', ind(left=300))
+                 + para('abc', ind(left=300, firstLine=300))),
+    }
+    for space in (0, 2048, 8192):
+        for name, body in bodies.items():
+            yield f'{name}-{space}', package(body, grid('snapToChars', 360, f' w:charSpace="{space}"'))
+
+
+def mixed_width_grid_cases():
+    """Half-width text between full-width characters on line and character grids."""
+    mode = '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+    balanced = '<w:balanceSingleByteDoubleByteWidth/>'
+    every = ('<w:spaceForUL/>' + balanced + '<w:doNotLeaveBackslashAlone/><w:ulTrailSpace/><w:doNotExpandShiftReturn/>'
+             '<w:adjustLineHeightInTable/><w:useFELayout/>')
+    control = '<w:characterSpacingControl w:val="compressPunctuation"/>'
+    wide, tight, loose = '\u3042', spacing(val=-20), spacing(val=40)
+
+    def settings(flags, extra=''):
+        return f'<w:defaultTabStop w:val="720"/>{extra}<w:compat>{flags}{mode}</w:compat>'
+
+    def between(half, count=10):
+        return (wide + half) * count + wide
+
+    rows = ((between('a'), ''), (between('1'), ''), (wide * 11, ''), ('a' * 20, ''), ('1' * 20, ''),
+            (between('a', 6), '<w:sz w:val="48"/>'), (between('a'), tight), (between('a'), loose), (wide * 11, tight),
+            ('a' * 20, tight), (between('1'), tight), (between('a'), ARIAL), (between('M.', 6), ''),
+            (between('(a)', 6), ''), (between('a b', 6), ''))
+    body = ''.join(para(run(content, EAST_ASIAN + properties)) for content, properties in rows)
+    for name, kind, extra in (('lines', 'lines', ''), ('lc0', 'linesAndChars', ' w:charSpace="0"'),
+                              ('lc2048', 'linesAndChars', ' w:charSpace="2048"'),
+                              ('lc12288', 'linesAndChars', ' w:charSpace="12288"'),
+                              ('lcm2048', 'linesAndChars', ' w:charSpace="-2048"')):
+        final = grid(kind, 360, extra)
+        yield f'{name}-base', package(body, final)
+        yield f'{name}-ja', japanese(package(body, final))
+        yield f'{name}-bal', package(body, final, settings=settings(balanced))
+        yield f'{name}-all', japanese(package(body, final, settings=settings(every, control)))
+
+
+def number_words(language, numbers, values):
+    """One list for each value, so that every item shows the start of its list."""
+    levels = ''.join(
+        f'<w:abstractNum w:abstractNumId="{index}"><w:multiLevelType w:val="multilevel"/>'
+        + lvl(0, numbers, '%1', start=value, indent=ind(left=7200, hanging=7200)) + '</w:abstractNum>'
+        for index, value in enumerate(values))
+    lists = ''.join(f'<w:num w:numId="{index + 1}"><w:abstractNumId w:val="{index}"/></w:num>' for index in range(len(values)))
+    parts = package(''.join(para(str(value), num_pr(0, index + 1)) for index, value in enumerate(values)),
+                    numbering=levels + lists)
+    return restyled(parts, LANGUAGE, f'<w:lang w:val="{language}" w:eastAsia="en-US" w:bidi="ar-SA"/>')
+
+
+def restyled(parts, old, new):
+    """The same document with one piece of its styles replaced."""
+    assert old in parts['word/styles.xml'], old
+    return {**parts, 'word/styles.xml': parts['word/styles.xml'].replace(old, new)}
+
+
+def number_word_cases():
+    special = (130, 140, 150, 160, 170, 171, 172, 180, 181, 182, 190, 191, 199, 200, 201, 202, 280, 281, 300, 301,
+               400, 500, 600, 700, 800, 880, 900, 999, 1000, 1001, 1002, 1021, 1071, 1080, 1081, 1100, 1101, 1200, 1900, 1999,
+               2000, 2001, 2080, 2100, 3000, 7000, 8000, 10000, 11000, 12345, 20000, 21000, 21001, 30000, 31000, 32000, 32767)
+    big = (32768, 40000, 65535, 80000, 100000, 200000, 999999, 1000000, 1000001, 2000000)
+    variants = (1, 2, 3, 8, 11, 16, 17, 21, 30, 31, 61, 70, 71, 72, 77, 80, 81, 90, 91, 99, 100, 101, 200, 1000, 2000)
+    for numbers in ('cardinalText', 'ordinalText'):
+        for language in ('de-DE', 'fr-FR'):
+            for start in range(1, 126, 25):
+                yield f'{numbers}-{language}-{start:03d}', number_words(language, numbers, range(start, start + 25))
+            for start in range(0, len(special), 20):
+                yield f'{numbers}-{language}-s{start:02d}', number_words(language, numbers, special[start:start + 20])
+            yield f'{numbers}-{language}-big', number_words(language, numbers, big)
+        for language in ('de-AT', 'de-CH', 'fr-CA', 'fr-BE', 'fr-CH', 'fr-LU'):
+            yield f'{numbers}-{language}-var', number_words(language, numbers, variants)
+        for language in ('es-ES', 'it-IT', 'nl-NL', 'pt-BR', 'sv-SE', 'ru-RU', 'pl-PL', 'zh-CN', 'ko-KR'):
+            yield f'{numbers}-{language}-oth', number_words(language, numbers, (1, 2, 3, 11, 21, 100, 101, 1000))
+
+
+def large_number_word_cases():
+    values = (100100, 101000, 101001, 110000, 111111, 121000, 201000, 301001, 180000, 280000, 380080, 80080, 200200, 300000,
+              100001, 100101, 201101, 999999, 1000000)
+    for numbers in ('cardinalText', 'ordinalText'):
+        for language in ('de-DE', 'fr-FR', 'en-US'):
+            yield f'{numbers}-{language}', number_words(language, numbers, values)
+
+
+def language_document(value=None, east_asia=None, *, language=None, font='', size=24, properties='', normal='',
+                      content='Item 0 Imte MMM iii 123'):
+    """Four equal paragraphs. The languages are those of the document defaults,
+    unless `language` gives the whole element."""
+    if language is None:
+        language = ('<w:lang' + (f' w:val="{value}"' if value else '') + (f' w:eastAsia="{east_asia}"' if east_asia else '')
+                    + ' w:bidi="ar-SA"/>')
+    parts = restyled(package(para(run(content, properties)) * 4), LANGUAGE, language)
+    if font:
+        parts = restyled(parts, 'w:ascii="Times New Roman" w:hAnsi="Times New Roman"', f'w:ascii="{font}" w:hAnsi="{font}"')
+    parts = restyled(parts, '<w:sz w:val="24"/><w:szCs w:val="24"/>', f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>')
+    return restyled(parts, NORMAL, f'{NORMAL}<w:rPr>{normal}</w:rPr>') if normal else parts
+
+
+def default_language_cases():
+    document = language_document
+    japanese_text, english_text = '<w:lang w:val="ja-JP"/>', '<w:lang w:val="en-US"/>'
+    yield 'val-ja-ea-ja', document('ja-JP', 'ja-JP')
+    yield 'val-ja-ea-en', document('ja-JP', 'en-US')
+    yield 'val-en-ea-ja', document('en-US', 'ja-JP')
+    yield 'val-ja-only', document('ja-JP')
+    yield 'none', document(language='')
+    yield 'val-zh', document('zh-CN', 'en-US')
+    yield 'val-ko', document('ko-KR', 'en-US')
+    yield 'val-ja-arial', document('ja-JP', 'en-US', font='Arial')
+    yield 'val-ja-courier', document('ja-JP', 'en-US', font='Courier New')
+    yield 'val-ja-sz20', document('ja-JP', 'en-US', size=20)
+    yield 'val-ja-sz48', document('ja-JP', 'en-US', size=48)
+    yield 'run-ja', document(language=LANGUAGE, properties=japanese_text)
+    yield 'normal-ja', document(language=LANGUAGE, normal=japanese_text)
+    yield 'val-ja-run-en', document('ja-JP', 'en-US', properties=english_text)
+    yield 'val-ja-run-font', document('ja-JP', 'en-US', properties='<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>')
+    yield 'val-ja-normal-en', document('ja-JP', 'en-US', normal=english_text)
+    yield 'val-ja-kana', document('ja-JP', 'en-US', content='Item \u3042\u3044\u3046 abc')
+    yield 'val-ja-digits', document('ja-JP', 'en-US', content='0123456789')
+
+
+def default_east_asian_font_cases():
+    def document(font, value='ja-JP', **options):
+        return restyled(language_document(value, 'en-US', **options), ' w:eastAsia="Times New Roman"',
+                        f' w:eastAsia="{font}"' if font else '')
+
+    for name, font in (('gothic', 'MS Gothic'), ('mincho', 'MS Mincho'), ('meiryo', 'Meiryo'), ('absent', None),
+                       ('arial', 'Arial'), ('yugothic', 'Yu Gothic')):
+        yield f'ea-{name}', document(font)
+        yield f'ea-{name}-kana', document(font, content='Item \u3042\u3044\u3046 abc')
+    yield 'en-ea-gothic', document('MS Gothic', 'en-US')
+    yield 'ea-gothic-run-ea', document('MS Gothic', properties='<w:rFonts w:eastAsia="Meiryo"/>')
+    yield 'ea-gothic-run-hint', document('MS Gothic', properties='<w:rFonts w:hint="default"/>')
+    yield 'ea-gothic-run-lang-all', document('MS Gothic', properties='<w:lang w:val="en-US" w:eastAsia="en-US"/>')
+
+
+def broken_words(separator, count):
+    return ' '.join(f'extra{separator}ordinary{index} syl{separator}la{separator}ble' for index in range(count))
+
+
+def justified_break_cases():
+    """Break characters inside the words of justified and left-aligned lines."""
+    for name, separator in (('hyphen', '-'), ('endash', '\u2013'), ('softtext', '\u00ad'), ('slash', '/'), ('emdash', '\u2014')):
+        body = (para(f'{name} justified: ' + broken_words(separator, 24), BOTH)
+                + para(f'{name} left: ' + broken_words(separator, 24)))
+        for font, properties in (('Arial', ARIAL), ('Courier New', COURIER)):
+            body += para(run(f'{name} {font}: ' + broken_words(separator, 16), properties + '<w:sz w:val="22"/>'), BOTH)
+        yield name, package(body)
+
+
+def note_mark_font_cases():
+    """Note marks in three fonts, with every letter or symbol of a format."""
+    for name, font in (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>'),
+                       ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/>')):
+        for numbers, count in (('lowerLetter', 26), ('upperLetter', 26), ('chicago', 8)):
+            if (name, numbers) == ('times', 'chicago'):
+                continue  # note_mark_cases has these
+            for size in (24, 28):
+                sized = f'<w:sz w:val="{size}"/>'
+                mark = f'<w:r><w:rPr>{font}{sized}{SUPERSCRIPT}</w:rPr>'
+                body = ''.join(para(run('Para', sized) + f'{mark}<w:footnoteReference w:id="{index}"/></w:r>' + run(' tail', sized))
+                               for index in range(2, count + 2))
+                notes = ''.join(f'<w:footnote w:id="{index}">' + para(f'{mark}<w:footnoteRef/></w:r>' + run(' Note', sized))
+                                + '</w:footnote>' for index in range(2, count + 2))
+                yield f'{name}-{numbers}-{size}', package(
+                    body, section(notes=f'<w:footnotePr><w:numFmt w:val="{numbers}"/></w:footnotePr>'), notes={'footnotes': notes})
+
+
+def hyphen_element_cases():
+    """Non-breaking and soft hyphens, as elements and as characters."""
+    def piece(content):
+        return f'<w:t xml:space="preserve">{content}</w:t>'
+
+    for name, font in (('arial', ARIAL), ('courier', COURIER),
+                       ('times', '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>')):
+        properties = font + '<w:sz w:val="22"/>'
+
+        def elements(tag):
+            return f'<w:r><w:rPr>{properties}</w:rPr>' + ''.join(
+                f'<w:{tag}/>'.join(map(piece, ('extra', f'ordinary{index} syl', 'la', 'ble '))) for index in range(16)) + '</w:r>'
+
+        def characters(separator):
+            return run(broken_words(separator, 16), properties)
+
+        yield name, package(''.join(para(run(label + ': ', properties) + content, align) for label, content, align in (
+            ('nbh element', elements('noBreakHyphen'), ''), ('nbh text', characters('\u2011'), ''),
+            ('soft element', elements('softHyphen'), ''), ('soft text', characters('\u00ad'), ''),
+            ('nbh element j', elements('noBreakHyphen'), BOTH), ('soft text j', characters('\u00ad'), BOTH))))
+
+
 def stems(label, build):
     """The cases of `build` under the file stems of their capture."""
     return lambda: ((f'{label}{name}', parts) for name, parts in build())
@@ -2314,6 +2538,15 @@ COHORTS = {
     'probe-r2b-last': ('agent-r2b/p-last', last_line_cases),
     'probe-r2b-ord': ('agent-r2b/p-ord', ordinal_language_cases),
     'probe-r2b-sep': ('agent-r2b/p-sep', separator_cases),
+    'probe-r3a-jalang': ('agent-r3a/p-jalang', stems('jl-', default_language_cases)),
+    'probe-r3a-jalang2': ('agent-r3a/p-jalang2', stems('jm-', default_east_asian_font_cases)),
+    'probe-r3a-lc3': ('agent-r3a/p-lc3', stems('lc3-', mixed_width_grid_cases)),
+    'probe-r3a-sc2': ('agent-r3a/p-sc2', stems('sc2-', snapped_grid_cases)),
+    'probe-r3a-words': ('agent-r3a/p-words', stems('w-', number_word_cases)),
+    'probe-r3a-words2': ('agent-r3a/p-words2', stems('x-', large_number_word_cases)),
+    'probe-r3b-justbreak': ('agent-r3b/p-justbreak', stems('probe-justbreak-', justified_break_cases)),
+    'probe-r3b-marks': ('agent-r3b/p-marks', stems('marks-', note_mark_font_cases)),
+    'probe-r3b-nbh': ('agent-r3b/p-nbh', stems('probe-nbh-', hyphen_element_cases)),
     'probe-tabs-justtab': ('agent-tabs/p-justtab', justified_tab_cases),
     'probe-tabs-linenum': ('agent-tabs/p-linenum', column_line_number_cases),
     'probe-tabs-ordinal': ('agent-tabs/p-ordinal', ordinal_cases),
