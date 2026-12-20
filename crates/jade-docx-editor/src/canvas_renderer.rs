@@ -20923,13 +20923,19 @@ where
             self.clear_paragraph_layout_cache();
             self.clear_paragraph_render_cache();
         }
+        let leading_changed = jade_docx_layout::line_metrics::set_document_external_leading(
+            &document.compat,
+            document.east_asian_line_breaking.compatibility_mode,
+        );
         if jade_docx_layout::font_resolver::set_document_opentype_features_enabled(
             jade_docx_layout::font_resolver::word_document_opentype_features_apply(
                 document.east_asian_line_breaking.compatibility_mode,
                 &document.compat,
             ),
-        ) {
-            // The same run properties now resolve to other descriptors.
+        ) || leading_changed
+        {
+            // The same run properties now resolve to other descriptors, or
+            // the same descriptors to other line boxes.
             self.paragraph_font_cache.borrow_mut().clear();
             self.applied_run_style_cache.borrow_mut().clear();
             self.applied_run_style_identity_cache.borrow_mut().clear();

@@ -378,6 +378,46 @@ pub fn set_document_fixed_paragraph_spacing(
     DOCUMENT_FIXED_PARAGRAPH_SPACING.with(|flag| flag.replace(fixed)) != fixed
 }
 
+/// Whether the legacy `w:compat` switch `name` applies: Word for Windows
+/// 16.0.19127.20936 ignores these switches from compatibility mode 15 on.
+pub fn windows_legacy_compat_option(
+    compat: &jade_docx_reader::settings::CompatOptions,
+    compatibility_mode: Option<u32>,
+    name: &str,
+) -> bool {
+    word_layout_platform() == WordLayoutPlatform::Windows
+        && compatibility_mode.is_none_or(|mode| mode < 15)
+        && compat.option(name)
+}
+
+thread_local! {
+    /// See [`set_document_external_leading`].
+    static DOCUMENT_DROPS_EXTERNAL_LEADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs, for this thread's layout, whether the current document's lines
+/// leave out their fonts' external leading: `w:noLeading` before
+/// compatibility mode 15. Word for Windows then sets 12pt Times New Roman
+/// 13.3pt apart instead of 13.8pt, the first baseline of a page 10.7pt below
+/// its top instead of 11.2pt. East Asian faces keep their lines.
+/// Returns whether it changed.
+pub fn set_document_external_leading(
+    compat: &jade_docx_reader::settings::CompatOptions,
+    compatibility_mode: Option<u32>,
+) -> bool {
+    let drops = windows_legacy_compat_option(compat, compatibility_mode, "noLeading");
+    DOCUMENT_DROPS_EXTERNAL_LEADING.with(|flag| flag.replace(drops)) != drops
+}
+
+/// A face's external leading in this document.
+fn external_leading<T: Default>(units: T) -> T {
+    if DOCUMENT_DROPS_EXTERNAL_LEADING.with(std::cell::Cell::get) {
+        T::default()
+    } else {
+        units
+    }
+}
+
 /// See [`set_document_fixed_paragraph_spacing`].
 pub fn document_fixed_paragraph_spacing() -> bool {
     DOCUMENT_FIXED_PARAGRAPH_SPACING.with(std::cell::Cell::get)
@@ -4391,7 +4431,7 @@ fn word_latin_font_vertical_units(
         "Cambria Math" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1946.0, 455.0))
         }
-        "Arial" => Some((1921.0, 434.0)),
+        "Arial" => Some((1854.0 + external_leading(67.0), 434.0)),
         // Word for Mac includes Geeza Pro's 300 units of hhea leading in
         // the ascent. Normalize the 2212-unit em to the table's 2048 units.
         "Geeza Pro" if word_layout_platform() == WordLayoutPlatform::Mac => {
@@ -4438,12 +4478,13 @@ fn word_latin_font_vertical_units(
         "Thonburi" if word_layout_platform() == WordLayoutPlatform::Windows => {
             Some((2210.0, 514.0))
         }
-        "Times New Roman" => Some((1912.0, 443.0)),
+        "Times New Roman" => Some((1825.0 + external_leading(87.0), 443.0)),
         "Century" => Some((2019.0, 443.0)),
         // All four original Windows Word Bookman XPS faces retain this hhea
         // box. Keep Mac's existing host-measured line metrics unchanged.
         "Bookman Old Style" if word_layout_platform() == WordLayoutPlatform::Windows => {
-            Some((1929.0, 475.0))
+            // Its usWin box is 1831/473 with 100 units of external leading.
+            Some((1829.0 + external_leading(100.0), 475.0))
         }
         // Unchanged Word Mac Noto PDF: hhea 2189/-600, no gap, 2048 upem.
         "Noto Sans" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2189.0, 600.0)),
@@ -4523,10 +4564,10 @@ fn word_windows_alignment_font_units(family: &str) -> Option<(f64, f64, f64)> {
     let family = family.trim().trim_matches(['\'', '"']);
     // Windows ascent, descent, and external leading in 2048 font units.
     Some(match family.to_ascii_lowercase().as_str() {
-        "arial" => (1854.0, 434.0, 67.0),
+        "arial" => (1854.0, 434.0, external_leading(67.0)),
         "calibri" | "calibri light" => (1950.0, 550.0, 0.0),
         "cambria" => (1946.0, 455.0, 0.0),
-        "times new roman" => (1825.0, 443.0, 87.0),
+        "times new roman" => (1825.0, 443.0, external_leading(87.0)),
         _ => return None,
     })
 }
@@ -5852,6 +5893,39 @@ mod tests {
             );
             assert_eq!(dots(advance), expected);
         }
+    }
+
+    /// Word for Windows 16.0.19127.20936: `noLeading` sets Times New Roman
+    /// 2268/2048 em apart instead of 2355/2048 and Arial 2288/2048, but only
+    /// before compatibility mode 15.
+    #[test]
+    fn windows_no_leading_drops_the_external_leading_of_latin_lines() {
+        use super::*;
+        let previous = word_layout_platform();
+        let switch = |name: &str| jade_docx_reader::settings::CompatOptions {
+            options: vec![(name.into(), true)],
+            ..Default::default()
+        };
+        let line = |face: &str, name: &str, mode| {
+            set_document_external_leading(&switch(name), mode);
+            let (ascent, descent) = word_latin_font_vertical_units(face, None).expect(face);
+            ascent + descent
+        };
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for (face, with, without) in [
+            ("Times New Roman", 2355.0, 2268.0),
+            ("Arial", 2355.0, 2288.0),
+            ("Bookman Old Style", 2404.0, 2304.0),
+            ("Courier New", 2320.0, 2320.0),
+        ] {
+            assert_eq!(line(face, "noLeading", Some(14)), without, "{face}");
+            assert_eq!(line(face, "noLeading", None), without, "{face}");
+            assert_eq!(line(face, "noLeading", Some(15)), with, "{face}");
+            assert_eq!(line(face, "otherOption", Some(14)), with, "{face}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(line("Times New Roman", "noLeading", Some(14)), 2355.0);
+        set_word_layout_platform(previous);
     }
 
     #[test]

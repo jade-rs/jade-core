@@ -560,6 +560,10 @@ fn apply_document_settings(document: &mut Document, settings: &DocumentSettings)
     document.adjust_line_height_in_table = settings.adjust_line_height_in_table;
     document.compat = settings.compat.clone();
     crate::line_metrics::set_document_fixed_paragraph_spacing(&settings.compat);
+    crate::line_metrics::set_document_external_leading(
+        &settings.compat,
+        settings.compatibility_mode,
+    );
     crate::font_resolver::set_document_opentype_features_enabled(
         crate::font_resolver::word_document_opentype_features_apply(
             settings.compatibility_mode,
