@@ -4908,17 +4908,50 @@ pub fn word_paragraph_invisible_border_padding_pt(edge: Option<&BorderEdge>) -> 
 
 /// Painted width of a paragraph border, excluding its spacing.
 pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
-    if word_layout_platform() == WordLayoutPlatform::Windows
-        && edge
-            .val
-            .as_deref()
-            .is_some_and(|value| value.eq_ignore_ascii_case("double"))
-    {
-        // The authored width applies to each stroke and to the gap.
-        edge.size_eighths
-            .map_or(0.0, |size| 3.0 * size.max(2) as f32 / 8.0)
-    } else {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0
+    if word_layout_platform() != WordLayoutPlatform::Windows {
+        return edge.size_eighths.unwrap_or(0) as f32 / 8.0;
+    }
+    let Some(size) = edge.size_eighths else {
+        return 0.0;
+    };
+    let rule = size.max(2) as f32 / 8.0;
+    match edge.val.as_deref() {
+        None | Some("single") => rule,
+        Some(value) => crate::border_styles::BorderLineStyle::parse(value).map_or(rule, |style| {
+            word_windows_paragraph_border_band_pt(style, rule)
+        }),
+    }
+}
+
+/// How thick Word for Windows 16.0.19127 draws a paragraph border of authored
+/// width `rule` (pt), measured for every style at `w:sz` 2 to 48. The thin
+/// rules and gaps of the small- and large-gap families have fixed widths; the
+/// other families repeat the authored one.
+fn word_windows_paragraph_border_band_pt(
+    style: crate::border_styles::BorderLineStyle,
+    rule: f32,
+) -> f32 {
+    use crate::border_styles::BorderLineStyle::*;
+    match style {
+        Single | Thick | Dashed | DashSmallGap | Dotted | DotDash | DotDotDash | Outset | Inset => {
+            rule
+        }
+        Double | ThinThickThinMediumGap => 3.0 * rule,
+        Triple => 5.0 * rule,
+        ThinThickMediumGap | ThickThinMediumGap => 2.0 * rule,
+        ThinThickSmallGap | ThickThinSmallGap => rule + 1.5,
+        ThinThickThinSmallGap => rule + 3.0,
+        ThinThickLargeGap | ThickThinLargeGap => rule + 2.25,
+        ThinThickThinLargeGap => 2.0 * rule + 3.0,
+        // The edges of the 3-D styles double from 3pt on (3.75pt at 2.25pt,
+        // 6pt at 3pt).
+        ThreeDEmboss | ThreeDEngrave if rule < 3.0 => rule + 1.5,
+        ThreeDEmboss | ThreeDEngrave => rule + 3.0,
+        DashDotStroked => 3.0,
+        // Only the 1.5pt wave is drawn heavier.
+        Wave if rule == 1.5 => 3.75,
+        Wave => 3.0,
+        DoubleWave => 5.25,
     }
 }
 
@@ -8917,6 +8950,46 @@ mod tests {
             word_font_vertical_metrics_px("13pt 'Aptos Display'"),
             Some(canonical)
         );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_paragraph_borders_are_as_thick_as_their_compound_rules() {
+        use super::*;
+        let previous = word_layout_platform();
+        let width = |style: &str, size| {
+            word_paragraph_border_width_pt(&BorderEdge {
+                val: Some(style.into()),
+                size_eighths: Some(size),
+                ..Default::default()
+            })
+        };
+        // Thickness (pt) at w:sz 8 and 24 in Word 16.0.19127.
+        let styles = [
+            ("single", 1.0, 3.0),
+            ("dashed", 1.0, 3.0),
+            ("double", 3.0, 9.0),
+            ("triple", 5.0, 15.0),
+            ("thinThickSmallGap", 2.5, 4.5),
+            ("thickThinMediumGap", 2.0, 6.0),
+            ("thinThickLargeGap", 3.25, 5.25),
+            ("thinThickThinSmallGap", 4.0, 6.0),
+            ("thinThickThinLargeGap", 5.0, 9.0),
+            ("threeDEmboss", 2.5, 6.0),
+            ("wave", 3.0, 3.0),
+            ("doubleWave", 5.25, 5.25),
+            ("dashDotStroked", 3.0, 3.0),
+            ("inset", 1.0, 3.0),
+        ];
+        for (style, thin, wide) in styles {
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            assert_eq!((width(style, 8), width(style, 24)), (thin, wide), "{style}");
+            set_word_layout_platform(WordLayoutPlatform::Mac);
+            assert_eq!((width(style, 8), width(style, 24)), (1.0, 3.0), "{style}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(width("wave", 12), 3.75);
+        assert_eq!(width("single", 1), 0.25);
         set_word_layout_platform(previous);
     }
 }

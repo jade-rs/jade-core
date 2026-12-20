@@ -3769,26 +3769,18 @@ fn resolve_paragraph_borders(
             return None;
         }
         let kind = parse_border_kind(edge.val.as_ref());
-        let width_px = match (windows, kind) {
-            (true, kind)
-                if kind == BorderKind::Single || windows_paragraph_dash_pattern(kind).is_some() =>
-            {
-                edge.size_eighths
-                    .map_or(0.0, |size| points_to_px(size.max(2) as f32 / 8.0))
+        let width_px = if windows {
+            let width =
+                points_to_px(jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge));
+            // Word's vertical double rules occupy three separately
+            // quantized lanes: two strokes and their gap.
+            if kind == BorderKind::Double && vertical_side && width > 0.0 {
+                3.0 * windows_word_dash_width_px(width / 3.0)
+            } else {
+                width
             }
-            (true, BorderKind::Double) => {
-                let width = points_to_px(
-                    jade_docx_layout::line_metrics::word_paragraph_border_width_pt(edge),
-                );
-                // Word's vertical double rules occupy three separately
-                // quantized lanes: two strokes and their gap.
-                if vertical_side && width > 0.0 {
-                    3.0 * windows_word_dash_width_px(width / 3.0)
-                } else {
-                    width
-                }
-            }
-            _ => border_edge_width_px(edge.size_eighths),
+        } else {
+            border_edge_width_px(edge.size_eighths)
         };
         Some(ResolvedBorderEdge {
             width_px,
