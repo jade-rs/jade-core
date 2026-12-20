@@ -400,9 +400,19 @@ pub(super) fn hyphenate_lines<C: LineWrapContext>(
     paragraph_style: &ParagraphStyle,
     base_available: f64,
 ) -> Result<(), C::Error> {
-    let Some(settings) = paragraph_style.hyphenation else {
+    let Some(mut settings) = paragraph_style.hyphenation else {
         return Ok(());
     };
+    // Word for Windows 16.0.19127.20936 ignores the zone from compatibility
+    // mode 15 on: 0, 18, 36 and 72pt end the same lines.
+    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph_style
+            .east_asian_rules
+            .compatibility_mode
+            .is_some_and(|mode| mode >= 15)
+    {
+        settings.zone_px = 0.0;
+    }
     if lines.len() < 2 || !paragraph_style.float_line_segments.is_empty() || paragraph_style.bidi {
         return Ok(());
     }
@@ -1070,6 +1080,38 @@ mod tests {
             lines(text, 150.0, on(20.0)),
             ["The quick hy-", "phenation test ", "text goes here"]
         );
+    }
+
+    #[test]
+    fn windows_ignores_the_hyphenation_zone_from_compatibility_mode_15() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let text = "The quick hyphenation test text goes here";
+        let first = |word_platform, compatibility_mode| {
+            let style = ParagraphStyle {
+                word_platform,
+                hyphenation: on(70.0),
+                east_asian_rules: crate::line_wrap::EastAsianLineBreakingRules {
+                    compatibility_mode: Some(compatibility_mode),
+                    ..Default::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let run = RunStyle {
+                start: 0,
+                end: text.len(),
+                properties: None,
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            let lines =
+                wrap_text_into_lines(&Fixed::new(), text, &[run], 0.0, &style, 0, 150.0).unwrap();
+            lines[0].hyphen.is_some()
+        };
+        // 60px are left after "The quick", less than the zone.
+        assert!(first(Windows, 15));
+        assert!(!first(Windows, 14));
+        assert!(!first(Mac, 15));
     }
 
     #[test]
