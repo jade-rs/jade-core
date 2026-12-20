@@ -19130,8 +19130,12 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
     let cell_spacing = resolve_cell_spacing_px(row, table);
     let separated = row_uses_separate_cell_borders(row, table);
     let total_columns = column_widths.len();
-    let fit_on_glyph_advances =
-        windows_absolute_width_table(table) || natural_paragraph_layouts.fit_on_glyph_advances;
+    // Word for Windows fits cell text by its advances: a glyph's ink past its
+    // advance does not wrap the word (`Single gamma kappa rho omega`, 154.6pt,
+    // stays on one line in a 156pt cell).
+    let fit_on_glyph_advances = natural_paragraph_layouts.fit_on_glyph_advances
+        || jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     let slot_scale = table_row_slot_scale(table, row, row_index, row_count, column_widths);
     if column_index > total_columns {
         column_index = total_columns;
