@@ -26390,8 +26390,7 @@ where
                 let has_numbering = props
                     .numbering
                     .as_ref()
-                    .and_then(Numbering::list_id)
-                    .is_some();
+                    .is_some_and(jade_docx_layout::line_wrap::numbering_sets_first_line);
                 let mirror_indents = props.mirror_indents.unwrap_or(false);
                 let facing_pages = mirror_indents
                     && !self.pageless_mode

@@ -504,6 +504,21 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
 
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
+/// A numbering without a level prints no number and leaves the paragraph its
+/// own hanging indent.
+#[test]
+fn a_numbering_without_a_level_keeps_the_hanging_indent() {
+    let level = r#"<w:pStyle w:val="Other"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>"#;
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Other"><w:name w:val="Other"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Own"><w:name w:val="Own"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:style>"#;
+    let body = paragraph(r#"<w:pStyle w:val="Own"/>"#, "A");
+    for (platform, x) in [(WINDOWS, 90.0), (MAC, 108.0)] {
+        assert_near(
+            &[styled_origins(platform, &body, level, styles, None, "A")[0].0],
+            &[x],
+        );
+    }
+}
+
 /// A table style's size sets the height of the lines in its cells, unless
 /// the Normal style names a size.
 #[test]

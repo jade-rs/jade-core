@@ -9567,6 +9567,16 @@ pub fn resolve_indent_first_line_pt(
     indent.first_line.map(f64::from)
 }
 
+/// Whether a paragraph's first line starts where its number puts it. Word for
+/// Windows prints no number for a numbering that names no level, and such a
+/// paragraph keeps its own hanging indent.
+pub fn numbering_sets_first_line(numbering: &jade_docx_reader::document::Numbering) -> bool {
+    numbering.list_id().is_some()
+        && (numbering.level.is_some()
+            || crate::line_metrics::word_layout_platform()
+                != crate::line_metrics::WordLayoutPlatform::Windows)
+}
+
 /// Where a numbered paragraph's marker and lines start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NumberedParagraphOrigin {

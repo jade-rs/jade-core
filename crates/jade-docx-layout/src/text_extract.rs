@@ -1236,8 +1236,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                 props
                     .numbering
                     .as_ref()
-                    .and_then(jade_docx_reader::document::Numbering::list_id)
-                    .is_some(),
+                    .is_some_and(crate::line_wrap::numbering_sets_first_line),
                 char_unit_pt,
             );
             let offsets = word_oracle_non_numbered_left_indent_report_offsets(document, paragraph);
