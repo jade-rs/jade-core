@@ -4461,7 +4461,9 @@ mod tests {
         // foreground/background boxed theme references. 8 more: the border's
         // boxed theme reference. 8 more: optional, boxed source-control
         // annotations; their offset vectors are not stored inline in every run.
-        assert_eq!(std::mem::size_of::<Run>(), 3200);
+        // 8 more: the layout-only flag of the reduced letters of Windows small
+        // capitals (`RunProperties::small_caps_reduced`).
+        assert_eq!(std::mem::size_of::<Run>(), 3208);
         let kind = RunFieldKind::NumPages.with_lock(true);
         let clone = kind.clone();
         match (&kind, &clone) {

@@ -64493,65 +64493,81 @@ mod tests {
         }
     }
 
+    /// Word for Mac takes two points off the run's size and then sizes a
+    /// superscript or subscript. Word 16.0.19127.20936 for Windows reduces
+    /// the size the run is drawn at (12pt superscript: 8pt, its small
+    /// capitals 6.5pt) and keeps a letter with no single capital (ß).
     #[test]
-    fn small_caps_body_reduces_two_points_before_script_sizing() {
+    fn small_caps_body_reduces_the_platforms_size_around_script_sizing() {
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
         use jade_painter::recording::Op;
-        for size in [8.0, 12.0, 24.0] {
-            for baseline in [None, Some("superscript"), Some("subscript")] {
-                let mut document = doc_with_paragraph_texts(&["Abß."]);
-                let BodyElement::Paragraph(paragraph) =
-                    &mut document.body.as_mut().unwrap().elements[0]
-                else {
-                    unreachable!();
-                };
-                paragraph.runs[0].properties = Some(RunProperties {
-                    font_size: Some(size),
-                    small_caps: Some(true),
-                    baseline: baseline.map(Rc::from),
-                    ..RunProperties::default()
-                });
-                let (mut renderer, painter) = recording_renderer();
-                let normal = renderer.resolve_applied_run_style_cached(Some(&RunProperties {
-                    font_size: Some(size),
-                    baseline: baseline.map(Rc::from),
-                    ..RunProperties::default()
-                }));
-                let reduced = renderer.resolve_applied_run_style_cached(Some(&RunProperties {
-                    font_size: Some(small_caps_font_size(size)),
-                    baseline: baseline.map(Rc::from),
-                    ..RunProperties::default()
-                }));
-                renderer
-                    .render(
-                        &document,
-                        &Options {
-                            show_formatting_marks: false,
-                            ..Options::default()
-                        },
-                    )
-                    .unwrap();
-                let mut font = String::new();
-                let mut text = String::new();
-                for op in painter.ops() {
-                    match op {
-                        Op::SetFont(value) => font = value,
-                        Op::FillText(value, _, _) => {
-                            for ch in value.chars() {
-                                let expected = if "BS".contains(ch) {
-                                    reduced.font_size_pt
-                                } else {
-                                    normal.font_size_pt
-                                };
-                                assert!(font.contains(&format!("{expected:.2}pt")), "text={value}, font={font}, size={size}, baseline={baseline:?}, expected={expected}");
+        let previous = jade_docx_layout::line_metrics::word_layout_platform();
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            let windows = platform == WordLayoutPlatform::Windows;
+            for size in [8.0, 12.0, 24.0] {
+                for baseline in [None, Some("superscript"), Some("subscript")] {
+                    let mut document = doc_with_paragraph_texts(&["Abß."]);
+                    let BodyElement::Paragraph(paragraph) =
+                        &mut document.body.as_mut().unwrap().elements[0]
+                    else {
+                        unreachable!();
+                    };
+                    paragraph.runs[0].properties = Some(RunProperties {
+                        font_size: Some(size),
+                        small_caps: Some(true),
+                        baseline: baseline.map(Rc::from),
+                        ..RunProperties::default()
+                    });
+                    let (mut renderer, painter) = recording_renderer();
+                    let normal = renderer
+                        .resolve_applied_run_style_cached(Some(&RunProperties {
+                            font_size: Some(size),
+                            baseline: baseline.map(Rc::from),
+                            ..RunProperties::default()
+                        }))
+                        .font_size_pt;
+                    let reduced = if windows {
+                        jade_docx_layout::line_metrics::word_windows_small_caps_size_pt(normal)
+                    } else {
+                        renderer
+                            .resolve_applied_run_style_cached(Some(&RunProperties {
+                                font_size: Some(small_caps_font_size(size)),
+                                baseline: baseline.map(Rc::from),
+                                ..RunProperties::default()
+                            }))
+                            .font_size_pt
+                    };
+                    renderer
+                        .render(
+                            &document,
+                            &Options {
+                                show_formatting_marks: false,
+                                ..Options::default()
+                            },
+                        )
+                        .unwrap();
+                    let mut font = String::new();
+                    let mut text = String::new();
+                    for op in painter.ops() {
+                        match op {
+                            Op::SetFont(value) => font = value,
+                            Op::FillText(value, _, _) => {
+                                for ch in value.chars() {
+                                    let expected =
+                                        if "BSß".contains(ch) { reduced } else { normal };
+                                    assert!(font.contains(&format!("{expected:.2}pt")), "{platform:?} text={value}, font={font}, size={size}, baseline={baseline:?}, expected={expected}");
+                                }
+                                text.push_str(&value);
                             }
-                            text.push_str(&value);
+                            _ => {}
                         }
-                        _ => {}
                     }
+                    assert_eq!(text, if windows { "ABß." } else { "ABSS." });
                 }
-                assert_eq!(text, "ABSS.");
             }
         }
+        set_word_layout_platform(previous);
     }
 
     #[test]
@@ -65157,8 +65173,11 @@ mod tests {
             }
         }
         assert!(widths[1] > 0.0);
-        assert!((widths[0] * 2.0 - widths[1]).abs() < 1e-9);
-        assert!((widths[2] - widths[1] * 2.0).abs() < 1e-9);
+        // Word for Windows sets a scaled digit in whole units of the 2048
+        // unit em of the scaled face.
+        let unit = points_to_px(12.0) / 2048.0;
+        assert!((widths[0] * 2.0 - widths[1]).abs() < 2.0 * unit + 1e-9);
+        assert!((widths[2] - widths[1] * 2.0).abs() < unit + 1e-9);
     }
 
     #[test]
