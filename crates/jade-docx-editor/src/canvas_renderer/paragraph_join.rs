@@ -1147,4 +1147,77 @@ mod tests {
         let mac = with_platform(WordLayoutPlatform::Mac, || surface_lines(&indented));
         assert_ne!(mac[1][0].1, mac[1][1].1, "{mac:?}");
     }
+
+    /// Word 16.0.19127.20936 for Windows shows the number of the last
+    /// paragraph a hidden mark joins and counts every numbered one: the
+    /// first of three list items joined to the second is numbered 2 and the
+    /// third 3; joined to an unnumbered paragraph it shows no number and the
+    /// next item is 2.
+    #[test]
+    fn windows_numbered_paragraphs_joined_by_a_hidden_mark_all_count() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        const NUMBERED: &str = r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>"#;
+        let numbering = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+                <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+                <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+              </w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+            </w:numbering>"#,
+        )
+        .expect("numbering");
+        let numbers = |platform, body: &str| {
+            with_platform(platform, || {
+                let doc = load(body);
+                let mut renderer = recording_renderer();
+                renderer.set_auxiliary_story_capture_enabled(true);
+                let options = Options {
+                    show_formatting_marks: false,
+                    ..options(false)
+                };
+                renderer
+                    .render_with_numbering(
+                        doc.document.as_ref().expect("document"),
+                        &options,
+                        Some(&numbering),
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("render");
+                renderer
+                    .auxiliary_story_debug_lines()
+                    .iter()
+                    .filter(|line| line.story == "numbering")
+                    .map(|line| line.line.text.trim().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let all_numbered = format!(
+            "{}{}{}",
+            spaced(NUMBERED, HIDDEN_MARK, &text_run("First. ")),
+            spaced(NUMBERED, "", &text_run("Second.")),
+            spaced(NUMBERED, "", &text_run("Third.")),
+        );
+        assert_eq!(
+            numbers(WordLayoutPlatform::Windows, &all_numbered),
+            ["2.", "3."]
+        );
+        let first_numbered = format!(
+            "{}{}{}",
+            spaced(NUMBERED, HIDDEN_MARK, &text_run("First. ")),
+            spaced("", "", &text_run("Second.")),
+            spaced(NUMBERED, "", &text_run("Third.")),
+        );
+        assert_eq!(
+            numbers(WordLayoutPlatform::Windows, &first_numbered),
+            ["2."]
+        );
+
+        // Word for Mac output is not changed here.
+        assert_eq!(
+            numbers(WordLayoutPlatform::Mac, &all_numbered),
+            ["1.", "2.", "3."]
+        );
+    }
 }
