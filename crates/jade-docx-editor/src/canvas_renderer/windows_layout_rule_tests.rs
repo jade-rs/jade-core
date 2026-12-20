@@ -361,6 +361,30 @@ fn cell_widths_replace_a_stale_fixed_grid() {
     assert_near(&steps(MAC), &[100.0, 100.0]);
 }
 
+/// A percentage `w:tblW` resolves against the text width without the outer
+/// halves of the table's side rules, and scales a fixed grid to it.
+#[test]
+fn percentage_tables_scale_to_the_text_width_inside_their_rules() {
+    let steps = |platform, percent: u32, size| {
+        let width = format!(r#"<w:tblW w:w="{percent}" w:type="pct"/>"#);
+        let body = table(&width, size, &[texts(&[2000; 3], "ABC")]);
+        origins(platform, &body, "", "ABC")
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect::<Vec<_>>()
+    };
+    for (percent, size, column) in [
+        (5000, 0, 156.0),
+        (5000, 24, 155.0),
+        (5000, 48, 154.0),
+        (2500, 0, 78.0),
+        (2500, 48, 77.0),
+    ] {
+        assert_near(&steps(WINDOWS, percent, size), &[column; 2]);
+    }
+    assert_near(&steps(MAC, 5000, 24), &[100.0; 2]);
+}
+
 /// Without a `w:tblW`, `w:tblCellSpacing` widens the table and leaves every
 /// cell its `w:tcW`.
 #[test]

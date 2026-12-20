@@ -3803,6 +3803,15 @@ where
             }
         };
         let sizing_width = section_frame_width(width_for_sizing);
+        let windows_percentage_inset = (self.column_layout.count() == 1
+            && !windows_legacy_fixed_percentage_table
+            && !windows_rtl_spaced_percentage_grid)
+            .then(|| windows_percentage_frame_inset_px(table))
+            .flatten();
+        let sizing_width = sizing_width - windows_percentage_inset.unwrap_or(0.0);
+        let windows_percentage_grid = windows_percentage_inset.is_some()
+            && (resolve_table_layout_mode(table) == TableLayoutMode::Fixed
+                || table_cells_have_absolute_widths(table));
         let mut column_widths = compute_column_widths(table, column_count, sizing_width);
         let mut windows_fixed_preferred_resized_grid = false;
         let windows_fixed_preferred_width = jade_docx_layout::line_metrics::word_layout_platform()
@@ -3814,6 +3823,7 @@ where
             || windows_legacy_rtl_merged_percentage_grid
             || windows_legacy_fixed_percentage_table
             || windows_fixed_preferred_width
+            || windows_percentage_grid
             || windows_legacy_rtl_percentage_header_grid
             || windows_legacy_autofit_column_table
         {
@@ -11549,15 +11559,7 @@ fn table_default_horizontal_padding_px(
     use jade_docx_layout::line_metrics::WordLayoutPlatform;
     let authored = match platform {
         WordLayoutPlatform::Mac => table.node_id.is_some(),
-        WordLayoutPlatform::Windows => {
-            // The Windows percentage-grid path measures against a text frame
-            // that includes the original fallback margins.
-            table.style.contains_key("ooxml-table")
-                && !table
-                    .style
-                    .get("width")
-                    .is_some_and(|width| width.trim().ends_with('%'))
-        }
+        WordLayoutPlatform::Windows => table.style.contains_key("ooxml-table"),
     };
     if table.resolved_style.is_none() && authored {
         return points_to_px(UNSTYLED_CELL_HORIZONTAL_PADDING_PT);
@@ -14500,6 +14502,31 @@ fn table_has_automatic_width(table: &Table) -> bool {
         let width = width.trim();
         !width.ends_with("pt") && !width.ends_with('%')
     })
+}
+
+/// How much Word for Windows 16.0.19127 takes off the text width before it
+/// resolves a percentage `w:tblW`, in px: the halves of the leading and
+/// trailing rules outside the grid. At 100% of 468pt, three equal columns are
+/// 155pt wide with 3pt rules and 154pt with 6pt ones; at 50% of it, 77pt.
+/// Inner rules and the compatibility mode change nothing. `None` where the
+/// grid was not measured.
+fn windows_percentage_frame_inset_px(table: &Table) -> Option<f64> {
+    let percentage = table.style.get("width")?.trim();
+    percentage.strip_suffix('%')?;
+    let fraction = preferred_width_px(percentage, 1.0)?;
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        || !(fraction > 0.0 && fraction <= 1.0)
+        || table.bidi_visual
+        || table_floats(table)
+        || table
+            .rows
+            .iter()
+            .any(|row| row_uses_separate_cell_borders(row, table))
+    {
+        return None;
+    }
+    Some(leading_cell_border_half_px(table, false) + trailing_cell_border_half_px(table))
 }
 
 /// Whether every cell of `table` gives an absolute `w:tcW`.
@@ -23846,6 +23873,7 @@ mod tests {
         // Retained Windows Word16.0.19127.20936 origins: 50%=128.06pt,
         // 100%=72.024pt. Independent Mac originals are128.16pt and72.0pt.
         // The authored grid does not determine the percentage.
+        // The originals take their cell margins from the `TableNormal` style.
         for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
             set_word_layout_platform(platform);
             for (percentage, spacing, windows_x, mac_x) in [
@@ -23870,7 +23898,7 @@ mod tests {
                         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
                         <w:tbl><w:tblPr><w:tblW w:w="{percentage}" w:type="pct"/><w:jc w:val="center"/><w:tblCellSpacing w:w="{spacing}" w:type="dxa"/>
                         {borders}
-                        <w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="{saved_grid}"/></w:tblGrid>
+                        <w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="{saved_grid}"/></w:tblGrid>
                         <w:tr><w:trPr><w:trHeight w:val="620" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>
                         <w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr><w:pgSz w:w="11906" w:h="8000"/>
                         <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="480"/>
