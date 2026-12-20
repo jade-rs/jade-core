@@ -4885,6 +4885,9 @@ struct CachedParagraphRender {
     selection_text: String,
     selection_lines: Vec<SelectionLineLayout>,
     hyperlink_regions: Vec<CachedHyperlinkRegion>,
+    /// The render pass that last stored or replayed this entry (see
+    /// `ParagraphRenderCache::current_start_page`).
+    visited_pass: std::cell::Cell<u64>,
 }
 
 impl CachedParagraphRender {
@@ -4988,9 +4991,41 @@ struct ParagraphRenderCache {
     retained_pages: Option<(usize, usize)>,
     hits: u64,
     misses: u64,
+    /// The current render pass, counted from 1.
+    pass: u64,
+    /// `(dirty_from, pass)` of the edit passes so far, ascending in both: an
+    /// entry at or past `dirty_from` that no pass since has stored or
+    /// replayed may describe a paragraph the edit moved or removed.
+    edit_passes: Vec<(usize, u64)>,
 }
 
 impl ParagraphRenderCache {
+    /// Starts a render pass; `dirty_from` is the first paragraph an edit
+    /// invalidated, if the pass follows one. Only a pass showing formatting
+    /// marks leaves paragraphs off the cache for reasons of their own, so
+    /// only such a pass makes older entries unconfirmed.
+    fn begin_pass(&mut self, dirty_from: Option<usize>, marks: bool) {
+        self.pass += 1;
+        if let Some(dirty_from) = dirty_from.filter(|_| marks) {
+            self.edit_passes.retain(|&(from, _)| from < dirty_from);
+            self.edit_passes.push((dirty_from, self.pass));
+        }
+    }
+
+    /// The start page of the paragraph's entry, unless an edit at or before
+    /// the paragraph left the entry unconfirmed: a paragraph that no longer
+    /// renders through the cache keeps its slot's old entry.
+    fn current_start_page(&self, paragraph_index: usize) -> Option<usize> {
+        let entry = self.entries.get(paragraph_index)?.as_ref()?;
+        let confirmed_since = self
+            .edit_passes
+            .iter()
+            .rev()
+            .find(|&&(from, _)| from <= paragraph_index)
+            .map_or(0, |&(_, pass)| pass);
+        (entry.visited_pass.get() >= confirmed_since).then_some(entry.start_page)
+    }
+
     fn offset_preserves_clip_alignment(offset: f64, raster_scale: f64) -> bool {
         // Line clips were snapped to the device grid when recorded. A
         // fractional device-pixel translation cannot replay that clip with
@@ -5074,6 +5109,7 @@ impl ParagraphRenderCache {
         }
 
         self.hits += 1;
+        entry.visited_pass.set(self.pass);
         let y_offset = current_y - entry.start_y;
         Some((entry, y_offset))
     }
@@ -5147,6 +5183,7 @@ impl ParagraphRenderCache {
         }
         // Treat as a hit for stats (even though we skipped hash).
         self.hits += 1;
+        entry.visited_pass.set(self.pass);
         let y_offset = current_y - entry.start_y;
         Some((entry, y_offset))
     }
@@ -5160,6 +5197,7 @@ impl ParagraphRenderCache {
         if paragraph_index >= self.entries.len() {
             self.entries.resize_with(paragraph_index + 1, || None);
         }
+        entry.visited_pass.set(self.pass);
         self.entries[paragraph_index] = Some(entry);
     }
 
@@ -5683,6 +5721,9 @@ where
     /// True when the most recent render proved a stable fast-replay edit path
     /// (same paragraph height/page/column/offset, no downstream layout shift).
     last_fast_replay_stable: bool,
+    /// The paragraph being rendered was replayed from the paragraph render
+    /// cache; read once by `render_paragraph_with_numbering`.
+    paragraph_replayed: bool,
     /// Structural-shift replay: when enabled, paragraphs at/after this index may
     /// replay cached render results WITHOUT recomputing render hashes, even if
     /// a y-offset (layout shift) is detected.
@@ -8920,9 +8961,9 @@ where
         {
             return Some(entry.start_page.saturating_add(1));
         }
-        let cache = self.paragraph_render_cache.borrow();
-        let entry = cache.entries.get(paragraph_index)?.as_ref()?;
-        Some(entry.start_page)
+        self.paragraph_render_cache
+            .borrow()
+            .current_start_page(paragraph_index)
     }
 
     /// First page (1-indexed) of the paragraph's current layout group.
@@ -12512,6 +12553,7 @@ where
             fast_replay_trigger: None,
             fast_replay_from: None,
             last_fast_replay_stable: false,
+            paragraph_replayed: false,
             shift_replay_from: None,
             paragraph_break_pending: false,
             prefix_replay_until: None,
@@ -20472,6 +20514,9 @@ where
             });
         self.selection
             .begin_render_incremental(incremental_dirty_from);
+        self.paragraph_render_cache
+            .borrow_mut()
+            .begin_pass(incremental_dirty_from, options.any_formatting_marks());
         self.cell_selection_frames.borrow_mut().clear();
         self.deferred_cell_selection.borrow_mut().clear();
         self.paragraph_counter = 0;
@@ -24570,6 +24615,38 @@ where
         body_element_index: usize,
         section_index: usize,
     ) -> Result<(), JsValue> {
+        self.paragraph_replayed = false;
+        let result = self.render_paragraph_with_numbering_inner(
+            paragraph,
+            options,
+            numbering_part,
+            numbering_counter,
+            deleted_numbering_offsets,
+            paragraph_index,
+            body_element_index,
+            section_index,
+        );
+        if std::mem::take(&mut self.paragraph_replayed) && options.any_formatting_marks() {
+            // A replayed paragraph commits its lines on this page as a
+            // painted one does (see `note_mid_page_section_line`). Replays
+            // that hide marks keep the behaviour they have always had.
+            self.note_mid_page_section_line(self.active_section_index);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_paragraph_with_numbering_inner(
+        &mut self,
+        paragraph: &Paragraph,
+        options: &Options,
+        numbering_part: Option<&NumberingPart>,
+        numbering_counter: &mut NumberingCounter,
+        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        paragraph_index: usize,
+        body_element_index: usize,
+        section_index: usize,
+    ) -> Result<(), JsValue> {
         // Keep historical numbering out of the current model. A fully deleted
         // list item still paints its old marker in Markup; pass that projection
         // through the existing shared indent/layout and numbering paths.
@@ -24972,6 +25049,8 @@ where
                                                 (self.current_page_number, self.current_y, consumed)
                                             });
                                 }
+                                // Noted for the section once the cache borrow ends.
+                                self.paragraph_replayed = true;
                                 return Ok(());
                             }
                         } else {
@@ -25078,6 +25157,8 @@ where
                                     (self.current_page_number, self.current_y, consumed)
                                 });
                             }
+                            // Noted for the section once the cache borrow ends.
+                            self.paragraph_replayed = true;
                             return Ok(());
                         }
                     } else {
@@ -25172,6 +25253,8 @@ where
                         )
                         .map(|consumed| (self.current_page_number, self.current_y, consumed));
                     }
+                    // Noted for the section once the cache borrow ends.
+                    self.paragraph_replayed = true;
                     return Ok(());
                 }
             } else if shift_replay {
@@ -25217,7 +25300,27 @@ where
                     .as_ref()
                     .and_then(|properties| properties.numbering.as_ref())
                     .is_none())
-            && !options.any_formatting_marks()
+            // Formatting marks are recorded in the paragraph's draw commands
+            // (`DrawCommand::ControlMark`), so a plain paragraph showing them
+            // replays like one that hides them. What a replay does not redo
+            // stays on the normal path while marks show: a band redraw reads
+            // the notes a fresh paint leaves about its marks, auxiliary
+            // capture rebuilds marker lines, and section ends and field
+            // results depend on state outside the cache key. A selection
+            // painted into the page is recorded in the commands too, and the
+            // key does not carry it, so only a host that draws the selection
+            // as an overlay replays.
+            && (!options.any_formatting_marks()
+                || (self.use_selection_overlay
+                    && self.band_redraw_plan.is_none()
+                    && self.auxiliary_story_capture_mode == AuxiliaryStoryCaptureMode::Disabled
+                    // A STYLEREF reads where this pass laid its headings.
+                    && self.style_ref_style_ids.borrow().is_empty()
+                    && paragraph
+                        .properties
+                        .as_ref()
+                        .is_none_or(|properties| properties.section.is_none())
+                    && paragraph.runs.iter().all(|run| run.field.is_none())))
             && !matches!(
                 current_direction,
                 Some(
@@ -25372,6 +25475,8 @@ where
                         )
                         .map(|consumed| (self.current_page_number, self.current_y, consumed));
                     }
+                    // Noted for the section once the cache borrow ends.
+                    self.paragraph_replayed = true;
                     return Ok(());
                 }
             }
@@ -25539,6 +25644,8 @@ where
                                                 (self.current_page_number, self.current_y, consumed)
                                             });
                                 }
+                                // Noted for the section once the cache borrow ends.
+                                self.paragraph_replayed = true;
                                 return Ok(());
                             }
                         } else {
@@ -25646,6 +25753,8 @@ where
                                     (self.current_page_number, self.current_y, consumed)
                                 });
                             }
+                            // Noted for the section once the cache borrow ends.
+                            self.paragraph_replayed = true;
                             return Ok(());
                         }
                     }
@@ -25818,6 +25927,8 @@ where
                             )
                             .map(|consumed| (self.current_page_number, self.current_y, consumed));
                         }
+                        // Noted for the section once the cache borrow ends.
+                        self.paragraph_replayed = true;
                         return Ok(());
                     }
                 } else {
@@ -25920,6 +26031,8 @@ where
                         )
                         .map(|consumed| (self.current_page_number, self.current_y, consumed));
                     }
+                    // Noted for the section once the cache borrow ends.
+                    self.paragraph_replayed = true;
                     return Ok(());
                 }
             }
@@ -29980,6 +30093,7 @@ where
                         selection_text: cache_selection_text,
                         selection_lines: cache_selection_lines,
                         hyperlink_regions: cache_hyperlink_regions,
+                        visited_pass: std::cell::Cell::new(0),
                     },
                 );
             }
@@ -67238,12 +67352,12 @@ mod tests {
             renderer.reset_paragraph_render_cache_stats();
             renderer.mark_full_repaint();
             renderer.render(&document, &options).unwrap();
-            // Formatting marks deliberately bypass the paragraph paint cache.
-            // Hiding all marks must exercise replay; showing them again must
-            // rebuild the marks instead of replaying the hidden-mark commands.
-            assert_eq!(
+            // Plain paragraphs replay from the paragraph paint cache whether
+            // or not marks show. The cache key carries the mark options, so
+            // showing them again must rebuild the marks instead of replaying
+            // the hidden-mark commands: the comparison below checks that.
+            assert!(
                 renderer.paragraph_render_cache_stats().hits > 0,
-                step == 3,
                 "paragraph replay policy step={step}"
             );
             assert_eq!(marks(painter.ops()), expected, "cached replay step={step}");
@@ -85829,6 +85943,7 @@ mod tests {
             selection_text: "p9".to_string(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
+            visited_pass: std::cell::Cell::new(u64::MAX),
         });
 
         // Fallback page start exists but should not be chosen when prefix is reconstructable.
@@ -86829,6 +86944,7 @@ mod tests {
             selection_text: String::new(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
+            visited_pass: std::cell::Cell::new(u64::MAX),
         });
 
         renderer.mark_paragraph_dirty(0);
@@ -93175,6 +93291,7 @@ mod tests {
                 selection_text: String::new(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                visited_pass: std::cell::Cell::new(u64::MAX),
             },
         );
 
@@ -93247,6 +93364,7 @@ mod tests {
                 selection_text: "AAA".to_string(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                visited_pass: std::cell::Cell::new(u64::MAX),
             });
             cache.entries[1] = Some(CachedParagraphRender {
                 windows_shading_continuation: false,
@@ -93268,6 +93386,7 @@ mod tests {
                 selection_text: "BBB".to_string(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                visited_pass: std::cell::Cell::new(u64::MAX),
             });
         }
         {
@@ -93398,6 +93517,7 @@ mod tests {
                     selection_text: format!("p{idx}"),
                     selection_lines: Vec::new(),
                     hyperlink_regions: Vec::new(),
+                    visited_pass: std::cell::Cell::new(u64::MAX),
                 });
             }
         }
