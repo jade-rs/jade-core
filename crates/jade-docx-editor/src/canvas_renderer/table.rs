@@ -12566,13 +12566,14 @@ fn compute_floating_body_table_x(
         || (windows && !matches!(compatibility_mode, Some(12 | 14)))
         || table.bidi_visual
         || table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
-        || table
-            .style
-            .get("table-position-horizontal-anchor")
-            .is_some_and(|anchor| {
-                !anchor.trim().eq_ignore_ascii_case("page")
-                    && !anchor.trim().eq_ignore_ascii_case("margin")
-            })
+        || (!windows
+            && table
+                .style
+                .get("table-position-horizontal-anchor")
+                .is_some_and(|anchor| {
+                    !anchor.trim().eq_ignore_ascii_case("page")
+                        && !anchor.trim().eq_ignore_ascii_case("margin")
+                }))
     {
         return Some(x);
     }
@@ -12657,13 +12658,6 @@ fn windows_floating_cell_text_alignment(
         || !table_floats(table)
         || table.bidi_visual
         || table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
-        || table
-            .style
-            .get("table-position-horizontal-anchor")
-            .is_some_and(|anchor| {
-                !anchor.trim().eq_ignore_ascii_case("margin")
-                    && !anchor.trim().eq_ignore_ascii_case("page")
-            })
     {
         return None;
     }
