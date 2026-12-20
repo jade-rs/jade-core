@@ -40630,7 +40630,6 @@ where
             }
             let text_color = self.resolve_text_fill_color("#000000");
             context.set_fill_style_str(text_color.as_ref());
-            context.set_font("12pt 'Times New Roman', serif");
         }
         let mac_layout = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
