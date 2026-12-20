@@ -3394,14 +3394,17 @@ pub fn east_asian_justification_gap(prev: &str, next: &str) -> Option<EastAsianJ
 /// Whether justification widens `grapheme` as a word space. Word for Mac
 /// sets the ideographic space as a full-width character: scroll-offset-repro's
 /// justified `　　勤続6ヵ月…` keeps its two leading U+3000 at 10.5pt and puts
-/// the slack into the auto-space gaps around `6`.
+/// the slack into the auto-space gaps around `6`. Word for Windows widens
+/// only U+0020: no-break, em, en, thin, figure, narrow no-break and
+/// ideographic spaces keep their natural widths.
 pub fn is_justification_space(
     grapheme: &str,
     platform: crate::line_metrics::WordLayoutPlatform,
 ) -> bool {
-    !grapheme.is_empty()
-        && grapheme.chars().all(char::is_whitespace)
-        && !(platform == crate::line_metrics::WordLayoutPlatform::Mac && grapheme == "\u{3000}")
+    if platform == crate::line_metrics::WordLayoutPlatform::Windows {
+        return grapheme == " ";
+    }
+    !grapheme.is_empty() && grapheme.chars().all(char::is_whitespace) && grapheme != "\u{3000}"
 }
 
 /// Splits `extra` over the gaps of an East Asian line the way Word does:
@@ -5868,7 +5871,9 @@ impl WrappedLine {
     /// edge. The trailing separator keeps its natural advance outside that
     /// edge. Consumers retain these cluster positions for painting and carets.
     pub fn justify_word_spaces_to_width(&mut self, available_width: f64) {
-        self.justify_word_spaces_to_width_with(available_width, false);
+        if self.break_kind == LineBreakKind::Soft && self.tab_stops.is_empty() {
+            self.expand_interior_word_spaces(available_width, false);
+        }
     }
 
     /// Word for Mac keeps the NBSP at its natural advance on an RTL line
@@ -5895,39 +5900,69 @@ impl WrappedLine {
                 })
     }
 
-    /// [`Self::justify_word_spaces_to_width`], spreading a line that ends in a
-    /// manual line break too when `expand_breaks` (see
-    /// [`ParagraphStyle::expand_lines_ending_in_breaks`]).
-    pub fn justify_word_spaces_to_width_with(&mut self, available_width: f64, expand_breaks: bool) {
+    /// [`Self::justify_word_spaces_to_width`] under the rules of `style`'s
+    /// platform, spreading a line that ends in a manual line break too when
+    /// [`ParagraphStyle::expand_lines_ending_in_breaks`].
+    pub fn justify_word_spaces_to_width_with(
+        &mut self,
+        available_width: f64,
+        style: &ParagraphStyle,
+    ) {
+        let windows = style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows;
         let justified_break = self.break_kind == LineBreakKind::Soft
-            || expand_breaks && matches!(self.break_kind, LineBreakKind::Hard(_));
-        if !justified_break || !self.tab_stops.is_empty() {
+            || style.expand_lines_ending_in_breaks
+                && matches!(self.break_kind, LineBreakKind::Hard(_))
+                // Word spreads the characters of an East Asian line, too.
+                && !(windows
+                    && self
+                        .clusters
+                        .iter()
+                        .any(|cluster| is_non_whitespace_east_asian_grapheme(&cluster.text)));
+        if !justified_break || !(windows || self.tab_stops.is_empty()) {
             return;
         }
-        self.expand_interior_word_spaces(available_width);
+        self.expand_interior_word_spaces(available_width, windows);
     }
 
-    fn expand_interior_word_spaces(&mut self, available_width: f64) {
+    /// Word for Windows widens only U+0020 after the line's last tab and the
+    /// spaces that start the line or follow that tab.
+    fn expand_interior_word_spaces(&mut self, available_width: f64, windows: bool) {
         let interior_end = self
             .clusters
             .iter()
             .rposition(|cluster| !cluster.is_whitespace)
             .map_or(0, |index| index + 1);
-        let spaces = self.clusters[..interior_end]
+        let start = if windows {
+            windows_justified_text_start(&self.clusters[..interior_end])
+        } else {
+            0
+        };
+        let widens = |cluster: &InlineCluster| {
+            if windows {
+                is_shrinkable_word_space(cluster)
+            } else {
+                cluster.kind == InlineClusterKind::Grapheme && cluster.is_whitespace
+            }
+        };
+        let interior = start.min(interior_end)..interior_end;
+        let spaces = self.clusters[interior.clone()]
             .iter()
-            .filter(|cluster| cluster.kind == InlineClusterKind::Grapheme && cluster.is_whitespace)
+            .filter(|cluster| widens(cluster))
             .count();
         if spaces == 0 {
             return;
         }
-        let natural_advance = self.clusters.iter().map(|cluster| cluster.width).sum();
+        let mut natural_advance: f64 = self.clusters.iter().map(|cluster| cluster.width).sum();
+        if windows && matches!(self.break_kind, LineBreakKind::Hard(_)) {
+            natural_advance -= trailing_whitespace_width(&self.clusters);
+        }
         let extra = self.justification_extra_width_px(available_width, natural_advance, 0.0);
         if extra <= 0.0 || !extra.is_finite() {
             return;
         }
         let per_space = extra / spaces as f64;
-        for cluster in &mut self.clusters[..interior_end] {
-            if cluster.kind == InlineClusterKind::Grapheme && cluster.is_whitespace {
+        for cluster in &mut self.clusters[interior] {
+            if widens(cluster) {
                 cluster.width += per_space;
                 if let Some(layout) = cluster.layout.as_mut() {
                     layout.glyph_box_width += per_space;
@@ -6333,9 +6368,21 @@ impl WrappedLine {
     }
 
     /// Source offset from which Word for Windows justifies this line: the
-    /// text up to the last tab keeps its natural widths.
+    /// text up to the last tab and the spaces that start the line or follow
+    /// that tab keep their natural widths.
     pub fn windows_justification_start(&self) -> usize {
-        self.tab_stops.last().map_or(0, |tab| tab.end_offset)
+        let start = self.tab_stops.last().map_or(0, |tab| tab.end_offset);
+        let mut text = self
+            .clusters
+            .iter()
+            .filter(|cluster| cluster.start >= start)
+            .peekable();
+        if text.peek().is_some_and(|cluster| cluster.is_whitespace) {
+            text.find(|cluster| !cluster.is_whitespace)
+                .map_or(start, |cluster| cluster.start)
+        } else {
+            start
+        }
     }
 
     /// Extra advance for a distributed line. A soft line's trailing separator
@@ -12626,7 +12673,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 } else {
                     0.0
                 };
-                line.expand_interior_word_spaces(available + mark + terminal_space);
+                line.expand_interior_word_spaces(
+                    available + mark + terminal_space,
+                    paragraph_style.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Windows,
+                );
             }
         }
     }
@@ -13555,10 +13606,20 @@ fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &Paragraph
     if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
         return 0;
     }
-    clusters
+    windows_justified_text_start(clusters)
+}
+
+/// Spaces that start the line or follow its last tab stay natural as well.
+fn windows_justified_text_start(clusters: &[InlineCluster]) -> usize {
+    let start = clusters
         .iter()
         .rposition(|cluster| cluster.kind == InlineClusterKind::Tab)
-        .map_or(0, |index| index + 1)
+        .map_or(0, |index| index + 1);
+    start
+        + clusters[start..]
+            .iter()
+            .take_while(|cluster| cluster.is_whitespace)
+            .count()
 }
 
 /// Word for Windows draws a justified line together to admit one more word
@@ -13685,7 +13746,8 @@ fn trailing_whitespace_width(clusters: &[InlineCluster]) -> f64 {
     clusters
         .iter()
         .rev()
-        .take_while(|cluster| cluster.is_whitespace)
+        // A Windows no-break space belongs to its word and does not hang.
+        .take_while(|cluster| cluster.is_whitespace && !cluster.joins_word)
         .map(|cluster| cluster.width)
         .sum()
 }
@@ -23800,10 +23862,12 @@ mod tests {
         use crate::line_metrics::WordLayoutPlatform;
         assert!(is_justification_space(" ", WordLayoutPlatform::Mac));
         assert!(!is_justification_space("\u{3000}", WordLayoutPlatform::Mac));
-        assert!(is_justification_space(
-            "\u{3000}",
-            WordLayoutPlatform::Windows
-        ));
+        assert!(is_justification_space(" ", WordLayoutPlatform::Windows));
+        for space in [
+            "\u{a0}", "\u{2002}", "\u{2003}", "\u{2007}", "\u{2009}", "\u{202f}", "\u{3000}",
+        ] {
+            assert!(!is_justification_space(space, WordLayoutPlatform::Windows));
+        }
         assert!(!is_justification_space("あ", WordLayoutPlatform::Mac));
         assert!(!is_justification_space("", WordLayoutPlatform::Mac));
     }
@@ -23859,6 +23923,35 @@ mod tests {
             infos.get(1).map(|line| line.text.as_str()),
             Some("Hello World ")
         );
+    }
+
+    #[test]
+    fn windows_justification_widens_only_the_spaces_between_words() {
+        let ctx = VariableWidthContext::new(5.0, 2.0);
+        let windows = ParagraphStyle {
+            alignment: "both".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let widths = |text: &str| {
+            let mut lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &windows, 0, 50.0)
+                    .unwrap();
+            let natural = lines[0].clusters.clone();
+            lines[0].justify_word_spaces_to_width_with(50.0, &windows);
+            let line = &lines[0];
+            assert_eq!(natural.len(), line.clusters.len());
+            line.clusters
+                .iter()
+                .zip(&natural)
+                .filter(|(after, before)| (after.width - before.width).abs() > 1e-9)
+                .map(|(after, _)| after.start)
+                .collect::<Vec<_>>()
+        };
+        // The first space of the line, the no-break space and the space at
+        // the wrap keep their widths.
+        assert_eq!(widths(" aa bb\u{a0}cc dd eeeeeee"), [3, 10]);
+        assert_eq!(widths("aa bb cc dd eeeeeee"), [2, 5, 8]);
     }
 
     #[test]
@@ -31981,8 +32074,8 @@ mod tests {
             }]),
             ..ParagraphStyle::default()
         };
-        let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 120.0)
-            .unwrap();
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 120.0).unwrap();
         let infos = collect_line_infos(&lines);
         let texts = infos
             .iter()
@@ -32024,7 +32117,11 @@ mod tests {
         // Word splits the word at the right edge of each line, also when
         // other words follow it on its last line.
         let ctx = TestContext::new(10.0);
-        for word in ["X".repeat(25), "1234567890".repeat(2) + "12345"] {
+        for word in [
+            "X".repeat(25),
+            "1234567890".repeat(2) + "12345",
+            "ab\u{a0}cd\u{a0}ef\u{a0}gh\u{a0}ij\u{a0}kl\u{a0}mn\u{a0}opqr".to_string(),
+        ] {
             for alignment in ["both", "distribute", "left"] {
                 let text = format!("lead {word} aa bb");
                 let paragraph = ParagraphStyle {

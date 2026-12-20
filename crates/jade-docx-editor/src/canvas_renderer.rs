@@ -34654,14 +34654,16 @@ where
 
                 let mut opportunities = BumpVec::new_in(&render_pass_arena);
                 for (segment_index, prepared) in prepared_segments.iter().enumerate() {
-                    if prepared.segment.start < from_offset {
+                    if prepared.segment.end <= from_offset {
                         continue;
                     }
                     for (glyph_index, step) in prepared.glyph_steps.iter().enumerate() {
-                        if jade_docx_layout::line_wrap::is_justification_space(
-                            step.text(&prepared.segment.text),
-                            paragraph_style.word_platform,
-                        ) {
+                        if prepared.segment.start + step.text_start as usize >= from_offset
+                            && jade_docx_layout::line_wrap::is_justification_space(
+                                step.text(&prepared.segment.text),
+                                paragraph_style.word_platform,
+                            )
+                        {
                             opportunities.push((segment_index, glyph_index));
                         }
                     }
@@ -37227,7 +37229,16 @@ where
                     };
                 let remaining_extra =
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
-                let extra_per_gap = if justify && segment_count > 1 && justification_start == 0 {
+                // Word for Windows leaves a Western line without an ordinary
+                // space at its natural width, whatever runs it is made of.
+                let windows_western_line = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && !paragraph_style.enable_line_break_rules;
+                let extra_per_gap = if justify
+                    && segment_count > 1
+                    && justification_start == 0
+                    && !windows_western_line
+                {
                     remaining_extra / (segment_count - 1) as f64
                 } else {
                     0.0
