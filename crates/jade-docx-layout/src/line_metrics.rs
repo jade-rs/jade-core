@@ -1456,6 +1456,11 @@ fn word_windows_average_width_units(descriptor: &str) -> Option<f64> {
         .map(|metrics| metrics.trailing_share * 1024.0)
 }
 
+/// The OS/2 `xAvgCharWidth` of a face at its size (px), where known.
+pub(crate) fn word_windows_average_character_width_px(descriptor: &str) -> Option<f64> {
+    Some(word_windows_average_width_units(descriptor)? * font_em_px(descriptor)? / 2048.0)
+}
+
 /// The advance of a glyph in a run with a character scale (`w:w`) in Word
 /// for Windows, given its unscaled advance.
 ///

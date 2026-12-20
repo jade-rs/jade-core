@@ -11675,6 +11675,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         current_width,
                         effective_available,
                         candidate_overflow,
+                        || crate::line_metrics::word_windows_average_character_width_px(font_desc),
                     );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
@@ -13354,17 +13355,22 @@ fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &Paragraph
 /// Word for Windows draws a justified line together to admit one more word
 /// only while each space gives up at most half the share it would gain were
 /// that word left for the next line. A distributed line would also widen
-/// its characters, which count for the line without the word: with Times
-/// New Roman and Arial each weighs 0.049 of a space against the half space
-/// a space may gain (twip steps of the line width at 10, 12 and 24pt;
-/// Courier New weighs 0.030). `overflow` is the excess of the line with
-/// the word, `line_width` the advance of `clusters`.
+/// its characters, which count for the line without the word: each weighs
+/// 0.0302 of the face's average character width (OS/2 `xAvgCharWidth`)
+/// against the half space a space may gain. Twip steps of the line width
+/// bracket that weight between 0.0301 and 0.0303 for Times New Roman at 12
+/// and 24pt, Arial at 10pt and Courier New at 12pt: 0.049, 0.048 and 0.030
+/// of their spaces. `average_character_width` gives that width (px) for
+/// the line's face; a face whose average is not known weighs a character
+/// at 0.049 of a space. `overflow` is the excess of the line with the
+/// word, `line_width` the advance of `clusters`.
 fn windows_space_shrink_beats_expansion(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
     line_width: f64,
     available: f64,
     overflow: f64,
+    average_character_width: impl FnOnce() -> Option<f64>,
 ) -> bool {
     if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
         return true;
@@ -13403,12 +13409,20 @@ fn windows_space_shrink_beats_expansion(
             .iter()
             .filter(|cluster| !cluster.is_whitespace)
             .count() as f64;
-        0.195 * letters * width / count
+        letters
+            * average_character_width().map_or(0.195 * width / count, |average| {
+                WINDOWS_DISTRIBUTED_CHARACTER_WEIGHT * average
+            })
     } else {
         0.0
     };
     overflow * (2.0 * earlier_spaces + characters) <= slack * spaces + WRAP_FIT_TOLERANCE_PX
 }
+
+/// Four times the share of the average character width a character of a
+/// distributed line weighs: `windows_space_shrink_beats_expansion` counts in
+/// quarters of what a space may gain.
+const WINDOWS_DISTRIBUTED_CHARACTER_WEIGHT: f64 = 0.1208;
 
 fn is_windows_distributed(paragraph_style: &ParagraphStyle) -> bool {
     paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
@@ -15020,6 +15034,16 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                         line_width,
                         effective_available,
                         line_width - effective_available,
+                        || {
+                            let segment = lines[line_index]
+                                .segments
+                                .iter()
+                                .find(|segment| !segment.text.is_empty())?;
+                            let style = ctx.resolve_run_style_rc(segment.properties.as_ref()).ok()?;
+                            let (descriptor, ..) =
+                                style.descriptor_key_for_grapheme("a", ScriptCategory::Latin);
+                            crate::line_metrics::word_windows_average_character_width_px(descriptor)
+                        },
                     )
                 });
             // A line the wrap loop admitted by narrowing its punctuation or
@@ -23637,6 +23661,66 @@ mod tests {
             lines(last, "both", 155.0),
             ["zzzzzzzzzzzzzzz", "aa bb cc dd ee f"]
         );
+    }
+
+    #[test]
+    fn windows_distributed_characters_weigh_a_share_of_the_average_width() {
+        // Six 12pt Courier New words of four letters and "g": every advance
+        // is 7.2pt, the average character width too.
+        let text = "aaaa bbbb cccc dddd eeee ffff g";
+        let clusters: Vec<_> = text
+            .char_indices()
+            .map(|(offset, ch)| {
+                let mut buffer = [0; 4];
+                InlineCluster::grapheme(
+                    offset,
+                    offset + 1,
+                    7.2,
+                    ch.encode_utf8(&mut buffer),
+                    ch == ' ',
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        let paragraph = ParagraphStyle {
+            alignment: "distribute".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let line_width = 7.2 * clusters.len() as f64;
+        let admits = |overflow: f64, average: Option<f64>| {
+            windows_space_shrink_beats_expansion(
+                &clusters,
+                &paragraph,
+                line_width,
+                line_width - overflow,
+                overflow,
+                || average,
+            )
+        };
+        // Without "g" the line has 14.4 - overflow to spare. The six spaces
+        // may give 2 x 36 and the 24 letters 0.1208 x 24 x 7.2 = 20.9 per
+        // unit of overflow, against 43.2 per unit to spare: a word that is
+        // 4.4 too wide draws the line together and one 4.7 too wide does
+        // not (Word: between 4.54 and 4.59 at these widths).
+        assert!(admits(4.4, Some(7.2)));
+        assert!(!admits(4.7, Some(7.2)));
+        // A face of unknown average weighs a letter at 0.049 of a space.
+        assert!(!admits(4.4, None));
+        assert!(admits(4.1, None));
+        let justified = ParagraphStyle {
+            alignment: "both".into(),
+            ..paragraph.clone()
+        };
+        assert!(windows_space_shrink_beats_expansion(
+            &clusters,
+            &justified,
+            line_width,
+            line_width - 5.3,
+            5.3,
+            || unreachable!("a justified line does not widen its characters"),
+        ));
     }
 
     #[test]
