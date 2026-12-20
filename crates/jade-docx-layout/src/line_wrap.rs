@@ -2762,7 +2762,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             .and_then(|style| {
                 let space = style.doc_grid_char_space_px?;
                 if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-                    (space > 0.0).then(|| (space + 2.0 * run_letter_spacing) * 0.25)
+                    (space > 0.0).then_some((space + 2.0 * run_letter_spacing) * 0.25)
                 } else {
                     Some(space * 0.25)
                 }
@@ -17197,8 +17197,7 @@ mod float_exclusion_tests {
                 alignment: TabAlignment::Left,
                 leader: TabLeader::None,
             },
-        ]
-        .into();
+        ];
         assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), -20.0);
         assert_eq!(offset(85.0, 0.0, Some("tab"), &stopped), -10.0);
         assert_eq!(offset(95.0, 0.0, Some("tab"), &stopped), 0.0);
@@ -34781,8 +34780,7 @@ mod tests {
                         leader: None,
                     })
                     .collect::<Vec<_>>(),
-            )
-            .into(),
+            ),
             ..ParagraphStyle::default()
         };
         let widths = |text: &str, style: &ParagraphStyle| -> Vec<f64> {
