@@ -49426,6 +49426,10 @@ where
         let text_y = baseline_y + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
         let result = context.fill_text(symbol, x, text_y);
         context.restore();
+        // The run after a line-end mark must apply its font again. With the
+        // tracked font kept, text beside a wrapped Word text box is laid out
+        // at the wrong advances (jade-rs/jade-core#1589).
+        *self.current_font.borrow_mut() = None;
         result.map_err(PainterError::into_js_value)
     }
 
@@ -70584,7 +70588,7 @@ mod tests {
     }
 
     #[test]
-    fn control_mark_preserves_known_and_unknown_painter_tracking() {
+    fn control_mark_drops_font_tracking_and_keeps_fill_tracking() {
         use jade_painter::recording::Op;
         for known in [false, true] {
             let (renderer, painter) = recording_renderer();
@@ -70600,13 +70604,13 @@ mod tests {
             renderer
                 .draw_control_mark(&painter, "¶", 10.0, 100.0, &style)
                 .unwrap();
-            assert_eq!(renderer.current_font.borrow().is_some(), known);
+            assert!(renderer.current_font.borrow().is_none());
             assert_eq!(renderer.current_fill_color.borrow().is_some(), known);
             let sets_before =
                 painter.count(|op| matches!(op, Op::SetFont(_) | Op::SetFillStyle(_)));
             renderer.activate_applied_run_style(&style);
             let sets_after = painter.count(|op| matches!(op, Op::SetFont(_) | Op::SetFillStyle(_)));
-            assert_eq!(sets_after - sets_before, if known { 0 } else { 2 });
+            assert_eq!(sets_after - sets_before, if known { 1 } else { 2 });
             painter.fill_text("next", 20.0, 100.0).unwrap();
             let drawn = effective_fill_text_fonts(&painter.ops());
             assert_eq!(
