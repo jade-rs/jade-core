@@ -37002,7 +37002,7 @@ where
                 && paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 && !paragraph_style.bidi)
-                .then(|| line_start_x - (base_x + first_line_offset))
+                .then_some(line_start_x - (base_x + first_line_offset))
                 .filter(|offset| offset.abs() > 1e-6)
                 .map(|offset| {
                     wrapped_line
