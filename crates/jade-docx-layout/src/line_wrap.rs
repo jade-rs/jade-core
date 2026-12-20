@@ -1408,11 +1408,11 @@ impl ParagraphStyle {
     /// [`Self::paragraph_end_punctuation_can_hang`] allows.
     pub fn allows_hanging_punctuation_at(&self, break_kind: LineBreakKind) -> bool {
         self.allows_hanging_punctuation()
-            // Word for Mac's 2013 layout keeps punctuation inside ragged
-            // lines, including soft continuations. Older layouts and
-            // justified paragraphs retain their punctuation overflow.
-            && (self.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
-                || self
+            // The 2013 layout of Word for Mac and for Windows keeps
+            // punctuation inside ragged lines, including soft continuations.
+            // Older layouts and justified paragraphs retain their
+            // punctuation overflow.
+            && (self
                     .east_asian_rules
                     .compatibility_mode
                     .is_none_or(|mode| mode < 15)
@@ -6314,7 +6314,11 @@ impl WrappedLine {
                             } else {
                                 0.5
                             }
-                    && !matches!(paragraph.alignment.trim(), "center" | "right" | "end")
+                    // Word for Windows fills a centred or right-aligned line
+                    // whose mark hangs from edge to edge, like the others.
+                    && (paragraph.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Windows
+                        || !matches!(paragraph.alignment.trim(), "center" | "right" | "end"))
             })
             .map(|cluster| {
                 // Mac tab fitting already assigned part of this mark to the tab.
@@ -12145,13 +12149,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // justified compressPunctuation paragraph on Word for Mac,
                 // when the line's punctuation can absorb it. Deciding it here
                 // rather than in `enforce_line_start_rules` lets the next
-                // line start after it and fill its whole width. The Windows
-                // layout keeps the repair it is calibrated with (trust
-                // pagination).
+                // line start after it and fill its whole width.
                 let keeps_line_start_forbidden_character = candidate_overflow
                     > WRAP_FIT_TOLERANCE_PX
-                    && paragraph_style.word_platform
-                        == crate::line_metrics::WordLayoutPlatform::Mac
                     && !is_whitespace
                     && !fits_with_justified_space_shrink
                     && !fits_with_mac_punctuation_squeeze
@@ -12193,6 +12193,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         };
                         let hang = if hangs { candidate_width } else { 0.0 };
                         (hangs || squeeze > 0.0)
+                            && (paragraph_style.word_platform
+                                == crate::line_metrics::WordLayoutPlatform::Mac
+                                || (paragraph_end
+                                    || !windows_punctuation_squeeze_enabled(paragraph_style)
+                                        && !text[grapheme_end_abs - base_offset..]
+                                            .graphemes(true)
+                                            .next()
+                                            .is_some_and(|next| {
+                                                paragraph_style.forbids_line_start(next)
+                                            })))
                             && candidate_overflow <= hang + squeeze + WRAP_FIT_TOLERANCE_PX
                     };
                 // Word Mac compatibility mode 14 lets one space hang after
@@ -12619,9 +12629,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     drop_line_start_auto_space(&mut lines);
     // That repair can grow the next line past the edge: Word for Mac sets
     // `…場合に` | `は、…あつ` | `ては、…`, where one repair of each kind would
-    // leave `て` overhanging. A justified line has the squeeze above instead,
-    // and Word for Windows traces were fitted without this.
-    if mac_ragged_line_refits(paragraph_style) {
+    // leave `て` overhanging. A justified line has the squeeze above instead.
+    // Word for Windows fills the lines after a repaired one the same way.
+    if overfilled_line_refits(paragraph_style) {
         let mut rounds = 0;
         while kinsoku_moved && rounds < MAX_KINSOKU_REFIT_ROUNDS {
             ensure_lines_fit_available_width::<C, SHAPE_ARABIC>(
@@ -13203,10 +13213,12 @@ fn mac_squeeze_enabled(style: &ParagraphStyle) -> bool {
 }
 
 /// Whether a line a kinsoku repair overfills wraps again, rather than being
-/// narrowed: a ragged Word for Mac paragraph.
-fn mac_ragged_line_refits(style: &ParagraphStyle) -> bool {
-    style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-        && !is_justified_alignment(&style.alignment)
+/// narrowed: a ragged Word for Mac paragraph, and any on Word for Windows.
+fn overfilled_line_refits(style: &ParagraphStyle) -> bool {
+    style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && style.enable_line_break_rules
+        || style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && !is_justified_alignment(&style.alignment)
 }
 
 fn mac_punctuation_compression_enabled(style: &ParagraphStyle) -> bool {
@@ -15838,7 +15850,7 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                 // East Asian text is never one unbreakable word: a kinsoku
                 // repair can overfill the last line, and Word for Mac then
                 // wraps it (`…ものとす` | `る。`, word-mac-grid-tall-face).
-                let breaks_anywhere = mac_ragged_line_refits(paragraph_style);
+                let breaks_anywhere = overfilled_line_refits(paragraph_style);
                 let has_word_break_opportunity = lines[line_index].clusters.iter().any(|cluster| {
                     cluster.is_whitespace
                         || (breaks_anywhere
@@ -24071,7 +24083,7 @@ mod tests {
                 .iter()
                 .map(|line| line.text.as_str())
                 .collect::<Vec<_>>(),
-            ["あああ", "20％いい"]
+            ["あああ", "20％い", "い"]
         );
         // A unit that may not start a line, after a number squeezed onto the
         // line, takes the whole number along.
@@ -31717,29 +31729,21 @@ mod tests {
 
     #[test]
     fn hanging_punctuation_leaves_the_next_line_full() {
-        // The hung `。` takes no room from the next line: Word for Mac starts
-        // it at `い` and fills it as it would any other line. The Windows
-        // layout keeps the kinsoku repair it was calibrated with
-        // (trust-beneficiary-sale-pagination).
-        for (platform, expected) in [
-            (
-                crate::line_metrics::WordLayoutPlatform::Mac,
-                ["あああ。", "いいい", "いう"],
-            ),
-            (
-                crate::line_metrics::WordLayoutPlatform::Windows,
-                WINDOWS_HANGING_LINES,
-            ),
+        // The hung `。` takes no room from the next line: Word starts it at
+        // `い` and fills it as it would any other line.
+        for platform in [
+            crate::line_metrics::WordLayoutPlatform::Mac,
+            crate::line_metrics::WordLayoutPlatform::Windows,
         ] {
             assert_eq!(
                 hanging_punctuation_lines(platform),
-                expected,
+                HANGING_LINES,
                 "{platform:?}"
             );
         }
     }
 
-    const WINDOWS_HANGING_LINES: [&str; 3] = ["あああ。", "いい", "いいう"];
+    const HANGING_LINES: [&str; 3] = ["あああ。", "いいい", "いう"];
 
     fn hanging_punctuation_lines(platform: crate::line_metrics::WordLayoutPlatform) -> Vec<String> {
         let ctx = TestContext::new(10.0);
@@ -32902,6 +32906,47 @@ mod tests {
         }
         // Before mode 15 the spaces do not shrink: the rest has to fit as is.
         assert_eq!(line_texts(&wrap("both", None, 14))[0].trim_end(), "aa bb");
+    }
+
+    #[test]
+    fn windows_hangs_east_asian_marks_only_in_justified_paragraphs() {
+        let text = "ああああ。いいいいいい";
+        let run = RunStyle {
+            properties: Some(Rc::new(RunProperties {
+                east_asia_language: Some(Rc::from("ja-JP")),
+                ..RunProperties::default()
+            })),
+            ..make_run(text)
+        };
+        let wrap = |alignment: &str, mode: u32| {
+            let lines = windows_lines(text, std::slice::from_ref(&run), 41.0, |style| {
+                style.alignment = alignment.into();
+                style.enable_line_break_rules = true;
+                style.east_asian_rules.use_east_asian_layout = true;
+                style.east_asian_rules.compatibility_mode = Some(mode);
+            });
+            line_texts(&lines)
+        };
+        for alignment in ["both", "distribute"] {
+            assert_eq!(wrap(alignment, 15), ["ああああ。", "いいいい", "いい"]);
+        }
+        for alignment in ["left", "center", "right"] {
+            // The character before goes down with the mark, and the lines
+            // after it fill up again.
+            assert_eq!(wrap(alignment, 15), ["あああ", "あ。いい", "いいいい"]);
+            assert_eq!(wrap(alignment, 14), ["ああああ。", "いいいい", "いい"]);
+        }
+    }
+
+    #[test]
+    fn windows_hangs_the_second_mark_of_a_pair() {
+        let text = "あああ）。いいいい";
+        let run = make_run(text);
+        let lines = windows_lines(text, &[run], 41.0, |style| {
+            style.enable_line_break_rules = true;
+            style.east_asian_rules.use_east_asian_layout = true;
+        });
+        assert_eq!(line_texts(&lines)[0], "あああ）。");
     }
 
     #[test]
@@ -34765,7 +34810,8 @@ mod tests {
         assert!(!style("left", 15).allows_hanging_punctuation_at(LineBreakKind::ParagraphEnd));
         assert!(style("both", 15).allows_hanging_punctuation_at(LineBreakKind::ParagraphEnd));
         assert!(style("left", 14).allows_hanging_punctuation_at(LineBreakKind::ParagraphEnd));
-        assert!(style("left", 15).allows_hanging_punctuation_at(LineBreakKind::Soft));
+        assert!(!style("left", 15).allows_hanging_punctuation_at(LineBreakKind::Soft));
+        assert!(style("both", 15).allows_hanging_punctuation_at(LineBreakKind::Soft));
         let mut mac = style("left", 15);
         mac.word_platform = crate::line_metrics::WordLayoutPlatform::Mac;
         assert!(!mac.allows_hanging_punctuation_at(LineBreakKind::Soft));

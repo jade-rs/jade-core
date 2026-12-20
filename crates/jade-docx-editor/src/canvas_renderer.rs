@@ -37063,7 +37063,16 @@ where
             } else {
                 wrapped_line.alignment_width_px(line_width, paragraph_style.word_platform)
             };
-            let alignment_width = if hanging_float_mark > 0.0 {
+            // A ragged line whose mark hangs starts at the left edge at most.
+            let hanging_mark = line_width > available_for_line
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && paragraph_style.allows_hanging_punctuation_at(break_kind)
+                && wrapped_line
+                    .clusters
+                    .last()
+                    .is_some_and(|cluster| cluster.can_hang_line_end);
+            let alignment_width = if hanging_float_mark > 0.0 || hanging_mark {
                 alignment_width.min(available_for_line)
             } else {
                 alignment_width
