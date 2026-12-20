@@ -10940,6 +10940,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                             };
                             return (start, None);
                         }
+                        // Its field still ends no later than the section's
+                        // text margin.
+                        let margin_start = frame_right_edge - origin - visible_width;
+                        let start = if windows_authored_tabs
+                            && !legacy_tabs
+                            && positional.is_none()
+                            && paragraph_style.right_tabs_end_at_column_edge
+                            && margin_start >= prefix
+                        {
+                            start.min(margin_start)
+                        } else {
+                            start
+                        };
                         let field_end = origin + start + width;
                         (start, (field_end > origin + available).then_some(field_end))
                     };
@@ -26488,6 +26501,46 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!((lines[0].tab_stops[0].end_x - 70.0).abs() < 0.001);
         assert!((lines[0].tab_stops[1].end_x - 170.0).abs() < 0.001);
+    }
+
+    /// Word for Windows 16.0.19127, 12pt Times New Roman in a 468pt text
+    /// width: "12.50" after a decimal stop at 468pt, 475pt or 490pt, and
+    /// "centre" after a centre stop there, end at the margin (540pt on the
+    /// page). With a 36pt right indent, "1234.5678" at a 445pt stop ends at
+    /// the margin too, while "12.50" keeps its point at the stop.
+    #[test]
+    fn windows_aligned_field_at_or_beyond_the_edge_ends_at_the_text_margin() {
+        let ctx = TestContext::new(10.0);
+        let style = |kind: &str, position: f32, right_indent: f64| ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            tab_stops: resolve_tab_stops(&[TabStop {
+                kind: Some(kind.into()),
+                position: Some(position),
+                leader: None,
+            }]),
+            right_indent,
+            right_tabs_end_at_column_edge: true,
+            ..ParagraphStyle::default()
+        };
+        let start = |text: &str, style: &ParagraphStyle| {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, style, 0, 200.0).unwrap();
+            assert_eq!(lines.len(), 1, "{text}");
+            lines[0].tab_stops[0].end_x
+        };
+        // 150pt is the 200px margin; 165pt lies 20px beyond it.
+        for position in [150.0, 165.0] {
+            assert!((start("A\t12.50", &style("decimal", position, 0.0)) - 150.0).abs() < 0.001);
+            assert!((start("A\tcentre", &style("center", position, 0.0)) - 140.0).abs() < 0.001);
+        }
+        // The line ends 40px before the margin, the stop 20px before it.
+        let indented = style("decimal", 135.0, 40.0);
+        assert!((start("A\t1.5", &indented) - 170.0).abs() < 0.001);
+        assert!((start("A\t1234.5678", &indented) - 110.0).abs() < 0.001);
     }
 
     #[test]
