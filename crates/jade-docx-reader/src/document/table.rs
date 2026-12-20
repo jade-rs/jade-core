@@ -553,6 +553,19 @@ pub struct TableRow {
     pub revision: Option<Box<RevisionMark>>,
 }
 
+impl TableRow {
+    /// `style` key naming the row-level content control (`w:sdt` holding
+    /// `w:tr`) of two or more rows the row belongs to, by its first row.
+    pub const CONTROL_GROUP_STYLE: &'static str = "-jade-row-control-group";
+
+    /// The group [`Self::CONTROL_GROUP_STYLE`] records.
+    pub fn control_group(&self) -> Option<&str> {
+        self.style
+            .get(Self::CONTROL_GROUP_STYLE)
+            .map(String::as_str)
+    }
+}
+
 /// A single table cell. Cells can contain arbitrary block elements, allowing
 /// nested tables.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

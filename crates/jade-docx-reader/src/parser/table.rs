@@ -868,6 +868,20 @@ impl DocumentParser {
         Ok(())
     }
 
+    /// Records the rows a row-level content control closing now holds, from
+    /// `start`, when there are two or more of them: Word for Windows sets
+    /// such a group apart from the rows around it.
+    pub(super) fn mark_row_control_group(table: &mut Table, start: usize) {
+        if table.rows.len() < start + 2 {
+            return;
+        }
+        let group = start.to_string();
+        for row in &mut table.rows[start..] {
+            row.style
+                .insert(TableRow::CONTROL_GROUP_STYLE.to_string(), group.clone());
+        }
+    }
+
     /// Converts the legacy `w:hMerge` cell sequence into the same `gridSpan`
     /// representation used by modern Word documents. Keeping one logical cell
     /// lets layout, selection, resizing, and editing share their existing span

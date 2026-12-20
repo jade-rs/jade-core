@@ -16884,6 +16884,23 @@ fn add_border_extents_with(
         {
             first_visible = true;
         }
+        if let Some((previous_index, _, _)) = previous.filter(|_| !mac) {
+            // Word for Windows sets a row-level content control of two or
+            // more rows apart from the rows around it by the rule between.
+            let group = row.control_group();
+            if group != table.rows[previous_index].control_group()
+                && !row_uses_separate_cell_borders(row, table)
+            {
+                let rule = cells
+                    .iter()
+                    .filter(|cell| !cell.skip_render)
+                    .map(|cell| visible_border_width(&cell.border_top))
+                    .fold(0.0_f64, f64::max);
+                if let Some(previous_height) = row_heights.get_mut(previous_index) {
+                    *previous_height += rule;
+                }
+            }
+        }
         if exact_below_growing {
             if let Some((previous_index, previous_bottom, _)) = previous {
                 if let Some(previous_height) = row_heights.get_mut(previous_index) {

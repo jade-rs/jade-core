@@ -534,6 +534,9 @@ impl DocumentParser {
         let mut current_section_props: Option<SectionProperties> = None;
         let mut default_section_props: Option<SectionProperties> = None;
         let mut container_stack: Vec<ContainerContext> = Vec::new();
+        // The first row of each open row-level content control (`w:sdt`
+        // directly in a table); `None` for other controls.
+        let mut row_control_starts: Vec<Option<usize>> = Vec::new();
         let mut parsing_section_props = false;
         let mut current_run_field: Option<RunFieldKind> = None;
         let mut current_simple_wrapper_id = None;
@@ -649,6 +652,12 @@ impl DocumentParser {
                         }
                         b"w:tr" => {
                             container_stack.push(ContainerContext::TableRow(TableRow::default()));
+                        }
+                        b"w:sdt" => {
+                            row_control_starts.push(match container_stack.last() {
+                                Some(ContainerContext::Table(table)) => Some(table.rows.len()),
+                                _ => None,
+                            });
                         }
                         b"w:tc" => {
                             container_stack.push(ContainerContext::TableCell(TableCell::default()));
@@ -4180,6 +4189,13 @@ impl DocumentParser {
                             {
                                 row.cells.push(cell);
                             }
+                        }
+                    }
+                    b"w:sdt" => {
+                        if let (Some(Some(start)), Some(ContainerContext::Table(table))) =
+                            (row_control_starts.pop(), container_stack.last_mut())
+                        {
+                            Self::mark_row_control_group(table, start);
                         }
                     }
                     b"w:tr" => {

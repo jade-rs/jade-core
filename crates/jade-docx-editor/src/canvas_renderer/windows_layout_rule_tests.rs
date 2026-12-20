@@ -768,3 +768,40 @@ fn a_column_section_keeps_before_spacing_at_each_column_top() {
         &[29.8, 6.0],
     );
 }
+
+/// The rows of a row-level content control holding two or more rows stand
+/// apart from the rows around them by the rule between.
+#[test]
+fn a_row_level_control_of_rows_sets_them_apart() {
+    let row = |mark: &str| format!("<w:tr>{}</w:tr>", texts(&[2000], mark)[0]);
+    let control =
+        |rows: &str| format!("<w:sdt><w:sdtPr/><w:sdtContent>{rows}</w:sdtContent></w:sdt>");
+    let body = |rows: String| {
+        let table = table("", 4, &[texts(&[2000], "@")])
+            .replace(&format!("<w:tr>{}</w:tr>", texts(&[2000], "@")[0]), &rows);
+        [table, paragraph("", "z")].concat()
+    };
+    let grouped = body(row("A") + &control(&(row("B") + &row("C"))) + &row("D"));
+    let single = body(row("A") + &control(&row("B")) + &row("C") + &row("D"));
+    let plain = line_steps(
+        WINDOWS,
+        &body(row("A") + &row("B") + &row("C") + &row("D")),
+        "",
+        "ABCD",
+    );
+    let step = plain[0];
+    assert_near(
+        &line_steps(WINDOWS, &grouped, "", "ABCD"),
+        &[step + 0.5, step, step + 0.5],
+    );
+    assert_near(&line_steps(WINDOWS, &single, "", "ABCD"), &[step; 3]);
+    assert_near(
+        &line_steps(MAC, &grouped, "", "ABCD"),
+        &line_steps(
+            MAC,
+            &body(row("A") + &row("B") + &row("C") + &row("D")),
+            "",
+            "ABCD",
+        ),
+    );
+}
