@@ -10674,12 +10674,25 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !authored_stop
                     && alignment == TabAlignment::Left;
                 let implicit_capacity = (line_origin + current_available - target_x).max(0.0);
-                let mut fitting_prefix = (fits_aligned_prefix || implicit_stop_after_aligned_stop)
+                // Word keeps a tab to a default stop on its line when the
+                // first word after it fits there.
+                let default_stop_after_text = windows_tabs
+                    && !legacy_tabs
+                    && positional.is_none()
+                    && paragraph_style.float_line_segments.is_empty()
+                    && current_width > 0.0
+                    && alignment == TabAlignment::Left
+                    && !authored_stop
+                    && !implicit_stop_after_aligned_stop
+                    && !fits_aligned_prefix;
+                let mut fitting_prefix = (fits_aligned_prefix
+                    || implicit_stop_after_aligned_stop
+                    || default_stop_after_text)
                     .then(|| TabFieldPrefix {
-                        capacity: if implicit_stop_after_aligned_stop {
-                            implicit_capacity
-                        } else {
+                        capacity: if fits_aligned_prefix {
                             capacity
+                        } else {
+                            implicit_capacity
                         },
                         width: Some(0.0),
                         previous_width: None,
@@ -10958,6 +10971,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     };
                 let mut previous_width = current_width;
                 let mut wraps_authored_picture_field = false;
+                let word_fits_at_default_stop = default_stop_after_text
+                    && fitting_prefix
+                        .as_ref()
+                        .and_then(|prefix| prefix.width)
+                        .is_some_and(|width| width > 0.0);
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
@@ -11101,8 +11119,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || move_left_position_tab
                         || retry_aligned_stop
                         || retry_authored_picture_successor
-                        || next_desired_width + visible_segment_width
+                        || (next_desired_width + visible_segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
+                            && !word_fits_at_default_stop)
                         || at_float_edge
                         || move_tab_to_own_line
                         || follows_full_justified_line
@@ -27264,6 +27283,42 @@ mod tests {
         let ratio = justified_word_space_shrink_ratio(&style(Windows));
         let capacity = justified_word_space_shrink_capacity(&clusters, &style(Windows));
         assert!((capacity - 10.0 * ratio).abs() < 1e-9);
+    }
+
+    /// Word for Windows 16.0.19127: fourteen words end at 417pt of a 468pt
+    /// line and a tab follows. The tab goes to the default stop at 360pt
+    /// and "delta lambda sigma" stays on the line, though the eight words
+    /// after the tab would fit the next line together.
+    #[test]
+    fn windows_default_tab_keeps_the_words_that_fit_after_it() {
+        let ctx = TestContext::new(10.0);
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        let lines = |text: &str| {
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 200.0)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The 48px default grid puts the tab at 144px: 56px remain.
+        assert_eq!(
+            lines("aaaa bbbb cc\tdd ee ff gg"),
+            ["aaaa bbbb ccdd ee", "ff gg"]
+        );
+        // No word fits there: the tab moves down with the text.
+        assert_eq!(
+            lines("aaaa bbbb cc\tdddddd ee"),
+            ["aaaa bbbb cc", "dddddd ee"]
+        );
     }
 
     #[test]
