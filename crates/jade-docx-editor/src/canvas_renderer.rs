@@ -30900,21 +30900,17 @@ where
         props.frame
     }
 
-    /// The frame of a drop cap as Word for Windows writes one: a paragraph of
-    /// its own that holds the enlarged letters on a line of exact height. A
-    /// drop cap set on a paragraph of running text keeps the in-flow path,
-    /// which enlarges that paragraph's first letter.
+    /// The frame of a drop cap paragraph in Word for Windows, which lays
+    /// every `w:framePr w:dropCap` paragraph out as a frame as wide as its
+    /// text, whatever it holds: the enlarged letters on a line of exact
+    /// height that Word writes, the same letters at an automatic line
+    /// height (five 12pt lines wrap beside a 58.5pt letter's 67.3pt line),
+    /// or running text, whose frame takes the whole column and leaves the
+    /// paragraph where an ordinary one would be. `w:lines` only records what
+    /// the letters were sized for.
     fn word_drop_cap_frame(props: &ParagraphProperties) -> Option<ParagraphFrame> {
-        let exact_line = props.spacing.as_ref().is_some_and(|spacing| {
-            spacing.line.is_some()
-                && spacing
-                    .line_rule
-                    .as_deref()
-                    .is_some_and(|rule| rule.eq_ignore_ascii_case("exact"))
-        });
-        (exact_line
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+        (jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
             .then(|| {
                 jade_docx_layout::paragraph_frame::drop_cap_paragraph_frame(
                     props.drop_cap_frame.as_ref(),
