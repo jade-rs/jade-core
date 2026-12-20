@@ -65521,9 +65521,14 @@ mod tests {
             // half-width characters take half the character space with the
             // setting where they take all of it without (Word 16.0.19127.20936:
             // "1." of a 3pt grid is 5.52pt apart with it, 7.08pt without).
+            // A full-width character takes a second tracking interval with
+            // the setting (an 11pt ideographic space tracked by -1pt on a
+            // 3pt grid is 12pt wide with it, 13pt without).
             let half_width = label.chars().filter(char::is_ascii).count() as f64;
+            let full_width = label.chars().filter(|ch| !ch.is_ascii()).count() as f64;
+            let tracking = 0.25 * 96.0 / 72.0;
             assert!(
-                (regular - balanced - 0.25 * half_width).abs() < 1e-9,
+                (regular - balanced - 0.25 * half_width + tracking * full_width).abs() < 1e-9,
                 "generated label {label}: {regular} {balanced}"
             );
             paragraph_style
