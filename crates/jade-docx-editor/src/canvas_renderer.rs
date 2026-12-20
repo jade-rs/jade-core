@@ -5047,6 +5047,13 @@ impl ParagraphRenderCache {
         (entry.visited_pass.get() >= confirmed_since).then_some(entry.start_page)
     }
 
+    /// Drops the paragraph's entry, if it has one.
+    fn forget(&mut self, paragraph_index: usize) {
+        if let Some(entry) = self.entries.get_mut(paragraph_index) {
+            *entry = None;
+        }
+    }
+
     fn offset_preserves_clip_alignment(offset: f64, raster_scale: f64) -> bool {
         // Line clips were snapped to the device grid when recorded. A
         // fractional device-pixel translation cannot replay that clip with
@@ -8971,6 +8978,24 @@ where
         let cache = self.paragraph_render_cache.borrow();
         let entry = cache.entries.get(paragraph_index)?.as_ref()?;
         Some(entry.height())
+    }
+
+    /// Whether a selection this renderer paints into the page (rather than
+    /// leaving to an overlay) may highlight part of the paragraph. A
+    /// rectangular cell selection counts for every paragraph.
+    fn inline_selection_reaches(&self, paragraph_index: usize) -> bool {
+        if self.use_selection_overlay {
+            return false;
+        }
+        if self.cell_rect_selection.is_some() {
+            return true;
+        }
+        self.selection.selection_range().is_some_and(|range| {
+            let (start, end) = range.normalized();
+            !range.is_collapsed()
+                && start.paragraph <= paragraph_index
+                && paragraph_index <= end.paragraph
+        })
     }
 
     /// Returns the cached start page (1-indexed) for a paragraph, if present.
@@ -14731,6 +14756,57 @@ where
             commands,
             y_offset,
             &mut font_state,
+            skip_selection_highlights,
+        )
+    }
+
+    /// [`Self::replay_cached_draw_commands`], or only its flush of earlier
+    /// deferred paragraphs when `skip` says this one paints nothing.
+    fn replay_cached_draw_commands_unless<P: Painter>(
+        skip: bool,
+        context: &P,
+        deferred: &mut Vec<DeferredCachedDrawEntry>,
+        commands: &CachedDrawCommands,
+        y_offset: f64,
+        skip_selection_highlights: bool,
+    ) -> Result<(), P::Error> {
+        if !skip {
+            return Self::replay_cached_draw_commands(
+                context,
+                deferred,
+                commands,
+                y_offset,
+                skip_selection_highlights,
+            );
+        }
+        if deferred.is_empty() {
+            return Ok(());
+        }
+        Self::flush_deferred_cached_draw_commands_with_font_state(
+            context,
+            deferred,
+            &mut FontStateTracker::new(),
+            skip_selection_highlights,
+        )
+    }
+
+    /// [`Self::execute_cached_draw_commands_with_font_state`] unless `skip`.
+    fn execute_cached_draw_commands_unless<P: Painter>(
+        skip: bool,
+        context: &P,
+        commands: &CachedDrawCommands,
+        y_offset: f64,
+        font_state: &mut FontStateTracker,
+        skip_selection_highlights: bool,
+    ) -> Result<(), P::Error> {
+        if skip {
+            return Ok(());
+        }
+        Self::execute_cached_draw_commands_with_font_state(
+            context,
+            commands,
+            y_offset,
+            font_state,
             skip_selection_highlights,
         )
     }
@@ -24690,6 +24766,18 @@ where
         section_index: usize,
     ) -> Result<(), JsValue> {
         self.paragraph_replayed = false;
+        // A selection painted into the page is part of the paragraph's draw
+        // commands, and the cache key does not carry it. A paragraph the
+        // selection reaches is painted fresh and stays out of the cache, so
+        // no entry ever holds a highlight.
+        if self.inline_selection_reaches(paragraph_index)
+            && !self.rendering_page_furniture
+            && !self.rendering_page_footnotes
+        {
+            self.paragraph_render_cache
+                .borrow_mut()
+                .forget(paragraph_index);
+        }
         let result = self.render_paragraph_with_numbering_inner(
             paragraph,
             options,
@@ -24847,6 +24935,25 @@ where
         let cache_start_column = self.column_index;
         let should_draw_cached_replay =
             self.pageless_mode || self.should_draw_page_for_current_render(cache_start_page);
+        // Band redraw: a replayed paragraph wholly outside the band paints
+        // nothing the clip would keep, like the lines a fresh paint culls in
+        // `should_draw_current_page_for_render`. The paragraph's box bounds
+        // every line in it, so this never skips what that would draw.
+        let replay_outside_band = self.band_redraw_plan.is_some_and(|plan| {
+            !self.band_redraw_escalate
+                && self.band_redraw_edited_paragraph != Some(paragraph_index)
+                && cache_start_page == plan.page
+                && (plan.paint_ends_above(cache_start_y)
+                    || self
+                        .paragraph_render_cache
+                        .borrow()
+                        .entries
+                        .get(paragraph_index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|entry| {
+                            cache_start_y + entry.height() + BAND_ABOVE_SLACK <= plan.local_top
+                        }))
+        });
         let mut column_x = self.current_column_x();
         let mut column_width = self.current_column_width();
         let mut column_right = column_x + column_width;
@@ -25075,7 +25182,8 @@ where
                                     // Avoid allocating/cloning draw commands for pure translation.
                                     // Translate the canvas context instead and replay cached commands as-is.
                                     if cache_start_page == self.deferred_cached_draw_page {
-                                        Self::replay_cached_draw_commands(
+                                        Self::replay_cached_draw_commands_unless(
+                                            replay_outside_band,
                                             &self.host.painter(),
                                             &mut self.deferred_cached_draw_commands,
                                             &entry.commands,
@@ -25084,7 +25192,8 @@ where
                                         )
                                         .map_err(PainterError::into_js_value)?;
                                     } else {
-                                        Self::execute_cached_draw_commands_with_font_state(
+                                        Self::execute_cached_draw_commands_unless(
+                                            replay_outside_band,
                                             &self.host.painter(),
                                             &entry.commands,
                                             y_offset,
@@ -25183,7 +25292,8 @@ where
 
                             if draw_replay {
                                 if cache_start_page == self.deferred_cached_draw_page {
-                                    Self::replay_cached_draw_commands(
+                                    Self::replay_cached_draw_commands_unless(
+                                        replay_outside_band,
                                         &self.host.painter(),
                                         &mut self.deferred_cached_draw_commands,
                                         &entry.commands,
@@ -25192,7 +25302,8 @@ where
                                     )
                                     .map_err(PainterError::into_js_value)?;
                                 } else {
-                                    Self::execute_cached_draw_commands_with_font_state(
+                                    Self::execute_cached_draw_commands_unless(
+                                        replay_outside_band,
                                         &self.host.painter(),
                                         &entry.commands,
                                         y_offset,
@@ -25281,7 +25392,8 @@ where
                     let draw_replay = should_draw_cached_replay;
                     if draw_replay {
                         if cache_start_page == self.deferred_cached_draw_page {
-                            Self::replay_cached_draw_commands(
+                            Self::replay_cached_draw_commands_unless(
+                                replay_outside_band,
                                 &self.host.painter(),
                                 &mut self.deferred_cached_draw_commands,
                                 &entry.commands,
@@ -25290,7 +25402,8 @@ where
                             )
                             .map_err(PainterError::into_js_value)?;
                         } else {
-                            Self::execute_cached_draw_commands_with_font_state(
+                            Self::execute_cached_draw_commands_unless(
+                                replay_outside_band,
                                 &self.host.painter(),
                                 &entry.commands,
                                 0.0,
@@ -25378,15 +25491,13 @@ where
             // (`DrawCommand::ControlMark`), so a plain paragraph showing them
             // replays like one that hides them. What a replay does not redo
             // stays on the normal path while marks show: a band redraw reads
-            // the notes a fresh paint leaves about its marks, auxiliary
-            // capture rebuilds marker lines, and section ends and field
-            // results depend on state outside the cache key. A selection
-            // painted into the page is recorded in the commands too, and the
-            // key does not carry it, so only a host that draws the selection
-            // as an overlay replays.
+            // the notes a fresh paint of its edited paragraph leaves about
+            // that paragraph's marks, auxiliary capture rebuilds marker
+            // lines, and section ends and field results depend on state
+            // outside the cache key.
             && (!options.any_formatting_marks()
-                || (self.use_selection_overlay
-                    && self.band_redraw_plan.is_none()
+                || (!(self.band_redraw_plan.is_some()
+                    && self.band_redraw_edited_paragraph == Some(paragraph_index))
                     && self.auxiliary_story_capture_mode == AuxiliaryStoryCaptureMode::Disabled
                     // A STYLEREF reads where this pass laid its headings.
                     && self.style_ref_style_ids.borrow().is_empty()
@@ -25503,7 +25614,8 @@ where
                     let draw_replay = should_draw_cached_replay;
                     if draw_replay {
                         if cache_start_page == self.deferred_cached_draw_page {
-                            Self::replay_cached_draw_commands(
+                            Self::replay_cached_draw_commands_unless(
+                                replay_outside_band,
                                 &self.host.painter(),
                                 &mut self.deferred_cached_draw_commands,
                                 &entry.commands,
@@ -25512,7 +25624,8 @@ where
                             )
                             .map_err(PainterError::into_js_value)?;
                         } else {
-                            Self::execute_cached_draw_commands_with_font_state(
+                            Self::execute_cached_draw_commands_unless(
+                                replay_outside_band,
                                 &self.host.painter(),
                                 &entry.commands,
                                 0.0,
@@ -25670,7 +25783,8 @@ where
 
                                 if draw_replay {
                                     if cache_start_page == self.deferred_cached_draw_page {
-                                        Self::replay_cached_draw_commands(
+                                        Self::replay_cached_draw_commands_unless(
+                                            replay_outside_band,
                                             &self.host.painter(),
                                             &mut self.deferred_cached_draw_commands,
                                             &entry.commands,
@@ -25679,7 +25793,8 @@ where
                                         )
                                         .map_err(PainterError::into_js_value)?;
                                     } else {
-                                        Self::execute_cached_draw_commands_with_font_state(
+                                        Self::execute_cached_draw_commands_unless(
+                                            replay_outside_band,
                                             &self.host.painter(),
                                             &entry.commands,
                                             0.0,
@@ -25779,7 +25894,8 @@ where
 
                             if draw_replay {
                                 if cache_start_page == self.deferred_cached_draw_page {
-                                    Self::replay_cached_draw_commands(
+                                    Self::replay_cached_draw_commands_unless(
+                                        replay_outside_band,
                                         &self.host.painter(),
                                         &mut self.deferred_cached_draw_commands,
                                         &entry.commands,
@@ -25788,7 +25904,8 @@ where
                                     )
                                     .map_err(PainterError::into_js_value)?;
                                 } else {
-                                    Self::execute_cached_draw_commands_with_font_state(
+                                    Self::execute_cached_draw_commands_unless(
+                                        replay_outside_band,
                                         &self.host.painter(),
                                         &entry.commands,
                                         0.0,
@@ -25953,7 +26070,8 @@ where
                             // If we previously skipped drawing cached paragraphs on this page,
                             // flush them now so the bitmap includes all content.
                             if cache_start_page == self.deferred_cached_draw_page {
-                                Self::replay_cached_draw_commands(
+                                Self::replay_cached_draw_commands_unless(
+                                    replay_outside_band,
                                     &self.host.painter(),
                                     &mut self.deferred_cached_draw_commands,
                                     &entry.commands,
@@ -25962,7 +26080,8 @@ where
                                 )
                                 .map_err(PainterError::into_js_value)?;
                             } else {
-                                Self::execute_cached_draw_commands_with_font_state(
+                                Self::execute_cached_draw_commands_unless(
+                                    replay_outside_band,
                                     &self.host.painter(),
                                     &entry.commands,
                                     y_offset,
@@ -26060,7 +26179,8 @@ where
 
                     if draw_replay {
                         if cache_start_page == self.deferred_cached_draw_page {
-                            Self::replay_cached_draw_commands(
+                            Self::replay_cached_draw_commands_unless(
+                                replay_outside_band,
                                 &self.host.painter(),
                                 &mut self.deferred_cached_draw_commands,
                                 &entry.commands,
@@ -26069,7 +26189,8 @@ where
                             )
                             .map_err(PainterError::into_js_value)?;
                         } else {
-                            Self::execute_cached_draw_commands_with_font_state(
+                            Self::execute_cached_draw_commands_unless(
+                                replay_outside_band,
                                 &self.host.painter(),
                                 &entry.commands,
                                 y_offset,
@@ -30149,8 +30270,10 @@ where
 
         if let (true, Some(render_hash)) = (cache_eligible, cache_render_hash) {
             const EPS: f64 = 0.001;
-            // Only cache when paragraph rendering stays on the same page/column.
-            if self.current_page_number == cache_start_page
+            // Only cache when paragraph rendering stays on the same page/column,
+            // and never with a selection highlight in the commands.
+            if !self.inline_selection_reaches(paragraph_index)
+                && self.current_page_number == cache_start_page
                 && self.column_index == cache_start_column
                 && (self.page_offset_y - cache_start_page_offset_y).abs() < EPS
             {
