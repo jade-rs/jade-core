@@ -10171,6 +10171,34 @@ where
         if deleted || run_props.and_then(|props| props.strike).unwrap_or(false) {
             self.draw_table_strike_line(context, x, y, width, line_height, resolved.as_ref());
         }
+        if let Some(mark) = run_props
+            .and_then(|props| props.emphasis.as_deref())
+            .and_then(super::parse_emphasis_mark)
+            .filter(|_| {
+                jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            })
+        {
+            let font_size_pt = self
+                .resolve_applied_run_style_cached(run_props)
+                .font_size_pt;
+            self.draw_emphasis_marks(
+                context,
+                x,
+                text_y,
+                0.0,
+                0.0,
+                width,
+                font_size_pt,
+                text,
+                &steps,
+                mark,
+                resolved.as_ref(),
+                None,
+            )
+            .map_err(PainterError::into_js_value)?;
+            self.reset_font_state();
+        }
         if run_props.and_then(|props| props.underline).unwrap_or(false) {
             self.draw_table_underline_line(context, x, y, width, line_height, resolved.as_ref());
         }
@@ -24044,6 +24072,25 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
                         paragraph_style,
                         line_height,
                     );
+            }
+            if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !paragraph_style.exact_line_spacing
+                && wrapped.segments.iter().any(|segment| {
+                    segment
+                        .properties
+                        .as_deref()
+                        .is_some_and(|properties| properties.emphasis.is_some())
+                })
+            {
+                if let Some((ascent, _)) = wrapped.font_box_px() {
+                    let advance = line.advance(line_height, false);
+                    let baseline = line.word_baseline_offset.unwrap_or(ascent);
+                    if let Some(room) = wrapped.windows_emphasis_room(advance, baseline - ascent) {
+                        line.word_baseline_offset = Some(baseline + room.baseline_shift);
+                        line.min_advance = advance + room.line_extra;
+                    }
+                }
             }
             line
         })

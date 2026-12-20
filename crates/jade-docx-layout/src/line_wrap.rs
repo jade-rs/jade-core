@@ -5379,6 +5379,15 @@ pub struct WrappedLine {
     pub hyphen: Option<LineHyphen>,
 }
 
+/// Room Word for Windows makes for `w:em` marks on a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowsEmphasisRoom {
+    /// What the line grows by, in px.
+    pub line_extra: f64,
+    /// How far the text moves down (above zero) or up, in px.
+    pub baseline_shift: f64,
+}
+
 /// The painted hyphen at a hyphenation break.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineHyphen {
@@ -5567,6 +5576,8 @@ impl WrappedLine {
             label_ascent,
         );
         let first_band = style.first_content_band(lines.len());
+        let windows_marks = style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !style.exact_line_spacing;
         let mut total = 0.0;
         let mut band_height = 0.0_f64;
         for (index, line) in lines.iter().enumerate() {
@@ -5629,6 +5640,14 @@ impl WrappedLine {
                     _ => height.max(content_height),
                 }
             };
+            let advance = if windows_marks {
+                advance
+                    + line
+                        .windows_emphasis_room(advance, 0.0)
+                        .map_or(0.0, |room| room.line_extra)
+            } else {
+                advance
+            };
             if !style.line_shares_float_band(index) {
                 total += band_height + style.skipped_float_height_before(index, height);
                 band_height = advance;
@@ -5637,6 +5656,60 @@ impl WrappedLine {
             }
         }
         total + band_height
+    }
+
+    /// Word for Windows sets a quarter of a line's text height aside for
+    /// `w:em` marks, above the text or (`underDot`) below it: 3.4pt for
+    /// 10.5pt MS Mincho, 10.7pt for 24pt Yu Mincho, blank characters and
+    /// smaller runs' marks included. Leading the line already has from its
+    /// spacing or grid covers it when large enough; otherwise the line grows
+    /// by the whole quarter (Word 16.0.19127.20936). An exact height never
+    /// changes. `top_leading` is the leading above the text.
+    pub fn windows_emphasis_room(
+        &self,
+        line_height_px: f64,
+        top_leading: f64,
+    ) -> Option<WindowsEmphasisRoom> {
+        let (mut above, mut below) = (false, false);
+        for segment in &self.segments {
+            match segment
+                .properties
+                .as_deref()
+                .and_then(|properties| properties.emphasis.as_deref())
+            {
+                None | Some("none") => {}
+                Some("underdot") => below = true,
+                Some(_) => above = true,
+            }
+        }
+        if !above && !below {
+            return None;
+        }
+        let (ascent, descent) = self.line_box_px(true)?;
+        let content = ascent + descent;
+        if content <= 0.0 || line_height_px <= 0.0 {
+            return None;
+        }
+        // A multiple below one narrows the room with the text.
+        let quarter = content.min(line_height_px) * 0.25;
+        let room = quarter * f64::from(u8::from(above) + u8::from(below));
+        if line_height_px - content >= room - 0.02 {
+            let mut shift = 0.0;
+            if above {
+                shift += (quarter - top_leading).max(0.0);
+            }
+            if below {
+                shift -= quarter.min(top_leading.max(0.0));
+            }
+            return Some(WindowsEmphasisRoom {
+                line_extra: 0.0,
+                baseline_shift: shift,
+            });
+        }
+        Some(WindowsEmphasisRoom {
+            line_extra: room,
+            baseline_shift: if above { quarter } else { 0.0 },
+        })
     }
 
     fn line_box_px(&self, include_objects: bool) -> Option<(f64, f64)> {
@@ -33042,6 +33115,46 @@ mod tests {
             .clusters
             .iter()
             .all(|cluster| (cluster.width < 13.9) == (cluster.text == "の")));
+    }
+
+    #[test]
+    fn windows_emphasis_marks_take_a_quarter_of_the_text_height() {
+        let line = |mark: &str| {
+            let text = "あ";
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    emphasis: Some(Rc::from(mark)),
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            let mut line = windows_lines(text, &[run], 100.0, |_| {}).remove(0);
+            for cluster in &mut line.clusters {
+                let layout = cluster.layout.as_mut().unwrap();
+                layout.font_ascent = Some(15.0);
+                layout.font_descent = Some(5.0);
+            }
+            line
+        };
+        let room = |mark: &str, height: f64, above: f64| {
+            let room = line(mark).windows_emphasis_room(height, above).unwrap();
+            (room.line_extra, room.baseline_shift)
+        };
+        // Single spacing: the line grows.
+        assert_eq!(room("dot", 20.0, 0.0), (5.0, 5.0));
+        assert_eq!(room("underdot", 20.0, 0.0), (5.0, 0.0));
+        // Too little leading is left as it is, enough is used.
+        assert_eq!(room("dot", 23.0, 0.0), (5.0, 5.0));
+        assert_eq!(room("dot", 30.0, 0.0), (0.0, 5.0));
+        assert_eq!(room("underdot", 30.0, 0.0), (0.0, 0.0));
+        // An `atLeast` line has its leading above the text, a grid line half.
+        assert_eq!(room("dot", 30.0, 10.0), (0.0, 0.0));
+        assert_eq!(room("underdot", 30.0, 10.0), (0.0, -5.0));
+        assert_eq!(room("dot", 26.0, 3.0), (0.0, 2.0));
+        assert_eq!(room("underdot", 26.0, 3.0), (0.0, -3.0));
+        // A multiple below one.
+        assert_eq!(room("dot", 16.0, 0.0), (4.0, 4.0));
+        assert!(line("none").windows_emphasis_room(20.0, 0.0).is_none());
     }
 
     #[test]

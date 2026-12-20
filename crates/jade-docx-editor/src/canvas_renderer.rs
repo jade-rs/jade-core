@@ -34039,6 +34039,43 @@ where
         } else {
             line_heights
         };
+        // `w:em` marks can make a line taller: what each line grows by.
+        let emphasis_extras = (paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !paragraph_style.exact_line_spacing
+            && run_styles.iter().any(|run| {
+                run.properties
+                    .as_deref()
+                    .is_some_and(|properties| properties.emphasis.is_some())
+            }))
+        .then(|| {
+            lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| {
+                    let height = line_heights
+                        .as_ref()
+                        .map_or(line_height, |heights| heights[index]);
+                    line.windows_emphasis_room(height, 0.0)
+                        .map_or(0.0, |room| room.line_extra)
+                })
+                .collect::<Vec<_>>()
+        });
+        let line_heights = match &emphasis_extras {
+            Some(extras) => Some(line_height_cache::LineHeights::Fresh(
+                extras
+                    .iter()
+                    .enumerate()
+                    .map(|(index, extra)| {
+                        line_heights
+                            .as_ref()
+                            .map_or(line_height, |heights| heights[index])
+                            + extra
+                    })
+                    .collect(),
+            )),
+            None => line_heights,
+        };
         let band_height = |band: usize| {
             let start = band_starts[band];
             let end = band_starts.get(band + 1).copied().unwrap_or(lines.len());
@@ -35402,7 +35439,10 @@ where
             }
             let line_height = line_heights
                 .as_ref()
-                .map_or(line_height, |heights| heights[line_index]);
+                .map_or(line_height, |heights| heights[line_index])
+                - emphasis_extras
+                    .as_ref()
+                    .map_or(0.0, |extras| extras[line_index]);
             let hidden_page_break_paragraph_end = line_index > 0
                 && matches!(lines[line_index - 1].break_kind, LineBreakKind::Page)
                 && matches!(wrapped_line.break_kind, LineBreakKind::ParagraphEnd)
@@ -35950,6 +35990,16 @@ where
                     extra_above
                         + (line_height - extra_above - content_height).max(0.0) * top_leading_share
                 }
+            };
+            let (top_leading, line_box_height) = match emphasis_extras
+                .as_ref()
+                .and_then(|_| wrapped_line.windows_emphasis_room(line_height, top_leading))
+            {
+                Some(room) => (
+                    top_leading + room.baseline_shift,
+                    line_box_height + room.line_extra,
+                ),
+                None => (top_leading, line_box_height),
             };
             // jade-docx-layout planned this line on the band of the previous
             // one (text continues past a `bothSides` float): reuse its top.
@@ -49261,6 +49311,19 @@ where
         if centers.is_empty() {
             return Ok(());
         }
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return self.draw_windows_emphasis_marks(
+                context,
+                (start_x, baseline_y),
+                &centers,
+                font_size_pt,
+                mark,
+                color,
+                commands_out,
+            );
+        }
 
         let radius = emphasis_mark_radius(font_size_pt);
         let font_px = points_to_px(font_size_pt);
@@ -49308,6 +49371,75 @@ where
             self.reset_fill_style_state();
         }
 
+        Ok(())
+    }
+
+    /// Word for Windows sets emphasis marks as characters of the text's size
+    /// in fonts of its own ([`EmphasisMark::windows_glyph`]), whatever the
+    /// run's font and weight.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_windows_emphasis_marks<P: Painter>(
+        &self,
+        context: &P,
+        origin: (f64, f64),
+        centers: &[f64],
+        font_size_pt: f32,
+        mark: EmphasisMark,
+        color: &str,
+        mut commands_out: Option<&mut Vec<DrawCommand>>,
+    ) -> Result<(), P::Error> {
+        let glyph = mark.windows_glyph();
+        let em = points_to_px(font_size_pt);
+        let font: Rc<str> = Rc::from(format!("{font_size_pt}pt \"{}\"", glyph.family));
+        let y = origin.1 + glyph.rise_em * em;
+        if mark.is_below() {
+            self.mark_band_ink_below_lines();
+        }
+        let draw_now = self.should_draw_current_page_for_render();
+        if draw_now {
+            context.set_text_baseline("alphabetic");
+            self.set_font_if_changed_rc(context, &font);
+            context.set_fill_style_str(color);
+        }
+        let style = commands_out.is_some().then(|| CmdTextStyle {
+            font_size_pt,
+            letter_spacing_px: 0.0,
+            text_scale_x: 1.0,
+            enable_pair_kerning: false,
+            literal_soft_hyphen: false,
+            baseline_shift_px: 0.0,
+            strike: false,
+            underline: false,
+            shadow: false,
+            outline: false,
+            emboss: false,
+            imprint: false,
+            font_descriptor_latin_ascii: Rc::clone(&font),
+            font_descriptor_latin_hansi: Rc::clone(&font),
+            font_descriptor_east_asia: Rc::clone(&font),
+            font_descriptor_complex: font,
+            font_hint: None,
+            fill_color: Rc::from(color),
+            highlight_color: None,
+            effects: None,
+        });
+        for center in centers {
+            let x = origin.0 + center - glyph.ink_center_em * em;
+            if draw_now {
+                context.fill_text(glyph.text, x, y)?;
+            }
+            if let (Some(buf), Some(style)) = (commands_out.as_deref_mut(), &style) {
+                buf.push(DrawCommand::Text {
+                    text: Rc::from(glyph.text),
+                    x,
+                    y,
+                    style: style.clone(),
+                });
+            }
+        }
+        if draw_now {
+            self.reset_fill_style_state();
+        }
         Ok(())
     }
 
@@ -56597,6 +56729,34 @@ impl EmphasisMark {
     /// True when the mark is a solid disc (versus an open ring).
     fn is_filled(self) -> bool {
         !matches!(self, EmphasisMark::Circle)
+    }
+}
+
+/// The character Word for Windows sets as an emphasis mark.
+struct WindowsEmphasisGlyph {
+    text: &'static str,
+    family: &'static str,
+    /// Where its ink is centred from its origin, in em.
+    ink_center_em: f64,
+    /// Its baseline below (above zero) the text's, in em.
+    rise_em: f64,
+}
+
+impl EmphasisMark {
+    /// As recorded from Word 16.0.19127.20936 at 8 to 36pt.
+    fn windows_glyph(self) -> WindowsEmphasisGlyph {
+        let (text, family, ink_center_em, rise_em) = match self {
+            Self::Dot => ("\u{ff0e}", "MS Mincho", 0.169, -1.005),
+            Self::Comma => ("\u{3001}", "MS Mincho", 0.169, -1.005),
+            Self::Circle => ("\u{2da}", "Batang", 0.157, -0.287),
+            Self::UnderDot => ("\u{ff0e}", "SimSun", 0.2, 0.385),
+        };
+        WindowsEmphasisGlyph {
+            text,
+            family,
+            ink_center_em,
+            rise_em,
+        }
     }
 }
 
@@ -64468,7 +64628,13 @@ mod tests {
 
     #[test]
     fn numbering_emphasis_marks_reach_paint_and_cached_replay() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
         use jade_painter::recording::Op;
+        // Word for Windows sets characters instead (the next test).
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         for (value, expected) in [
             (Some("dot"), Some(EmphasisMark::Dot)),
             (Some("comma"), Some(EmphasisMark::Comma)),
@@ -64578,6 +64744,68 @@ mod tests {
                 assert_eq!(text, label);
             }
         }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_emphasis_marks_reach_paint_and_cached_replay_as_characters() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        use jade_painter::recording::Op;
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // 12pt is 16px: the baselines Word 16.0.19127 records for the marks.
+        for (mark, text, y) in [
+            (EmphasisMark::Dot, "\u{ff0e}", 40.0 - 16.08),
+            (EmphasisMark::Comma, "\u{3001}", 40.0 - 16.08),
+            (EmphasisMark::Circle, "\u{2da}", 40.0 - 4.592),
+            (EmphasisMark::UnderDot, "\u{ff0e}", 40.0 + 6.16),
+        ] {
+            let (renderer, painter) = recording_renderer();
+            let mut commands = Vec::new();
+            renderer
+                .draw_windows_emphasis_marks(
+                    &painter,
+                    (10.0, 40.0),
+                    &[8.0, 24.0],
+                    12.0,
+                    mark,
+                    "#345678",
+                    Some(&mut commands),
+                )
+                .unwrap();
+            let left = 10.0 - mark.windows_glyph().ink_center_em * 16.0;
+            let commands = commands.into();
+            for replay in [false, true] {
+                if replay {
+                    painter.clear();
+                    <CanvasRenderer>::replay_cached_draw_commands(
+                        &painter,
+                        &mut Vec::new(),
+                        &commands,
+                        0.0,
+                        false,
+                    )
+                    .unwrap();
+                }
+                let painted: Vec<_> = painter
+                    .ops()
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::FillText(text, x, y) => Some((text.clone(), *x, *y)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(painted.len(), 2, "{mark:?}, replay={replay}");
+                for ((painted, x, painted_y), center) in painted.iter().zip([8.0, 24.0]) {
+                    assert_eq!(painted, text);
+                    assert!((x - left - center).abs() < 1e-6, "{mark:?} {x}");
+                    assert!((painted_y - y).abs() < 1e-6, "{mark:?} {painted_y}");
+                }
+            }
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]
