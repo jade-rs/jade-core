@@ -6153,14 +6153,32 @@ impl WrappedLine {
         shares
     }
 
-    /// Windows Word excludes trailing spaces even on the final line.
+    /// Windows Word excludes trailing spaces even on the final line, and
+    /// counts the character spacing (`w:spacing`) after the last character:
+    /// a right-aligned line expanded by 1pt ends 1pt before the edge and one
+    /// condensed by 1pt 1pt past it; a centred line moves by half of that.
+    /// `natural_advance` ends at the last character's own advance.
     pub fn alignment_width_px(
         &self,
         natural_advance: f64,
         platform: crate::line_metrics::WordLayoutPlatform,
     ) -> f64 {
         if platform == crate::line_metrics::WordLayoutPlatform::Windows {
-            (natural_advance - trailing_whitespace_width(&self.clusters)).max(0.0)
+            let last_character_spacing = self
+                .clusters
+                .iter()
+                .rev()
+                .find(|cluster| !cluster.is_whitespace)
+                .and_then(|cluster| {
+                    self.segments.iter().rev().find(|segment| {
+                        segment.start <= cluster.start && cluster.end <= segment.end
+                    })
+                })
+                .and_then(|segment| segment.properties.as_deref())
+                .and_then(|properties| properties.char_spacing)
+                .map_or(0.0, |spacing| f64::from(spacing) * 96.0 / 72.0);
+            (natural_advance - trailing_whitespace_width(&self.clusters) + last_character_spacing)
+                .max(0.0)
         } else {
             natural_advance
         }
@@ -26668,6 +26686,45 @@ mod tests {
             );
             let actual = units(WordLayoutPlatform::Mac, grapheme, advance, scale);
             assert!((actual - mac).abs() < 1e-6, "{grapheme} {scale}: {actual}");
+        }
+    }
+
+    /// Word 16.0.19127.20936 for Windows: right-aligned text expanded by 1pt
+    /// ends 1pt before the edge, condensed by 1pt 1pt past it.
+    #[test]
+    fn windows_alignment_counts_the_last_characters_spacing() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let ctx = TestContext::new(2.0);
+        let text = "AB ";
+        for (spacing, expected) in [(Some(0.75_f32), 5.0), (Some(-0.75), 3.0), (None, 4.0)] {
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    char_spacing: spacing,
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            let lines = wrap_text_into_lines(
+                &ctx,
+                text,
+                &[run],
+                0.0,
+                &ParagraphStyle::default(),
+                0,
+                500.0,
+            )
+            .unwrap();
+            assert_eq!(lines.len(), 1);
+            let trailing: f64 = lines[0].clusters[2].width;
+            // The natural advance ends at the last character's own advance.
+            assert_eq!(
+                lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Windows),
+                expected
+            );
+            assert_eq!(
+                lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Mac),
+                4.0 + trailing
+            );
         }
     }
 
