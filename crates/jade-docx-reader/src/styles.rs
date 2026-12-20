@@ -816,6 +816,7 @@ impl StylesPart {
             paragraph_style_id.and_then(|style_id| self.resolve_run_properties(style_id))
         {
             merge_style_run_properties(&mut resolved, &paragraph_props);
+            self.keep_default_toggles(&mut resolved, &paragraph_props);
             has_any = true;
         }
 
@@ -824,6 +825,7 @@ impl StylesPart {
             .and_then(|style_id| self.resolve_character_run_properties(style_id))
         {
             merge_style_run_properties(&mut resolved, &character_props);
+            self.keep_default_toggles(&mut resolved, &character_props);
             has_any = true;
         }
 
@@ -854,6 +856,23 @@ impl StylesPart {
             }
         }
         has_any.then_some(resolved)
+    }
+
+    /// The document default of a toggle property is no level of its own for
+    /// Windows Word: a style that repeats it changes nothing, and one that
+    /// differs from it switches the text. [`merge_style_run_properties`] has
+    /// just switched `resolved` by every toggle `style` turns on, so switch it
+    /// once more for each toggle the defaults turn on.
+    #[inline]
+    fn keep_default_toggles(&self, resolved: &mut RunProperties, style: &RunProperties) {
+        if let Some(defaults) = self.doc_default_run_properties() {
+            if run_toggles_any_on(defaults)
+                && crate::word_platform::word_layout_platform()
+                    == crate::word_platform::WordLayoutPlatform::Windows
+            {
+                switch_default_toggles(resolved, style, defaults);
+            }
+        }
     }
 
     fn resolve_style_run_properties(
@@ -899,6 +918,15 @@ impl StylesPart {
             return None;
         }
 
+        // Windows Word takes a toggle property from the nearest style of the
+        // chain that sets it: a bold style based on a bold one is bold.
+        let merge = if crate::word_platform::word_layout_platform()
+            == crate::word_platform::WordLayoutPlatform::Windows
+        {
+            merge_run_properties_override
+        } else {
+            merge_style_run_properties
+        };
         let mut resolved = RunProperties::default();
         let mut has_any = false;
         for style in overflow_chain
@@ -908,7 +936,7 @@ impl StylesPart {
             .chain(inline_chain[..inline_len].iter().rev().flatten().copied())
         {
             if let Some(run_props) = style.run_properties.as_ref() {
-                merge_style_run_properties(&mut resolved, run_props);
+                merge(&mut resolved, run_props);
                 has_any = true;
             }
         }
@@ -3156,6 +3184,59 @@ fn merge_style_run_properties(target: &mut RunProperties, source: &RunProperties
     target.vanish = toggles[11].or(target.vanish);
 }
 
+/// The twelve toggle properties of `$properties`, in one order.
+macro_rules! run_toggles {
+    ($properties:expr) => {
+        [
+            $properties.bold,
+            $properties.bold_complex,
+            $properties.italic,
+            $properties.italic_complex,
+            $properties.caps,
+            $properties.small_caps,
+            $properties.strike,
+            $properties.outline,
+            $properties.shadow,
+            $properties.emboss,
+            $properties.imprint,
+            $properties.vanish,
+        ]
+    };
+}
+
+fn run_toggles_any_on(properties: &RunProperties) -> bool {
+    run_toggles!(properties).contains(&Some(true))
+}
+
+#[cold]
+fn switch_default_toggles(
+    resolved: &mut RunProperties,
+    style: &RunProperties,
+    defaults: &RunProperties,
+) {
+    let style = run_toggles!(style);
+    let defaults = run_toggles!(defaults);
+    let toggles = [
+        &mut resolved.bold,
+        &mut resolved.bold_complex,
+        &mut resolved.italic,
+        &mut resolved.italic_complex,
+        &mut resolved.caps,
+        &mut resolved.small_caps,
+        &mut resolved.strike,
+        &mut resolved.outline,
+        &mut resolved.shadow,
+        &mut resolved.emboss,
+        &mut resolved.imprint,
+        &mut resolved.vanish,
+    ];
+    for (index, toggle) in toggles.into_iter().enumerate() {
+        if style[index].is_some() && defaults[index] == Some(true) {
+            *toggle = toggle.map(|value| !value);
+        }
+    }
+}
+
 /// Merges `source` run properties into `target`, with `source` values taking
 /// precedence over existing `target` values when both are present.
 pub fn merge_run_properties_override(target: &mut RunProperties, source: &RunProperties) {
@@ -4681,6 +4762,7 @@ mod tests {
     #[test]
     fn ruby_guide_character_styles_keep_chain_toggles_and_direct_overrides() {
         use crate::document::{RubyAnnotation, RubyGuideRun};
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
         let styles = StylesPart::from_xml(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="30"/></w:rPr></w:rPrDefault></w:docDefaults>
             <w:style w:type="character" w:styleId="Parent"><w:rPr><w:b/><w:i/><w:color w:val="FF0000"/><w:sz w:val="16"/></w:rPr></w:style>
@@ -4709,6 +4791,15 @@ mod tests {
             ..Default::default()
         };
         let original = direct.clone();
+        // Word for Mac switches the parent's bold off again; Windows Word
+        // takes the nearest style of the chain.
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = styles
+            .resolve_effective_run_properties(None, Some(&direct))
+            .unwrap();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mac = mac.ruby.unwrap().guide_runs[0].properties.take().unwrap();
+        assert_eq!((mac.bold, mac.italic), (Some(false), Some(true)));
         let resolved = styles
             .resolve_effective_run_properties(None, Some(&direct))
             .unwrap();
@@ -4721,7 +4812,7 @@ mod tests {
                 first.font_size,
                 first.color.as_deref()
             ),
-            (Some(false), Some(true), Some(8.0), Some("#FF0000"))
+            (Some(true), Some(true), Some(8.0), Some("#FF0000"))
         );
         assert_eq!(first.style.as_deref(), Some("Child"));
         let second = guide[1].properties.as_deref().unwrap();

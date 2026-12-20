@@ -1,9 +1,28 @@
+use jade_docx_reader::word_platform::{set_word_layout_platform, WordLayoutPlatform};
 use jade_docx_reader::{RunProperties, StylesPart};
+
+/// Word for Mac switches the toggles of every style in a chain. Windows Word
+/// takes a chain's nearest value, and a level switches the text only where it
+/// differs from the document default.
+fn toggled(
+    platform: WordLayoutPlatform,
+    default: bool,
+    base: bool,
+    child: bool,
+    character: bool,
+) -> bool {
+    match platform {
+        WordLayoutPlatform::Mac => default ^ base ^ child ^ character,
+        WordLayoutPlatform::Windows => default ^ (child ^ default) ^ (character ^ default),
+    }
+}
 
 macro_rules! check_toggle {
     ($name:ident, $tag:literal, $field:ident) => {
 #[test]
 fn $name() {
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+    set_word_layout_platform(platform);
     for default in [false, true] {
         for base in [false, true] {
             for child in [false, true] {
@@ -23,12 +42,13 @@ fn $name() {
                             ..Default::default()
                         };
                         let resolved = styles.resolve_effective_run_properties(Some("Child"), Some(&properties)).unwrap();
-                        assert_eq!(resolved.$field, Some(direct.unwrap_or(default ^ base ^ child ^ character)),
-                            "defaults={default}, base={base}, child={child}, character={character}, direct={direct:?}");
+                        assert_eq!(resolved.$field, Some(direct.unwrap_or(toggled(platform, default, base, child, character))),
+                            "{platform:?}: defaults={default}, base={base}, child={child}, character={character}, direct={direct:?}");
                     }
                 }
             }
         }
+    }
     }
 }
     };

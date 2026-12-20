@@ -67397,8 +67397,19 @@ mod tests {
             }
             writer.finish().unwrap().into_inner()
         }
-        for role in ["header", "footer"] {
-            for variant in ["default", "first", "even"] {
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, role, variant) in [
+            (WordLayoutPlatform::Mac, "header", "default"),
+            (WordLayoutPlatform::Mac, "footer", "even"),
+            (WordLayoutPlatform::Windows, "header", "default"),
+            (WordLayoutPlatform::Windows, "header", "first"),
+            (WordLayoutPlatform::Windows, "header", "even"),
+            (WordLayoutPlatform::Windows, "footer", "default"),
+            (WordLayoutPlatform::Windows, "footer", "first"),
+            (WordLayoutPlatform::Windows, "footer", "even"),
+        ] {
+            set_word_layout_platform(platform);
+            {
                 for (named, cycle) in [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)] {
                     for mode in [1, 2] {
                         let original = package(0, named, cycle);
@@ -67497,6 +67508,9 @@ mod tests {
                         let path = host.hf_part_path_for_reference(&reference).unwrap();
                         let xml = host.read_xml_part_content(&path).unwrap();
                         let ids = attribute_values_of(&xml, "pStyle", "val");
+                        // The import may keep the story's own form of a style.
+                        let strong = attribute_values_of(&xml, "rStyle", "val");
+                        assert_eq!(strong.len(), 1);
                         assert_eq!(ids.len(), if cycle == 2 { 3 } else { 2 });
                         for (index, id) in ids.iter().enumerate() {
                             for direct in [
@@ -67528,8 +67542,14 @@ mod tests {
                                         direct.as_ref(),
                                     )
                                     .unwrap();
+                                let imported = direct.clone().map(|mut direct| {
+                                    if direct.style.is_some() {
+                                        direct.style = Some(strong[0].as_str().into());
+                                    }
+                                    direct
+                                });
                                 let actual = styles
-                                    .resolve_effective_run_properties(Some(id), direct.as_ref())
+                                    .resolve_effective_run_properties(Some(id), imported.as_ref())
                                     .unwrap();
                                 assert_eq!(
                                     actual.bold.unwrap_or(false),
