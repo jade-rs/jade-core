@@ -48457,8 +48457,17 @@ where
         let plan = self.build_numbering_layout::<true>(&arena, text, style, context, ink_bounds)?;
         // distance measures from the right edge of a margin line number to
         // the column's text margin. The shared glyph plan owns its width.
+        // Word for Windows keeps that distance in a margin too narrow for
+        // the number, which then starts left of the page.
         let position = if context.margin_line_number {
-            ((position.0 - plan.width).max(2.0), position.1)
+            let x = position.0 - plan.width;
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                (x, position.1)
+            } else {
+                (x.max(2.0), position.1)
+            }
         } else {
             position
         };
@@ -61561,6 +61570,39 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(line_number_to_display(1, &settings), Some(first));
+        }
+    }
+
+    /// Word for Windows 16.0.19127 with an 18pt left margin: the number
+    /// "1", 6pt wide and 18pt left of the text, is drawn at -6pt.
+    #[test]
+    fn windows_margin_line_number_keeps_its_distance_in_a_narrow_margin() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        for (platform, start) in [
+            (WordLayoutPlatform::Windows, -10.0),
+            (WordLayoutPlatform::Mac, 2.0),
+        ] {
+            set_word_layout_platform(platform);
+            let (mut renderer, _painter) = recording_renderer();
+            renderer.auxiliary_story_capture_mode = AuxiliaryStoryCaptureMode::Auxiliary;
+            renderer
+                .draw_line_number(1, 100.0, 24.0, &mut None, 0, 24.0)
+                .unwrap();
+            let captured = renderer.auxiliary_story_debug_lines();
+            assert!(
+                (captured[0].line.start_x - start).abs() < 1e-9,
+                "{platform:?}: {}",
+                captured[0].line.start_x
+            );
         }
     }
 
