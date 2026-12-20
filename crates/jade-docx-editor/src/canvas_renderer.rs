@@ -37038,6 +37038,7 @@ where
             line_layout.allowed_trailing_overflow_width = line_layout
                 .allowed_trailing_overflow_width
                 .max(hanging_float_mark)
+                .max(wrapped_line.windows_hang_px(paragraph_style, line_width, available_for_line))
                 .max(
                     wrapped_line
                         .authored_tab_overhang_px(base_x + first_line_offset, available_for_line),
