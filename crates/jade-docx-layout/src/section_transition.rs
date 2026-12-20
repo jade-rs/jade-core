@@ -1,4 +1,5 @@
-use crate::line_metrics::{word_layout_platform, WordLayoutPlatform};
+// The reader's setting: the document core shares this file without the layout engine.
+use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
 
 /// Default page geometry used when section settings omit an attribute.
 pub const DEFAULT_PAGE_WIDTH_PT: f32 = 595.0;
@@ -236,7 +237,7 @@ pub fn section_start_number(section_type: SectionBreakType, start: usize) -> usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::line_metrics::set_word_layout_platform;
+    use jade_docx_reader::word_platform::set_word_layout_platform;
 
     #[test]
     fn a_folded_sheet_carries_half_pages() {

@@ -359,8 +359,8 @@ impl WordDocument {
         // Windows Word takes the nearest value of a paragraph style's chain as
         // it is. There the character and table styles compare with the
         // document default, so theirs change sides with it.
-        let windows = jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let windows = jade_docx_reader::word_platform::word_layout_platform()
+            == jade_docx_reader::word_platform::WordLayoutPlatform::Windows;
         let mut changed_defaults = Vec::new();
         for name in [
             "w:b",
