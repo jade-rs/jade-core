@@ -240,6 +240,17 @@ fn collect_coordinates() {
             }
         }
     }
+    if windows {
+        // Word's EMF holds the hyphens its automatic hyphenation adds.
+        glyphs.extend(snapshot.line_hyphens.iter().map(|hyphen| {
+            json!([
+                hyphen.page + 1,
+                "-",
+                hyphen.x * 0.75,
+                hyphen.baseline * 0.75
+            ])
+        }));
+    }
     let mut result = json!({"input_sha256": input_sha256, "render_input_sha256": render_input_sha256, "password_provided": password_file.is_some(), "page_count": doc.page_count(), "table_glyph_projection": if unclipped_tables {"unclipped"} else if painted_table_headers {"painted-headers"} else {"visible"}, "glyphs": glyphs, "fonts": faces.iter().map(|f| json!({"family": f.family, "path": f.path, "index": f.index, "weight": f.weight, "italic": f.italic})).collect::<Vec<_>>()});
     if let Some(lines) = detailed_lines {
         result["line_details"] = lines;

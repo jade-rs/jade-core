@@ -1407,6 +1407,15 @@ pub struct AuxiliaryStoryLineDebug {
     pub line: LayoutLineDebug,
 }
 
+/// A hyphen automatic hyphenation painted at the end of a line. It has no
+/// character in the document, so no captured line holds a glyph for it.
+#[derive(Clone, Debug, Serialize)]
+pub struct LineHyphenDebug {
+    pub page: usize,
+    pub x: f64,
+    pub baseline: f64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FullLayoutDebugSnapshot {
     pub page_count: usize,
@@ -1415,6 +1424,7 @@ pub struct FullLayoutDebugSnapshot {
     pub complete: bool,
     pub body_lines: Vec<LayoutLineDebug>,
     pub auxiliary_lines: Vec<AuxiliaryStoryLineDebug>,
+    pub line_hyphens: Vec<LineHyphenDebug>,
     pub objects: Vec<ObjectDebugInfo>,
     /// Rendered text-box regions and the paragraph range registered by each
     /// region. This identifies missing diagnostic lines within rendered boxes;
@@ -5978,6 +5988,8 @@ where
     auxiliary_story_capture_mode: AuxiliaryStoryCaptureMode,
     capture_painted_table_headers: bool,
     auxiliary_story_debug_lines: Vec<AuxiliaryStoryLineDebug>,
+    /// The line-end hyphens painted during a full capture.
+    line_hyphen_debug: RefCell<Vec<LineHyphenDebug>>,
     /// Mirrors `SectionProperties::title_page` from the default section.
     title_page: bool,
     /// Mirrors `DocumentSettings::even_and_odd_headers`.
@@ -12755,6 +12767,7 @@ where
             auxiliary_story_capture_mode: AuxiliaryStoryCaptureMode::Disabled,
             capture_painted_table_headers: false,
             auxiliary_story_debug_lines: Vec::new(),
+            line_hyphen_debug: RefCell::new(Vec::new()),
             title_page: false,
             even_and_odd_headers: false,
             section_header_footers: Vec::new(),
@@ -37994,6 +38007,13 @@ where
                         .and_then(|cluster| cluster.layout.as_ref())
                         .map_or(0.0, |layout| layout.glyph_box_width - hyphen.width);
                     let hyphen_x = *start_x + last_step.x_offset + letter.max(0.0);
+                    if wrapped_line
+                        .clusters
+                        .last()
+                        .is_some_and(|cluster| cluster.text != "\u{ad}")
+                    {
+                        self.capture_line_hyphen(hyphen_x, text_y);
+                    }
                     let hyphen_step = [PlannedGlyphLayoutStep {
                         text_start: 0,
                         text_end: 1,
@@ -50859,6 +50879,17 @@ where
         self.capture_full_layout_debug_with_table_projection(true, true)
     }
 
+    /// Records a painted automatic hyphen for a full capture.
+    fn capture_line_hyphen(&self, x: f64, baseline: f64) {
+        if self.auxiliary_story_capture_mode == AuxiliaryStoryCaptureMode::Full {
+            self.line_hyphen_debug.borrow_mut().push(LineHyphenDebug {
+                page: self.current_page_number.saturating_sub(1),
+                x,
+                baseline,
+            });
+        }
+    }
+
     fn capture_full_layout_debug_with_table_projection(
         &mut self,
         clip_table_glyphs: bool,
@@ -50882,7 +50913,9 @@ where
         self.disable_seek_replay_once = true;
 
         self.table_picture_debug_regions.clear();
+        self.line_hyphen_debug.borrow_mut().clear();
         let result = self.rerender_with_cached_state();
+        let line_hyphens = self.line_hyphen_debug.take();
         let table_pictures = std::mem::take(&mut self.table_picture_debug_regions);
         let snapshot = result.map(|()| {
             let (source_text_stories, source_surface_indices_complete) =
@@ -50986,6 +51019,7 @@ where
                 page_count: self.page_count(),
                 complete: self.last_layout_complete(),
                 body_lines,
+                line_hyphens,
                 known_uncaptured_stories: self
                     .known_uncaptured_stories(self.page_count(), &auxiliary_lines),
                 auxiliary_lines,

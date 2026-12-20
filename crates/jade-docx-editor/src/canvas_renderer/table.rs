@@ -9886,6 +9886,9 @@ where
         let y = text_y
             + self.table_run_baseline_shift(line, run_props)
             + line.text_alignment_shift(last.start);
+        if paragraph.text.get(last.start..last.end) != Some("\u{ad}") {
+            self.capture_line_hyphen(x, y);
+        }
         context
             .fill_text("-", x, y)
             .map_err(PainterError::into_js_value)?;
