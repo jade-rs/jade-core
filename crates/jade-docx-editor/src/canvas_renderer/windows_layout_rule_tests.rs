@@ -360,3 +360,26 @@ fn cell_widths_replace_a_stale_fixed_grid() {
     assert_near(&steps(WINDOWS), &[75.0, 150.0]);
     assert_near(&steps(MAC), &[100.0, 100.0]);
 }
+
+/// Without a `w:tblW`, `w:tblCellSpacing` widens the table and leaves every
+/// cell its `w:tcW`.
+#[test]
+fn cell_spacing_widens_a_table_of_automatic_width() {
+    let steps = |platform, width: &str, spacing: u32, widths: &[u32]| {
+        let properties = format!(r#"{width}<w:tblCellSpacing w:w="{spacing}" w:type="dxa"/>"#);
+        let body = table(&properties, 4, &[texts(widths, "ABC")]);
+        origins(platform, &body, "", "ABC")
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect::<Vec<_>>()
+    };
+    assert_near(&steps(WINDOWS, "", 60, &[2000; 3]), &[106.0; 2]);
+    assert_near(
+        &steps(WINDOWS, "", 120, &[1500, 3000, 2000]),
+        &[87.0, 162.0],
+    );
+    // An absolute width keeps the table and narrows the cells instead.
+    let fixed = r#"<w:tblW w:w="6000" w:type="dxa"/>"#;
+    assert_near(&steps(WINDOWS, fixed, 60, &[2000; 3]), &[98.0; 2]);
+    assert!(steps(MAC, "", 60, &[2000; 3])[0] < 101.0);
+}

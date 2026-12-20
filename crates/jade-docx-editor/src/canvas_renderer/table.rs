@@ -13382,6 +13382,26 @@ impl WindowsPositiveSpacingGrid {
         })
     }
 
+    /// The width of a table whose cells keep `widths` between the gutters.
+    fn widened_width(&self, widths: &[f64]) -> f64 {
+        widths.iter().sum::<f64>() + 2.0 * (widths.len() + 1) as f64 * self.spacing
+    }
+
+    /// Without a `w:tblW` to share, every cell keeps its own width and the
+    /// gutters widen the table: 156pt cells with 3pt spacing stand 162pt
+    /// apart, and 75 and 150pt ones with 6pt spacing 87 and 162pt.
+    fn widen(&self, widths: &mut [f64]) -> f64 {
+        let width = self.widened_width(widths);
+        let slot_scale = spacing_slot_scale(width, self.spacing, 0.0, 0.0, 0.0, 0.0);
+        if !width.is_finite() || slot_scale <= f64::EPSILON {
+            return widths.iter().sum();
+        }
+        for column in widths.iter_mut() {
+            *column = (*column + 2.0 * self.spacing) / slot_scale;
+        }
+        width
+    }
+
     fn adjust(&self, widths: &mut [f64], unbreakable: Option<&[f64]>) {
         let width: f64 = widths.iter().sum();
         if !width.is_finite() || width <= f64::EPSILON || widths.len() != self.chrome.len() {
@@ -14160,7 +14180,7 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
     if matches!(mode, TableLayoutMode::Fixed) {
         // Fixed layout deliberately ignores cell contents. Avoid a full-table
         // measurement pass that cannot affect the declared grid.
-        let table_width = apply_table_layout_width_with_content_constraints(
+        let mut table_width = apply_table_layout_width_with_content_constraints(
             column_widths,
             available_width,
             mode,
@@ -14170,7 +14190,11 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
         if let Some(grid) =
             WindowsPositiveSpacingGrid::resolve(table, column_widths.len(), default_padding_x)
         {
-            grid.adjust(column_widths, None);
+            if table_has_automatic_width(table) {
+                table_width = grid.widen(column_widths);
+            } else {
+                grid.adjust(column_widths, None);
+            }
         }
         return Ok((table_width, NaturalParagraphLayoutCache::default()));
     }
@@ -14340,6 +14364,13 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
         &content_widths.preferred,
     );
     if let Some(grid) = &content_widths.positive_spacing_grid {
+        if table_has_automatic_width(table)
+            && table_cells_have_absolute_widths(table)
+            && grid.widened_width(column_widths) <= available_width
+        {
+            let table_width = grid.widen(column_widths);
+            return Ok((table_width, content_widths.natural_paragraph_layouts));
+        }
         grid.adjust(column_widths, Some(&content_widths.unbreakable));
     }
     Ok((table_width, content_widths.natural_paragraph_layouts))
@@ -14461,6 +14492,23 @@ fn word_stale_grid_cell_widths(table: &Table, column_count: usize) -> Option<Vec
                 .is_none_or(|grid| (grid - cell).abs() > cell * 0.05)
         });
     stale.then_some(cell_widths)
+}
+
+/// Whether `table` declares neither an absolute nor a percentage `w:tblW`.
+fn table_has_automatic_width(table: &Table) -> bool {
+    table.style.get("width").is_none_or(|width| {
+        let width = width.trim();
+        !width.ends_with("pt") && !width.ends_with('%')
+    })
+}
+
+/// Whether every cell of `table` gives an absolute `w:tcW`.
+fn table_cells_have_absolute_widths(table: &Table) -> bool {
+    table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .all(cell_has_absolute_preferred_width)
 }
 
 fn word_mac_sizes_without_grid(table: &Table, column_count: usize) -> bool {
@@ -20090,7 +20138,16 @@ pub(crate) fn windows_nested_resize_grid(
         };
         let default_x = table_default_horizontal_padding_px(table, WordLayoutPlatform::Windows);
         if let Some(spaced) = WindowsPositiveSpacingGrid::resolve(table, count, default_x) {
-            spaced.adjust(&mut widths, None);
+            if depth == 0
+                && table_has_automatic_width(table)
+                && (resolve_table_layout_mode(table) == TableLayoutMode::Fixed
+                    || table_cells_have_absolute_widths(table)
+                        && spaced.widened_width(&widths) <= available)
+            {
+                spaced.widen(&mut widths);
+            } else {
+                spaced.adjust(&mut widths, None);
+            }
         }
         let row = &table.rows[row_index];
         let cell = &row.cells[cell_index];
