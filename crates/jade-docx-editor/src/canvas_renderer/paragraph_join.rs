@@ -25,7 +25,9 @@
 //! alignment, indents, tab stops, numbering, borders, line spacing and the
 //! space after. Only the space before and `w:pageBreakBefore` come from the
 //! first paragraph that shows text; a paragraph hidden with its mark leaves
-//! nothing. A next paragraph that starts a page keeps its own line. A group
+//! nothing. A next paragraph that starts a page keeps its own line. Every
+//! numbered paragraph of the group counts in its list, though only the last
+//! one's number shows. A group
 //! whose earlier paragraphs wrap past its first line is approximated: Word
 //! gives every line starting in them the first-line indent and that space
 //! before, and sizes each line by the paragraph it ends in.
@@ -43,6 +45,8 @@ pub(super) struct ParagraphJoin {
     /// Content hash of each member, as `find_first_changed_paragraph` reads
     /// the layout cache.
     member_hashes: Vec<ContentHash>,
+    /// List and level of the members whose numbers count without showing.
+    counted_numbering: Vec<(String, u32)>,
 }
 
 /// The joined paragraph being rendered.
@@ -241,6 +245,15 @@ where
         } else {
             first_shown
         };
+        // The last member's number shows with the joined paragraph.
+        let counted_numbering = members[..members.len() - 1]
+            .iter()
+            .filter(|member| joined_by_hidden_text && !Self::paragraph_is_entirely_deleted(member))
+            .filter_map(|member| {
+                let numbering = member.properties.as_ref()?.numbering.as_ref()?;
+                Some((numbering.id.clone()?, numbering.level?))
+            })
+            .collect();
         let mut properties = formatting.properties.clone();
         if let Some(props) = properties.as_mut() {
             props.mark_revision = None;
@@ -319,6 +332,7 @@ where
             merged,
             member_runs,
             member_hashes,
+            counted_numbering,
         });
     }
 
@@ -385,6 +399,22 @@ where
         }
         let join = self.paragraph_join.take()?;
         let members = join.member_hashes.len();
+        if let Some(numbering_part) = numbering_part {
+            for (num_id, level) in &join.counted_numbering {
+                let Some(abstract_num_id) = numbering_part.abstract_num_id(num_id) else {
+                    continue;
+                };
+                numbering_counter.initialize_ancestor_levels(Some(numbering_part), num_id, *level);
+                numbering_counter.increment_with(
+                    Some(numbering_part),
+                    num_id,
+                    abstract_num_id,
+                    *level,
+                    numbering_part.start_value(num_id, *level),
+                    numbering_part.has_start_override(num_id, *level),
+                );
+            }
+        }
         self.joined_render = Some(JoinedRender {
             member_offsets: vec![None; join.member_runs.len()],
             member_runs: join.member_runs,
