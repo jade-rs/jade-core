@@ -1739,10 +1739,19 @@ pub fn windows_char_grid_pitch_pt(
 /// 001`, 42.96pt wide in 12pt Times New Roman, starts 3.82pt into four
 /// 12.6486pt pitches, and ` Latin words ` between kana starts 6.1pt into
 /// six. The stretch a line wraps in stays as it is, so every line of a
-/// wrapped paragraph but its last starts at the paragraph's edge. A tab that
-/// follows a stretch gives up the width added before it and still ends at
-/// its stop.
-fn centre_runs_in_char_pitches(lines: &mut [WrappedLine], pitch: f64) {
+/// wrapped paragraph but its last starts at the paragraph's edge.
+///
+/// A tab starts where the pitches of the text before it end and runs to a
+/// pitch: a left or default stop moves up to the next one, counted from the
+/// text margin, so with 14.18pt pitches the 36pt stop is at 42.55pt and the
+/// 72pt stop at 85.09pt. A centre, right or decimal stop stays where it is
+/// and aligns the text after it as that text is centred in its pitches.
+fn centre_runs_in_char_pitches(
+    lines: &mut [WrappedLine],
+    pitch: f64,
+    paragraph_style: &ParagraphStyle,
+    base_x: f64,
+) {
     if !(pitch.is_finite() && pitch > 0.0) {
         return;
     }
@@ -1753,61 +1762,137 @@ fn centre_runs_in_char_pitches(lines: &mut [WrappedLine], pitch: f64) {
                 .as_ref()
                 .is_some_and(|layout| layout.script != ScriptCategory::EastAsia)
     };
-    for line in lines {
+    for (line_index, line) in lines.iter_mut().enumerate() {
         let wraps = line.break_kind == LineBreakKind::Soft;
-        let mut start = 0;
-        while start < line.clusters.len() {
-            if !in_stretch(&line.clusters[start]) {
-                start += 1;
-                continue;
-            }
-            let end = line.clusters[start..]
+        let tab_base = paragraph_style.line_base_x(base_x, line_index);
+        let margin = tab_base + paragraph_style.tab_origin_offset;
+        // Where the line has come to, and where it had before any pitch.
+        let mut cursor = tab_base + paragraph_style.line_indent(line_index);
+        let mut natural = cursor;
+        // The space the pitches of the stretch after a tab add around it.
+        let padding_of = |clusters: &[InlineCluster], start: usize| -> (usize, f64, f64) {
+            let end = clusters[start..]
                 .iter()
                 .position(|cluster| !in_stretch(cluster))
-                .map_or(line.clusters.len(), |length| start + length);
-            let stretch_start = start;
-            start = end;
-            if wraps && end == line.clusters.len() {
-                break;
+                .map_or(clusters.len(), |length| start + length);
+            if end == start || (wraps && end == clusters.len()) {
+                return (end, 0.0, 0.0);
             }
-            let width: f64 = line.clusters[stretch_start..end]
+            let width: f64 = clusters[start..end]
                 .iter()
                 .map(|cluster| cluster.width)
                 .sum();
             let (leading, trailing) = centre_in_char_cells(width, pitch);
-            let added = leading + trailing;
-            if added <= 0.0 {
+            (end, leading, trailing)
+        };
+        // An absolute position tab keeps the place its own rules gave it.
+        let stops_tabs = paragraph_style
+            .positional_tabs
+            .as_ref()
+            .is_none_or(|tabs| tabs.is_empty());
+        let mut start = 0;
+        while start < line.clusters.len() {
+            if stops_tabs && line.clusters[start].kind == InlineClusterKind::Tab {
+                let width = line.clusters[start].width;
+                let natural_end = natural + width;
+                let (target, alignment, _) = find_next_tab_stop(
+                    paragraph_style,
+                    tab_base,
+                    cursor,
+                    &paragraph_style.tab_stops,
+                );
+                let (_, leading, trailing) = padding_of(&line.clusters, start + 1);
+                let end = match alignment {
+                    TabAlignment::Left => {
+                        margin + ((target - margin) / pitch - 1e-6).ceil() * pitch
+                    }
+                    TabAlignment::Right => natural_end - leading - trailing,
+                    _ => natural_end - leading,
+                }
+                .max(cursor);
+                let tab_start = line.clusters[start].start;
+                line.clusters[start].width = end - cursor;
+                let mut tab_end = tab_start + 1;
+                if let Some(stop) = line
+                    .tab_stops
+                    .iter_mut()
+                    .find(|stop| stop.start_offset == tab_start)
+                {
+                    stop.start_x = cursor;
+                    stop.end_x = end;
+                    tab_end = stop.end_offset;
+                }
+                // The text after a tab is drawn past the gap its segment leads with.
+                if let Some(segment) = line
+                    .segments
+                    .iter_mut()
+                    .find(|segment| segment.start >= tab_end)
+                {
+                    segment.leading_width += end - cursor - width;
+                }
+                cursor = end;
+                natural = natural_end;
+                start += 1;
                 continue;
             }
-            // A tab too narrow to give the width up keeps the text as it is.
-            if let Some(tab) = line.clusters.get(end) {
-                if tab.kind == InlineClusterKind::Tab {
-                    if tab.width < added {
-                        continue;
-                    }
-                    let tab_start = tab.start;
-                    line.clusters[end].width -= added;
-                    if let Some(stop) = line
-                        .tab_stops
-                        .iter_mut()
-                        .find(|stop| stop.start_offset == tab_start)
-                    {
-                        stop.start_x += added;
-                    }
+            if !in_stretch(&line.clusters[start]) {
+                cursor += line.clusters[start].width;
+                natural += line.clusters[start].width;
+                start += 1;
+                continue;
+            }
+            let (end, leading, trailing) = padding_of(&line.clusters, start);
+            let width: f64 = line.clusters[start..end]
+                .iter()
+                .map(|cluster| cluster.width)
+                .sum();
+            cursor += width + leading + trailing;
+            natural += width;
+            if leading + trailing > 0.0 {
+                let first = &mut line.clusters[start];
+                first.width += leading;
+                if let Some(layout) = first.layout.as_mut() {
+                    layout.leading_advance += leading;
+                }
+                let last = &mut line.clusters[end - 1];
+                last.width += trailing;
+                if let Some(layout) = last.layout.as_mut() {
+                    layout.glyph_box_width += trailing;
                 }
             }
-            let first = &mut line.clusters[stretch_start];
-            first.width += leading;
-            if let Some(layout) = first.layout.as_mut() {
-                layout.leading_advance += leading;
-            }
-            let last = &mut line.clusters[end - 1];
-            last.width += trailing;
-            if let Some(layout) = last.layout.as_mut() {
-                layout.glyph_box_width += trailing;
-            }
+            start = end;
         }
     }
+}
+
+/// Moves a paragraph's indents to the character pitch of a Word for Windows
+/// `snapToChars` grid. Word 16.0.19127.20936 starts every line at a pitch,
+/// the next one at or past the line's indent from the text margin: with 12pt
+/// pitches a 13pt left indent starts its lines at 24pt, and a 15pt left
+/// indent with a 15pt first-line indent starts the first line at 36pt.
+/// `x` is the paragraph's indented base as
+/// [`apply_paragraph_indent_with_char_unit`] left it.
+pub fn snap_paragraph_indent_to_char_pitch(
+    x: &mut f64,
+    paragraph_style: &mut ParagraphStyle,
+    pitch: f64,
+) {
+    if !(pitch.is_finite() && pitch > 0.0) {
+        return;
+    }
+    let snap = |indent: f64| {
+        if indent > 1e-6 {
+            (indent / pitch - 1e-6).ceil() * pitch
+        } else {
+            indent
+        }
+    };
+    let left = -paragraph_style.tab_origin_offset;
+    let first = left + paragraph_style.first_line_indent;
+    let snapped_left = snap(left);
+    *x += snapped_left - left;
+    paragraph_style.tab_origin_offset = -snapped_left;
+    paragraph_style.first_line_indent = snap(first) - snapped_left;
 }
 
 /// The space before and after an advance of `core_advance` centred in the
@@ -12283,7 +12368,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .doc_grid_char_pitch_px
         .filter(|_| paragraph_style.doc_grid_snap_to_chars)
     {
-        centre_runs_in_char_pitches(&mut lines, pitch);
+        centre_runs_in_char_pitches(&mut lines, pitch, paragraph_style, base_x);
     }
     compress_justified_word_spaces_to_available_width::<C, SHAPE_ARABIC>(
         ctx,
@@ -34467,6 +34552,116 @@ mod tests {
         assert_eq!(wrapped.len(), 2);
         assert!((wrapped[0][0] - 6.0).abs() < 1e-9, "{wrapped:?}");
         assert_eq!(wrapped[1], [13.0, 6.0, 13.0]);
+    }
+
+    /// Word for Windows 16.0.19127.20936 on a `snapToChars` grid: a tab
+    /// starts after the pitches of the text before it, a left or default
+    /// stop moves up to a pitch, and a right stop keeps its place.
+    #[test]
+    fn windows_char_pitch_moves_tabs_to_the_pitch() {
+        let ctx = VariableWidthContext::new(6.0, 10.0);
+        let style = |pitch: f64, stops: &[(&str, f32)]| ParagraphStyle {
+            doc_grid_snap_to_chars: true,
+            doc_grid_char_pitch_px: Some(pitch),
+            default_tab_width: 48.0,
+            tab_stops: resolve_tab_stops(
+                &stops
+                    .iter()
+                    .map(|&(kind, position)| TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(position),
+                        leader: None,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+            ..ParagraphStyle::default()
+        };
+        let widths = |text: &str, style: &ParagraphStyle| -> Vec<f64> {
+            let runs = vec![make_run(text)];
+            let lines =
+                wrap_text_into_lines(&ctx, text, &runs, 0.0, style, 0, 400.0).expect("wrap");
+            assert_eq!(lines.len(), 1);
+            // The text after a tab is drawn past its segment's leading gap.
+            let tabs: f64 = lines[0]
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.kind == InlineClusterKind::Tab)
+                .map(|cluster| cluster.width)
+                .sum();
+            let gaps: f64 = lines[0]
+                .segments
+                .iter()
+                .map(|segment| segment.leading_width)
+                .sum();
+            assert!((tabs - gaps).abs() < 1e-9, "{tabs} {gaps}");
+            lines[0]
+                .clusters
+                .iter()
+                .map(|cluster| cluster.width)
+                .collect()
+        };
+        let close = |actual: Vec<f64>, expected: &[f64]| {
+            assert_eq!(actual.len(), expected.len(), "{actual:?}");
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-6, "{actual:?} {expected:?}");
+            }
+        };
+
+        // `abc` takes two 16px pitches; the tab runs from them to the 48px stop.
+        close(
+            widths("abc\tde", &style(16.0, &[])),
+            &[13.0, 6.0, 13.0, 16.0, 8.0, 8.0],
+        );
+        // 20px pitches: the 48px stop moves up to the third pitch, 60px.
+        close(
+            widths("abc\tde", &style(20.0, &[])),
+            &[7.0, 6.0, 7.0, 40.0, 10.0, 10.0],
+        );
+        // The four pitches of `abcdefghi` end past the 37.5pt stop (50px),
+        // which the tab then misses: it runs on to the default stop at 96px.
+        close(
+            widths("abcdefghi\tx", &style(16.0, &[("left", 37.5)]))[8..].to_vec(),
+            &[11.0, 32.0, 16.0],
+        );
+        // A right stop at 90pt (120px) stays: `bcd` ends its two pitches there.
+        close(
+            widths("a\tbcd", &style(16.0, &[("right", 90.0)])),
+            &[16.0, 72.0, 13.0, 6.0, 13.0],
+        );
+    }
+
+    /// Word for Windows 16.0.19127.20936 starts the lines of a paragraph on
+    /// a `snapToChars` grid at the pitch at or after their indent.
+    #[test]
+    fn windows_char_pitch_moves_indents_up_to_the_pitch() {
+        let snapped = |left: f64, first: f64, pitch: f64| {
+            let mut style = ParagraphStyle {
+                tab_origin_offset: -left,
+                first_line_indent: first,
+                ..ParagraphStyle::default()
+            };
+            let mut x = 100.0 + left;
+            snap_paragraph_indent_to_char_pitch(&mut x, &mut style, pitch);
+            (
+                ((x - 100.0) * 1e6).round() / 1e6,
+                ((x - 100.0 + style.first_line_indent) * 1e6).round() / 1e6,
+                (style.tab_origin_offset * 1e6).round() / 1e6,
+            )
+        };
+        // (left, first line) from the margin, and the tab origin's offset.
+        assert_eq!(snapped(0.0, 0.0, 12.0), (0.0, 0.0, 0.0));
+        assert_eq!(snapped(3.0, 0.0, 12.0), (12.0, 12.0, -12.0));
+        assert_eq!(snapped(36.0, 0.0, 12.0), (36.0, 36.0, -36.0));
+        assert_eq!(snapped(13.0, 0.0, 12.0), (24.0, 24.0, -24.0));
+        // The first line snaps as a whole: 15pt + 15pt is three pitches.
+        assert_eq!(snapped(15.0, 15.0, 12.0), (24.0, 36.0, -24.0));
+        assert_eq!(snapped(0.0, 5.0, 12.0), (0.0, 12.0, 0.0));
+        // A hanging first line: 36pt - 10pt is three pitches too.
+        assert_eq!(snapped(36.0, -10.0, 12.0), (36.0, 36.0, -36.0));
+        assert_eq!(snapped(26.0, -26.0, 12.0), (36.0, 0.0, -36.0));
+        // A negative indent stays where it is.
+        assert_eq!(snapped(-7.0, 0.0, 12.0), (-7.0, -7.0, 7.0));
     }
 
     #[test]

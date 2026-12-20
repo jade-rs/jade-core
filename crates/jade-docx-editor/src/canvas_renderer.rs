@@ -26560,6 +26560,27 @@ where
             snap_characters_to_grid,
         );
         paragraph_style.doc_grid_char_pitch_px = self.windows_char_grid_pitch_px(&paragraph_style);
+        if let Some(pitch) = paragraph_style.doc_grid_char_pitch_px {
+            // Word for Windows 16.0.19127.20936 sets every paragraph of a
+            // `snapToChars` grid from the left, whatever its alignment, and
+            // starts its lines at a character pitch.
+            if !paragraph_style.bidi {
+                paragraph_style.alignment.clear();
+                let numbered = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.numbering.as_ref())
+                    .and_then(Numbering::list_id)
+                    .is_some();
+                if !numbered {
+                    jade_docx_layout::line_wrap::snap_paragraph_indent_to_char_pitch(
+                        &mut x,
+                        &mut paragraph_style,
+                        pitch,
+                    );
+                }
+            }
+        }
         paragraph_style.word_grid_line_sizing =
             jade_docx_layout::line_metrics::WordGridLineSizing::new(
                 spacing_ref,
