@@ -650,6 +650,9 @@ struct CollectedCellFloats {
 #[derive(Clone, Debug)]
 struct CellNumbering {
     left_inset: f64,
+    /// How far a label taller than the text lowers the first line
+    /// ([`CanvasRenderer::windows_tall_label_ascent`]).
+    tall_label_extra: f64,
     style: ParagraphStyle,
     marker: PendingNumberingRender,
 }
@@ -3106,10 +3109,36 @@ where
                             left_inset,
                             &mut style,
                         )? {
+                            let label_size = props
+                                .numbering
+                                .as_ref()
+                                .and_then(|numbering| {
+                                    numbering_part
+                                        .get_level_info(numbering.list_id()?, numbering.level?)
+                                })
+                                .and_then(|level| level.run_props.as_ref()?.font_size);
+                            let tall_label_extra = if label_size.is_some()
+                                && style.word_platform
+                                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                                && !style.exact_line_spacing
+                                && style.word_grid_line_sizing.is_none()
+                                && style.word_proportional_line_sizing.is_none()
+                                && style.word_minimum_cell_line_height_px.is_none()
+                                && self
+                                    .paragraph_numbering_fallback_props(paragraph)
+                                    .and_then(|props| props.font_size)
+                                    .is_none_or(|text| label_size.is_some_and(|size| size > text))
+                            {
+                                self.windows_tall_label_ascent(paragraph, &marker)
+                                    .map_or(0.0, |(_, extra)| extra)
+                            } else {
+                                0.0
+                            };
                             config.paragraph_numbering.insert(
                                 paragraph.as_ref() as *const Paragraph as usize,
                                 Rc::new(CellNumbering {
                                     left_inset,
+                                    tall_label_extra,
                                     style,
                                     marker,
                                 }),
@@ -19821,7 +19850,8 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         };
                         // Adjacent paragraph margins collapse to their maximum;
                         // the preceding block has already reserved its after space.
-                        cell_paragraph.spacing_before = (before - previous_after).max(0.0);
+                        cell_paragraph.spacing_before = (before - previous_after).max(0.0)
+                            + numbering.map_or(0.0, |numbering| numbering.tall_label_extra);
                         cell_paragraph.spacing_after = after;
                         if let Some(borders) = paragraph
                             .properties

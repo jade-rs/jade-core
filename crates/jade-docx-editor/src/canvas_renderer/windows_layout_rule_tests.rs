@@ -407,3 +407,73 @@ fn cell_spacing_widens_a_table_of_automatic_width() {
     assert_near(&steps(WINDOWS, fixed, 60, &[2000; 3]), &[98.0; 2]);
     assert!(steps(MAC, "", 60, &[2000; 3])[0] < 101.0);
 }
+
+/// A label taller than its text lowers the first line by the difference of
+/// the two ascents, once, whatever the line spacing; its descent adds nothing.
+#[test]
+fn a_tall_label_lowers_the_first_line() {
+    let list = |spacing: &str| {
+        let item = |mark| {
+            paragraph(
+                &format!(r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{spacing}"#),
+                mark,
+            )
+        };
+        [paragraph(spacing, "A"), item("B"), paragraph(spacing, "C")].concat()
+    };
+    let level = |size: u32| {
+        format!(
+            r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:sz w:val="{size}"/></w:rPr>"#
+        )
+    };
+    let wide = r#"<w:spacing w:line="360" w:lineRule="auto"/>"#;
+    for (size, spacing, steps) in [
+        (28, "", [15.7, 13.8]),
+        (36, "", [19.4, 13.8]),
+        (48, "", [25.0, 13.8]),
+        (24, "", [13.8, 13.8]),
+        (36, wide, [26.3, 20.7]),
+        (
+            36,
+            r#"<w:spacing w:line="480" w:lineRule="atLeast"/>"#,
+            [24.0, 24.0],
+        ),
+        (
+            36,
+            r#"<w:spacing w:line="280" w:lineRule="exact"/>"#,
+            [14.0, 14.0],
+        ),
+    ] {
+        assert_near(
+            &line_steps(WINDOWS, &list(spacing), &level(size), "ABC"),
+            &steps,
+        );
+    }
+}
+
+/// The same in a table cell, and for a paragraph without text.
+#[test]
+fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
+    let item = |mark| {
+        paragraph(
+            r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>"#,
+            mark,
+        )
+    };
+    let level =
+        r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:sz w:val="36"/></w:rPr>"#;
+    let cells = vec![
+        cell(3000, "", &[item("B"), paragraph("", "C")].concat()),
+        cell(3000, "", &paragraph("", "D")),
+    ];
+    let body = [table("", 0, &[cells]), paragraph("", "E")].concat();
+    assert_near(
+        &line_steps(WINDOWS, &body, level, "DBCE"),
+        &[5.6, 13.8, 13.8],
+    );
+    let empty = [paragraph("", "A"), item(""), item(""), paragraph("", "B")].concat();
+    assert_near(
+        &line_steps(WINDOWS, &empty, level, "A12B"),
+        &[19.4, 19.4, 13.8],
+    );
+}

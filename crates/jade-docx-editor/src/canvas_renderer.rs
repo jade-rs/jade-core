@@ -26813,6 +26813,7 @@ where
         let render_deleted_number = render_changes && paragraph_deleted;
         let mut numbering_first_line_offset = 0.0_f64;
         let mut pending_numbering: Option<PendingNumberingRender> = None;
+        let mut windows_tall_label = false;
 
         if let Some(props) = &paragraph.properties {
             if let Some(numbering) = &props.numbering {
@@ -26876,6 +26877,17 @@ where
                             level_info.as_ref().and_then(|info| info.run_props.clone()),
                             paragraph_fallback_run_props.as_ref(),
                         );
+                        windows_tall_label = paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                            && level_info
+                                .as_ref()
+                                .and_then(|info| info.run_props.as_ref()?.font_size)
+                                .is_some_and(|label| {
+                                    paragraph_fallback_run_props
+                                        .as_ref()
+                                        .and_then(|props| props.font_size)
+                                        .is_none_or(|text| label > text)
+                                });
                         let suffix_space = level_info
                             .as_ref()
                             .is_some_and(|info| info.suffix.as_deref() == Some("space"));
@@ -27114,6 +27126,22 @@ where
                 )?;
                 paragraph_style.numbering_border_box =
                     Some(((-top).max(0.0), (top + height).max(0.0)));
+            }
+            // Grid and minimum spacing take the label's ascent on their own
+            // paths.
+            if windows_tall_label
+                && paragraph_style.numbering_border_box.is_none()
+                && paragraph_style.word_grid_line_sizing.is_none()
+                && paragraph_style.word_proportional_line_sizing.is_none()
+            {
+                if let Some(numbering) = pending_numbering
+                    .as_ref()
+                    .filter(|numbering| numbering.picture.is_none())
+                {
+                    paragraph_style.numbering_border_box = self
+                        .windows_tall_label_ascent(paragraph, numbering)
+                        .map(|(label, extra)| (label, (line_height + extra - label).max(0.0)));
+                }
             }
         }
 
@@ -29970,7 +29998,12 @@ where
                     .unwrap_or(content_height)
                     .max(line_height)
             } else {
-                line_height
+                // A bare label taller than the mark: see
+                // `windows_tall_label_ascent`.
+                paragraph_style
+                    .numbering_border_box
+                    .filter(|_| windows_tall_label && !framed_numbering)
+                    .map_or(line_height, |(above, below)| above + below)
             };
             // An empty paragraph still owns a real line box. When it carries
             // `w:keepNext`, Word moves that line with the following paragraph's
@@ -48061,6 +48094,35 @@ where
             }
         }
         ascent
+    }
+
+    /// The ascent of a list label that stands taller than the text, and how
+    /// much taller it is. Word for Windows 16.0.19127 lowers the baseline by
+    /// that difference and adds it once to the line, whatever its `w:line`
+    /// multiple; the label's descent adds nothing. 12pt text moves down 1.9,
+    /// 5.7 and 11.2pt beside 14, 18 and 24pt labels.
+    fn windows_tall_label_ascent(
+        &self,
+        paragraph: &Paragraph,
+        numbering: &PendingNumberingRender,
+    ) -> Option<(f64, f64)> {
+        let label = self.numbering_first_line_ascent(numbering)?;
+        let run = paragraph.runs.iter().find(|run| !run.text.is_empty());
+        let props = match run {
+            Some(run) => self.effective_run_properties(paragraph, run.properties.as_ref()),
+            None => self.paragraph_numbering_fallback_props(paragraph),
+        };
+        let style = self.resolve_applied_run_style_cached(props.as_ref());
+        let grapheme = run
+            .and_then(|run| Self::first_grapheme(&run.text))
+            .unwrap_or("0");
+        let descriptor = style.resolved.descriptor_for_grapheme(
+            grapheme,
+            jade_docx_layout::line_wrap::classify_script(grapheme),
+        );
+        let text = jade_docx_layout::line_metrics::word_numbering_font_ascent_px(descriptor)?;
+        let extra = label - text;
+        (extra > 0.0).then_some((label, extra))
     }
 
     /// Content top offset and height of an empty paragraph's line. A numbered
