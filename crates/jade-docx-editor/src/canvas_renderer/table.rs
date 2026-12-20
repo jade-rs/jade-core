@@ -2316,6 +2316,7 @@ impl LayoutConfig {
                 .as_ref()
                 .and_then(|properties| properties.text_alignment.clone()),
             expand_lines_ending_in_breaks: self.expands_shift_return,
+            in_table_cell: true,
             ..Default::default()
         };
         if let Some(alignment) = paragraph
@@ -2610,6 +2611,7 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
             paragraph_style
                 .expand_lines_ending_in_breaks
                 .hash(&mut style_hasher);
+            paragraph_style.in_table_cell.hash(&mut style_hasher);
             for stop in &paragraph_style.tab_stops {
                 stop.position_pt.to_bits().hash(&mut style_hasher);
             }
@@ -2645,7 +2647,7 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
             base_offset,
             max_width.max(1.0),
         )?;
-        justify_table_wrapped_lines(&mut lines, max_width, paragraph_style);
+        align_table_wrapped_lines(&mut lines, max_width, paragraph_style);
         let lines: Rc<[WrappedLine]> = lines.into();
         if let (Some(cache), Some(key)) = (cache, key) {
             cache.borrow_mut().insert(key, Rc::clone(&lines));
@@ -2654,7 +2656,7 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
     }
 }
 
-fn justify_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style: &ParagraphStyle) {
+fn align_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style: &ParagraphStyle) {
     if jade_docx_layout::line_wrap::is_justified_alignment(&style.alignment) {
         for index in 0..lines.len() {
             if lines
@@ -2669,6 +2671,7 @@ fn justify_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style:
             );
         }
     }
+    jade_docx_layout::line_wrap::align_lines_on_cell_decimal_stop(lines, max_width, style);
 }
 
 fn layout_cached_horizontal_table_paragraph<P: Painter<Error: PainterError>>(
@@ -22631,7 +22634,7 @@ fn layout_horizontal_paragraph_with_run_styles_context_offset<C: LineWrapContext
         base_offset,
         max_width.max(1.0),
     )?;
-    justify_table_wrapped_lines(&mut wrapped, max_width, paragraph_style);
+    align_table_wrapped_lines(&mut wrapped, max_width, paragraph_style);
     Ok(horizontal_cell_paragraph_from_wrapped_lines(
         text,
         line_height,
@@ -25250,6 +25253,69 @@ mod tests {
             assert_eq!(ends.len(), 2, "{expand}");
             assert_eq!((ends[0] - 90.0).abs() < 0.001, expand, "{ends:?}");
             assert!(ends[1] < 60.0, "{expand}: {ends:?}");
+        }
+    }
+
+    #[test]
+    fn windows_cells_align_lines_on_their_only_decimal_tab_stop() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let context = FixedWidthWrapContext::new();
+        let stop = |kind: &str, points: f32| TabStop {
+            position: Some(points),
+            kind: Some(kind.into()),
+            leader: None,
+        };
+        // Digits are 10px wide; the stop stands at 60px.
+        let starts = |text: &str, stops: &[TabStop], alignment: &str, in_table_cell| {
+            let style = ParagraphStyle {
+                alignment: alignment.into(),
+                word_platform: WordLayoutPlatform::Windows,
+                tab_stops: resolve_tab_stops(stops),
+                in_table_cell,
+                ..ParagraphStyle::default()
+            };
+            let layout = layout_horizontal_paragraph_with_run_styles_context(
+                &context,
+                text,
+                100.0,
+                20.0,
+                &plain_text_run_styles(text),
+                &style,
+            )
+            .unwrap();
+            layout
+                .lines
+                .iter()
+                .map(|line| {
+                    line.glyphs
+                        .iter()
+                        .find(|glyph| text.get(glyph.start..glyph.end) != Some("\t"))
+                        .unwrap()
+                        .x
+                })
+                .collect::<Vec<_>>()
+        };
+        let decimal = [stop("decimal", 45.0)];
+        // A comma continues the number, a hyphen ends it.
+        assert!(starts("12,5", &decimal, "left", true)[0] < 30.0);
+        for (text, expected) in [
+            ("1.5", vec![50.0]),
+            ("12", vec![40.0]),
+            ("12-5", vec![40.0]),
+            ("\t1.5", vec![60.0]),
+            ("1.5\tx", vec![50.0]),
+            // The text never passes the cell's edge.
+            (".234567", vec![30.0]),
+            ("1.5\n12.5", vec![50.0, 40.0]),
+            ("1234567.5", vec![0.0]),
+        ] {
+            assert_eq!(starts(text, &decimal, "left", true), expected, "{text:?}");
+        }
+        assert_eq!(starts("1.5", &decimal, "left", false), [0.0]);
+        assert_eq!(starts("1.5", &decimal, "right", true), [0.0]);
+        for other in ["left", "decimal", "bar"] {
+            let stops = [stop(other, 15.0), stop("decimal", 45.0)];
+            assert_eq!(starts("1.5", &stops, "left", true), [0.0], "{other}");
         }
     }
 
@@ -34602,7 +34668,13 @@ mod tests {
         // The fixed-width context measures 10px per glyph and 5px per space.
         // Center and decimal stops follow Word's centring of the measured
         // run, a couple of px off the plain arithmetic, hence the tolerance;
-        // the default-stop fallback would land ~200px earlier.
+        // the default-stop fallback would land ~200px earlier. On Windows the
+        // lone decimal stop aligns the line's first text, and the tab after
+        // it has no width.
+        let decimal_x = match jade_docx_layout::line_metrics::word_layout_platform() {
+            jade_docx_layout::line_metrics::WordLayoutPlatform::Windows => points_to_px(216.0),
+            jade_docx_layout::line_metrics::WordLayoutPlatform::Mac => points_to_px(216.0) - 20.0,
+        };
         let cases: [(&str, f32, &str, f64, f64); 4] = [
             // (kind, position pt, text, expected x after the tab, tolerance)
             (
@@ -34614,7 +34686,7 @@ mod tests {
             ),
             ("left", 144.0, "a\tb", points_to_px(144.0), 0.01),
             ("center", 216.0, "a\tabcd", points_to_px(216.0) - 20.0, 3.0),
-            ("decimal", 216.0, "a\t12.5", points_to_px(216.0) - 20.0, 3.0),
+            ("decimal", 216.0, "a\t12.5", decimal_x, 3.0),
         ];
         for (kind, position, text, expected_x, tolerance) in cases {
             let paragraph = Paragraph {

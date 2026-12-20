@@ -326,6 +326,9 @@ pub struct ParagraphStyle {
     /// A justified line that ends in a manual line break is spread like any
     /// other: Word does so unless the document sets `doNotExpandShiftReturn`.
     pub expand_lines_ending_in_breaks: bool,
+    /// The paragraph stands in a table cell, where Word for Windows aligns
+    /// every line on a lone decimal tab stop (`cell_decimal_stop_px`).
+    pub in_table_cell: bool,
     pub east_asian_rules: EastAsianLineBreakingRules,
     pub enable_line_break_rules: bool,
     pub doc_grid_snap_to_chars: bool,
@@ -528,6 +531,7 @@ impl Default for ParagraphStyle {
             use_hanging_indent_tab_stop: true,
             right_tabs_end_at_column_edge: false,
             expand_lines_ending_in_breaks: false,
+            in_table_cell: false,
             east_asian_rules: EastAsianLineBreakingRules::default(),
             enable_line_break_rules: false,
             doc_grid_snap_to_chars: false,
@@ -995,6 +999,23 @@ impl ParagraphStyle {
         (offset > base_offset)
             .then(|| self.wrap_restart_at(offset, text, base_offset, entry, actual))
             .flatten()
+    }
+
+    /// The decimal stop on which Word for Windows aligns the lines of a table
+    /// cell without a tab character, from the paragraph's indented base. Word
+    /// 16.0.19127.20936 does so only when that stop is the paragraph's single
+    /// custom one: a second stop of any kind, even a bar, turns it off.
+    fn cell_decimal_stop_px(&self) -> Option<f64> {
+        if !self.in_table_cell {
+            return None;
+        }
+        let [stop] = self.tab_stops.as_slice() else {
+            return None;
+        };
+        (stop.alignment == TabAlignment::Decimal
+            && self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !self.bidi)
+            .then(|| self.tab_origin_offset + points_to_px(stop.position_pt))
     }
 
     fn has_aligned_tab_fields(&self) -> bool {
@@ -10528,6 +10549,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         && paragraph_style.float_line_segments.is_empty()
         && text.contains('\t')
         && paragraph_style.has_aligned_tab_fields();
+    let cell_decimal_stop = paragraph_style
+        .cell_decimal_stop_px()
+        .filter(|_| positional_tab_stops.is_none());
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
@@ -10812,6 +10836,42 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // Inflating a balanced-SBCS prefix can skip the next stop and
                 // move a fitting header segment onto another line on Windows.
                 let cursor_x = line_origin + current_width;
+                // A lone decimal stop already places the line of a table cell.
+                // Its first tab holds that distance until the line is complete
+                // (`align_lines_on_cell_decimal_stop`); no tab adds to it.
+                if let Some(stop) = cell_decimal_stop {
+                    let gap = if current_line_tab_stops.is_empty()
+                        && !is_end_alignment(&paragraph_style.alignment)
+                    {
+                        (stop - current_line_indent - decimal_prefix(&current_line_clusters))
+                            .min(current_available - current_width)
+                            .max(0.0)
+                    } else {
+                        0.0
+                    };
+                    current_line_tab_stops.push(TabStopSegment {
+                        start_offset: grapheme_start_abs,
+                        end_offset: grapheme_end_abs,
+                        start_x: cursor_x,
+                        end_x: cursor_x + gap,
+                        reanchor_after_picture_field: false,
+                        wraps_authored_picture_field: false,
+                        closed_for_final_mark: 0.0,
+                        legacy_metrics: None,
+                        legacy_authored: false,
+                        authored_field_end_x: None,
+                    });
+                    current_line_clusters.push(InlineCluster::tab(
+                        grapheme_start_abs,
+                        grapheme_end_abs,
+                        gap,
+                    ));
+                    current_width += gap;
+                    pending_leading_width += gap;
+                    buffer_start_abs = grapheme_end_abs;
+                    advance_state_across_runs = TextAdvanceState::default();
+                    continue;
+                }
                 // An absolute position tab goes to its own position, whatever
                 // the tab stops say.
                 let positional = positional_tab_stops.and_then(|_| {
@@ -14320,6 +14380,78 @@ fn find_next_tab_stop(
     let next_multiple = (offset / interval).floor() + 1.0;
     let position = tab_origin_x + next_multiple * interval;
     (position, TabAlignment::Left, TabLeader::None)
+}
+
+fn is_end_alignment(alignment: &str) -> bool {
+    matches!(alignment.trim(), "right" | "end")
+}
+
+/// Width of a cell line before its decimal point, after its first number when
+/// that has no point, or up to its first tab or its end.
+fn decimal_prefix(clusters: &[InlineCluster]) -> f64 {
+    let mut width = 0.0;
+    let mut number_end = None;
+    for cluster in clusters {
+        let digit = cluster.text.bytes().all(|byte| byte.is_ascii_digit());
+        if cluster.kind == InlineClusterKind::Tab
+            || cluster.text == "."
+            || (number_end.is_some() && !digit && cluster.text != ",")
+        {
+            break;
+        }
+        width += cluster.width;
+        if digit && cluster.inline_object.is_none() {
+            number_end = Some(width);
+        }
+    }
+    width
+}
+
+/// Word for Windows aligns every line of a table cell whose paragraph has one
+/// decimal stop and no other, with or without a tab character: the decimal
+/// point stands at the stop, as far as the text keeps inside the cell. The
+/// distance belongs to the line, which is then centred as a whole.
+pub fn align_lines_on_cell_decimal_stop(
+    lines: &mut [WrappedLine],
+    max_width: f64,
+    style: &ParagraphStyle,
+) {
+    let Some(stop) = style
+        .cell_decimal_stop_px()
+        .filter(|_| !is_end_alignment(&style.alignment))
+    else {
+        return;
+    };
+    for (index, line) in lines.iter_mut().enumerate() {
+        let shift = if let Some(tab) = line
+            .clusters
+            .iter_mut()
+            .find(|cluster| cluster.kind == InlineClusterKind::Tab)
+        {
+            if let Some(stop) = line.tab_stops.first_mut() {
+                stop.start_x = stop.end_x;
+            }
+            std::mem::take(&mut tab.width)
+        } else {
+            let indent = style.line_indent(index);
+            let width: f64 = line.clusters.iter().map(|cluster| cluster.width).sum();
+            let visible = width - trailing_whitespace_width(&line.clusters);
+            (stop - indent - decimal_prefix(&line.clusters))
+                .min(max_width - indent - style.right_indent - visible)
+                .max(0.0)
+        };
+        // A picture keeps its place: it has no text layout to move.
+        if let Some(first) = line
+            .clusters
+            .first_mut()
+            .filter(|cluster| cluster.kind == InlineClusterKind::Tab || cluster.layout.is_some())
+        {
+            first.width += shift;
+            if let Some(layout) = first.layout.as_mut() {
+                layout.leading_advance += shift;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
