@@ -504,6 +504,11 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
 
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
+/// `count` lines of 20pt; 32 of them fill a page to its last 8pt.
+fn filled(count: usize) -> String {
+    paragraph(EXACT, "x").repeat(count)
+}
+
 /// Text takes the space beside a floating table from 18pt on, and an anchor
 /// to the text column is one to the margins.
 #[test]
@@ -529,6 +534,20 @@ fn text_beside_a_floating_table_needs_eighteen_points() {
         origins(WINDOWS, &body("margin", 700), "", "T"),
         origins(WINDOWS, &body("text", 700), "", "T"),
     );
+}
+
+/// A table at the page foot narrows no line of the next page.
+#[test]
+fn a_table_at_the_page_foot_leaves_the_next_page_alone() {
+    let position = r#"<w:tblpPr w:vertAnchor="margin" w:horzAnchor="margin" w:tblpX="1" w:tblpYSpec="bottom"/>"#;
+    let lines = "<w:r><w:t>x</w:t><w:br/></w:r>".repeat(33);
+    let body = format!(
+        r#"{}<w:p><w:pPr>{EXACT}</w:pPr>{lines}<w:r><w:t>A</w:t></w:r></w:p>"#,
+        table(position, 4, &[texts(&[2000], "T")]),
+    );
+    let found = origins(WINDOWS, &body, "", "TA");
+    assert!(found[0].1 > 690.0 && found[1].1 < 130.0, "{found:?}");
+    assert_near(&[found[1].0], &[72.0]);
 }
 
 /// A numbering without a level prints no number and leaves the paragraph its

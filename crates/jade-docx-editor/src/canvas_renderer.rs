@@ -52914,6 +52914,14 @@ where
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         let current_page_number = self.current_page_number;
         let multiple_columns = self.column_layout.count() > 1;
+        // A table reaching the foot of the page still narrows the last line
+        // that fits above it. The lines after that continue on a page the
+        // table is not on.
+        let table_wrap_bottom = (jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !self.pageless_mode
+            && !self.active_float_exclusions.is_empty())
+        .then(|| self.effective_body_bottom() - line_height + 0.01);
         self.active_float_exclusions.retain(|entry| {
             entry.page_number > current_page_number
                 || (entry.page_number == current_page_number
@@ -52932,6 +52940,11 @@ where
                         && bounds.top < spacing.paragraph_bottom + spacing.space_after
                 }) {
                     bounds.top -= spacing.space_after.max(0.0);
+                }
+                if let Some(bottom) = table_wrap_bottom
+                    .filter(|bottom| entry.is_table && (bounds.top..bounds.bottom).contains(bottom))
+                {
+                    bounds.bottom = bottom;
                 }
                 bounds
             })
