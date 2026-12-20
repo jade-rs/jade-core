@@ -2156,9 +2156,13 @@ struct LayoutConfig {
 /// comparison: the last paragraph of a cell is followed by the first one of
 /// the next cell. The last one of a row is followed by the mark that ends the
 /// row, which has the default style: `StyleA` paragraphs keep their space from
-/// one row to the next, paragraphs without `w:pStyle` drop it.
+/// one row to the next, paragraphs without `w:pStyle` drop it. With
+/// `w:allowSpaceOfSameStyleInTable` before compatibility mode 15, cells keep
+/// all of their spacing.
 #[derive(Default)]
 struct CellContextualSpacing {
+    /// `w:allowSpaceOfSameStyleInTable`: nothing is dropped.
+    keeps_all: bool,
     before: rustc_hash::FxHashSet<usize>,
     after: rustc_hash::FxHashSet<usize>,
 }
@@ -2171,6 +2175,13 @@ enum ContextualNeighbour<'a> {
 }
 
 impl CellContextualSpacing {
+    fn keeping_all() -> Self {
+        Self {
+            keeps_all: true,
+            ..Self::default()
+        }
+    }
+
     /// `above` is the block before the table in its story.
     fn for_table(table: &Table, above: Option<&BodyElement>) -> Self {
         let mut spacing = Self::default();
@@ -3255,7 +3266,11 @@ where
             expands_shift_return: platform == WordLayoutPlatform::Windows
                 && self.document_expands_shift_return,
             html_auto_spacing: self.document_html_auto_spacing,
-            cell_contextual_spacing: CellContextualSpacing::for_table(table, None),
+            cell_contextual_spacing: if self.document_keeps_contextual_spacing_in_tables {
+                CellContextualSpacing::keeping_all()
+            } else {
+                CellContextualSpacing::for_table(table, None)
+            },
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
         };
@@ -3491,7 +3506,9 @@ where
         let note_markers = self.provisional_table_note_markers(table, options);
         // A header or footer story is not at hand here; its tables compare
         // their cells with each other only.
-        let cell_contextual_spacing = {
+        let cell_contextual_spacing = if self.document_keeps_contextual_spacing_in_tables {
+            CellContextualSpacing::keeping_all()
+        } else {
             let body = if self.spacing_scan_from_story {
                 &[]
             } else {
@@ -20640,8 +20657,11 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             } else {
                 content_height_hint
             };
-            let (suppress_before, suppress_after) =
-                super::compute_cell_spacing_suppression(&cell.blocks, config.html_auto_spacing);
+            let (suppress_before, suppress_after) = super::compute_cell_spacing_suppression(
+                &cell.blocks,
+                config.html_auto_spacing,
+                config.cell_contextual_spacing.keeps_all,
+            );
             let mut previous_after = 0.0_f64;
             for (block_index, block) in cell.blocks.iter().enumerate() {
                 if contains_only_hidden_end_marker && matches!(block, BodyElement::Paragraph(_)) {

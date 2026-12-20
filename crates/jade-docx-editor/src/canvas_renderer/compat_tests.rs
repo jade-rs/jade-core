@@ -381,6 +381,33 @@ fn windows_split_page_break_leaves_the_paragraph_mark_on_the_new_page() {
     );
 }
 
+/// Word for Windows 16.0.19127.20936 with `allowSpaceOfSameStyleInTable`:
+/// contextual spacing drops nothing in a table cell, only outside tables.
+#[test]
+fn windows_allowed_same_style_space_stays_in_table_cells() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let paragraph = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="200" w:after="200"/><w:contextualSpacing/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let body = format!(
+        r#"{}{}<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>{}{}</w:tc></w:tr></w:tbl><w:p/>"#,
+        paragraph("P"),
+        paragraph("Q"),
+        paragraph("R"),
+        paragraph("S")
+    );
+    let gaps = |option: &str, mode| {
+        let y = legacy_option_baselines(&body, option, mode, &["P", "Q", "R", "S"]);
+        let line = y[1] - y[0];
+        [y[2] - y[1] - line, y[3] - y[2] - line].map(f64::round)
+    };
+    assert_eq!(gaps("otherOption", 14), [0.0, 0.0]);
+    assert_eq!(gaps("allowSpaceOfSameStyleInTable", 14), [10.0, 10.0]);
+    assert_eq!(gaps("allowSpaceOfSameStyleInTable", 15), [0.0, 0.0]);
+}
+
 /// Character borders are drawn in table cells too, in their line style.
 #[test]
 fn a_character_border_in_a_table_cell_is_drawn_in_its_line_style() {

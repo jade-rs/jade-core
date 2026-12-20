@@ -6444,6 +6444,8 @@ where
     document_override_table_style_font_size: bool,
     /// `w:adjustLineHeightInTable`: table cells keep the section's line grid.
     document_adjust_line_height_in_table: bool,
+    /// Whether `w:contextualSpacing` drops nothing in table cells.
+    document_keeps_contextual_spacing_in_tables: bool,
     /// True only while a Word-oracle override is loaded (test/tooling mode via
     /// `set_word_oracle_advances`). Lets the production measurement path skip the
     /// oracle lookup entirely with a single cheap check.
@@ -12943,6 +12945,7 @@ where
             document_aligns_tables_row_by_row: false,
             document_override_table_style_font_size: false,
             document_adjust_line_height_in_table: false,
+            document_keeps_contextual_spacing_in_tables: false,
             word_oracle_active: Cell::new(false),
             word_oracle_advances: RefCell::new(FxHashMap::default()),
             word_oracle_text_advances: RefCell::new(FxHashMap::default()),
@@ -20922,6 +20925,12 @@ where
             self.clear_paragraph_render_cache();
         }
         self.document_adjust_line_height_in_table = document.adjust_line_height_in_table;
+        self.document_keeps_contextual_spacing_in_tables =
+            jade_docx_layout::line_metrics::windows_legacy_compat_option(
+                &document.compat,
+                document.east_asian_line_breaking.compatibility_mode,
+                "allowSpaceOfSameStyleInTable",
+            );
         if self.document_hyphenation != document.hyphenation {
             // Every paragraph's lines may end elsewhere.
             self.document_hyphenation = document.hyphenation;
@@ -58233,13 +58242,33 @@ fn compute_contextual_spacing_suppression(
 /// [`compute_contextual_spacing_suppression`] for the blocks of a table cell.
 /// With HTML auto spacing a cell is like an HTML `<td>`, whose first
 /// paragraph's top margin and last paragraph's bottom margin collapse into
-/// it: their auto space before and after are dropped too.
+/// it: their auto space before and after are dropped too. A document can keep
+/// the space `w:contextualSpacing` drops (`keeps_contextual_spacing`).
 fn compute_cell_spacing_suppression(
     blocks: &[BodyElement],
     html_auto_spacing: bool,
+    keeps_contextual_spacing: bool,
 ) -> (ElementIndexSet, ElementIndexSet) {
-    let (mut suppress_before, mut suppress_after) =
-        compute_contextual_spacing_suppression(blocks, html_auto_spacing);
+    let (mut suppress_before, mut suppress_after) = if keeps_contextual_spacing {
+        let mut kept = (ElementIndexSet::default(), ElementIndexSet::default());
+        for index in 1..blocks.len() {
+            let Some((upper, lower)) =
+                adjacent_paragraphs(blocks, index - 1).filter(|_| html_auto_spacing)
+            else {
+                continue;
+            };
+            let (before, after) = html_auto_spacing_suppression(upper, lower);
+            if before {
+                kept.0.insert(index);
+            }
+            if after {
+                kept.1.insert(index - 1);
+            }
+        }
+        kept
+    } else {
+        compute_contextual_spacing_suppression(blocks, html_auto_spacing)
+    };
     if html_auto_spacing {
         if let Some(BodyElement::Paragraph(first)) = blocks.first() {
             if paragraph_spacing(first).is_some_and(|spacing| spacing.before_auto) {
