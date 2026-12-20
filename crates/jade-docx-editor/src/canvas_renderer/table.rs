@@ -12986,6 +12986,10 @@ fn windows_floating_table_text_exclusion(
                 }
             };
             bounds.left = frame.left + offset - gap(frame.left - bounds.left, leading);
+            if leading > 0.0 {
+                // A line ending at the table's rule stays a twip short of it.
+                bounds.left -= points_to_px(0.05);
+            }
             bounds.right = frame.right + offset + gap(bounds.right - frame.right, trailing);
             return bounds;
         }
