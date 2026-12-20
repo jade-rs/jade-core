@@ -27593,10 +27593,10 @@ where
             {
                 segment = Self::apply_caps_display_transform(&segment, true).into_owned();
             }
+            // `w:caps` wins over `w:smallCaps`, for the spaces too.
             let small_caps_enabled = resolved_run_properties
                 .as_ref()
-                .and_then(|props| props.small_caps)
-                .unwrap_or(false);
+                .is_some_and(|props| props.small_caps == Some(true) && props.caps != Some(true));
 
             if !segment.is_empty() {
                 if paragraph_style.word_platform
