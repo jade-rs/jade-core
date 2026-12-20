@@ -6429,6 +6429,9 @@ where
     document_expands_shift_return: bool,
     /// Whether Windows Word swaps the two vertical paragraph borders on facing odd pages.
     document_swaps_facing_paragraph_borders: bool,
+    /// Whether the mark of a paragraph ending in a page break takes a line of
+    /// its own after the break.
+    document_splits_page_break_and_mark: bool,
     /// `ulTrailSpace`: spaces at a line's end are underlined.
     document_underlines_trailing_spaces: bool,
     /// Auto paragraph spacing follows HTML's margins (no
@@ -12934,6 +12937,7 @@ where
             document_hyphenation: jade_docx_reader::HyphenationSettings::default(),
             document_expands_shift_return: false,
             document_swaps_facing_paragraph_borders: false,
+            document_splits_page_break_and_mark: false,
             document_underlines_trailing_spaces: false,
             document_html_auto_spacing: true,
             document_aligns_tables_row_by_row: false,
@@ -20897,6 +20901,8 @@ where
         // opening a DOCX. On Mac the authored compatibility option applies.
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
         let word_platform = word_layout_platform();
+        self.document_splits_page_break_and_mark =
+            jade_docx_layout::text_extract::windows_splits_page_break_and_mark(document);
         self.document_swaps_facing_paragraph_borders = word_platform == WordLayoutPlatform::Windows
             && document.compat.option("swapBordersFacingPages");
         self.document_aligns_tables_row_by_row = match word_platform {
@@ -30233,7 +30239,19 @@ where
         // spacing-after onto the new page; otherwise browser debug lines report
         // page-2 text one line lower than Word even though the page break itself
         // already reset the cursor.
-        let paragraph_ended_with_page_break = layout_text.ends_with(PAGE_BREAK_CHAR);
+        let paragraph_ended_with_page_break =
+            layout_text.ends_with(PAGE_BREAK_CHAR) && !self.document_splits_page_break_and_mark;
+        if self.document_splits_page_break_and_mark
+            && !self.pageless_mode
+            && layout_text.ends_with(PAGE_BREAK_CHAR)
+        {
+            // The mark's empty line at the top of the new page.
+            let mark = Paragraph {
+                runs: Vec::new(),
+                ..paragraph.clone()
+            };
+            self.current_y += points_to_px(self.resolve_paragraph_line_height_points(&mark)?);
+        }
 
         if let Some(borders) = paragraph_box_borders.filter(|_| !paragraph_ended_with_page_break) {
             let extent_pt = if border_box_continues {

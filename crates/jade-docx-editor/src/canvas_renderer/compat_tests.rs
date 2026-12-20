@@ -331,6 +331,56 @@ fn windows_paragraph_spacing_adds_up_without_html_auto_spacing() {
     assert_eq!(gaps(&paragraphs, true), [15.0, 14.0, 14.0]);
 }
 
+/// The baselines, in points, of the glyphs drawn as `marks` when Word for
+/// Windows lays `body_xml` out with the legacy switch `option`.
+fn legacy_option_baselines(body_xml: &str, option: &str, mode: u32, marks: &[&str]) -> Vec<f64> {
+    let data = super::section_tests::build_docx_with_body(body_xml);
+    let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
+    let mut document = word_doc
+        .document
+        .as_ref()
+        .expect("document")
+        .as_ref()
+        .clone();
+    document.compat.options.push((option.into(), true));
+    document.east_asian_line_breaking.compatibility_mode = Some(mode);
+    let ops = ops(&document);
+    marks
+        .iter()
+        .map(|mark| (glyph_y(&ops, mark) * 7.5).round() / 10.0)
+        .collect()
+}
+
+/// Word for Windows 16.0.19127.20936 with `splitPgBreakAndParaMark`: the mark
+/// after a paragraph's last page break is an empty line of the new page.
+#[test]
+fn windows_split_page_break_leaves_the_paragraph_mark_on_the_new_page() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let spacing = r#"<w:pPr><w:spacing w:before="0" w:after="200"/></w:pPr>"#;
+    let body = format!(
+        r#"<w:p>{spacing}<w:r><w:t>P</w:t></w:r></w:p><w:p>{spacing}<w:r><w:t>Q</w:t><w:br w:type="page"/></w:r></w:p><w:p>{spacing}<w:r><w:t>R</w:t></w:r></w:p><w:p>{spacing}<w:r><w:br w:type="page"/><w:t>S</w:t></w:r></w:p>"#
+    );
+    let marks = ["P", "Q", "R", "S"];
+    let plain = legacy_option_baselines(&body, "otherOption", 14, &marks);
+    let split = legacy_option_baselines(&body, "splitPgBreakAndParaMark", 14, &marks);
+    let pitch = plain[1] - plain[0];
+    assert_eq!(split[..2], plain[..2]);
+    assert!(
+        (split[2] - plain[2] - pitch).abs() < 0.2,
+        "{plain:?} {split:?}"
+    );
+    // Text after the break is not a lone mark.
+    assert_eq!(split[3], plain[3]);
+    assert_eq!(
+        legacy_option_baselines(&body, "splitPgBreakAndParaMark", 15, &marks),
+        plain
+    );
+}
+
 /// Character borders are drawn in table cells too, in their line style.
 #[test]
 fn a_character_border_in_a_table_cell_is_drawn_in_its_line_style() {

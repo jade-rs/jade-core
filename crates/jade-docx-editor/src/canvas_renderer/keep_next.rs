@@ -440,6 +440,7 @@ where
         measurer.document_override_table_style_font_size =
             self.document_override_table_style_font_size;
         measurer.document_adjust_line_height_in_table = self.document_adjust_line_height_in_table;
+        measurer.document_splits_page_break_and_mark = self.document_splits_page_break_and_mark;
         measurer.document_east_asian_rules = self.document_east_asian_rules.clone();
         measurer
             .contextual_suppress_before

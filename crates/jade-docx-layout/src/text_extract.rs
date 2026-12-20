@@ -1508,6 +1508,8 @@ pub fn manual_page_break_preserves_spacing_collapse(
 
 /// A final manual break on the section mark shares the incoming section's page
 /// advance. The section still decides whether to insert an odd/even filler.
+/// Not when the paragraph mark is split from the break
+/// ([`windows_splits_page_break_and_mark`]): it takes a page of its own.
 pub fn windows_section_consumes_final_manual_page_break(
     document: &Document,
     element_index: usize,
@@ -1520,6 +1522,19 @@ pub fn windows_section_consumes_final_manual_page_break(
                 .get(section_index + 1)
                 .is_some_and(|next| next.start == next_index)
         })
+        && !windows_splits_page_break_and_mark(document)
+}
+
+/// Whether the mark of a paragraph ending in a page break follows the break:
+/// `w:splitPgBreakAndParaMark` before compatibility mode 15. Word for Windows
+/// 16.0.19127.20936 then sets it as an empty line, with the paragraph's
+/// spacing after below, at the top of the new page.
+pub fn windows_splits_page_break_and_mark(document: &Document) -> bool {
+    crate::line_metrics::windows_legacy_compat_option(
+        &document.compat,
+        document.east_asian_line_breaking.compatibility_mode,
+        "splitPgBreakAndParaMark",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
