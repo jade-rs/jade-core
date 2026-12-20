@@ -9452,18 +9452,21 @@ impl DocumentParser {
                 _ => {}
             }
         }
+        let attribute = |name: &str| {
+            frame_attributes
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
         let Some(kind) = kind else {
             let paragraph_props = props.get_or_insert_with(ParagraphProperties::default);
-            paragraph_props.frame = crate::document::ParagraphFrame::from_attributes(|name| {
-                frame_attributes
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.as_str())
-            });
+            paragraph_props.frame = crate::document::ParagraphFrame::from_attributes(attribute);
             return;
         };
         let paragraph_props = props.get_or_insert_with(ParagraphProperties::default);
         paragraph_props.drop_cap = Some(crate::document::DropCap { kind, lines });
+        paragraph_props.drop_cap_frame =
+            crate::document::ParagraphFrame::geometry_from_attributes(attribute);
     }
 
     /// Parse `w:suppressLineNumbers` (ECMA-376 Part 1 §17.3.1.35). The element
@@ -14205,6 +14208,23 @@ mod tests {
         };
         assert_eq!(frame(0), None);
         assert_eq!(frame(2), None);
+        // The drop cap keeps the geometry written beside it.
+        let drop_cap_frame = |index: usize| match &body.elements[index] {
+            BodyElement::Paragraph(paragraph) => paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.drop_cap_frame),
+            _ => panic!("expected paragraph"),
+        };
+        assert_eq!(
+            drop_cap_frame(0),
+            Some(crate::document::ParagraphFrame {
+                wrap: Some(crate::document::FrameWrap::Around),
+                ..Default::default()
+            })
+        );
+        assert_eq!(drop_cap_frame(1), None);
+        assert_eq!(drop_cap_frame(2), None);
     }
 
     #[test]

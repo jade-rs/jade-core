@@ -1784,3 +1784,264 @@ fn click_after_note_reference_in_japanese_text_places_an_editable_caret() {
         assert_eq!(text, "あいうえおXかきくけこHello", "footnote={is_footnote}");
     }
 }
+
+/// A package whose body is `fillers` one-line paragraphs, a paragraph of
+/// `body_lines` lines with the reference of footnote 2 at the end of line
+/// `reference_line`, and ten more lines. The note is one paragraph of
+/// `note_lines` lines. Lines end at line breaks, and `widow_control` is
+/// written on both paragraphs: a package without a styles part has it off.
+fn split_note_package(
+    fillers: usize,
+    (body_lines, reference_line): (usize, usize),
+    note_lines: usize,
+    widow_control: bool,
+) -> Vec<u8> {
+    use std::io::Write;
+
+    const NAMESPACES: &str = concat!(
+        r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#,
+    );
+    let superscript = r#"<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#;
+    let line = |text: String| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let widow = if widow_control {
+        "<w:pPr><w:widowControl/></w:pPr>"
+    } else {
+        r#"<w:pPr><w:widowControl w:val="0"/></w:pPr>"#
+    };
+    let broken = |index: usize, lines: usize| if index + 1 < lines { "<w:br/>" } else { "" };
+    let reference: String = (0..body_lines)
+        .map(|index| {
+            let mark = if index == reference_line {
+                format!(r#"</w:r><w:r>{superscript}<w:footnoteReference w:id="2"/></w:r><w:r>"#)
+            } else {
+                String::new()
+            };
+            format!(
+                "<w:r><w:t>Reference line {index}</w:t>{mark}{}</w:r>",
+                broken(index, body_lines)
+            )
+        })
+        .collect();
+    let body: String = (0..fillers)
+        .map(|index| line(format!("Filler {index}")))
+        .chain(std::iter::once(format!("<w:p>{widow}{reference}</w:p>")))
+        .chain((0..10).map(|index| line(format!("After {index}"))))
+        .collect();
+    let note: String = (0..note_lines)
+        .map(|index| {
+            format!(
+                r#"<w:r><w:t xml:space="preserve"> Note line {index}</w:t>{}</w:r>"#,
+                broken(index, note_lines)
+            )
+        })
+        .collect();
+    let separators: String = ["separator", "continuationSeparator"]
+        .iter()
+        .enumerate()
+        .map(|(id, kind)| {
+            format!(r#"<w:footnote w:type="{kind}" w:id="{id}"><w:p><w:r><w:{kind}/></w:r></w:p></w:footnote>"#)
+        })
+        .collect();
+    let files = [
+        (
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#,
+                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+                "</Types>"
+            )
+            .to_string(),
+        ),
+        (
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                "</Relationships>"
+            )
+            .to_string(),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rIdFootnotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+                r#"<Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+                "</Relationships>"
+            )
+            .to_string(),
+        ),
+        (
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document {NAMESPACES}><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+            ),
+        ),
+        (
+            "word/footnotes.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:footnotes {NAMESPACES}>{separators}<w:footnote w:id="2"><w:p>{widow}<w:r>{superscript}<w:footnoteRef/></w:r>{note}</w:p></w:footnote></w:footnotes>"#
+            ),
+        ),
+        (
+            "word/settings.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:settings {NAMESPACES}><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#
+            ),
+        ),
+    ];
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        for (path, content) in &files {
+            zip.start_file(*path, options).expect("start entry");
+            zip.write_all(content.as_bytes()).expect("write entry");
+        }
+        zip.finish().expect("finish package");
+    }
+    cursor.into_inner()
+}
+
+/// Word for Windows applies widow and orphan control to a footnote that
+/// continues on the next page: the page it starts on holds at least two of
+/// its lines and leaves at least two for the next one, so a note of two or
+/// three lines is never split and its reference line moves with it when it
+/// has no room. With `w:widowControl` off any line may end the page.
+#[test]
+fn windows_split_footnotes_keep_two_lines_on_each_page() {
+    // (note lines, widow control) -> the numbers of note lines the page of
+    // the reference kept, over every body length around the page's end.
+    let mut kept: HashMap<(usize, bool), std::collections::BTreeSet<usize>> = HashMap::new();
+    for note_lines in [2, 3, 4, 6] {
+        for widow_control in [true, false] {
+            for fillers in 28..66 {
+                let package = split_note_package(fillers, (1, 0), note_lines, widow_control);
+                let model =
+                    futures::executor::block_on(WordDocument::load(&package, &Options::default()))
+                        .expect("load");
+                let mut renderer = recording_renderer();
+                renderer
+                    .render(
+                        model.document.as_ref().expect("document"),
+                        &Options::default(),
+                    )
+                    .expect("render");
+                let reference = surface_starting_with(&renderer, "Reference line");
+                let reference_page = surface_page(&renderer, reference).expect("reference line");
+                let note = renderer
+                    .selection
+                    .paragraphs()
+                    .iter()
+                    .find(|paragraph| paragraph.text.contains("Note line 0"))
+                    .expect("note surface");
+                let pages: Vec<usize> = note
+                    .lines
+                    .iter()
+                    .map(|line| renderer.page_for_y(line.absolute_top))
+                    .collect();
+                let case = format!("{note_lines} lines, widow {widow_control}, {fillers} fillers");
+                assert_eq!(pages.len(), note_lines, "{case}: {pages:?}");
+                assert_eq!(pages[0], reference_page, "{case}: {pages:?}");
+                let first = pages.iter().filter(|page| **page == reference_page).count();
+                assert!(
+                    pages[first..]
+                        .iter()
+                        .all(|page| *page == reference_page + 1),
+                    "{case}: {pages:?}"
+                );
+                kept.entry((note_lines, widow_control))
+                    .or_default()
+                    .insert(first);
+            }
+        }
+    }
+    let kept = |note_lines, widow_control| -> Vec<usize> {
+        kept[&(note_lines, widow_control)].iter().copied().collect()
+    };
+    assert_eq!(kept(2, true), [2]);
+    assert_eq!(kept(3, true), [3]);
+    assert_eq!(kept(4, true), [2, 4]);
+    assert_eq!(kept(6, true), [2, 3, 4, 6]);
+    assert_eq!(kept(2, false), [1, 2]);
+    assert_eq!(kept(3, false), [1, 2, 3]);
+    assert_eq!(kept(4, false), [1, 2, 3, 4]);
+    assert_eq!(kept(6, false), [1, 2, 3, 4, 5, 6]);
+}
+
+/// The body lines widow and orphan control keeps together stay on the page
+/// of their notes in Word for Windows: when the note of a paragraph's second
+/// line has no room, the first line moves with it instead of staying behind
+/// alone, and a reference on the last line takes the line before it along.
+#[test]
+fn windows_reference_lines_move_with_the_lines_widow_control_keeps() {
+    // (body lines, reference line, widow control) -> the numbers of body
+    // lines left on the page before the reference's, over every body length
+    // around the page's end.
+    let mut left: HashMap<(usize, usize, bool), std::collections::BTreeSet<usize>> = HashMap::new();
+    for (body_lines, reference_line) in [(2, 1), (3, 2), (4, 1), (5, 4)] {
+        for widow_control in [true, false] {
+            for fillers in 28..66 {
+                let package =
+                    split_note_package(fillers, (body_lines, reference_line), 2, widow_control);
+                let model =
+                    futures::executor::block_on(WordDocument::load(&package, &Options::default()))
+                        .expect("load");
+                let mut renderer = recording_renderer();
+                renderer
+                    .render(
+                        model.document.as_ref().expect("document"),
+                        &Options::default(),
+                    )
+                    .expect("render");
+                let page = |line: &jade_docx_layout::selection::LineLayout| {
+                    renderer.page_for_y(line.absolute_top)
+                };
+                let body = &renderer.selection.paragraphs()
+                    [surface_starting_with(&renderer, "Reference line 0")];
+                let note = renderer
+                    .selection
+                    .paragraphs()
+                    .iter()
+                    .find(|paragraph| paragraph.text.contains("Note line 0"))
+                    .expect("note surface");
+                let case = format!(
+                    "{body_lines} lines, reference on {reference_line}, widow {widow_control}, {fillers} fillers"
+                );
+                assert_eq!(body.lines.len(), body_lines, "{case}");
+                let reference_page = page(&body.lines[reference_line]);
+                assert_eq!(page(&note.lines[0]), reference_page, "{case}");
+                let first_page = page(&body.lines[0]);
+                let before = body
+                    .lines
+                    .iter()
+                    .filter(|line| page(line) == first_page)
+                    .count();
+                if before < body_lines {
+                    left.entry((body_lines, reference_line, widow_control))
+                        .or_default()
+                        .insert(before);
+                }
+            }
+        }
+    }
+    let left = |body_lines, reference_line, widow_control| -> Vec<usize> {
+        left.get(&(body_lines, reference_line, widow_control))
+            .map(|counts| counts.iter().copied().collect())
+            .unwrap_or_default()
+    };
+    // Two and three lines never part.
+    assert!(left(2, 1, true).is_empty());
+    assert!(left(3, 2, true).is_empty());
+    assert_eq!(left(4, 1, true), [2]);
+    assert_eq!(left(5, 4, true), [2, 3]);
+    assert_eq!(left(2, 1, false), [1]);
+    assert_eq!(left(3, 2, false), [1, 2]);
+    assert_eq!(left(4, 1, false), [1, 2, 3]);
+    assert_eq!(left(5, 4, false), [1, 2, 3, 4]);
+}

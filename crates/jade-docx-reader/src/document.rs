@@ -5221,6 +5221,14 @@ impl ParagraphFrame {
         {
             return None;
         }
+        Self::geometry_from_attributes(attribute)
+    }
+
+    /// Parses the geometry attributes of a `w:framePr` element, whether or
+    /// not it is a drop cap. Returns `None` for an element without any.
+    pub fn geometry_from_attributes<'a>(
+        attribute: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<Self> {
         let twips = |name: &str| {
             attribute(name).and_then(|value| {
                 let value = value.trim();
@@ -5429,6 +5437,10 @@ pub struct ParagraphProperties {
     /// First-letter drop cap (`w:framePr w:dropCap="drop|margin"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drop_cap: Option<DropCap>,
+    /// The frame geometry written beside a drop cap (`w:hSpace`, the anchors,
+    /// the wrap mode). Word lays its own drop caps out as text frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_cap_frame: Option<ParagraphFrame>,
     /// Positioned text frame (`w:framePr` without a drop cap).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<ParagraphFrame>,

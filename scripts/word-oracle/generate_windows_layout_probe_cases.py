@@ -1,0 +1,1421 @@
+"""Build the deterministic Windows Word layout probes of round 116.
+
+Each cohort is a set of stepped documents that isolates one layout rule.
+`ORIGINAL` maps every fixture name to the folder and file stem under which
+the document was first captured, so a capture can be matched to its fixture.
+"""
+import argparse
+import re
+from pathlib import Path
+
+from generate_windows_layout_feature_cases import (
+    PREFIX, ROOT, field, lines, package, para, reference, run, section, section_break, words, write)
+
+BR = '<w:r><w:br w:type="page"/></w:r>'
+CB = '<w:r><w:br w:type="column"/></w:r>'
+LINE_BREAK = '<w:r><w:br/></w:r>'
+TAB = '<w:r><w:tab/></w:r>'
+BOTH = '<w:jc w:val="both"/>'
+CENTER, RIGHT = '<w:jc w:val="center"/>', '<w:jc w:val="right"/>'
+CONTINUOUS = '<w:type w:val="continuous"/>'
+NEXT_PAGE = '<w:type w:val="nextPage"/>'
+NEXT_COLUMN = '<w:type w:val="nextColumn"/>'
+TWO = '<w:cols w:num="2" w:space="720"/>'
+THREE = '<w:cols w:num="3" w:space="720"/>'
+ARIAL = '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'
+COURIER = '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'
+SUPERSCRIPT = '<w:vertAlign w:val="superscript"/>'
+SUP = f'<w:rPr>{SUPERSCRIPT}</w:rPr>'
+NO_WIDOW = '<w:widowControl w:val="0"/>'
+TABLE = ('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>'
+         '<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>')
+ONE_LINE_TABLE = TABLE.replace('<w:tr>', '<w:tr><w:trPr><w:trHeight w:val="276" w:hRule="exact"/></w:trPr>')
+
+# Advance widths of the space and of `a` to `z` in units of 2048 per em, as
+# the Windows fonts state them. The probes that step an indent across the
+# point where one more word fits derive their widths from these.
+LETTERS = ' abcdefghijklmnopqrstuvwxyz'
+ADVANCES = {
+    'times': (512, 909, 1024, 909, 1024, 909, 682, 1024, 1024, 569, 569, 1024, 569, 1593, 1024, 1024, 1024, 1024,
+              682, 797, 569, 1024, 1024, 1479, 1024, 1024, 909),
+    'arial': (569, 1139, 1139, 1024, 1139, 1139, 569, 1139, 1139, 455, 455, 1024, 455, 1706, 1139, 1139, 1139, 1139,
+              682, 1024, 569, 1139, 1024, 1479, 1024, 1024, 1024),
+    'courier': (1229,) * 27,
+}
+
+
+def measure(face, size):
+    """Return a function giving the width of a text in points."""
+    advances = dict(zip(LETTERS, ADVANCES[face]))
+    return lambda text: sum(advances[character] for character in text) * size / 2048
+
+
+def compat(parts, mode):
+    parts = dict(parts)
+    parts['word/settings.xml'] = parts['word/settings.xml'].replace('w:val="15"', f'w:val="{mode}"')
+    return parts
+
+
+def margins(**changes):
+    values = dict(top=1440, right=1440, bottom=1440, left=1440, header=720, footer=720, gutter=0)
+    values.update(changes)
+    return '<w:pgMar ' + ' '.join(f'w:{key}="{value}"' for key, value in values.items()) + '/>'
+
+
+def tabs(*stops):
+    return '<w:tabs>' + ''.join(f'<w:tab w:val="{kind}" w:pos="{position}"/>' for kind, position in stops) + '</w:tabs>'
+
+
+def line_spacing(line, rule):
+    return f'<w:spacing w:line="{line}" w:lineRule="{rule}"/>'
+
+
+def grid(kind, pitch, extra=''):
+    return section(f'<w:docGrid w:type="{kind}" w:linePitch="{pitch}"{extra}/>')
+
+
+def auto_spaced(text, before=0, b=1, after=0, a=1, extra=''):
+    return para(text, f'<w:spacing w:before="{before}" w:beforeAutospacing="{b}" w:after="{after}" w:afterAutospacing="{a}"/>' + extra)
+
+
+def one_cell(content):
+    return ('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4680"/></w:tblGrid>'
+            f'<w:tr><w:tc><w:tcPr><w:tcW w:w="4680" w:type="dxa"/></w:tcPr>{content}</w:tc></w:tr></w:tbl>')
+
+
+# --- characters: hidden paragraph marks, small caps, raised text, scaling and tracking
+
+HIDDEN_MARK = '<w:rPr><w:vanish/></w:rPr>'
+
+
+def marked(content, properties='', hidden_mark=False):
+    """A paragraph whose mark may be hidden; an empty text gives no run."""
+    if not content.startswith('<'):
+        content = run(content) if content else ''
+    mark = HIDDEN_MARK if hidden_mark else ''
+    properties = f'<w:pPr>{properties}{mark}</w:pPr>' if properties or mark else ''
+    return f'<w:p>{properties}{content}</w:p>'
+
+
+def fixed_table(*cells):
+    row = ''.join(f'<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>{cell}</w:tc>' for cell in cells)
+    columns = ''.join('<w:gridCol w:w="3000"/>' for _ in cells)
+    return ('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+            f'<w:tblGrid>{columns}</w:tblGrid><w:tr>{row}</w:tr></w:tbl>')
+
+
+def hidden_mark_cases():
+    p = marked
+    tail = para(words(40))
+    continuous = section(CONTINUOUS)
+    yield 'probe-hm-center-left', package(p('Centered first. ', CENTER, True) + p('Left second.') + tail)
+    yield 'probe-hm-left-right', package(p('Left first. ', '', True) + p('Right second.', RIGHT) + tail)
+    yield 'probe-hm-indent-spacing', package(
+        para('Lead paragraph.')
+        + p('First ' + words(12) + ' ', '<w:spacing w:before="240" w:after="120" w:line="480" w:lineRule="auto"/><w:ind w:left="720" w:firstLine="360"/>', True)
+        + p('Second ' + words(20), '<w:spacing w:before="600" w:after="480"/><w:ind w:left="1440" w:hanging="360"/>')
+        + tail)
+    yield 'probe-hm-three', package(
+        p('One centered. ', CENTER, True) + p('Two right. ', RIGHT + '<w:spacing w:before="300"/>', True)
+        + p('Three left indented.', '<w:ind w:left="1000"/><w:spacing w:after="200"/>') + tail)
+    yield 'probe-hm-before-table', package(
+        para('Lead paragraph.') + p('Hidden mark before table. ', CENTER + '<w:spacing w:before="200" w:after="200"/>', True)
+        + fixed_table(p('Cell one'), p('Cell two')) + tail)
+    yield 'probe-hm-before-section', package(
+        para('Lead paragraph.') + p('Hidden mark first. ', CENTER, True)
+        + f'<w:p><w:pPr>{RIGHT}{continuous}</w:pPr>' + run('Section end paragraph.') + '</w:p>'
+        + tail)
+    yield 'probe-hm-on-section-para', package(
+        para('Lead paragraph.')
+        + f'<w:p><w:pPr>{CENTER}{HIDDEN_MARK}{continuous}</w:pPr>' + run('Section end hidden mark. ') + '</w:p>'
+        + p('Next section right.', RIGHT) + tail)
+    yield 'probe-hm-last-in-doc', package(para('Lead paragraph.') + p('Last paragraph hidden mark.', CENTER, True))
+    spaced = '<w:spacing w:before="480" w:after="480"/>'
+    yield 'probe-hm-empty', package(
+        para('Lead paragraph.') + p('', spaced, True) + p('After empty hidden mark.', RIGHT) + tail)
+    yield 'probe-hm-empty-run', package(
+        para('Lead paragraph.') + p('', spaced, True) + p('', spaced, True) + p('After two empty hidden marks.', RIGHT) + tail)
+
+    def whole(properties):
+        return f'<w:p><w:pPr>{properties}{HIDDEN_MARK}</w:pPr>' + run('Entirely hidden paragraph.', '<w:vanish/>') + '</w:p>'
+
+    yield 'probe-hw-props', package(
+        p('Before, centered.', CENTER) + whole(spaced + '<w:ind w:left="2000"/>')
+        + p('After, right aligned.', RIGHT + '<w:spacing w:before="240"/>') + tail)
+    yield 'probe-hw-first', package(whole(spaced) + p('After hidden first paragraph.', CENTER) + tail)
+    yield 'probe-hw-before-table', package(
+        para('Lead paragraph.') + whole(spaced) + fixed_table(p('Cell one'), p('Cell two')) + tail)
+    yield 'probe-hw-two', package(
+        para('Lead paragraph.') + whole(spaced) + whole(CENTER) + p('After two hidden paragraphs.', RIGHT) + tail)
+    yield 'probe-hw-last', package(para('Lead paragraph.') + para('Second.') + whole(spaced))
+    yield 'probe-hw-visible-mark', package(
+        para('Lead paragraph.') + f'<w:p><w:pPr>{spaced}</w:pPr>'
+        + run('Hidden text, visible mark.', '<w:vanish/>') + '</w:p>' + para('After.') + tail)
+    yield 'probe-hm-in-cell', package(
+        para('Lead paragraph.') + fixed_table(p('Cell hidden mark. ', CENTER, True) + p('joined in cell', RIGHT), p('Cell two'))
+        + tail)
+    yield 'probe-hm-cell-last', package(
+        para('Lead paragraph.') + fixed_table(p('Only paragraph, hidden mark', CENTER, True), p('Cell two') + p('second line'))
+        + tail)
+    yield 'probe-hm-long-wrap', package(
+        p(words(25) + ' ', '<w:jc w:val="both"/><w:ind w:left="720"/>', True) + p(words(25, 5), '<w:ind w:left="0" w:firstLine="720"/>') + tail)
+    yield 'probe-hm-page-break-before', package(
+        p('First. ', '', True) + p('Second has page break before.', '<w:pageBreakBefore/>') + tail)
+    yield 'probe-hm-first-page-break-before', package(
+        para('Lead paragraph.') + p('First has page break before. ', '<w:pageBreakBefore/>', True) + p('Second.') + tail)
+
+
+def hidden_mark_property_cases():
+    p = marked
+    tail = para(words(40))
+    lead = para('Lead paragraph.')
+    first = '<w:spacing w:before="200" w:after="100" w:line="360" w:lineRule="auto"/><w:ind w:left="600" w:firstLine="300"/><w:jc w:val="center"/>'
+    second = '<w:spacing w:before="500" w:after="300"/><w:ind w:left="1500" w:hanging="400"/><w:jc w:val="right"/>'
+    yield 'probe-x1-long-long', package(lead + p(words(25) + ' ', first, True) + p(words(25, 5), second) + tail)
+    yield 'probe-x1-short-long', package(lead + p('Short first. ', first, True) + p(words(25, 5), second) + tail)
+    yield 'probe-x1-long-short', package(lead + p(words(25) + ' ', first, True) + p('short second.', second) + tail)
+    middle = '<w:spacing w:before="700" w:after="60"/><w:ind w:left="2400" w:firstLine="200"/><w:jc w:val="left"/>'
+    yield 'probe-x2-three-one-line', package(
+        lead + p(words(14) + ' ', first, True) + p('mid. ', middle, True) + p(words(20, 5), second) + tail)
+    near, far = tabs(('left', 3000)), tabs(('left', 5000))
+    yield 'probe-x3-tabs', package(lead + p(run('A') + TAB + run('B '), near, True) + p(run('C') + TAB + run('D'), far) + tail)
+    yield 'probe-x3-tabs-rev', package(lead + p(run('A') + TAB + run('B '), far, True) + p(run('C') + TAB + run('D'), near) + tail)
+    numbering = ('<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>'
+                 '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/>'
+                 '<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>'
+                 '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+    item = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+    yield 'probe-x4-num-first', package(
+        lead + p('Numbered first. ', item, True) + p('Plain second.') + p('Numbered third.', item) + tail, numbering=numbering)
+    yield 'probe-x4-num-second', package(
+        lead + p('Plain first. ', '', True) + p('Numbered second.', item) + p('Numbered third.', item) + tail, numbering=numbering)
+    yield 'probe-x4-num-both', package(
+        lead + p('Numbered first. ', item, True) + p('Numbered second.', item) + p('Numbered third.', item) + tail, numbering=numbering)
+    exact = '<w:spacing w:line="600" w:lineRule="exact"/>'
+    yield 'probe-x5-exact-first', package(lead + p(words(25) + ' ', exact, True) + p(words(25, 5)) + tail)
+    yield 'probe-x5-exact-second', package(lead + p(words(25) + ' ', '', True) + p(words(25, 5), exact) + tail)
+    yield 'probe-x6-spec-vanish', package(
+        lead + f'<w:p><w:pPr>{CENTER}<w:rPr><w:vanish/><w:specVanish/></w:rPr></w:pPr>' + run('Style separator. ') + '</w:p>'
+        + p('Right second.', RIGHT) + tail)
+    yield 'probe-x6-spec-vanish-only', package(
+        lead + f'<w:p><w:pPr>{CENTER}<w:rPr><w:specVanish/></w:rPr></w:pPr>' + run('Spec only. ') + '</w:p>'
+        + p('Right second.', RIGHT) + tail)
+    yield 'probe-x7-big-hidden-mark', package(
+        lead + '<w:p><w:pPr><w:rPr><w:vanish/><w:sz w:val="72"/></w:rPr></w:pPr>' + run('Big hidden mark. ') + '</w:p>'
+        + p('Second.') + tail)
+    yield 'probe-x7-big-visible-mark', package(
+        lead + p('First. ', '', True) + '<w:p><w:pPr><w:rPr><w:sz w:val="72"/></w:rPr></w:pPr>' + run('Second with big mark.') + '</w:p>'
+        + tail)
+    yield 'probe-x8-hidden-run-then-mark', package(
+        lead + f'<w:p><w:pPr>{CENTER}{HIDDEN_MARK}</w:pPr>' + run('Visible ') + run('hidden tail', '<w:vanish/>') + '</w:p>'
+        + p('Right second.', RIGHT) + tail)
+    yield 'probe-x9-keep', package(
+        lead + p('First spaced. ', '<w:spacing w:before="400" w:after="400"/>', True) + p('', '<w:spacing w:before="900" w:after="900"/>', True)
+        + p('Third.', '<w:spacing w:before="100" w:after="100"/>') + tail)
+    yield 'probe-x10-hidden-text-visible-mark-after', package(
+        lead + p('First. ', '<w:spacing w:before="400"/>', True)
+        + f'<w:p><w:pPr>{RIGHT}<w:spacing w:before="900" w:after="300"/></w:pPr>' + run('all hidden', '<w:vanish/>') + '</w:p>' + tail)
+    yield 'probe-x11-borders', package(
+        lead + p('Boxed first. ', '<w:pBdr><w:top w:val="single" w:sz="8" w:space="1" w:color="000000"/>'
+                 '<w:bottom w:val="single" w:sz="8" w:space="1" w:color="000000"/></w:pBdr>', True)
+        + p('Plain second.') + tail)
+
+
+def hidden_mark_merge_cases():
+    p = marked
+    tail = para(words(40))
+    lead = para('Lead paragraph.')
+
+    def properties(before, after, line, left, first, align):
+        indent = (f'<w:ind w:left="{left}" w:hanging="{-first}"/>' if first < 0
+                  else f'<w:ind w:left="{left}" w:firstLine="{first}"/>')
+        return f'<w:spacing w:before="{before}" w:after="{after}" w:line="{line}" w:lineRule="auto"/>{indent}<w:jc w:val="{align}"/>'
+
+    def document(first, second, count=25):
+        return package(lead + p(words(count) + ' ', first, True) + p(words(25, 5), second) + tail)
+
+    pp = properties
+    yield 'probe-y1', document(pp(140, 260, 360, 600, 300, 'left'), pp(460, 340, 240, 1500, -400, 'left'))
+    yield 'probe-y2', document(pp(140, 260, 240, 600, 300, 'left'), pp(460, 340, 240, 1500, -400, 'left'))
+    yield 'probe-y3', document(pp(140, 260, 240, 600, 300, 'both'), pp(460, 340, 240, 1500, -400, 'center'))
+    yield 'probe-y4', document(pp(0, 0, 240, 0, 0, 'left'), pp(460, 0, 240, 0, 0, 'left'))
+    yield 'probe-y5', document(pp(0, 260, 240, 0, 0, 'left'), pp(0, 0, 240, 0, 0, 'left'))
+    yield 'probe-y6', document(pp(140, 0, 240, 0, 0, 'left'), pp(0, 0, 240, 0, 0, 'left'))
+    yield 'probe-y7', document(pp(0, 0, 240, 0, 0, 'left'), pp(0, 340, 240, 0, 0, 'left'))
+    yield 'probe-y8', document(pp(140, 260, 240, 600, 300, 'left'), pp(460, 340, 240, 1500, -400, 'left'), count=45)
+    yield 'probe-y9', document(pp(0, 0, 360, 0, 0, 'left'), pp(0, 0, 240, 0, 0, 'left'))
+    yield 'probe-y10', document(pp(0, 0, 240, 0, 0, 'left'), pp(0, 0, 360, 0, 0, 'left'))
+    yield 'probe-y11', document(pp(0, 0, 240, 600, 300, 'left'), pp(0, 0, 240, 1500, 0, 'left'))
+    yield 'probe-y12', document(pp(0, 0, 240, 600, 0, 'left'), pp(0, 0, 240, 1500, 500, 'left'))
+    yield 'probe-y13', document(pp(0, 0, 240, 600, 0, 'right'), pp(0, 0, 240, 0, 0, 'left'))
+    yield 'probe-y14', document(pp(0, 0, 240, 0, 0, 'center'), pp(0, 0, 240, 0, 0, 'both'))
+    yield 'probe-y15-three', package(
+        lead + p(words(25) + ' ', pp(140, 260, 240, 600, 300, 'left'), True) + p(words(25, 3) + ' ', pp(380, 180, 240, 2400, 700, 'left'), True)
+        + p(words(25, 5), pp(460, 340, 240, 1500, -400, 'left')) + tail)
+
+
+def small_caps_cases():
+    sizes = (4, 5, 6, 7, 8, 9, 9.5, 10, 10.5, 11, 11.5, 12, 13, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72)
+    for font in ('Times New Roman', 'Arial'):
+        fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/>'
+        body = ''
+        for size in sizes:
+            properties = f'{fonts}<w:sz w:val="{int(size * 2)}"/><w:szCs w:val="{int(size * 2)}"/>'
+            body += para(run('L' + 'l' * 30 + 'L', properties + '<w:smallCaps/>'))
+        yield f'probe-sc-{font.split()[0].lower()}', package(body)
+    yield 'probe-sc-mixed', package(
+        para(run('Hamburg Efonstiv Quick Brown Fox 123 jumps.', '<w:smallCaps/>'))
+        + para(run('Bold Small Caps here.', '<w:b/><w:smallCaps/>'))
+        + para(run('Italic Small Caps here.', '<w:i/><w:smallCaps/>'))
+        + para(run('Normal ') + run('Super Small Caps', '<w:smallCaps/><w:vertAlign w:val="superscript"/>') + run(' tail'))
+        + para(run('Normal ') + run('Sub Small Caps', '<w:smallCaps/><w:vertAlign w:val="subscript"/>') + run(' tail'))
+        + para(run(words(70).title(), '<w:smallCaps/><w:sz w:val="22"/>'))
+        + para(run(words(70).title(), '<w:smallCaps/><w:sz w:val="28"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>')))
+    # Does a line of small capitals alone take the reduced or the full font's height?
+    body = ''
+    for size in (12, 24, 36):
+        properties = f'<w:sz w:val="{size * 2}"/>'
+        small = para(run('lower only', properties + '<w:smallCaps/>'))
+        body += para(run('Plain line', properties)) + small + small + para(run('Plain line', properties))
+    yield 'probe-sc-line-height', package(body)
+
+
+def small_caps_class_cases():
+    small, plain = '<w:smallCaps/><w:sz w:val="48"/>', '<w:sz w:val="48"/>'
+    accented = '\u00c0\u00c9\u00ce \u00e0\u00e9\u00ee \u00df \u00f1'
+    rows = ['AB CD EF GH', '12 34 56 78', '1,2.3;4:5!6?7', '(A) [B] {C} -D- /E/', 'a1b2c3d4', 'x,y.z;w:v!u?t', 'A   B', 'a   b',
+            '1   2', accented]
+    body = ''
+    for row in rows:
+        body += para(run(row, small)) + para(run(row if row == accented else row.upper(), plain))
+    yield 'probe-sc2-classes', package(body)
+    yield 'probe-sc2-justified', package(''.join(
+        para(run(words(40).title(), f'<w:smallCaps/><w:sz w:val="{size}"/>'), BOTH) for size in (20, 24, 30)))
+    tab = '<w:r><w:rPr><w:smallCaps/></w:rPr><w:tab/></w:r>'
+    yield 'probe-sc2-tabs-underline', package(
+        para(run('one two', '<w:smallCaps/><w:u w:val="single"/>') + tab + run('Three Four', '<w:smallCaps/><w:strike/>'))
+        + para(run('lower only line', '<w:smallCaps/>') + '<w:r><w:rPr><w:smallCaps/></w:rPr><w:br/></w:r>'
+               + run('second lower', '<w:smallCaps/>')))
+
+
+def position_cases():
+    separator = para('Plain separator.')
+
+    def block(first, rest=''):
+        return para(first + run(words(30), rest)) + separator
+
+    body = ''
+    for value in (24, 12, 6, 2, 40, -24, -12, -6, -2, -40):
+        body += block(run(f'Shift{value} ', f'<w:position w:val="{value}"/>'))
+    yield 'probe-pos-magnitudes', package(body)
+    body = ''
+    for size, value in ((20, 12), (20, 40), (40, 12), (40, -12), (16, -6), (72, 40), (72, -40)):
+        sized = f'<w:sz w:val="{size}"/>'
+        body += para(run(f'Shift{value}at{size // 2} ', sized + f'<w:position w:val="{value}"/>') + run(words(30), sized)) + separator
+    yield 'probe-pos-sizes', package(body)
+    # Small raised or lowered text in a line of bigger text and the reverse.
+    body = ''
+    for size, value in ((12, 12), (12, -12), (12, 30), (12, -30), (48, 12), (48, -12), (16, 8), (16, -8)):
+        body += block(run(f'Sz{size // 2}shift{value} ', f'<w:sz w:val="{size}"/><w:position w:val="{value}"/>'))
+    yield 'probe-pos-mixed-size', package(body)
+    # A whole line shifted, then a plain one.
+    body = ''
+    for value in (24, -24, 8, -8):
+        body += para(run(words(8), f'<w:position w:val="{value}"/>')) + separator
+    for value in (24, -24):
+        body += para(run(words(30), f'<w:position w:val="{value}"/>')) + separator
+    body += para(run('Up ', '<w:position w:val="24"/>') + run('down ', '<w:position w:val="-24"/>')
+                 + run('up6 ', '<w:position w:val="12"/>') + run(words(30)))
+    yield 'probe-pos-whole-line', package(body)
+    body = ''
+    for rule, line in (('exact', 400), ('atLeast', 400), ('auto', 360), ('auto', 480)):
+        body += para(run('Raised ', '<w:position w:val="24"/>') + run('lowered ', '<w:position w:val="-24"/>') + run(words(30)),
+                     line_spacing(line, rule)) + separator
+    yield 'probe-pos-line-rules', package(body)
+    body = ''
+    for fonts in (ARIAL, COURIER):
+        for value in (24, -24, 7, -7):
+            body += (para(run(f'Shift{value} ', fonts + f'<w:position w:val="{value}"/>') + run(words(30), fonts))
+                     + para(run('Plain separator.', fonts)))
+    yield 'probe-pos-fonts', package(body)
+
+
+def scale_cases():
+    text = words(70)
+    letters = 'l' * 60 + ' ' + 'm' * 30 + ' ' + 'i' * 40
+    for font, tag in (('Times New Roman', 'tnr'), ('Arial', 'arial')):
+        fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+        for scale in (33, 50, 66, 80, 90, 110, 150):
+            scaled = fonts + f'<w:w w:val="{scale}"/>'
+            yield f'probe-scale-{tag}-{scale}', package(para(run(text, scaled)) + para(run(letters, scaled)))
+    for size in (16, 20, 22, 28, 40):
+        yield f'probe-scale-size-{size}', package(''.join(
+            para(run(text, f'<w:sz w:val="{size}"/><w:w w:val="{scale}"/>')) for scale in (50, 80)))
+    for value in (-10, -20, -5, -30, 10, 20, 40, 3):
+        tracked = f'<w:spacing w:val="{value}"/>'
+        yield 'probe-' + f'track-{value}'.replace('-', 'm'), package(
+            para(run(text, tracked))
+            + para(run(text, tracked), BOTH)
+            + para(run(letters, tracked))
+            + para(run('Tracked ', tracked) + run('plain tail ') + run('tracked end', tracked), RIGHT)
+            + para(run('Tracked centered', tracked), CENTER))
+
+
+def tracking_fit_cases():
+    """The right indent moves the edge across the end of `rho` in tenths of a
+    point, to find where a tracked word stops fitting."""
+    for value in (0, -10, -20, 10, 20, 40):
+        # Sixty `n` of 6pt, a space of 3pt, then `r`, `h` and an `o` without its tracking.
+        end = 1440 + 60 * (120 + value) + (60 + value) + (80 + value) + (120 + value) + 120
+        body = ''.join(
+            para(run('n' * 60 + ' rho omega', f'<w:spacing w:val="{value}"/>'), f'<w:ind w:right="{10800 - end - step}"/>')
+            for step in range(-24, 26, 2))
+        yield 'probe-' + f'trackfit-{value}'.replace('-', 'm', 1).replace('-', 'n'), package(body)
+
+
+# --- frames: automatic widths, drop caps and fixed page margins
+
+FRAME = 'w:hSpace="180" w:wrap="around" w:vAnchor="text" w:hAnchor="margin"'
+FRAME_AT = FRAME + ' w:y="1"'
+
+
+def frame_auto_width_cases():
+    tail = para(words(150, 4)) + para(words(60, 6))
+    frame = f'<w:framePr {FRAME_AT}/>'
+    documents = {
+        'three-words': para(words(3), frame) + tail,
+        'six-words': para(words(6, 3), frame) + tail,
+        'right': para(words(4, 1), f'<w:framePr {FRAME_AT} w:xAlign="right"/>') + tail,
+        'center': para(words(2, 5), f'<w:framePr {FRAME_AT} w:xAlign="center"/>') + tail,
+        'two-paragraphs': para(words(2), frame) + para(words(5, 2), frame) + tail,
+        'arial-large': para(run(words(3, 2), ARIAL + '<w:sz w:val="34"/>'), frame) + tail,
+        'lead-in': para(words(12)) + para(words(4, 2), frame) + tail,
+    }
+    for name, body in documents.items():
+        yield f'probe-autowidth-{name}', package(body)
+
+
+def frame_auto_width_lines_cases():
+    tail = para(words(150, 4)) + para(words(60, 6))
+    frame = f'<w:framePr {FRAME_AT}/>'
+    right = f'<w:framePr {FRAME_AT} w:xAlign="right"/>'
+    flowing = f'<w:framePr {FRAME}/>'
+    documents = {
+        'line-break': para(run(words(2)) + LINE_BREAK + run(words(3, 2)), frame) + tail,
+        'two-paragraphs-right': para(words(2), right) + para(words(5, 2), right) + tail,
+        'three-paragraphs': ''.join(para(words(2, seed), frame) for seed in (0, 2, 4)) + tail,
+        'two-paragraphs-no-y': para(words(2), flowing) + para(words(5, 2), flowing) + tail,
+        'long-wraps': para(words(40), frame) + tail,
+    }
+    for name, body in documents.items():
+        yield f'probe-autowidth2-{name}', package(body)
+
+
+def drop_cap_cases():
+    text_frame = 'w:wrap="around" w:vAnchor="text" w:hAnchor="text"'
+
+    def dropped(letter, frame, size=117, position=-10, line=827, spacing=True, after=None):
+        exact = line_spacing(line, 'exact') if spacing else ''
+        return (para(run(letter, f'<w:position w:val="{position}"/><w:sz w:val="{size}"/>'),
+                     f'<w:keepNext/><w:framePr {frame}/>{exact}<w:textAlignment w:val="baseline"/>')
+                + (after if after is not None else para(words(110)) + para(words(40, 5))))
+
+    three = f'w:dropCap="drop" w:lines="3" {text_frame}'
+    documents = {
+        'lines-two': dropped('A', f'w:dropCap="drop" w:lines="2" {text_frame}', size=78, position=-6, line=552),
+        'wide-letter': dropped('W', three),
+        'mid-page': lines(5) + dropped('A', three),
+        'margin-distance': dropped('B', 'w:dropCap="margin" w:lines="3" w:hSpace="284" w:wrap="around" w:vAnchor="text" w:hAnchor="page"'),
+        'auto-spacing': dropped('D', three, spacing=False),
+        'short-next': dropped('E', three, after=para(words(8)) + para(words(60, 3)) + para(words(30, 5))),
+        'whole-paragraph': para(run(words(40)), f'<w:framePr {three}/>') + para(words(60, 3)),
+        'two-letters': dropped('An', three),
+        'lines-four-tall': dropped('A', f'w:dropCap="drop" w:lines="4" {text_frame}', size=156, position=-14, line=1104),
+    }
+    for name, body in documents.items():
+        yield f'probe-dropcap-{name}', package(body)
+
+
+def frame_wrap_cases():
+    tail = para(words(110)) + para(words(40, 5))
+    wide = f'<w:framePr w:w="2880" {FRAME}/>'
+    documents = {
+        # A frame exactly two body lines tall, at its place in the flow.
+        'exact-two-lines': para(words(3), f'<w:framePr w:w="2880" w:h="552" w:hRule="exact" {FRAME}/>') + tail,
+        'auto-one-line': para(words(3), wide) + tail,
+        'auto-two-paragraphs': para(words(3), wide) + para(words(3, 2), wide) + tail,
+        'auto-width': para(words(3), f'<w:framePr {FRAME}/>') + tail,
+    }
+    for name, body in documents.items():
+        yield f'probe-frames-{name}', package(body)
+
+
+def fixed_margin_cases():
+    body = lines(70)
+    tall = {'header1': ('header', lines(8, 'Header')), 'footer1': ('footer', lines(8, 'Footer'))}
+    short = {'header1': ('header', lines(1, 'Header')), 'footer1': ('footer', lines(1, 'Footer'))}
+    both = reference('header', 'header1') + reference('footer', 'footer1')
+    fixed = margins(top=-1440, bottom=-1440)
+    yield 'probe-pagesetup-fixed-both-tall', package(body, section(margins=fixed, references=both), stories=tall)
+    yield 'probe-pagesetup-fixed-both-short', package(body, section(margins=fixed, references=both), stories=short)
+    yield 'probe-pagesetup-fixed-no-stories', package(body, section(margins=fixed))
+    yield 'probe-pagesetup-fixed-top-small', package(
+        body, section(margins=margins(top=-720, bottom=-720), references=both), stories=tall)
+    yield 'probe-pagesetup-fixed-second-section', package(
+        lines(60) + section_break(margins=margins(), references=both) + lines(60, 'Second'), section(margins=fixed), stories=tall)
+
+
+# --- document grid and automatic paragraph spacing
+
+def grid_cases():
+    text = words(26)
+    for pitch in (312, 360, 400):
+        body = lines(2)
+        for line in (192, 240, 276, 300, 360, 480, 720):
+            body += para(f'auto{line} ' + text, line_spacing(line, 'auto'))
+        body += para(run('Big ', '<w:sz w:val="48"/>') + run('auto360 ' + text), line_spacing(360, 'auto'))
+        body += para(run('courier276 ' + text, COURIER + '<w:sz w:val="28"/>'), line_spacing(276, 'auto'))
+        body += para(run('courier360 ' + text, COURIER + '<w:sz w:val="28"/>'), line_spacing(360, 'auto'))
+        body += lines(2, start=3)
+        yield f'word-windows-probe-grid-auto-{pitch}', package(body, grid('lines', pitch))
+        body = lines(2)
+        for line in (280, 320, 400, 500, 700):
+            body += para(f'atLeast{line} ' + text, line_spacing(line, 'atLeast'))
+        for line in (240, 400):
+            body += para(f'exact{line} ' + text, line_spacing(line, 'exact'))
+        body += para('free360 ' + text, line_spacing(360, 'auto') + '<w:snapToGrid w:val="0"/>')
+        body += para(run('arial8auto360 ' + text, ARIAL + '<w:sz w:val="16"/>'), line_spacing(360, 'auto'))
+        body += para(run('size20 ' + text, '<w:sz w:val="40"/>'))
+        body += para(run('size20auto276 ' + text, '<w:sz w:val="40"/>'), line_spacing(276, 'auto'))
+        body += lines(2, start=3)
+        yield f'word-windows-probe-grid-rules-{pitch}', package(body, grid('lines', pitch))
+
+    characters = (
+        lines(3) + para(words(40)) + para(run('small ' + words(40), '<w:sz w:val="16"/>'))
+        + para(run('large ' + words(20), '<w:sz w:val="48"/>')) + para(run('arial ' + words(30), ARIAL))
+        + para(run('courier ' + words(30), COURIER)) + para('a') + para('ab') + para('abc defgh')
+        + para(run('one ') + run('bold', '<w:b/>') + run(' three')) + para('centre text', CENTER)
+        + para('right text', RIGHT) + para('indent ' + words(30), '<w:ind w:left="720" w:firstLine="360"/>')
+        + para('tab\there\tand there') + para('free ' + words(30), '<w:snapToGrid w:val="0"/>')
+        + para(run('runfree ' + words(30), '<w:snapToGrid w:val="0"/>')) + lines(2, start=4))
+    for kind, tag in (('linesAndChars', 'lc'), ('snapToChars', 'sc')):
+        for space in (0, 1024, 2048, 4096, 8192, -1024):
+            yield (f'word-windows-probe-{tag}-{space}'.replace('--', '-m'),
+                   package(characters, grid(kind, 360, f' w:charSpace="{space}"')))
+    yield 'word-windows-probe-lc-nopitch', package(characters, grid('linesAndChars', 360))
+    yield 'word-windows-probe-sc-nopitch', package(characters, grid('snapToChars', 360))
+
+    auto = auto_spaced
+    page_break = f'<w:p>{BR}</w:p>'
+    yield 'word-windows-probe-as-natural', package(''.join(auto(f'Auto {index} ' + words(6, index)) for index in range(60)))
+    yield 'word-windows-probe-as-breaks', package(
+        auto('first') + para('plain') + page_break + auto('after hard break') + para('plain')
+        + auto('page break before', extra='<w:pageBreakBefore/>') + para('plain')
+        + '<w:p><w:r><w:t>inline break</w:t><w:br w:type="page"/><w:t>same paragraph</w:t></w:r></w:p>' + auto('after inline')
+        + section_break() + auto('after section') + para('plain')
+        + section_break(CONTINUOUS) + auto('after continuous') + para('plain'))
+    yield 'word-windows-probe-as-explicit-first', package(
+        para('explicit first', '<w:spacing w:before="280"/>') + para('plain') + auto('x') + para('plain'))
+    yield 'word-windows-probe-as-after-empty', package(para('') + auto('after empty') + para('plain'))
+    yield 'word-windows-probe-as-before-only', package(auto('before only first', a=0) + auto('second', a=0) + para('plain'))
+    yield 'word-windows-probe-as-values', package(
+        auto('first 400', before=400, after=400) + auto('second 400', before=400, after=400) + para('plain')
+        + auto('after only', b=0, before=100) + auto('before only', a=0, after=100) + para('plain'))
+    yield 'word-windows-probe-as-columns', package(
+        auto('col one') + para('plain') + f'<w:p>{CB}</w:p>' + auto('col two') + para('plain'), section(TWO))
+    yield 'word-windows-probe-as-table', package(
+        one_cell(auto('cell first') + auto('cell second')) + auto('after table') + para('plain'))
+    yield 'word-windows-probe-as-header', package(
+        auto('body first') + para('plain'), section(references=reference('header', 'header1')),
+        stories={'header1': ('header', auto('header first') + auto('header second'))})
+
+
+def grid_follow_up_cases():
+    japanese_run = '<w:rFonts w:eastAsia="MS Mincho"/><w:lang w:eastAsia="ja-JP"/>'
+    mixed = (para('Line 001') + para(run('Aa\u3042\u3042 Latin words \u3042\u3044\u3046 end', japanese_run))
+             + para(run('\u3042\u3044\u3046\u3048\u304a\u304b\u304d\u304f\u3051\u3053', japanese_run))
+             + para(run('abc\u3042def\u3044ghi 123\u3046', japanese_run)) + para(run(words(30), japanese_run))
+             + para(words(30)) + para('Line 002'))
+
+    def japanese(parts):
+        parts = dict(parts)
+        parts['word/styles.xml'] = (parts['word/styles.xml'].replace('w:eastAsia="Times New Roman"', 'w:eastAsia="MS Mincho"')
+                                    .replace('w:eastAsia="en-US"', 'w:eastAsia="ja-JP"'))
+        return parts
+
+    for kind, tag in (('linesAndChars', 'lc'), ('snapToChars', 'sc')):
+        spaced = package(mixed, grid(kind, 360, ' w:charSpace="2048"'))
+        yield f'word-windows-probe-{tag}-cjk-2048', spaced
+        yield f'word-windows-probe-{tag}-cjk-ja-2048', japanese(spaced)
+        yield f'word-windows-probe-{tag}-cjk-ja-0', japanese(package(mixed, grid(kind, 360)))
+    text = words(26)
+    for pitch in (312, 360):
+        body = lines(2)
+        for size, line in ((48, 480), (48, 600), (48, 720), (40, 480), (40, 600), (72, 360), (72, 720)):
+            body += para(run(f'size{size // 2}auto{line} ' + text, f'<w:sz w:val="{size}"/>'), line_spacing(line, 'auto'))
+        body += lines(2, start=3)
+        yield f'word-windows-probe-grid-tall-{pitch}', package(body, grid('lines', pitch))
+    auto = auto_spaced
+    continuous = section(CONTINUOUS)
+    yield 'word-windows-probe-as-sect-plain-then-auto', package(
+        para('plain') + section_break() + auto('auto after break') + para('plain'), continuous)
+    yield 'word-windows-probe-as-sect-auto-then-plain', package(
+        auto('first') + auto('auto before break') + section_break() + para('plain after break') + para('plain'), continuous)
+    yield 'word-windows-probe-as-sect-auto-both', package(
+        auto('first') + auto('auto before break') + section_break() + auto('auto after break') + para('plain'), continuous)
+    yield 'word-windows-probe-as-empty-between', package(
+        auto('first') + auto('auto above') + para('') + auto('auto below') + para('plain'))
+    yield 'word-windows-probe-as-nextpage', package(
+        auto('first') + para('plain') + section_break() + auto('auto after next page') + para('plain')
+        + section_break() + para('') + auto('second on page') + para('plain'))
+    yield 'word-windows-probe-as-table-first', package(one_cell(para('cell')) + auto('after table') + para('plain'))
+    yield 'word-windows-probe-as-footer', package(
+        auto('body first') + para('plain'), section(references=reference('footer', 'footer1')),
+        stories={'footer1': ('footer', auto('footer first') + auto('footer second'))})
+
+
+# --- spacing after a leading page break, and vertical alignment at a section mark
+
+def leading_break_cases():
+    same_run = '<w:r><w:br w:type="page"/><w:t>After manual break</w:t></w:r>'
+    text = BR + run('After manual break')
+    after = lines(3, 'After')
+
+    def spacing(before=0, after=0, extra=''):
+        return f'{extra}<w:spacing w:before="{before}" w:after="{after}"/>'
+
+    # The paragraph before ends with a page break.
+    for a, b in ((120, 480), (480, 240), (240, 480), (480, 480), (0, 480)):
+        document = package(lines(3) + para(run('Head') + BR, spacing(0, a)) + para(text, spacing(b)) + after)
+        yield f'lb-term-a{a}-b{b}', document
+        if (a, b) in ((120, 480), (480, 240)):
+            for mode in (12, 14):
+                yield f'lb-term-a{a}-b{b}-compat{mode}', compat(document, mode)
+    yield 'lb-term-same-run-a0-b480', package(lines(3) + para(run('Head') + BR) + para(same_run, spacing(480)) + after)
+    yield 'lb-term-same-run-a120-b480', package(
+        lines(3) + para(run('Head') + BR, spacing(0, 120)) + para(same_run, spacing(480)) + after)
+    # The paragraph starts in the middle of a page.
+    for a, b in ((120, 480), (480, 240), (480, 480)):
+        document = package(lines(3) + para('Prev', spacing(0, a)) + para(text, spacing(b)) + after)
+        yield f'lb-mid-a{a}-b{b}', document
+        if a == 120:
+            for mode in (12, 14):
+                yield f'lb-mid-a{a}-b{b}-compat{mode}', compat(document, mode)
+    # A page break before the paragraph as well as its leading break.
+    for a, b in ((120, 480), (480, 240), (0, 480)):
+        document = package(lines(3) + para('Prev', spacing(0, a)) + para(text, spacing(b, 0, '<w:pageBreakBefore/>')) + after)
+        yield f'lb-pbb-a{a}-b{b}', document
+        for mode in (12, 14):
+            yield f'lb-pbb-a{a}-b{b}-compat{mode}', compat(document, mode)
+    # The paragraph before holds only a break and has space after.
+    yield 'lb-breakonly-a120-b480', package(lines(3) + para(BR, spacing(0, 120)) + para(text, spacing(480)) + after)
+    # A natural page top: the first page is full.
+    yield 'lb-natural-a120-b480', package(lines(45) + para('Prev', spacing(0, 120)) + para(text, spacing(480)) + after)
+    yield 'lb-natural-a0-b480', package(lines(46) + para(text, spacing(480)) + after)
+    yield 'lb-double-a120-b480', package(lines(3) + para('Prev', spacing(0, 120)) + para(BR + text, spacing(480)) + after)
+    yield 'lb-section-a120-b480', package(
+        lines(3) + f'<w:p><w:pPr><w:spacing w:after="120"/>{section()}</w:pPr><w:r><w:t>Mark</w:t></w:r></w:p>'
+        + para(text, spacing(480)) + after, section(NEXT_PAGE))
+    # Controls without a leading break.
+    yield 'lb-ctl-term-a120-b480', package(lines(3) + para(run('Head') + BR, spacing(0, 120)) + para('Spaced', spacing(480)) + after)
+    yield 'lb-ctl-mid-a120-b480', package(lines(3) + para('Prev', spacing(0, 120)) + para('Spaced', spacing(480)) + after)
+
+
+def vertical_alignment_cases():
+    second = lines(3, 'Second')
+    for align in ('both', 'bottom', 'center'):
+        aligned = f'<w:vAlign w:val="{align}"/>'
+        yield f'va-{align}-mark', package(lines(5, 'First') + section_break(aligned) + second, section(NEXT_PAGE))
+        yield f'va-{align}-text-mark', package(
+            lines(4, 'First') + f'<w:p><w:pPr>{section(aligned)}</w:pPr><w:r><w:t>First 005</w:t></w:r></w:p>' + second,
+            section(NEXT_PAGE))
+        yield f'va-{align}-table-mark', package(lines(4, 'First') + TABLE + section_break(aligned) + second, section(NEXT_PAGE))
+    aligned = '<w:vAlign w:val="both"/>'
+    yield 'va-both-two-pages-mark', package(lines(60, 'First') + section_break(aligned) + second, section(NEXT_PAGE))
+    yield 'va-both-full-page-mark', package(lines(46, 'First') + section_break(aligned) + second, section(NEXT_PAGE))
+    yield 'va-both-final-section', package(lines(5, 'First') + section_break() + lines(60, 'Second'), section(NEXT_PAGE + aligned))
+
+
+# --- notes, note marks and header and footer stories
+
+def note_advance_cases():
+    text = '\u2020' * 10 + '1111111111' + 'HHHHHHHHHH' + 'aaaaaaaaaa'
+    body = ''.join(para(run(text, f'<w:sz w:val="{size}"/>')) for size in (16, 13, 14, 15, 17, 19, 21, 24))
+    body += ''.join(
+        para(run('X', f'<w:sz w:val="{size}"/>') + run(text, f'<w:sz w:val="{size}"/>{SUPERSCRIPT}'))
+        for size in (24, 20, 21, 22, 26, 28, 32, 36))
+    yield 'adv-times', package(body)
+
+
+def story_spacing_cases():
+    references = reference('header', 'header1') + reference('footer', 'footer1')
+
+    def document(header, footer):
+        return package(lines(60), section(references=references), stories={'header1': ('header', header), 'footer1': ('footer', footer)})
+
+    header, footer = para('Header text'), para('Footer text')
+    both = '<w:spacing w:before="300" w:after="300"/>'
+    yield 'hf-footer-after-600', document(header, para('Footer with space after', '<w:spacing w:after="600"/>'))
+    yield 'hf-footer-before-300', document(header, para('Footer with space before', '<w:spacing w:before="300"/>'))
+    yield 'hf-footer-before-460', document(header, para('Footer with space before', '<w:spacing w:before="460"/>'))
+    yield 'hf-footer-two-paras-between', document(
+        header, para('Footer one', '<w:spacing w:after="400"/>') + para('Footer two', '<w:spacing w:before="300"/>'))
+    yield 'hf-footer-before-after', document(header, para('Footer both', both))
+    yield 'hf-footer-wrapped', document(header, para(words(90)))
+    yield 'hf-footer-three-lines', document(header, para('Footer one') + para('Footer two') + para('Footer three'))
+    yield 'hf-footer-four-lines', document(header, para('Footer one') + para('Footer two') + para('Footer three') + para('Footer four'))
+    yield 'hf-header-before-600', document(para('Header with space before', '<w:spacing w:before="600"/>'), footer)
+    yield 'hf-header-before-after', document(para('Header both', both), footer)
+    yield 'hf-header-two-paras', document(
+        para('Header one', '<w:spacing w:after="400"/>') + para('Header two', '<w:spacing w:before="300" w:after="200"/>'), footer)
+    yield 'hf-header-wrapped', document(para(words(90)), footer)
+    yield 'hf-footer-exact-line', document(header, para('Footer exact', '<w:spacing w:before="200" w:line="400" w:lineRule="exact"/>'))
+    yield 'hf-footer-contextual', document(
+        header, para('Footer one', both + '<w:contextualSpacing/>') + para('Footer two', both + '<w:contextualSpacing/>'))
+
+    # A linked story in a section with other margins.
+    def story(label):
+        return para(run(f'{label} left') + TAB + run('centre') + TAB + run('Page ') + field('PAGE'),
+                    tabs(('center', 4680), ('right', 9360)))
+
+    def linked(left, right, header, footer):
+        return package(lines(5, 'First') + section_break(references=references) + lines(5, 'Second'),
+                       section(margins=margins(right=right, left=left)), stories={'header1': ('header', header), 'footer1': ('footer', footer)})
+
+    yield 'hf-tabs-narrow-both', linked(2880, 2880, story('Header'), story('Footer'))
+    yield 'hf-tabs-wide', linked(720, 720, story('Header'), story('Footer'))
+    yield 'hf-tabs-center-decimal-left', linked(
+        720, 2880,
+        para(run('Header left') + TAB + run('centre') + TAB + run('12.50'), tabs(('center', 8000), ('decimal', 9360))),
+        para(run('Footer left') + TAB + run('Late'), tabs(('left', 9000))))
+
+
+def note_mark_cases():
+    def mark(index, size):
+        return f'<w:r><w:rPr><w:sz w:val="{size}"/>{SUPERSCRIPT}</w:rPr><w:footnoteReference w:id="{index}"/></w:r>'
+
+    def note(index, size):
+        own = f'<w:r><w:rPr><w:sz w:val="{size}"/>{SUPERSCRIPT}</w:rPr><w:footnoteRef/></w:r>'
+        return f'<w:footnote w:id="{index}">{para(own + run(" Note", f"""<w:sz w:val="{size}"/>"""))}</w:footnote>'
+
+    for numbers in ('chicago', 'lowerRoman', 'decimal'):
+        for size in (18, 20, 21, 22, 24, 28):
+            count = 16 if numbers != 'decimal' else 12
+            sized = f'<w:sz w:val="{size}"/>'
+            body = ''.join(para(run('Para', sized) + mark(index + 2, size) + run(' tail', sized)) for index in range(count))
+            yield f'marks-{numbers}-{size}', package(
+                body, section(notes=f'<w:footnotePr><w:numFmt w:val="{numbers}"/></w:footnotePr>'),
+                notes={'footnotes': ''.join(note(index + 2, size) for index in range(count))})
+
+
+def note_cases():
+    def note(kind, index, text, mark=SUPERSCRIPT, properties='', extra=''):
+        tag = kind[:-1]
+        own = f'<w:r><w:rPr>{mark}</w:rPr><w:{tag}Ref/></w:r>'
+        return f'<w:{tag} w:id="{index}">{para(own + run(" " + text), properties)}{extra}</w:{tag}>'
+
+    def ref(kind, index, mark=SUPERSCRIPT):
+        return f'<w:r><w:rPr>{mark}</w:rPr><w:{kind[:-1]}Reference w:id="{index}"/></w:r>'
+
+    def body(kind, count=6, spread=12, mark=SUPERSCRIPT, base=2, properties=''):
+        return ''.join(
+            para(run(f'Paragraph {index} ' + words(30, index), properties) + ref(kind, index + base, mark)
+                 + run(' ' + words(spread, index + 3), properties))
+            for index in range(count))
+
+    def notes(kind, count=6, length=10, **options):
+        return ''.join(note(kind, index + 2, f'Note {index} ' + words(length, index), **options) for index in range(count))
+
+    styles = ('<w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="footnote text"/><w:basedOn w:val="Normal"/>'
+              '<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:style>'
+              '<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/>'
+              '<w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>')
+    styled = '<w:rStyle w:val="FootnoteReference"/>'
+    yield 'notes-styled', package(
+        body('footnotes', 14, 40, styled),
+        notes={'footnotes': notes('footnotes', 14, 30, mark=styled, properties='<w:pStyle w:val="FootnoteText"/>')}, styles=styles)
+    yield 'notes-multi-paragraph', package(body('footnotes', 8, 30), notes={'footnotes': ''.join(
+        note('footnotes', index + 2, f'Note {index} ' + words(12, index), extra=para('Second paragraph of note ' + words(25, index)))
+        for index in range(8))})
+    yield 'notes-very-long-split', package(
+        body('footnotes', 4, 30) + lines(30) + body('footnotes', 2, 20, base=6), notes={'footnotes': notes('footnotes', 6, 220)})
+    yield 'notes-two-columns', package(body('footnotes', 14, 40), section(TWO), notes={'footnotes': notes('footnotes', 14, 16)})
+    yield 'notes-both-kinds', package(
+        body('footnotes', 5, 20) + body('endnotes', 5, 20),
+        notes={'footnotes': notes('footnotes', 5, 14), 'endnotes': notes('endnotes', 5, 14)})
+    yield 'notes-restart-section', package(
+        body('footnotes', 5, 20) + section_break() + body('footnotes', 5, 20, base=7),
+        section(notes='<w:footnotePr><w:numRestart w:val="eachSect"/></w:footnotePr>'), notes={'footnotes': notes('footnotes', 10, 14)})
+    at_section_end = '<w:endnotePr><w:pos w:val="sectEnd"/><w:numFmt w:val="decimal"/></w:endnotePr>'
+    yield 'notes-endnotes-sect-end', package(
+        body('endnotes', 5, 20) + section_break(notes=at_section_end) + body('endnotes', 5, 20, base=7),
+        section(notes=at_section_end), notes={'endnotes': notes('endnotes', 10, 14)},
+        settings='<w:defaultTabStop w:val="720"/><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr>')
+    for family, key in (('Arial', 'arial'), ('Courier New', 'courier')):
+        fonts = f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}"/><w:sz w:val="22"/>'
+        yield f'notes-{key}-11', package(
+            body('footnotes', mark=fonts + SUPERSCRIPT, properties=fonts),
+            notes={'footnotes': ''.join(
+                f'<w:footnote w:id="{index + 2}">'
+                + para(f'<w:r><w:rPr>{fonts}{SUPERSCRIPT}</w:rPr><w:footnoteRef/></w:r>' + run(' Note ' + words(10, index), fonts))
+                + '</w:footnote>' for index in range(6))})
+    yield 'notes-many-fill-page', package(body('footnotes', 30, 20), notes={'footnotes': notes('footnotes', 30, 30)})
+    yield 'notes-sub-super-text', package(''.join(
+        para(run('Water H') + run('2', '<w:vertAlign w:val="subscript"/>') + run('O and E=mc') + run('2', SUPERSCRIPT)
+             + run(' ' + words(30, index)))
+        for index in range(6)))
+
+
+def line_note(index, count, properties=''):
+    """A footnote of `count` lines separated by line breaks."""
+    body = LINE_BREAK.join(run(f'{" " if line == 0 else ""}Note {index} line {line + 1}') for line in range(count))
+    return f'<w:footnote w:id="{index}">{para(f"<w:r>{SUP}<w:footnoteRef/></w:r>" + body, properties)}</w:footnote>'
+
+
+def reference_line_document(body_lines, reference_line, fillers, properties='', note_lines=2, after=8):
+    """One paragraph of `body_lines` lines after `fillers` lines, with the
+    reference to a footnote at the end of its line `reference_line`."""
+    content = []
+    for line in range(1, body_lines + 1):
+        content.append(run(f'Body line {line}'))
+        if line == reference_line:
+            content.append(f'<w:r>{SUP}<w:footnoteReference w:id="2"/></w:r>')
+        if line < body_lines:
+            content.append(LINE_BREAK)
+    body = lines(fillers) + para(''.join(content), properties) + lines(after, 'After')
+    return package(body, notes={'footnotes': line_note(2, note_lines)})
+
+
+def reference_line_cases():
+    document = reference_line_document
+    yield 'refline-a-l4-ref2-short1', document(4, 2, 42)
+    yield 'refline-a-l4-ref2-fits', document(4, 2, 41)
+    yield 'refline-b-l5-ref5-short1', document(5, 5, 39)
+    yield 'refline-c-l5-ref3-short1', document(5, 3, 41)
+    yield 'refline-d-l3-ref3-short1', document(3, 3, 41)
+    yield 'refline-e-l5-ref4-short1', document(5, 4, 40)
+    yield 'refline-g-l5-ref2-short1', document(5, 2, 42)
+    yield 'refline-h-l6-ref1-short1', document(6, 1, 43)
+    yield 'refline-i-l2-ref2-short1', document(2, 2, 42)
+    yield 'refline-j-l1-ref1-short1', document(1, 1, 43)
+    yield 'refline-k-l6-ref3-short2', document(6, 3, 42)
+    yield 'refline-nowidow-a-l4-ref2-short1', document(4, 2, 42, NO_WIDOW)
+    yield 'refline-nowidow-b-l5-ref5-short1', document(5, 5, 39, NO_WIDOW)
+    yield 'refline-nowidow-d-l3-ref3-short1', document(3, 3, 41, NO_WIDOW)
+
+
+def script_cases():
+    for family, key in (('Times New Roman', 'times'), ('Courier New', 'courier')):
+        for suffix, face in (('regular', ''), ('bold', '<w:b/>'), ('italic', '<w:i/>'), ('bold-italic', '<w:b/><w:i/>')):
+            for control in (False, True):
+                body = ''
+                for size in range(12, 61):
+                    properties = f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}"/>{face}<w:sz w:val="{size}"/>'
+                    for effect in ('', SUPERSCRIPT, '<w:vertAlign w:val="subscript"/>'):
+                        body += para(run('Base ', properties) + run('HHHHHHHHHH', properties + ('' if control else effect))
+                                     + run(' Tail', properties))
+                yield f'script-{key}-{suffix}{"-control" if control else ""}', package(body)
+
+
+def note_split_cases():
+    def document(count, room, properties='', early=0):
+        # Each early paragraph is one body line and a note of one line.
+        fillers = 44 - room - early - early
+        body = (''.join(para(run(f'Early {index}') + f'<w:r>{SUP}<w:footnoteReference w:id="{index + 10}"/></w:r>')
+                        for index in range(early))
+                + lines(fillers) + para(run('Reference line') + f'<w:r>{SUP}<w:footnoteReference w:id="2"/></w:r>')
+                + lines(10, 'After'))
+        notes = ''.join(line_note(index + 10, 1) for index in range(early)) + line_note(2, count, properties)
+        return package(body, notes={'footnotes': notes})
+
+    for count in (2, 3, 4, 5, 6):
+        for room in range(1, count + 1):
+            yield f'split-n{count}-room{room}', document(count, room)
+    for count, room in ((2, 1), (3, 1), (3, 2), (4, 1), (4, 3), (5, 1), (5, 4)):
+        yield f'split-nowidow-n{count}-room{room}', document(count, room, NO_WIDOW)
+    # Two earlier notes of one line on the page, so the separator already stands.
+    for count, room in ((2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (4, 3), (5, 1), (5, 4)):
+        yield f'split-early-n{count}-room{room}', document(count, room, early=2)
+
+
+def note_sweep_cases():
+    for fillers in range(30, 47):
+        yield f'sweep-l1-k{fillers}', reference_line_document(1, 1, fillers)
+    for fillers in range(38, 46):
+        yield f'sweep-l2ref2-k{fillers}', reference_line_document(2, 2, fillers)
+        yield f'sweep-l4ref2-k{fillers}', reference_line_document(4, 2, fillers)
+        yield f'sweep-l5ref5-k{fillers}', reference_line_document(5, 5, fillers)
+
+
+def note_tail_cases():
+    for fillers in range(32, 37):
+        yield f'tail-a10-k{fillers}', reference_line_document(1, 1, fillers, after=10)
+    for after in (9, 11, 12):
+        yield f'tail-a{after}-k34', reference_line_document(1, 1, 34, after=after)
+    yield 'tail-a10-n3-k33', reference_line_document(1, 1, 33, note_lines=3, after=10)
+    yield 'tail-a10-n4-k32', reference_line_document(1, 1, 32, note_lines=4, after=10)
+
+
+# --- pagination: space before at page and column tops, section marks, column balance
+
+SPACED = '<w:spacing w:before="480" w:after="480"/>'
+SPACE_BEFORE = '<w:spacing w:before="480"/>'
+
+
+def space_before_cases():
+    after = lines(3, 'After')
+    spaced = para('Spaced paragraph', SPACED)
+    manual = para(BR + run('After manual break'), SPACE_BEFORE)
+    yield 'sb-first-para', package(spaced + after)
+    for mode in (11, 12, 14):
+        yield f'sb-natural-compat{mode}', compat(package(lines(46) + spaced + after), mode)
+    for mode in (12, 14):
+        yield f'sb-pbb-compat{mode}', compat(
+            package(lines(3) + para('Break before', '<w:pageBreakBefore/>' + SPACE_BEFORE) + after), mode)
+        yield f'sb-manual-compat{mode}', compat(package(lines(3) + manual + after), mode)
+    yield 'sb-mid-break', package(lines(3) + para(run('Head') + BR + run('Tail'), SPACED) + after)
+    yield 'sb-break-end-prev', package(lines(3) + para(run('Head') + BR) + spaced + after)
+    yield 'sb-break-only-prev', package(lines(3) + para(BR) + spaced + after)
+    yield 'sb-break-only-prev-spaced', package(lines(3) + para(BR, SPACED) + spaced + after)
+    yield 'sb-col-natural', package(lines(46) + spaced + after, section(TWO))
+    yield 'sb-col-break-own', package(lines(3) + para(CB + run('After column break'), SPACE_BEFORE) + after, section(TWO))
+    yield 'sb-col-break-mid', package(lines(3) + para(run('Head') + CB + run('Tail'), SPACED) + after, section(TWO))
+    yield 'sb-col-break-prev', package(lines(3) + para(run('Head') + CB) + spaced + after, section(TWO))
+    yield 'sb-section-nextpage', package(lines(3) + section_break() + spaced + after, section(NEXT_PAGE))
+    yield 'sb-section-continuous-pagetop', package(lines(46) + section_break() + spaced + after, section(CONTINUOUS))
+    yield 'sb-section-continuous-mid', package(lines(3) + section_break() + spaced + after, section(CONTINUOUS))
+    yield 'sb-keepnext-moved', package(lines(44) + para('Heading', '<w:keepNext/>' + SPACE_BEFORE) + para(words(95)) + after)
+    yield 'sb-two-spaced', package(lines(46) + spaced + para('Spaced two', SPACED) + after)
+    yield 'sb-section-leading-break', package(lines(3) + section_break() + manual + after, section(NEXT_PAGE))
+    yield 'sb-double-break', package(lines(3) + para(BR + BR + run('After two breaks'), SPACE_BEFORE) + after)
+    yield 'sb-break-foot', package(lines(46) + manual + after)
+    yield 'sb-break-foot-45', package(lines(45) + manual + after)
+    yield 'sb-multi-line-natural', package(lines(46) + para(words(40), SPACED) + after)
+    yield 'sb-split-para', package(lines(43) + para(words(95), SPACED) + after)
+    yield 'sb-mid-break-two', package(lines(3) + para(run('Head') + BR + run('Mid') + BR + run('Tail'), SPACED) + after)
+    yield 'sb-break-own-line', package(lines(3) + para(run('Head') + LINE_BREAK + BR + run('Tail'), SPACED) + after)
+
+
+def space_before_follow_up_cases():
+    after = lines(3, 'After')
+    spaced = para('Spaced paragraph', SPACED)
+    yield 'sb2-inline-break-at-top', package(lines(46) + para(run('Head') + BR + run('Tail'), SPACED) + after)
+    yield 'sb2-col-natural-midpage', package(
+        lines(3, 'First') + section_break() + lines(43) + spaced + after, section(CONTINUOUS + TWO))
+    yield 'sb2-col-break-own-one-column', package(lines(3) + para(CB + run('After column break'), SPACE_BEFORE) + after)
+    yield 'sb2-leading-break-after-break', package(
+        lines(3) + para(run('Head') + BR) + para(BR + run('After manual break'), SPACE_BEFORE) + after)
+    yield 'sb2-leading-break-natural-top', package(lines(46) + para(BR + run('After manual break'), SPACED) + after)
+    yield 'sb2-table-top', package(lines(46) + spaced + after + TABLE + para('End'))
+    yield 'sb2-after-table-natural', package(lines(45) + ONE_LINE_TABLE + spaced + after)
+    yield 'sb2-leading-break-after', package(lines(3) + para(BR + run('After manual break'), SPACED) + after)
+    yield 'sb2-leading-break-two-lines', package(lines(3) + para(BR + run(words(40)), SPACED) + after)
+
+
+def section_mark_cases():
+    first, second = lines(3, 'First'), lines(3, 'Second')
+    mark = section_break()
+    yield 'sm-continuous-plain', package(first + mark + second, section(CONTINUOUS))
+    yield 'sm-nextpage-plain', package(first + mark + second, section(NEXT_PAGE))
+    yield 'sm-nextpage-full', package(lines(46) + mark + second, section(NEXT_PAGE))
+    yield 'sm-nextpage-full-45', package(lines(45) + mark + second, section(NEXT_PAGE))
+    yield 'sm-continuous-full', package(lines(46) + mark + second, section(CONTINUOUS))
+    yield 'sm-continuous-45', package(lines(45) + mark + second, section(CONTINUOUS))
+    yield 'sm-continuous-spacing', package(
+        first + f'<w:p><w:pPr><w:spacing w:before="240" w:after="240"/>{section()}</w:pPr></w:p>' + second, section(CONTINUOUS))
+    yield 'sm-continuous-big-mark', package(
+        first + f'<w:p><w:pPr><w:rPr><w:sz w:val="48"/></w:rPr>{section()}</w:pPr></w:p>' + second, section(CONTINUOUS))
+    yield 'sm-continuous-first-in-section', package(first + mark + section_break(CONTINUOUS) + second, section(CONTINUOUS))
+    yield 'sm-continuous-three-marks', package(
+        first + mark + section_break(CONTINUOUS) + section_break(CONTINUOUS) + second, section(CONTINUOUS))
+    yield 'sm-continuous-doc-start', package(mark + second, section(CONTINUOUS))
+    yield 'sm-continuous-after-table', package(first + TABLE + mark + second, section(CONTINUOUS))
+    yield 'sm-continuous-after-empty', package(first + para('') + mark + second, section(CONTINUOUS))
+    yield 'sm-continuous-cols-same', package(
+        lines(10, 'First') + section_break(TWO) + lines(10, 'Second'), section(CONTINUOUS + TWO))
+    yield 'sm-continuous-cols-1to2', package(first + mark + lines(10, 'Second'), section(CONTINUOUS + TWO))
+    yield 'sm-continuous-cols-2to1', package(lines(10, 'First') + section_break(TWO) + second, section(CONTINUOUS))
+    yield 'sm-continuous-text-mark', package(
+        first + f'<w:p><w:pPr>{section()}</w:pPr>{run("Mark text")}</w:p>' + second, section(CONTINUOUS))
+    yield 'sm-continuous-space-mark', package(
+        first + f'<w:p><w:pPr>{section()}</w:pPr>{run(" ")}</w:p>' + second, section(CONTINUOUS))
+    yield 'sm-continuous-emptyrun-mark', package(
+        first + f'<w:p><w:pPr>{section()}</w:pPr><w:r><w:t></w:t></w:r></w:p>' + second, section(CONTINUOUS))
+    yield 'sm-continuous-after-spaced', package(
+        first + para('Spaced', SPACED) + mark + para('Spaced next', SPACED) + second, section(CONTINUOUS))
+    yield 'sm-evenpage-full', package(lines(46) + mark + second, section('<w:type w:val="evenPage"/>'))
+    centered = '<w:vAlign w:val="center"/>'
+    yield 'sm-continuous-valign', package(first + section_break(centered) + second, section(CONTINUOUS + centered))
+    numbered = '<w:lnNumType w:countBy="1"/>'
+    yield 'sm-continuous-linenum-1', package(first + section_break(numbered) + second, section(CONTINUOUS + numbered))
+    yield 'sm-nextpage-linenum-1', package(first + section_break(numbered) + second, section(NEXT_PAGE + numbered))
+
+
+def section_mark_follow_up_cases():
+    first, second = lines(3, 'First'), lines(3, 'Second')
+    for align in ('center', 'bottom'):
+        aligned = f'<w:vAlign w:val="{align}"/>'
+        yield f'sm2-nextpage-valign-{align}', package(first + section_break(aligned) + second, section(NEXT_PAGE))
+        yield f'sm2-continuous-valign-{align}-only', package(first + section_break(aligned) + second, section(CONTINUOUS))
+    yield 'sm2-nextpage-full-spacing', package(
+        lines(46) + f'<w:p><w:pPr><w:spacing w:before="240" w:after="240"/>{section()}</w:pPr></w:p>' + second, section(NEXT_PAGE))
+    numbered = '<w:lnNumType w:countBy="1" w:restart="continuous"/>'
+    yield 'sm2-nextpage-linenum-continuous', package(first + section_break(numbered) + second, section(NEXT_PAGE + numbered))
+    yield 'sm2-nextpage-first-in-section-valign', package(
+        first + section_break() + section_break(NEXT_PAGE + '<w:vAlign w:val="bottom"/>') + second, section(NEXT_PAGE))
+    yield 'sm2-nextpage-after-table-full', package(lines(45) + ONE_LINE_TABLE + section_break() + second, section(NEXT_PAGE))
+    yield 'sm2-continuous-after-table-full', package(lines(45) + ONE_LINE_TABLE + section_break() + second, section(CONTINUOUS))
+    yield 'sm2-continuous-keepnext-prev', package(
+        lines(2, 'First') + para('Kept', '<w:keepNext/>') + section_break() + second, section(CONTINUOUS))
+    yield 'sm2-continuous-jc-ind-mark', package(
+        first + f'<w:p><w:pPr><w:ind w:left="720"/><w:jc w:val="center"/>{section()}</w:pPr></w:p>' + second, section(CONTINUOUS))
+    yield 'sm2-continuous-two-empty', package(first + para('') + para('') + section_break() + second, section(CONTINUOUS))
+
+
+def continuous_margin_cases():
+    a, b = para(words(80)), para(words(80, 3))
+    mark = section_break()
+    wide = margins(left=2880, right=2880)
+    yield 'cm-reverse', package(a + section_break(margins=wide) + b, section(CONTINUOUS))
+    yield 'cm-three', package(a + mark + b + section_break(CONTINUOUS, margins=wide) + a, section(CONTINUOUS))
+    yield 'cm-top', package(a + mark + b, section(CONTINUOUS, margins=margins(top=2880)))
+    yield 'cm-bottom', package(lines(40) + mark + lines(10, 'Second'), section(CONTINUOUS, margins=margins(bottom=2880)))
+    yield 'cm-bottom-smaller', package(lines(40) + mark + lines(10, 'Second'), section(CONTINUOUS, margins=margins(bottom=720)))
+    yield 'cm-header-distance', package(a + mark + b, section(CONTINUOUS, margins=margins(header=360, footer=360)))
+    yield 'cm-page-size', package(a + mark + b, section(CONTINUOUS, size='<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>'))
+    yield 'cm-page-width', package(a + mark + b, section(CONTINUOUS, size='<w:pgSz w:w="10000" w:h="15840"/>'))
+    yield 'cm-spill', package(a + mark + para(words(900, 3)), section(CONTINUOUS, margins=wide))
+    yield 'cm-spill-top', package(
+        a + mark + para(words(900, 3)), section(CONTINUOUS, margins=margins(left=2880, right=2880, top=2880)))
+    yield 'cm-cols', package(a + mark + para(words(200, 3)), section(CONTINUOUS + TWO, margins=wide))
+    yield 'cm-lines', package(lines(3, 'First') + mark + lines(3, 'Second'), section(CONTINUOUS, margins=wide))
+    yield 'cm-gutter', package(a + mark + b, section(CONTINUOUS, margins=margins(gutter=720)))
+    yield 'cm-left-only', package(a + mark + b, section(CONTINUOUS, margins=margins(left=2880)))
+    yield 'cm-pagetop', package(lines(46) + mark + b, section(CONTINUOUS, margins=wide))
+
+
+def next_column_cases():
+    left, right = lines(10, 'Left'), lines(10, 'Right')
+    yield 'nc-fills-both', package(lines(60, 'Left') + section_break(TWO) + right, section(NEXT_COLUMN + TWO))
+    yield 'nc-two-to-three', package(left + section_break(TWO) + right, section(NEXT_COLUMN + THREE))
+    yield 'nc-one-to-two', package(left + section_break() + right, section(NEXT_COLUMN + TWO))
+    yield 'nc-two-to-one', package(left + section_break(TWO) + right, section(NEXT_COLUMN))
+    yield 'nc-one-to-one', package(left + section_break() + right, section(NEXT_COLUMN))
+    yield 'nc-three-chain', package(
+        left + section_break(THREE) + right + section_break(NEXT_COLUMN + THREE) + lines(10, 'Third'), section(NEXT_COLUMN + THREE))
+    yield 'nc-text-mark', package(
+        lines(9, 'Left') + f'<w:p><w:pPr>{section(TWO)}</w:pPr>{run("Left 010")}</w:p>' + right, section(NEXT_COLUMN + TWO))
+    yield 'nc-after-column-break', package(
+        lines(5, 'Left') + para(CB + run('Second column')) + section_break(TWO) + right, section(NEXT_COLUMN + TWO))
+    yield 'nc-page-two', package(lines(100, 'Left') + section_break(TWO) + right, section(NEXT_COLUMN + TWO))
+
+
+def next_column_follow_up_cases():
+    body = lines(10, 'Left') + section_break(TWO) + lines(10, 'Right')
+    for mode in (11, 12, 14):
+        yield f'nc2-same-compat{mode}', compat(package(body, section(NEXT_COLUMN + TWO)), mode)
+    yield 'nc2-unbalanced-long', package(lines(50, 'Left') + section_break(TWO) + lines(10, 'Right'), section(NEXT_COLUMN + TWO))
+
+
+def column_balance_cases():
+    lead, tail = lines(5, 'Lead') + section_break(), lines(5, 'Tail')
+
+    def document(count):
+        return package(lead + lines(count, 'Column') + section_break(CONTINUOUS + TWO) + tail, section(CONTINUOUS))
+
+    for count in (1, 2, 3, 4, 39, 40, 42, 81, 82, 83, 84, 85, 119, 121):
+        yield f'bal-n{count}', document(count)
+    for count in (40, 41):
+        yield f'bal-three-cols-{count}', package(
+            lead + lines(count, 'Column') + section_break(CONTINUOUS + THREE) + tail, section(CONTINUOUS))
+    yield 'bal-text-mark-40', package(
+        lead + lines(39, 'Column') + f'<w:p><w:pPr>{section(CONTINUOUS + TWO)}</w:pPr>{run("Column 040")}</w:p>' + tail,
+        section(CONTINUOUS))
+    yield 'bal-wrapped', package(
+        lead + ''.join(para(words(30, index)) for index in range(9)) + section_break(CONTINUOUS + TWO) + tail, section(CONTINUOUS))
+    yield 'bal-final-two-cols-40', package(lines(40, 'Column'), section(TWO))
+
+
+def pagination_follow_up_cases():
+    second = lines(3, 'Second')
+    mark = section_break()
+    yield 'sm3-first-in-section-full', package(lines(46) + mark + section_break(CONTINUOUS) + second, section(CONTINUOUS))
+    yield 'sm3-first-in-section-full-nextpage', package(lines(46) + mark + section_break(CONTINUOUS) + second, section(NEXT_PAGE))
+    yield 'sm3-empty-para-full', package(lines(46) + para('') + second)
+    parts = package(lines(10, 'Left') + section_break(TWO) + lines(10, 'Right'), section(NEXT_COLUMN + TWO))
+    parts['word/settings.xml'] = re.sub(r'<w:compat>.*</w:compat>', '', parts['word/settings.xml'])
+    yield 'nc3-no-compat', parts
+    yield 'sb3-gap-overflow', package(lines(45) + para('Spaced paragraph', '<w:spacing w:before="720"/>') + lines(3, 'After'))
+    yield 'sb3-col-break-own-midpage', package(
+        lines(3, 'First') + section_break() + lines(3) + para(CB + run('After column break'), SPACE_BEFORE) + lines(3, 'After'),
+        section(CONTINUOUS + TWO))
+
+
+# --- tabs, line numbers in columns, ordinal numbers and justified lines
+
+def justified_tab_cases():
+    first = para(run(words(14)) + TAB + run(words(20, 3)), BOTH)
+    three = para(run(words(3, 2)) + TAB + run(words(3, 4)) + TAB + run(words(30, 5)), BOTH)
+    long = para(run(words(20, 6)) + TAB + run(words(20, 3)), BOTH)
+    late = para(run(words(30, 13)) + TAB + run(words(3, 3)), BOTH)
+    yield 'probe-justified-tabs', package(
+        first
+        + para(TAB + run(words(30, 1)), BOTH)
+        + three
+        + long
+        + para(run(words(14, 7)) + TAB + run(words(8, 3)), BOTH)
+        + para(run(words(4, 8)) + TAB + run(words(30, 9)), BOTH + tabs(('right', 4000)))
+        + para(run('1.') + TAB + run(words(40, 10)), BOTH + '<w:ind w:left="720" w:hanging="720"/>')
+        + para(run(words(16, 11)) + TAB + run(words(2, 3)) + TAB + run(words(20, 12)), BOTH)
+        + late
+        + para(run(words(12, 14)) + TAB + run(words(30, 3)), BOTH + tabs(('center', 6000))))
+    for index, paragraph in enumerate((first, three, long, late)):
+        yield f'probe-justified-tabs-arial-{index}', package(paragraph.replace('<w:r><w:t', f'<w:r><w:rPr>{ARIAL}</w:rPr><w:t'))
+
+
+def right_tab_cases():
+    def row(label, *stops, count=2):
+        content = run(label)
+        for word in ('one', 'two', 'three')[:count]:
+            content += TAB + run(word)
+        return para(content, tabs(*stops))
+
+    yield 'probe-right-tabs', package(
+        row('RA', ('right', 9360), ('right', 10000))
+        + row('RB', ('right', 9360))
+        + row('RC', ('right', 9000), ('right', 10000))
+        + row('RD', ('right', 9360), ('left', 10000))
+        + row('RE', ('left', 9360), ('right', 10000))
+        + row('RF', ('right', 9361), ('right', 10000))
+        + row('RG', ('center', 9360), ('center', 10000))
+        + row('RH', ('right', 10000), count=1)
+        + row('RI', ('right', 9300), ('right', 9400))
+        + row('RJ', ('right', 9359), ('right', 10000))
+        + row('RK', ('right', 9000), ('right', 9360), ('right', 10000), count=3)
+        + row('RL', ('right', 9360), ('right', 9500), ('right', 10000), count=3)
+        + row('RM', ('left', 9000), ('right', 10000))
+        + row('RN', ('right', 5000), ('right', 10000))
+        + row('RO', ('decimal', 9360), ('decimal', 10000))
+        + row('RP', ('right', 9360), ('right', 12000))
+        + row('RQ', ('right', 10000), ('right', 11000)))
+    yield 'probe-right-tabs-indent', package(''.join(
+        para(run(label) + TAB + run('one') + TAB + run('two'), tabs(('right', first), ('right', second)) + '<w:ind w:right="720"/>')
+        for label, first, second in (('IA', 8640, 9000), ('IB', 8640, 9360), ('IC', 8000, 9000), ('ID', 9360, 10000),
+                                     ('IE', 9000, 9360))))
+
+
+def column_line_number_cases():
+    def numbered(columns, count=100, numbers='w:countBy="1"', **options):
+        return package(lines(count), section(f'<w:lnNumType {numbers}/>' + columns, **options))
+
+    yield 'probe-ln-2col-gap0', numbered('<w:cols w:num="2" w:space="0"/>')
+    yield 'probe-ln-2col-gap360', numbered('<w:cols w:num="2" w:space="360"/>')
+    yield 'probe-ln-2col-gap1440', numbered('<w:cols w:num="2" w:space="1440"/>')
+    yield 'probe-ln-3col-gap360', numbered('<w:cols w:num="3" w:space="360"/>', 140)
+    yield 'probe-ln-3col-gap720', numbered(THREE, 140)
+    yield 'probe-ln-2col-unequal', numbered(
+        '<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2880" w:space="720"/><w:col w:w="5760"/></w:cols>')
+    yield 'probe-ln-2col-distance360', numbered(TWO, numbers='w:countBy="1" w:distance="360"')
+    yield 'probe-ln-1col-explicit', numbered('<w:cols w:num="1" w:space="720"/>', 50)
+    yield 'probe-ln-1col-left720', numbered('', 50, margins=margins(left=720))
+    yield 'probe-ln-1col-left360', numbered('', 50, margins=margins(left=360))
+    yield 'probe-ln-2col-left720', numbered(TWO, margins=margins(left=720))
+    yield 'probe-ln-2col-100s', numbered(TWO, numbers='w:countBy="1" w:start="98"')
+
+
+def ordinal_cases():
+    def ordinal(level='', mark='', defaults='en-US', start=1, count=24, numbers='ordinal'):
+        level = f'<w:rPr><w:lang w:val="{level}"/></w:rPr>' if level else ''
+        numbering = ('<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>'
+                     f'<w:lvl w:ilvl="0"><w:start w:val="{start}"/><w:numFmt w:val="{numbers}"/><w:lvlText w:val="%1"/><w:lvlJc w:val="left"/>'
+                     f'<w:pPr><w:ind w:left="1440" w:hanging="1440"/></w:pPr>{level}</w:lvl></w:abstractNum>'
+                     '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+        mark = f'<w:rPr><w:lang w:val="{mark}"/></w:rPr>' if mark else ''
+        parts = package(''.join(para(f'Item {index}', '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>' + mark)
+                                for index in range(count)), numbering=numbering)
+        language = '<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>'
+        assert language in parts['word/styles.xml']
+        parts['word/styles.xml'] = parts['word/styles.xml'].replace(
+            language, '' if defaults is None else f'<w:lang w:val="{defaults}" w:eastAsia="{defaults}" w:bidi="ar-SA"/>')
+        return parts
+
+    yield 'probe-ord-default-en', ordinal()
+    yield 'probe-ord-default-en-99', ordinal(start=99, count=16)
+    yield 'probe-ord-level-ja', ordinal(level='ja-JP')
+    yield 'probe-ord-default-ja', ordinal(defaults='ja-JP', count=5)
+    yield 'probe-ord-default-ja-level-en', ordinal(defaults='ja-JP', level='en-US', count=5)
+    yield 'probe-ord-mark-ja', ordinal(mark='ja-JP', count=5)
+    yield 'probe-ord-default-ja-mark-en', ordinal(defaults='ja-JP', mark='en-US', count=5)
+    yield 'probe-ord-no-lang', ordinal(defaults=None, count=5)
+    yield 'probe-ord-default-en-gb', ordinal(defaults='en-GB', count=5)
+    yield 'probe-ord-default-fr', ordinal(defaults='fr-FR', count=5)
+    yield 'probe-ord-default-de', ordinal(defaults='de-DE', count=5)
+    yield 'probe-cardtext-default-en', ordinal(numbers='cardinalText', start=19, count=5)
+    yield 'probe-ordtext-default-en', ordinal(numbers='ordinalText', start=19, count=5)
+    yield 'probe-cardtext-default-ja', ordinal(numbers='cardinalText', defaults='ja-JP', start=19, count=5)
+
+
+def tab_reflow_cases():
+    for name, properties in (('left', ''), ('both', BOTH)):
+        yield f'probe-reflow-{name}', package(
+            para(run(words(14, 7)) + TAB + run(words(8, 3)), properties)
+            + para(run('Label:') + TAB + run(words(16, 2)), properties)
+            + para(run(words(10, 4)) + TAB + run(words(8, 5)), properties + tabs(('left', 5000)))
+            + para(run(words(12, 6)) + TAB + run(words(3, 1)) + TAB + run(words(9, 8)), properties)
+            + para(run(words(13, 9)) + TAB + run(words(15, 10)), properties))
+
+
+def shrink_cases():
+    """The right indent steps across the width at which a justified line
+    draws its spaces together to keep `count` words."""
+    def shrink(face, family, size, seed, count):
+        width = measure(face, size)
+        text = words(40, seed)
+        natural, space = width(' '.join(text.split()[:count])), width(' ')
+        properties = f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}"/><w:sz w:val="{size * 2}"/>'
+        body = ''
+        for ratio in (0.10, 0.15, 0.17, 0.19, 0.21, 0.23, 0.24, 0.25, 0.26, 0.27, 0.29, 0.31, 0.33, 0.36, 0.40, 0.50):
+            available = round((natural - ratio * space * (count - 1)) * 20)
+            body += para(run(text, properties), BOTH + f'<w:ind w:right="{9360 - available}"/>')
+        return package(body)
+
+    yield 'probe-shrink-tnr12-a', shrink('times', 'Times New Roman', 12, 0, 9)
+    yield 'probe-shrink-tnr12-b', shrink('times', 'Times New Roman', 12, 5, 6)
+    yield 'probe-shrink-tnr12-c', shrink('times', 'Times New Roman', 12, 11, 12)
+    yield 'probe-shrink-arial12', shrink('arial', 'Arial', 12, 0, 8)
+    yield 'probe-shrink-tnr20', shrink('times', 'Times New Roman', 20, 3, 5)
+    yield 'probe-shrink-courier10', shrink('courier', 'Courier New', 10, 2, 8)
+
+
+def admitted_word_document(align, base, last, steps):
+    """Lines of `base` words and `last`, whose indent takes two hundredths of
+    a 3pt space per gap from the natural width at each of `steps`."""
+    first = words(base, base) + ' ' + last
+    natural = measure('times', 12)(first)
+    body = ''
+    for step in steps:
+        ratio = step * 0.02
+        available = round((natural - ratio * 3 * base) * 20)
+        body += para(run(first + ' omega omega omega omega'), f'<w:jc w:val="{align}"/><w:ind w:right="{9360 - available}"/>')
+    return package(body)
+
+
+def shrink_word_cases():
+    for base in (6, 10, 14):
+        for last in ('a', 'xi', 'rho', 'beta', 'sigma', 'lambda'):
+            yield f'probe-shrink2-{base}-{last}', admitted_word_document('both', base, last, range(1, 14))
+
+
+# --- line break opportunities and distributed alignment
+
+def break_opportunity_cases():
+    separators = {
+        'hyphen': '-', 'endash': '\u2013', 'emdash': '\u2014', 'slash': '/', 'nbsp': '\u00a0', 'nbhyphen': '\u2011',
+        'zwsp': '\u200b', 'ellipsis': '\u2026', 'rsquo': '\u2019', 'rdquo': '\u201d', 'lsquo': '\u2018', 'ldquo': '\u201c',
+        'rparen': ')', 'lparen': '(', 'percent': '%', 'dollar': '$', 'plus': '+', 'equals': '=', 'amp': '&', 'at': '@',
+        'hash': '#', 'star': '*', 'underscore': '_', 'pipe': '|', 'tilde': '~', 'lt': '<', 'gt': '>', 'bang': '!',
+        'question': '?', 'period': '.', 'comma': ',', 'semicolon': ';', 'colon': ':', 'apos': "'", 'quote': '"',
+        'softhyphen': '\u00ad', 'emspace': '\u2003', 'thinspace': '\u2009', 'figspace': '\u2007', 'nnbsp': '\u202f',
+        'rbracket': ']', 'lbracket': '[', 'backslash': '\\', 'hyphen2': '--',
+    }
+    names = sorted(separators)
+    for start in range(0, len(names), 6):
+        body = ''
+        for name in names[start:start + 6]:
+            separator = separators[name]
+            # A chain without spaces, then the same between two-digit numbers.
+            body += para(name + ' ' + separator.join(f'ab{index}cd' for index in range(30)))
+            body += para(name + ' ' + separator.join(f'{index}{index}' for index in range(10, 60)))
+        yield f'probe-breakops-{start // 6}', package(body)
+
+    def text(content):
+        return f'<w:t xml:space="preserve">{content}</w:t>'
+
+    soft = ''.join(
+        '<w:r>' + text('extra') + '<w:softHyphen/>' + text(f'ordinary{index} syl') + '<w:softHyphen/>' + text('la')
+        + '<w:softHyphen/>' + text('ble ') + '</w:r>' for index in range(20))
+    yield 'probe-breakops-elements', package(
+        para(run('softHyphen-el ') + ''.join(run(f'ab{index}cd') + '<w:r><w:softHyphen/></w:r>' for index in range(30)))
+        + para(run('softHyphen-el-samerun ') + '<w:r>' + ''.join(f'<w:t>ab{index}cd</w:t><w:softHyphen/>' for index in range(30)) + '</w:r>')
+        + para(run('noBreakHyphen-el ') + '<w:r>' + ''.join(f'<w:t>ab{index}cd</w:t><w:noBreakHyphen/>' for index in range(30)) + '</w:r>')
+        + para('')
+        + para('<w:r>' + text('soft in words: ') + '</w:r>' + soft) + para('<w:r>' + text('soft justified: ') + '</w:r>' + soft, BOTH))
+    # Literal soft hyphens in short words, where a break inside a word would pay off.
+    yield 'probe-breakops-words', package(
+        para(' '.join(f'ex\u00adtra\u00ador\u00addi\u00adnary{index}' for index in range(30)))
+        + para(' '.join(f'aaaa\u00a0bbbb{index}' for index in range(40)))
+        + para(' '.join(f'aaaa\u2011bbbb{index}' for index in range(40)))
+        + para(' '.join(f'aaaa\u200bbbbb{index}' for index in range(40)))
+        + para(' '.join(f'\u2018quoted{index}\u2019 \u201cdouble{index}\u201d' for index in range(25)))
+        + para(' '.join(f"'quoted{index}' \"double{index}\" (paren{index}) [brack{index}]" for index in range(15))))
+
+
+def distributed(right):
+    return f'<w:jc w:val="distribute"/><w:ind w:right="{right}"/>'
+
+
+def distribute_cases():
+    # Does a distributed line draw together to admit one more word?
+    for base in (6, 10, 14):
+        for last in ('a', 'rho', 'sigma'):
+            yield f'probe-dist-shrink-{base}-{last}', admitted_word_document('distribute', base, last, range(0, 14))
+    # How is the only line of a paragraph spread?
+    yield 'probe-dist-last-tnr12', package(''.join(
+        para(run(text), distributed(right))
+        for text in ('ab cd ef', 'alpha beta gamma delta', 'abcdef', 'a b c d e f g h', 'one two') for right in (0, 3000, 6000)))
+    yield 'probe-dist-last-fonts', package(''.join(
+        para(run(text, properties), distributed(right))
+        for properties in ('<w:sz w:val="48"/>', ARIAL + '<w:sz w:val="20"/>', COURIER, '<w:sz w:val="16"/>')
+        for text in ('ab cd ef', 'alpha beta gamma delta') for right in (0, 4000)))
+    yield 'probe-dist-paragraphs', package(''.join(
+        para(words(40, seed), distributed(right)) for seed, right in ((0, 0), (3, 1000), (5, 2500), (9, 4000))))
+
+
+def distribute_last_line_cases():
+    times = measure('times', 12)
+    for name, width, properties in (('tnr12', times, ''), ('arial10', measure('arial', 10), ARIAL + '<w:sz w:val="20"/>')):
+        body = ''
+        for count in (2, 3, 5, 8, 12):
+            text = words(count, count)
+            for extra in (1, 3, 6, 12, 25, 50, 100, 200):
+                available = round((width(text) + extra) * 20)
+                if available <= 9360:
+                    body += para(run(text, properties), distributed(9360 - available))
+        yield f'probe-dist2-last-{name}', package(body)
+    # Inner lines that need a large expansion: a few words, then a word too long to join them.
+    body = ''
+    for count in (3, 6, 9, 11):
+        first = words(count, 2 * count)
+        for available in (360, 380, 400, 420, 440, 468):
+            if times(first) <= available:
+                body += para(run(first + ' ' + 'X' * 41 + ' ' + words(3, 1)), distributed(9360 - available * 20))
+    yield 'probe-dist2-inner-tnr12', package(body)
+    yield 'probe-dist2-inner-both', package(body.replace('"distribute"', '"both"'))
+
+
+def distribute_step_cases():
+    """Steps of one twip between the last width that admitted the word and
+    the first that declined it in `distribute_cases`."""
+    width = measure('times', 12)
+    for base, last, step in ((14, 'rho', 6), (14, 'sigma', 10), (10, 'rho', 8), (6, 'a', 6), (10, 'a', 3), (14, 'a', 2)):
+        first = words(base, base) + ' ' + last
+        natural = width(first)
+        high = round((natural - step * 0.02 * 3 * base) * 20)
+        low = round((natural - (step + 1) * 0.02 * 3 * base) * 20)
+        yield f'probe-dist-shrink-{base}-{last}', package(''.join(
+            para(run(first + ' omega omega omega omega'), distributed(9360 - available)) for available in range(high, low - 1, -1)))
+
+
+def distribute_font_cases():
+    """Steps of the available width around the point where one more word is
+    admitted, for a gap between 1.30 and 1.50 of the natural space."""
+    fonts = (
+        ('arial10', measure('arial', 10), ARIAL + '<w:sz w:val="20"/>', ((10, 'a'), (10, 'rho'), (6, 'a'))),
+        ('cour12', measure('courier', 12), COURIER, ((6, 'a'), (6, 'rho'), (10, 'rho'))),
+        ('tnr24', measure('times', 24), '<w:sz w:val="48"/>', ((6, 'a'), (5, 'a'))),
+    )
+    for name, width, properties, documents in fonts:
+        for base, last in documents:
+            first = words(base, base) + ' ' + last
+            kept, previous = width(first), width(words(base, base))
+            high = round((previous + (kept - previous) / 1.30) * 20)
+            low = round((previous + (kept - previous) / 1.50) * 20)
+            body = ''
+            for available in range(high, low - 1, -max(1, (high - low) // 24)):
+                if available <= 9360:
+                    body += para(run(first + ' omega omega', properties), distributed(9360 - available))
+            yield f'probe-dist4-{name}-{base}-{last}', package(body)
+
+
+# Each cohort names the folder of its first capture and the generator of
+# (original file stem, parts) pairs.
+COHORTS = {
+    'probe-chars-hidden': ('agent-chars/probe-hidden', hidden_mark_cases),
+    'probe-chars-hidden2': ('agent-chars/probe-hidden2', hidden_mark_property_cases),
+    'probe-chars-hidden3': ('agent-chars/probe-hidden3', hidden_mark_merge_cases),
+    'probe-chars-position': ('agent-chars/probe-position', position_cases),
+    'probe-chars-scale': ('agent-chars/probe-scale', scale_cases),
+    'probe-chars-smallcaps': ('agent-chars/probe-smallcaps', small_caps_cases),
+    'probe-chars-smallcaps2': ('agent-chars/probe-smallcaps2', small_caps_class_cases),
+    'probe-chars-trackfit': ('agent-chars/probe-trackfit', tracking_fit_cases),
+    'probe-frames-autowidth': ('agent-frames/probe-autowidth', frame_auto_width_cases),
+    'probe-frames-autowidth2': ('agent-frames/probe-autowidth2', frame_auto_width_lines_cases),
+    'probe-frames-dropcap': ('agent-frames/probe-dropcap', drop_cap_cases),
+    'probe-frames-frames': ('agent-frames/probe-frames', frame_wrap_cases),
+    'probe-frames-pagesetup': ('agent-frames/probe-pagesetup', fixed_margin_cases),
+    'probe-grid-1': ('agent-grid/probe1', grid_cases),
+    'probe-grid-2': ('agent-grid/probe2', grid_follow_up_cases),
+    'probe-int-lb': ('agent-int/probe-lb', leading_break_cases),
+    'probe-int-va': ('agent-int/probe-va', vertical_alignment_cases),
+    'probe-notes-adv': ('agent-notes/probe-adv', note_advance_cases),
+    'probe-notes-hf': ('agent-notes/probe-hf', story_spacing_cases),
+    'probe-notes-marks': ('agent-notes/probe-marks', note_mark_cases),
+    'probe-notes-notes': ('agent-notes/probe-notes', note_cases),
+    'probe-notes-refline': ('agent-notes/probe-refline', reference_line_cases),
+    'probe-notes-script': ('agent-notes/probe-script', script_cases),
+    'probe-notes-split': ('agent-notes/probe-split', note_split_cases),
+    'probe-notes-sweep': ('agent-notes/probe-sweep', note_sweep_cases),
+    'probe-notes-tail': ('agent-notes/probe-tail', note_tail_cases),
+    'probe-pagination-bal': ('agent-pagination/probe-bal', column_balance_cases),
+    'probe-pagination-cm': ('agent-pagination/probe-cm', continuous_margin_cases),
+    'probe-pagination-nc': ('agent-pagination/probe-nc', next_column_cases),
+    'probe-pagination-nc2': ('agent-pagination/probe-nc2', next_column_follow_up_cases),
+    'probe-pagination-r3': ('agent-pagination/probe-r3', pagination_follow_up_cases),
+    'probe-pagination-sb': ('agent-pagination/probe-sb', space_before_cases),
+    'probe-pagination-sb2': ('agent-pagination/probe-sb2', space_before_follow_up_cases),
+    'probe-pagination-sm': ('agent-pagination/probe-sm', section_mark_cases),
+    'probe-pagination-sm2': ('agent-pagination/probe-sm2', section_mark_follow_up_cases),
+    'probe-tabs-justtab': ('agent-tabs/p-justtab', justified_tab_cases),
+    'probe-tabs-linenum': ('agent-tabs/p-linenum', column_line_number_cases),
+    'probe-tabs-ordinal': ('agent-tabs/p-ordinal', ordinal_cases),
+    'probe-tabs-reflow': ('agent-tabs/p-reflow', tab_reflow_cases),
+    'probe-tabs-righttab': ('agent-tabs/p-righttab', right_tab_cases),
+    'probe-tabs-shrink': ('agent-tabs/p-shrink', shrink_cases),
+    'probe-tabs-shrink2': ('agent-tabs/p-shrink2', shrink_word_cases),
+    'probe-text-breakops': ('agent-text/p-breakops', break_opportunity_cases),
+    'probe-text-dist': ('agent-text/p-dist', distribute_cases),
+    'probe-text-dist2': ('agent-text/p-dist2', distribute_last_line_cases),
+    'probe-text-dist3': ('agent-text/p-dist3', distribute_step_cases),
+    'probe-text-dist4': ('agent-text/p-dist4', distribute_font_cases),
+}
+SOURCES = {cohort: folder for cohort, (folder, _) in COHORTS.items()}
+
+
+def fixture_name(cohort, stem):
+    """Name a fixture after its cohort and the file stem of its first capture."""
+    for lead in ('word-windows-', 'probe-'):
+        if stem.startswith(lead):
+            stem = stem[len(lead):]
+    return f'{PREFIX}{cohort}-{stem.lower()}'
+
+
+def originals(cohort):
+    """Yield (fixture name, original file stem, parts) for one cohort."""
+    for stem, parts in COHORTS[cohort][1]():
+        yield fixture_name(cohort, stem), stem, parts
+
+
+def cases(cohort):
+    for name, _, parts in originals(cohort):
+        yield name, parts
+
+
+# Fixture name -> (folder of the first capture, original file stem).
+ORIGINAL = {name: (SOURCES[cohort], stem) for cohort in COHORTS for name, stem, _ in originals(cohort)}
+
+
+def generate(directory, cohort):
+    for name, parts in cases(cohort):
+        write(directory / f'{name}.docx', parts)
+        yield name
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-directory', type=Path, default=ROOT / 'public/fixtures')
+    parser.add_argument('cohorts', nargs='*', default=list(COHORTS))
+    args = parser.parse_args()
+    args.output_directory.mkdir(parents=True, exist_ok=True)
+    for cohort in args.cohorts:
+        for name in generate(args.output_directory, cohort):
+            print(name)

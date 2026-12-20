@@ -82,6 +82,131 @@ pub(super) fn show_discretionary_hyphens<C: LineWrapContext>(
     Ok(())
 }
 
+/// Word for Windows ends a line of Western text at an authored soft hyphen
+/// only where its dash still fits. A word that offers no such place goes to
+/// the line's last other break, and what a line can then no longer hold
+/// moves down, line by line.
+pub(super) fn show_windows_discretionary_hyphens<C: LineWrapContext>(
+    ctx: &C,
+    lines: &mut Vec<WrappedLine>,
+    paragraph_style: &ParagraphStyle,
+    base_available: f64,
+) -> Result<(), C::Error> {
+    let fit = |index, line: &WrappedLine| {
+        paragraph_style.available_width_for_wrapped_line(base_available, index, line)
+            + WRAP_FIT_TOLERANCE_PX
+    };
+    let hangs = |cluster: &InlineCluster| cluster.is_whitespace && !cluster.joins_word;
+    let ends_line = |cluster: &InlineCluster| {
+        cluster.kind != InlineClusterKind::Grapheme || hangs(cluster) || cluster.ends_word
+    };
+    // A soft hyphen typed as text joins its word like a non-breaking hyphen.
+    let is_soft = |cluster: &InlineCluster| cluster.text == "\u{ad}" && !cluster.joins_word;
+    let mut received = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let was_received = std::mem::take(&mut received);
+        if was_received {
+            let line = &lines[index];
+            let limit = fit(index, line);
+            let mut used = 0.0;
+            let fitting = line
+                .clusters
+                .iter()
+                .take_while(|cluster| {
+                    used += cluster.width;
+                    used <= limit
+                })
+                .count()
+                .max(1);
+            let keep = fitting
+                + line
+                    .clusters
+                    .iter()
+                    .skip(fitting)
+                    .take_while(|cluster| hangs(cluster))
+                    .count();
+            if keep < line.clusters.len() {
+                move_suffix_to_next_line(lines, index, keep);
+                received = true;
+            }
+        }
+        if index + 1 == lines.len() || lines[index].break_kind != LineBreakKind::Soft {
+            index += 1;
+            continue;
+        }
+        let line = &lines[index];
+        let splits_word = line.clusters.last().is_some_and(|last| !ends_line(last))
+            && lines[index + 1]
+                .clusters
+                .first()
+                .is_some_and(|first| first.kind == InlineClusterKind::Grapheme && !hangs(first));
+        if splits_word {
+            let word_start = line
+                .clusters
+                .iter()
+                .rposition(ends_line)
+                .map_or(0, |position| position + 1);
+            let limit = fit(index, line);
+            let mut prefix: f64 = line.clusters.iter().map(|cluster| cluster.width).sum();
+            let mut has_soft = false;
+            let mut shown = None;
+            for position in (word_start..line.clusters.len()).rev() {
+                let cluster = &line.clusters[position];
+                if is_soft(cluster) && position > word_start {
+                    has_soft = true;
+                    let properties = segment_of(line, cluster.start)
+                        .and_then(|segment| segment.properties.as_deref());
+                    let width = measure_hyphen(ctx, properties)?;
+                    if prefix + width <= limit {
+                        shown = Some((position, width));
+                        break;
+                    }
+                }
+                prefix -= cluster.width;
+            }
+            let keep = match shown {
+                Some((position, _)) => Some(position + 1),
+                None if (has_soft || was_received) && word_start > 0 => Some(word_start),
+                None => None,
+            };
+            if let Some(keep) = keep {
+                if keep < lines[index].clusters.len() {
+                    let (head, tail) = lines.split_at_mut(index + 1);
+                    move_discretionary_suffix(&mut head[index], &mut tail[0], keep);
+                    received = true;
+                }
+                if let Some((_, width)) = shown {
+                    mark_hyphen(&mut lines[index], width);
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Moves the clusters from `keep` on to the next line, which a line ending
+/// the paragraph or at an explicit break gets first.
+fn move_suffix_to_next_line(lines: &mut Vec<WrappedLine>, index: usize, keep: usize) {
+    if lines[index].break_kind != LineBreakKind::Soft || index + 1 == lines.len() {
+        let line = &mut lines[index];
+        let next = WrappedLine {
+            segments: Vec::new(),
+            break_kind: std::mem::replace(&mut line.break_kind, LineBreakKind::Soft),
+            break_range: line.break_range.take(),
+            break_properties: line.break_properties.take(),
+            leaders: Vec::new(),
+            tab_stops: Vec::new(),
+            clusters: Vec::new(),
+            hyphen: None,
+        };
+        lines.insert(index + 1, next);
+    }
+    let (head, tail) = lines.split_at_mut(index + 1);
+    move_discretionary_suffix(&mut head[index], &mut tail[0], keep);
+}
+
 fn discretionary_break<C: LineWrapContext>(
     ctx: &C,
     line: &WrappedLine,
@@ -944,6 +1069,56 @@ mod tests {
         assert_eq!(
             lines(text, 150.0, on(20.0)),
             ["The quick hy-", "phenation test ", "text goes here"]
+        );
+    }
+
+    #[test]
+    fn windows_soft_hyphen_breaks_where_its_dash_fits_or_the_word_moves() {
+        let windows = |text: &str, width: f64| {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let run = RunStyle {
+                start: 0,
+                end: text.len(),
+                properties: None,
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            wrap_text_into_lines(&Fixed::new(), text, &[run], 0.0, &style, 0, width)
+                .unwrap()
+                .iter()
+                .map(|line| {
+                    let mut text: String = line
+                        .segments
+                        .iter()
+                        .map(|segment| segment.text.as_str())
+                        .collect();
+                    if line.hyphen.is_some() {
+                        text.push('-');
+                    }
+                    text
+                })
+                .collect::<Vec<_>>()
+        };
+        // "b2" fits the first line but its dash does not: the line ends at
+        // the soft hyphen before it. Digits belong to the word.
+        assert_eq!(
+            windows("s a1\u{ad}b2\u{ad}c3\u{ad}d4", 60.0),
+            ["s a1\u{ad}-", "b2\u{ad}c3\u{ad}d4"]
+        );
+        // Each following line ends at its last soft hyphen that fits.
+        assert_eq!(
+            windows("x a1\u{ad}b2\u{ad}c3\u{ad}d4\u{ad}e5", 50.0),
+            ["x a1\u{ad}-", "b2\u{ad}c3\u{ad}-", "d4\u{ad}e5"]
+        );
+        // No dash fits after "bb": the word starts the next line whole and
+        // pushes "dd" down.
+        assert_eq!(
+            windows("aaaa bb\u{ad}cccc dd", 70.0),
+            ["aaaa ", "bb\u{ad}cccc ", "dd"]
         );
     }
 

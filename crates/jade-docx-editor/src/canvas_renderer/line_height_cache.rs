@@ -17,6 +17,7 @@ struct Inputs {
     proportional: Option<WordProportionalLineSizing>,
     windows_empty_end_line_height_px: Option<f64>,
     windows_empty_break_line_multiple: Option<f64>,
+    windows_auto_line_sizing: Option<u64>,
     mark: Option<(f64, f64)>,
     label: Option<f64>,
     first_band_end: usize,
@@ -90,6 +91,10 @@ impl LineHeightPlanCache {
             proportional: style.word_proportional_line_sizing,
             windows_empty_end_line_height_px: style.windows_empty_end_line_height_px,
             windows_empty_break_line_multiple: style.windows_empty_break_line_multiple,
+            windows_auto_line_sizing: style
+                .windows_auto_line_sizing
+                .as_ref()
+                .map(jade_docx_layout::line_wrap::WindowsAutoLineSizing::cache_key),
             mark,
             label,
             first_band_end: (1..lines.len())

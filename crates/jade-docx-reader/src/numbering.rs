@@ -1207,6 +1207,20 @@ impl NumberingPart {
             value.max(1)
         };
         let language = level_info.and_then(|info| info.language.as_deref());
+        // Word writes the English suffixes when the level names no language,
+        // and for Japanese, which has no ordinal figures of its own.
+        let language = match language {
+            None if format == "ordinal" => Some("en"),
+            Some(language)
+                if format == "ordinal"
+                    && language
+                        .get(..2)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ja")) =>
+            {
+                Some("en")
+            }
+            language => language,
+        };
         format_number_value(format, value, language)
     }
 }
@@ -1955,10 +1969,24 @@ mod additional_word_number_format_tests {
             );
         }
 
-        // The OOXML format follows the run language. Until another locale is
-        // implemented, retain the existing decimal fallback instead of
-        // emitting an incorrect English suffix in a Japanese numbering level.
-        assert_eq!(format_at_start_with_language("ordinal", 1, "ja-JP"), "1");
+        // Word paints the English suffixes for a Japanese numbering level
+        // and for a level without a language.
+        assert_eq!(format_at_start_with_language("ordinal", 1, "ja-JP"), "1st");
+        assert_eq!(format_at_start_with_language("ordinal", 22, "ja"), "22nd");
+        let numbering = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/>
+              <w:numFmt w:val="ordinal"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        )
+        .expect("parse numbering xml");
+        let mut counter = NumberingCounter::new();
+        for expected in ["1st", "2nd", "3rd", "4th"] {
+            counter.increment("1", "1", 0, numbering.start_value("1", 0), false);
+            assert_eq!(numbering.format_number("1", 0, &counter), expected);
+        }
+        // Other languages keep the figure until their forms are implemented.
+        assert_eq!(format_at_start_with_language("ordinal", 1, "de-DE"), "1");
     }
 
     #[test]
