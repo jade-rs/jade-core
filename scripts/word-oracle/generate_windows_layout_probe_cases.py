@@ -9,6 +9,9 @@ import re
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from generate_windows_layout_document_cases import (
+    business_document_cases, floating_table_cases, japanese_text_cases, nested_table_cases, page_table_cases,
+    section_cases, style_cases)
 from generate_windows_layout_feature_cases import (
     CONTENT, PREFIX, R, REL, ROOT, W, field, lines, package, para, reference, run, section, section_break, words)
 from generate_windows_layout_feature_cases import write as write_parts
@@ -3030,6 +3033,13 @@ COHORTS = {
     'probe-w3-spacing': ('agent-w3/w3-spacing', stems('w3-spacing-', paragraph_spacing_cases)),
     'probe-w3-tables': ('agent-w3/w3-tables', stems('w3-table-', table_geometry_cases)),
     'probe-w3-text': ('agent-w3/w3-text', stems('w3-text-', text_boundary_cases)),
+    'probe-w5-cjk': ('agent-w5/w5-cjk', stems('w5-cjk-', japanese_text_cases)),
+    'probe-w5-floattables': ('agent-w5/w5-floattables', stems('w5-floattables-', floating_table_cases)),
+    'probe-w5-mixed': ('agent-w5/w5-mixed', stems('w5-mixed-', business_document_cases)),
+    'probe-w5-nested': ('agent-w5/w5-nested', stems('w5-nested-', nested_table_cases)),
+    'probe-w5-sections': ('agent-w5/w5-sections', stems('w5-sections-', section_cases)),
+    'probe-w5-styles': ('agent-w5/w5-styles', stems('w5-styles-', style_cases)),
+    'probe-w5-tablepages': ('agent-w5/w5-tablepages', stems('w5-tablepages-', page_table_cases)),
 }
 SOURCES = {cohort: folder for cohort, (folder, _) in COHORTS.items()}
 
