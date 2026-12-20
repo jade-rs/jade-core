@@ -18062,7 +18062,13 @@ fn apply_table_style_font_sizes(
     let mut paragraph_style =
         styles.and_then(|s| paragraph_id.and_then(|id| s.resolve_run_properties(id)));
     // MS-DOCX 2.3.1: by default, Normal's 11pt/12pt does not override tables.
-    if !override_default && paragraph_id == default_id {
+    // Windows Word 16.0.19127 lets any size Normal states win, whatever the
+    // compatibility mode and setting; only the document default's size loses.
+    if !override_default
+        && paragraph_id == default_id
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+    {
         if let Some(style) = paragraph_style.as_mut() {
             if matches!(style.font_size, Some(11.0 | 12.0)) {
                 style.font_size = None;
@@ -31748,7 +31754,12 @@ mod tests {
             font_size_complex: Some(15.0),
             ..Default::default()
         };
-        for normal_size in [10, 11, 12, 13] {
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, normal_size) in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows]
+            .into_iter()
+            .flat_map(|platform| [10, 11, 12, 13].map(|size| (platform, size)))
+        {
+            set_word_layout_platform(platform);
             let styles = StylesPart::from_xml(&format!(r#"<w:styles xmlns:w="urn:w">
               <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:rPr><w:sz w:val="{}"/><w:szCs w:val="{}"/></w:rPr></w:style>
               <w:style w:type="paragraph" w:styleId="Heading"><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="36"/></w:rPr></w:style>
@@ -31799,7 +31810,9 @@ mod tests {
                         Some(&styles),
                         override_default,
                     );
-                    let normal_wins = override_default || !matches!(normal_size, 11 | 12);
+                    let normal_wins = override_default
+                        || platform == WordLayoutPlatform::Windows
+                        || !matches!(normal_size, 11 | 12);
                     let expected = if paragraph_id == Some("Heading") {
                         18.0
                     } else if normal_wins {
