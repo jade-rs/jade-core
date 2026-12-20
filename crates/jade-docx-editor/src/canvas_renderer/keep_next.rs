@@ -305,6 +305,9 @@ where
             .bookmark_paragraphs
             .clone_from(&self.bookmark_paragraphs);
         measurer
+            .bookmark_page_breaks
+            .clone_from(&self.bookmark_page_breaks);
+        measurer
             .bookmark_note_targets
             .clone_from(&self.bookmark_note_targets);
         // PAGEREF reads the same established bookmark geometry as the body.

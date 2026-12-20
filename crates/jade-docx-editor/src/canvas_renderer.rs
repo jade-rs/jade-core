@@ -6179,6 +6179,8 @@ where
     /// `cached_paragraph_start_page`. Populated at load time from
     /// `Document::bookmarks`.
     bookmark_paragraphs: HashMap<String, usize>,
+    /// Page breaks before the bookmark in its own paragraph, when any.
+    bookmark_page_breaks: HashMap<String, usize>,
     bookmark_note_targets: HashMap<String, (bool, String)>,
     /// Host clock snapshot used to resolve `DATE`/`TIME` fields. Injected at
     /// load time (wasm: `js_sys::Date`); `None` falls back to the field's
@@ -12827,6 +12829,7 @@ where
             line_number_page: 0,
             line_number_section: 0,
             bookmark_paragraphs: HashMap::new(),
+            bookmark_page_breaks: HashMap::new(),
             bookmark_note_targets: HashMap::new(),
             current_datetime: None,
             field_code_display: None,
@@ -53713,7 +53716,7 @@ where
             self.skip_change_detection_once();
         }
         self.sync_document_header_footer_stories(document);
-        self.set_bookmark_paragraphs(document.bookmark_render_map());
+        self.set_document_bookmarks(document, document.bookmark_render_map());
         self.set_bookmark_note_targets(document.bookmark_note_targets());
     }
 
@@ -55530,7 +55533,12 @@ where
                 self.bookmark_paragraphs
                     .get(name)
                     .and_then(|&paragraph| self.cached_paragraph_start_page(paragraph))
-                    .map(|page| self.page_reference_number(page))
+                    .map(|page| {
+                        // The paragraph can start on the page its own break
+                        // ends, with the bookmark on the next one.
+                        let breaks = self.bookmark_page_breaks.get(name).copied();
+                        self.page_reference_number(page + breaks.unwrap_or(0))
+                    })
                     .or_else(|| field.cached_text.clone())
             }
             RunFieldKind::NoteRef {
@@ -55659,6 +55667,23 @@ where
     /// Built from `Document::bookmarks` (name → starting paragraph index).
     pub fn set_bookmark_paragraphs(&mut self, map: HashMap<String, usize>) {
         self.bookmark_paragraphs = map;
+        self.bookmark_page_breaks.clear();
+    }
+
+    /// [`Self::set_bookmark_paragraphs`] with what `document` says about its
+    /// bookmarks. Word for Windows 16.0.19127.20936 refers to the page a
+    /// bookmark is on, past the page breaks before it in its paragraph.
+    pub(crate) fn set_document_bookmarks(
+        &mut self,
+        document: &crate::word_document::WordDocument,
+        paragraphs: HashMap<String, usize>,
+    ) {
+        self.set_bookmark_paragraphs(paragraphs);
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.bookmark_page_breaks = document.bookmark_page_breaks();
+        }
     }
 
     pub fn set_bookmark_note_targets(&mut self, map: HashMap<String, (bool, String)>) {

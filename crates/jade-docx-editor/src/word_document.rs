@@ -19978,6 +19978,33 @@ impl WordDocument {
         targets
     }
 
+    /// Page breaks between the start of a bookmark's paragraph and the
+    /// bookmark, for the bookmarks that have any.
+    pub(crate) fn bookmark_page_breaks(&self) -> HashMap<String, usize> {
+        let Some(document) = self.document.as_ref() else {
+            return HashMap::new();
+        };
+        document
+            .bookmarks
+            .iter()
+            .filter(|bookmark| bookmark.start_offset > 0)
+            .filter_map(|bookmark| {
+                let index = self.bookmark_surface_index(bookmark.start_paragraph)?;
+                let mut left = bookmark.start_offset;
+                let mut breaks = 0;
+                for run in &self.paragraph(index)?.runs {
+                    let text = run.text.get(..left).unwrap_or(&run.text);
+                    breaks += text.matches(jade_docx_reader::PAGE_BREAK_CHAR).count();
+                    left -= text.len();
+                    if left == 0 {
+                        break;
+                    }
+                }
+                (breaks > 0).then(|| (bookmark.name.clone(), breaks))
+            })
+            .collect()
+    }
+
     pub fn cross_reference_targets(&self) -> Vec<CrossReferenceTarget> {
         let mut targets = Vec::new();
         if let Some(document) = self.document.as_ref() {

@@ -167,6 +167,36 @@ fn a_pageref_into_a_decimal_section_before_a_roman_one_is_decimal() {
     assert_eq!(text, "DF1TF2[2]Fi");
 }
 
+/// Word for Windows 16.0.19127.20936 refers to the page a bookmark is on,
+/// also when a page break in its own paragraph puts it there.
+#[test]
+fn windows_pageref_counts_the_page_breaks_before_its_bookmark() {
+    use jade_docx_layout::line_metrics::{
+        set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+    };
+    let default = word_layout_platform();
+    let shown = |platform, before: &str| {
+        set_word_layout_platform(platform);
+        let body = format!(
+            r#"<w:p><w:r><w:t>[</w:t></w:r><w:fldSimple w:instr=" PAGEREF target \h "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t>]</w:t></w:r></w:p><w:p>{before}<w:bookmarkStart w:id="0" w:name="target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/><w:r><w:br w:type="page"/></w:r></w:p><w:p/>"#
+        );
+        let text = render_twice(&package(&body, ""));
+        set_word_layout_platform(default);
+        text[text.find('[').unwrap()..=text.find(']').unwrap()].to_string()
+    };
+    let page = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    assert_eq!(shown(WordLayoutPlatform::Windows, ""), "[1]");
+    assert_eq!(shown(WordLayoutPlatform::Windows, page), "[2]");
+    assert_eq!(
+        shown(
+            WordLayoutPlatform::Windows,
+            &format!("{page}<w:r><w:t>Text</w:t></w:r>{page}")
+        ),
+        "[3]"
+    );
+    assert_eq!(shown(WordLayoutPlatform::Mac, page), "[1]");
+}
+
 /// `\p` prints relative text, which Jade does not generate: the saved
 /// result stays.
 #[test]
