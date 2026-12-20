@@ -1273,9 +1273,10 @@ impl NumberingPart {
                 {
                     return ordinal;
                 }
-            } else if language.is_some_and(is_english_language) {
+            } else if let Some(words) =
+                language.and_then(|language| windows_number_words(format, value, language))
+            {
                 // Word for Windows starts the number words with a capital.
-                let words = format_number_value(format, value, language);
                 let mut letters = words.chars();
                 return match letters.next() {
                     Some(first) => first.to_uppercase().chain(letters).collect(),
@@ -1285,6 +1286,25 @@ impl NumberingPart {
         }
         format_number_value(format, value, language)
     }
+}
+
+/// The number words Word for Windows writes for `cardinalText` and
+/// `ordinalText` in English, German and French, whatever the region. It
+/// writes nothing from one million on. `None` for languages not covered.
+fn windows_number_words(format: &str, value: u32, language: &str) -> Option<String> {
+    let ordinal = format == "ordinalText";
+    let primary = language.split(['-', '_']).next().unwrap_or(language);
+    let words = match primary.to_ascii_lowercase().as_str() {
+        "en" if value >= 1_000_000 => None,
+        "en" if ordinal => Some(to_english_ordinal_text(value)),
+        "en" => Some(to_english_cardinal(value)),
+        "de" if ordinal => jade_number_format::to_german_ordinal_text(value),
+        "de" => jade_number_format::to_german_cardinal(value),
+        "fr" if ordinal => jade_number_format::to_french_ordinal_text(value),
+        "fr" => jade_number_format::to_french_cardinal(value),
+        _ => return None,
+    };
+    Some(words.unwrap_or_default())
 }
 
 /// The ordinal figure Word for Windows writes in a language other than
@@ -2120,8 +2140,26 @@ mod additional_word_number_format_tests {
             label("ordinalText", 1_000, "fr-FR", Some("en-US")),
             "One thousandth)"
         );
+        // German and French number words, whatever the region.
+        for (format, value, language, expected) in [
+            ("cardinalText", 19, "fr-FR", "Dix-neuf)"),
+            ("cardinalText", 21, "fr-CA", "Vingt et un)"),
+            ("ordinalText", 1, "fr-BE", "Premier)"),
+            ("ordinalText", 80, "fr-CH", "Quatre-vingti\u{e8}me)"),
+            ("cardinalText", 100, "de-DE", "Hundert)"),
+            ("cardinalText", 1, "de-AT", "Eins)"),
+            ("ordinalText", 7, "de-CH", "Siebente)"),
+        ] {
+            assert_eq!(label(format, value, "en-US", Some(language)), expected);
+        }
+        // Word writes no words from one million on.
+        for language in ["en-US", "de-DE", "fr-FR"] {
+            for format in ["cardinalText", "ordinalText"] {
+                assert_eq!(label(format, 1_000_000, "en-US", Some(language)), ")");
+            }
+        }
         // Number words of other languages are not covered: the figure stays.
-        assert_eq!(label("cardinalText", 19, "en-US", Some("fr-FR")), "19)");
+        assert_eq!(label("cardinalText", 19, "en-US", Some("es-ES")), "19)");
 
         // Word for Mac keeps the level's language and lower-case words.
         crate::word_platform::set_word_layout_platform(
