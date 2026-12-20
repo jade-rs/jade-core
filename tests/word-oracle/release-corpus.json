@@ -92100,10 +92100,6 @@
       "docx_sha256": "7e57998c8498a8ae33f423ec1e35ea2323ce4833d9fd68b3dbbb6060dcda2252"
     },
     {
-      "fixture": "word-windows-feature-probe-w5-sections-w5-sections-landscape-middle",
-      "docx_sha256": "e572a26d982ad30234cf0835c233b5122544ea1183c7d5142e15d771a1d1c2a3"
-    },
-    {
       "fixture": "word-windows-feature-probe-w5-sections-w5-sections-mirror-gutter-sections",
       "docx_sha256": "ed8aee539f42ee08e0db17169d2a630ab54f380e679d00def0996072c047e78d"
     },
