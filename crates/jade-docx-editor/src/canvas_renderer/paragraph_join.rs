@@ -27,7 +27,8 @@
 //! first paragraph that shows text; a paragraph hidden with its mark leaves
 //! nothing. A next paragraph that starts a page keeps its own line. Every
 //! numbered paragraph of the group counts in its list, though only the last
-//! one's number shows. A group
+//! one's number shows. Before a table the group ends with its last hidden
+//! mark and has no space after; one that shows no text leaves nothing. A group
 //! whose earlier paragraphs wrap past its first line is approximated: Word
 //! gives every line starting in them the first-line indent and that space
 //! before, and sizes each line by the paragraph it ends in.
@@ -47,6 +48,9 @@ pub(super) struct ParagraphJoin {
     member_hashes: Vec<ContentHash>,
     /// List and level of the members whose numbers count without showing.
     counted_numbering: Vec<(String, u32)>,
+    /// A group that shows no text before a table: Word for Windows leaves
+    /// neither a line nor spacing for it.
+    leaves_nothing: bool,
 }
 
 /// The joined paragraph being rendered.
@@ -205,6 +209,7 @@ where
         let mut members = vec![first];
         let mut last = index;
         let mut joined_by_hidden_text = false;
+        let mut before_table = false;
         while hidden_text_mark || paragraph_mark_hidden(members[members.len() - 1], options) {
             last += 1;
             // A hidden mark before a table or the section end has nothing to
@@ -213,6 +218,17 @@ where
                 .then(|| elements.get(last).and_then(BodyElement::as_paragraph))
                 .flatten()
             else {
+                // Word for Windows still sets a hidden-text mark before a
+                // table apart: the group ends there.
+                if hidden_text_mark
+                    && last < section_end
+                    && matches!(elements.get(last), Some(BodyElement::Table(_)))
+                {
+                    before_table = true;
+                    joined_by_hidden_text = true;
+                    last -= 1;
+                    break;
+                }
                 return;
             };
             // Word starts the page with the next paragraph's own line.
@@ -245,8 +261,17 @@ where
         } else {
             first_shown
         };
+        let leaves_nothing = before_table
+            && !members
+                .iter()
+                .any(|member| shows_text(member, options) && self.shows_unhidden_text(member));
         // The last member's number shows with the joined paragraph.
-        let counted_numbering = members[..members.len() - 1]
+        let counted = if leaves_nothing {
+            members.len()
+        } else {
+            members.len() - 1
+        };
+        let counted_numbering = members[..counted]
             .iter()
             .filter(|member| joined_by_hidden_text && !Self::paragraph_is_entirely_deleted(member))
             .filter_map(|member| {
@@ -255,6 +280,18 @@ where
             })
             .collect();
         let mut properties = formatting.properties.clone();
+        if before_table {
+            // 15pt after a paragraph with a hidden mark leaves the table
+            // where no space after would.
+            let spacing = properties
+                .get_or_insert_with(Default::default)
+                .spacing
+                .get_or_insert_with(Default::default);
+            spacing.after = Some(0.0);
+            spacing.after_lines = None;
+            spacing.after_auto = false;
+            spacing.after_auto_setting = Some(false);
+        }
         if let Some(props) = properties.as_mut() {
             props.mark_revision = None;
             props.mark_run_properties = members
@@ -333,6 +370,7 @@ where
             member_runs,
             member_hashes,
             counted_numbering,
+            leaves_nothing,
         });
     }
 
@@ -414,6 +452,17 @@ where
                     numbering_part.has_start_override(num_id, *level),
                 );
             }
+        }
+        if join.leaves_nothing {
+            self.selection.reset_paragraph_registration(paragraph_index);
+            for member in paragraph_index..paragraph_index + members {
+                self.selection.set_paragraph_selectable(member, false);
+            }
+            if !self.measuring_keep_next {
+                self.paragraph_join_surfaces
+                    .insert(paragraph_index, paragraph_index + members - 1);
+            }
+            return Some(Ok(()));
         }
         self.joined_render = Some(JoinedRender {
             member_offsets: vec![None; join.member_runs.len()],
@@ -873,5 +922,88 @@ mod tests {
             ))
         });
         assert_ne!(page_start[0].1, page_start[1].1, "{page_start:?}");
+    }
+
+    /// Word 16.0.19127.20936 for Windows ends a paragraph whose mark is
+    /// hidden text before a table, without its space after: with 5pt before
+    /// and 15pt after the table's first line is 13.8pt below the
+    /// paragraph's, where a shown mark leaves 28.8pt. A paragraph hidden
+    /// with its mark leaves nothing there (the table follows the lead
+    /// paragraph at 13.8pt whatever spacing the hidden one has).
+    #[test]
+    fn windows_hidden_mark_before_a_table_ends_its_paragraph_without_space_after() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        const TABLE: &str = r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let document = |before_table: &str| {
+            format!(
+                "{}{before_table}{TABLE}{}",
+                spaced("", "", &text_run("Top")),
+                spaced("", "", &text_run("Next")),
+            )
+        };
+        let on_windows = |before_table: &str| {
+            with_platform(WordLayoutPlatform::Windows, || {
+                rendered(&document(before_table))
+            })
+        };
+        let hidden_mark = on_windows(&spaced(
+            r#"<w:spacing w:before="100" w:after="300"/>"#,
+            HIDDEN_MARK,
+            &text_run("Text"),
+        ));
+        let no_space_after = on_windows(&spaced(
+            r#"<w:spacing w:before="100" w:after="0"/>"#,
+            "",
+            &text_run("Text"),
+        ));
+        assert_eq!(hidden_mark, no_space_after);
+        let shown_mark = on_windows(&spaced(
+            r#"<w:spacing w:before="100" w:after="300"/>"#,
+            "",
+            &text_run("Text"),
+        ));
+        assert_eq!(shown_mark[2].1 - hidden_mark[2].1, 20, "{shown_mark:?}");
+
+        // Two paragraphs with hidden marks join; the table still follows.
+        let two = on_windows(&format!(
+            "{}{}",
+            spaced(
+                r#"<w:spacing w:before="100" w:after="300"/>"#,
+                HIDDEN_MARK,
+                &text_run("Te")
+            ),
+            spaced(
+                r#"<w:spacing w:before="500" w:after="200"/>"#,
+                HIDDEN_MARK,
+                &text_run("xt")
+            ),
+        ));
+        assert_eq!(two[1].1, hidden_mark[1].1, "{two:?}");
+        assert_eq!(two[2].1, two[1].1, "{two:?}");
+        assert_eq!(two[3..], hidden_mark[2..], "{two:?}");
+
+        let hidden_run = r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r>"#;
+        let hidden = on_windows(&spaced(
+            r#"<w:spacing w:before="480" w:after="480"/>"#,
+            HIDDEN_MARK,
+            hidden_run,
+        ));
+        assert_eq!(hidden, on_windows(""));
+
+        // Word for Mac output is not changed here.
+        let body = document(&spaced(
+            r#"<w:spacing w:before="100" w:after="300"/>"#,
+            HIDDEN_MARK,
+            &text_run("Text"),
+        ));
+        let mac = with_platform(WordLayoutPlatform::Mac, || rendered(&body));
+        let mac_shown = with_platform(WordLayoutPlatform::Mac, || {
+            rendered(&document(&spaced(
+                r#"<w:spacing w:before="100" w:after="300"/>"#,
+                "",
+                &text_run("Text"),
+            )))
+        });
+        assert_eq!(mac, mac_shown);
     }
 }
