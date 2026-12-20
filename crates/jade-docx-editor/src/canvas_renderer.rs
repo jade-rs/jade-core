@@ -10835,6 +10835,14 @@ where
             {
                 return height;
             }
+            if !Self::lists_footnote_separator(document) {
+                if let Ok((height, _)) = self.resolve_paragraph_line_height_plan_with_grid(
+                    &Self::windows_builtin_note_separator(),
+                    None,
+                ) {
+                    return points_to_px(height);
+                }
+            }
         }
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -11399,7 +11407,12 @@ where
                 .as_deref()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("separator"))
         }) else {
-            return Ok(points_to_px(FOOTNOTE_SEPARATOR_HEIGHT_PT));
+            return self
+                .resolve_paragraph_line_height_plan_with_grid(
+                    &Self::windows_builtin_note_separator(),
+                    None,
+                )
+                .map(|(height, _)| points_to_px(height));
         };
         if let [BodyElement::Paragraph(paragraph)] = note.body.as_slice() {
             if Self::note_separator_is_one_rule_line(paragraph) {
@@ -11589,6 +11602,38 @@ where
         self.suppress_structure(false);
         self.invalidate_context_state_tracking();
         Ok(())
+    }
+
+    /// Whether the document carries a footnote separator story. A separator
+    /// the settings do not list is not loaded.
+    fn lists_footnote_separator(document: &Document) -> bool {
+        document.footnotes.values().any(|note| {
+            note.note_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("separator"))
+        })
+    }
+
+    /// The story Word for Windows separates the notes with when the document
+    /// lists none: one single-spaced line in the default paragraph style's
+    /// font, without that style's paragraph spacing or line multiple.
+    fn windows_builtin_note_separator() -> Paragraph {
+        Paragraph {
+            runs: Vec::new(),
+            properties: Some(ParagraphProperties {
+                spacing: Some(Spacing {
+                    before: Some(0.0),
+                    after: Some(0.0),
+                    line: Some(1.0),
+                    line_rule: Some("auto".into()),
+                    ..Spacing::default()
+                }),
+                ..ParagraphProperties::default()
+            }),
+            node_id: None,
+            comment_ranges: Vec::new(),
+            comment_markers: Vec::new(),
+        }
     }
 
     fn note_separator_is_one_rule_line(paragraph: &Paragraph) -> bool {
@@ -89655,6 +89700,40 @@ mod tests {
             assert!((height - thickness).abs() < 1e-9);
             assert_eq!(width, points_to_px(144.0));
         }
+    }
+
+    /// Word for Windows 16.0.19127 separates the notes of a document that
+    /// lists no separator story with one single-spaced line of the default
+    /// paragraph style's font: 13.8pt at 12pt Times New Roman and 23pt at
+    /// 20pt, whatever paragraph spacing and line multiple that style sets.
+    #[test]
+    fn windows_builtin_footnote_separator_is_one_default_font_line() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let height = |size: u32, spacing: &str| {
+            let (mut renderer, _) = recording_renderer();
+            renderer.styles_part = Some(Rc::new(
+                StylesPart::from_xml(&format!(
+                    r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:docDefaults><w:rPrDefault><w:rPr>
+                    <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/>
+                    <w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>
+                    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>
+                    <w:pPr>{spacing}</w:pPr><w:rPr><w:sz w:val="{size}"/></w:rPr></w:style></w:styles>"#
+                ))
+                .expect("styles"),
+            ));
+            renderer.page_footnote_separator_height(&Document::default()) * 0.75
+        };
+        let spaced = r#"<w:spacing w:before="200" w:after="200" w:line="360" w:lineRule="auto"/>"#;
+        assert!((height(24, "") - 13.8).abs() < 0.05, "{}", height(24, ""));
+        assert!((height(40, "") - 23.0).abs() < 0.05, "{}", height(40, ""));
+        assert_eq!(height(24, spaced), height(24, ""));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(height(40, ""), 12.0);
     }
 
     #[test]
