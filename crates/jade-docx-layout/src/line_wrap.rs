@@ -9584,27 +9584,12 @@ struct SegmentMeta<'a> {
 
 fn push_text_segment(
     line: &mut Vec<TextSegment>,
-    mut text: String,
+    text: String,
     range: Range<usize>,
     meta: SegmentMeta<'_>,
     leading_width: f64,
 ) {
-    flush_text_segment(line, &mut text, range, meta, leading_width);
-}
-
-/// Moves the pending run of text in `buffer` onto the line and leaves the
-/// buffer empty. Most flushes extend the line's last segment (a word, then
-/// the space after it, in one run), and those keep the buffer's allocation
-/// for the next word instead of freeing it and allocating again.
-fn flush_text_segment(
-    line: &mut Vec<TextSegment>,
-    buffer: &mut String,
-    range: Range<usize>,
-    meta: SegmentMeta<'_>,
-    leading_width: f64,
-) {
-    if buffer.is_empty() || range.start >= range.end {
-        *buffer = String::new();
+    if text.is_empty() || range.start >= range.end {
         return;
     }
 
@@ -9616,15 +9601,14 @@ fn flush_text_segment(
             && last.revision == *meta.revision
             && last.hyperlink == *meta.hyperlink
         {
-            last.text.push_str(buffer);
+            last.text.push_str(&text);
             last.end = range.end;
-            buffer.clear();
             return;
         }
     }
 
     line.push(TextSegment {
-        text: std::mem::take(buffer),
+        text,
         start: range.start,
         end: range.end,
         properties: meta.properties.clone(),
@@ -10024,9 +10008,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
 
             if grapheme == "\n" {
                 if !buffer.is_empty() {
-                    flush_text_segment(
+                    let segment_text = std::mem::take(&mut buffer);
+                    push_text_segment(
                         &mut current_line,
-                        &mut buffer,
+                        segment_text,
                         buffer_start_abs..grapheme_start_abs,
                         SegmentMeta {
                             properties: run_properties,
@@ -10086,9 +10071,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     LineBreakKind::Column
                 };
                 if !buffer.is_empty() {
-                    flush_text_segment(
+                    let segment_text = std::mem::take(&mut buffer);
+                    push_text_segment(
                         &mut current_line,
-                        &mut buffer,
+                        segment_text,
                         buffer_start_abs..grapheme_start_abs,
                         SegmentMeta {
                             properties: run_properties,
@@ -10137,9 +10123,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             if grapheme == "\t" {
                 float_terminal_end = float_text_end(grapheme_end_abs - base_offset);
                 if !buffer.is_empty() {
-                    flush_text_segment(
+                    let segment_text = std::mem::take(&mut buffer);
+                    push_text_segment(
                         &mut current_line,
-                        &mut buffer,
+                        segment_text,
                         buffer_start_abs..grapheme_start_abs,
                         SegmentMeta {
                             properties: run_properties,
@@ -11387,9 +11374,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         }
                     }
                     if !buffer.is_empty() {
-                        flush_text_segment(
+                        let segment_text = std::mem::take(&mut buffer);
+                        push_text_segment(
                             &mut current_line,
-                            &mut buffer,
+                            segment_text,
                             buffer_start_abs..grapheme_start_abs,
                             SegmentMeta {
                                 properties: run_properties,
@@ -11427,9 +11415,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
 
                 if marker_gap > f64::EPSILON {
                     if !buffer.is_empty() {
-                        flush_text_segment(
+                        let segment_text = std::mem::take(&mut buffer);
+                        push_text_segment(
                             &mut current_line,
-                            &mut buffer,
+                            segment_text,
                             buffer_start_abs..grapheme_start_abs,
                             SegmentMeta {
                                 properties: run_properties,
@@ -11541,9 +11530,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
 
             if let Some(token_type) = buffer_is_whitespace {
                 if token_type != is_whitespace && !buffer.is_empty() {
-                    flush_text_segment(
+                    let segment_text = std::mem::take(&mut buffer);
+                    push_text_segment(
                         &mut current_line,
-                        &mut buffer,
+                        segment_text,
                         buffer_start_abs..grapheme_start_abs,
                         SegmentMeta {
                             properties: run_properties,
@@ -11585,27 +11575,16 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
                 single_char(grapheme).is_some_and(|character| char_set_contains(set, character))
             });
-            if current_line_clusters.capacity() == 0 {
-                // A line's clusters are large and arrive one grapheme at a
-                // time. Size the vector once, from the line before it or a
-                // typical line, instead of regrowing it five or six times;
-                // the bytes left in the paragraph bound what a short one
-                // reserves.
-                let remaining = text
-                    .len()
-                    .saturating_sub(grapheme_start_abs.saturating_sub(base_offset));
-                let hint = lines.last().map_or(32, |line| line.clusters.len() + 4);
-                current_line_clusters.reserve_exact(hint.min(remaining).max(1));
-            }
             current_line_clusters.push(cluster);
             current_width += fit_total_width;
         }
 
         if !buffer.is_empty() {
             let final_end = base_offset + run_style.end;
-            flush_text_segment(
+            let segment_text = std::mem::take(&mut buffer);
+            push_text_segment(
                 &mut current_line,
-                &mut buffer,
+                segment_text,
                 buffer_start_abs..final_end,
                 SegmentMeta {
                     properties: run_properties,

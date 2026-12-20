@@ -108,62 +108,7 @@ pub struct TabStopLayout {
     pub end_x: f64,
 }
 
-macro_rules! shared_empty_slice {
-    ($(#[$doc:meta])* $name:ident, $item:ty) => {
-        $(#[$doc])*
-        #[inline]
-        pub fn $name() -> Rc<[$item]> {
-            thread_local! {
-                static EMPTY: Rc<[$item]> = Rc::from([]);
-            }
-            EMPTY.with(Rc::clone)
-        }
-    };
-}
-
-shared_empty_slice!(
-    /// An empty fragment list. `Rc::from([])` allocates its reference
-    /// counts each time; a line is built with empty lists that are usually
-    /// replaced or stay empty, so they share one allocation per thread.
-    empty_fragments,
-    FragmentLayout
-);
-shared_empty_slice!(
-    /// An empty tab leader list (see [`empty_fragments`]).
-    empty_tab_leaders,
-    TabLeaderLayout
-);
-shared_empty_slice!(
-    /// An empty tab stop list (see [`empty_fragments`]).
-    empty_tab_stops,
-    TabStopLayout
-);
-
-impl Default for LineLayout {
-    fn default() -> Self {
-        Self {
-            column_index: 0,
-            top: 0.0,
-            absolute_top: 0.0,
-            height: 0.0,
-            baseline: 0.0,
-            start_x: 0.0,
-            cursor_end_x: 0.0,
-            allowed_trailing_overflow_width: 0.0,
-            content_top: 0.0,
-            absolute_content_top: 0.0,
-            content_height: 0.0,
-            fragments: empty_fragments(),
-            break_range: None,
-            tab_leaders: empty_tab_leaders(),
-            tab_stops: empty_tab_stops(),
-            vertical: false,
-            vertical_reversed: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineLayout {
     /// Zero-based section column containing this line.
     pub column_index: usize,
