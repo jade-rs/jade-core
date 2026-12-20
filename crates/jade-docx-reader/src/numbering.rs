@@ -1172,7 +1172,18 @@ impl NumberingPart {
                         if counters.counter_value(num_id, placeholder_level).is_none()
                             && self.get_level_info(num_id, placeholder_level).is_some()
                         {
-                            value = self.start_value(num_id, placeholder_level).unwrap_or(1);
+                            // In Word for Windows a level whose start
+                            // override is still unused shows the shared
+                            // list's value when it has one.
+                            value = (start_override_joins_shared_list()
+                                && self.has_start_override(num_id, placeholder_level))
+                            .then(|| {
+                                counters
+                                    .shared_value(self.abstract_num_id(num_id)?, placeholder_level)
+                            })
+                            .flatten()
+                            .or_else(|| self.start_value(num_id, placeholder_level))
+                            .unwrap_or(1);
                         }
                         if let Some(offsets) = offsets {
                             if let Some(level_offsets) = offsets.get(num_id) {
@@ -1445,6 +1456,14 @@ fn ensure_run_props(level: &mut NumberingLevel) -> &mut RunProperties {
     level.run_props.get_or_insert_with(RunProperties::default)
 }
 
+/// Word for Windows 16.0.19127 applies a num's `w:startOverride` once and then
+/// continues the list all nums of the definition share. Word for Mac keeps the
+/// overridden num on a counter of its own.
+fn start_override_joins_shared_list() -> bool {
+    crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Windows
+}
+
 /// Keeps track of numbering counters for every numbering instance and level.
 /// The structure mimics Word's behaviour where advancing one level resets the
 /// deeper levels automatically.
@@ -1541,9 +1560,13 @@ impl NumberingCounter {
                 // An overridden level restarts this num alone; seeding it
                 // must not move the definition's shared list (a num that
                 // restarts chapter 7 but only numbers articles leaves the
-                // chapters where they were).
+                // chapters where they were). In Word for Windows it stays
+                // unused until the num numbers it, and a label that names it
+                // shows the shared list.
                 if let Some(start) = level_override.and_then(|value| value.start) {
-                    concrete[index] = Some(start);
+                    if !start_override_joins_shared_list() {
+                        concrete[index] = Some(start);
+                    }
                 } else {
                     concrete[index] = Some(shared[index].unwrap_or_else(|| {
                         abstract_level.and_then(|level| level.start).unwrap_or(1)
@@ -1625,10 +1648,24 @@ impl NumberingCounter {
             // continues it after whichever num advanced it last. A level the
             // definition has tracked, even one a parent reset, is the list's
             // state; only an untracked one keeps the num's own.
+            //
+            // In Word for Windows a start override takes effect where the num
+            // first numbers the level, and again after the num's own parent
+            // level advances. In between the num follows the shared list like
+            // any other, and restarts with it from the definition's start.
             let shared = abstract_levels.get(level as usize).copied();
-            let previous = match shared {
-                Some(shared) if !has_start_override => shared,
-                _ => *counter,
+            let (previous, start) = match shared {
+                Some(shared) if !has_start_override => (shared, start),
+                Some(shared) if counter.is_some() && start_override_joins_shared_list() => (
+                    shared,
+                    match numbering {
+                        Some(part) if shared.is_none() => part
+                            .abstract_level_info(num_id, level)
+                            .and_then(|level| level.start),
+                        _ => start,
+                    },
+                ),
+                _ => (*counter, start),
             };
             let value = previous.map_or_else(|| start.unwrap_or(1), |previous| previous + 1);
             *counter = Some(value);
@@ -1677,6 +1714,14 @@ impl NumberingCounter {
 
     pub fn get_counter(&self, num_id: &str, level: u32) -> u32 {
         self.counter_value(num_id, level).unwrap_or(0)
+    }
+
+    fn shared_value(&self, abstract_num_id: &str, level: u32) -> Option<u32> {
+        self.abstract_counters
+            .get(abstract_num_id)
+            .and_then(|counters| counters.get(level as usize))
+            .copied()
+            .flatten()
     }
 
     fn counter_value(&self, num_id: &str, level: u32) -> Option<u32> {
@@ -2352,10 +2397,20 @@ mod tests {
         let state = counter.state_for("a", "0");
         counter.initialize_ancestor_levels(Some(&numbering), "a", 2);
         assert!(counter.matches_state("a", "0", &state));
-        counter.initialize_ancestor_levels(Some(&numbering), "b", 2);
-        assert_eq!(counter.counter_value("b", 0), Some(9));
-        assert_eq!(counter.counter_value("b", 1), Some(7));
-        assert_eq!(counter.increment("b", "0", 0, Some(9), true), 10);
+        // Word for Windows 16.0.19127: the overridden level stays unused
+        // until the num numbers it, and then starts at the override.
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, seeded, next) in [
+            (WordLayoutPlatform::Mac, Some(9), 10),
+            (WordLayoutPlatform::Windows, None, 9),
+        ] {
+            set_word_layout_platform(platform);
+            let mut counter = counter.clone();
+            counter.initialize_ancestor_levels(Some(&numbering), "b", 2);
+            assert_eq!(counter.counter_value("b", 0), seeded, "{platform:?}");
+            assert_eq!(counter.counter_value("b", 1), Some(7), "{platform:?}");
+            assert_eq!(counter.increment("b", "0", 0, Some(9), true), next);
+        }
     }
 
     #[test]
@@ -3144,6 +3199,154 @@ mod tests {
             "第2条"
         );
     }
+
+    /// Word for Windows 16.0.19127.20936, nums sharing one definition. A
+    /// `w:startOverride` starts its num where the num first numbers the
+    /// level and again after the num's own parent advances; otherwise every
+    /// num continues the one shared list.
+    #[test]
+    fn start_override_applies_once_then_follows_the_shared_list() {
+        fn labels(level_1_text: &str, nums: &str, order: &[(&str, u32)]) -> Vec<String> {
+            let xml = format!(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="0">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+                <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="{level_1_text}"/></w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>{nums}</w:numbering>"#
+            );
+            let numbering = NumberingPart::from_xml(&xml).expect("parse numbering xml");
+            let mut counter = NumberingCounter::new();
+            order
+                .iter()
+                .map(|&(num_id, level)| {
+                    counter.initialize_ancestor_levels(Some(&numbering), num_id, level);
+                    counter.increment_with(
+                        Some(&numbering),
+                        num_id,
+                        numbering.abstract_num_id(num_id).unwrap_or_default(),
+                        level,
+                        numbering.start_value(num_id, level),
+                        numbering.has_start_override(num_id, level),
+                    );
+                    numbering.format_number(num_id, level, &counter)
+                })
+                .collect()
+        }
+        fn over(num_id: u32, level: u32, start: u32) -> String {
+            format!(
+                r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#
+            )
+        }
+
+        assert_eq!(
+            labels(
+                "%2)",
+                &over(2, 0, 5),
+                &[
+                    ("1", 0),
+                    ("1", 0),
+                    ("1", 1),
+                    ("2", 0),
+                    ("2", 0),
+                    ("2", 1),
+                    ("1", 0),
+                    ("1", 1),
+                    ("2", 0),
+                ],
+            ),
+            ["1.", "2.", "a)", "5.", "6.", "a)", "7.", "a)", "8."]
+        );
+        // A later start below the shared value still moves the list.
+        assert_eq!(
+            labels(
+                "%2)",
+                &(over(2, 0, 5) + &over(3, 0, 2)),
+                &[
+                    ("2", 0),
+                    ("2", 0),
+                    ("3", 0),
+                    ("2", 0),
+                    ("3", 0),
+                    ("1", 0),
+                    ("2", 0),
+                ],
+            ),
+            ["5.", "6.", "2.", "3.", "4.", "5.", "6."]
+        );
+        // After another num's parent restarts the level, the used override
+        // restarts from the definition's start.
+        assert_eq!(
+            labels(
+                "%2)",
+                &over(2, 1, 5),
+                &[
+                    ("1", 0),
+                    ("1", 1),
+                    ("1", 1),
+                    ("2", 1),
+                    ("2", 1),
+                    ("1", 1),
+                    ("2", 1),
+                    ("1", 0),
+                    ("2", 1),
+                    ("1", 1),
+                    ("2", 1),
+                ],
+            ),
+            ["1.", "a)", "b)", "e)", "f)", "g)", "h)", "2.", "a)", "b)", "c)"]
+        );
+        // The num's own parent advancing applies the override again.
+        assert_eq!(
+            labels(
+                "%1%2)",
+                &over(2, 1, 5),
+                &[
+                    ("2", 0),
+                    ("2", 1),
+                    ("2", 1),
+                    ("2", 0),
+                    ("2", 1),
+                    ("1", 0),
+                    ("1", 1),
+                    ("2", 1),
+                    ("2", 0),
+                    ("2", 1),
+                ],
+            ),
+            ["1.", "1e)", "1f)", "2.", "2e)", "3.", "3a)", "3b)", "4.", "4e)"]
+        );
+        // An overridden parent the num has not numbered shows the shared
+        // list; the override starts the num's first item of that level.
+        assert_eq!(
+            labels(
+                "%1%2)",
+                &over(2, 0, 9),
+                &[
+                    ("1", 0),
+                    ("2", 1),
+                    ("2", 1),
+                    ("2", 0),
+                    ("2", 1),
+                    ("1", 0),
+                    ("2", 0),
+                    ("2", 1),
+                ],
+            ),
+            ["1.", "1a)", "1b)", "9.", "9a)", "10.", "11.", "11a)"]
+        );
+
+        // Word for Mac keeps an overridden num on its own counter.
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = labels(
+            "%2)",
+            &over(2, 0, 5),
+            &[("1", 0), ("1", 0), ("2", 0), ("1", 0), ("2", 0)],
+        );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(mac, ["1.", "2.", "5.", "6.", "6."]);
+    }
 }
 
 #[cfg(test)]
@@ -3294,22 +3497,26 @@ mod level_replacement_tests {
             Some("decimal")
         );
         assert_eq!(part.find_instance_by_format("bullet"), Some("8"));
-        let mut counters = NumberingCounter::new();
-        for (id, expected) in [
-            ("5", "1."),
-            ("6", "Article IV) "),
-            ("7", "8)"),
-            ("6", "Article V) "),
+        // Word for Windows 16.0.19127: once started, a num follows the
+        // definition's shared list (1, 4, 8, 9).
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, last) in [
+            (WordLayoutPlatform::Mac, "Article V) "),
+            (WordLayoutPlatform::Windows, "Article IX) "),
         ] {
-            counters.increment_with(
-                Some(&part),
-                id,
-                "4",
-                0,
-                part.start_value(id, 0),
-                part.has_start_override(id, 0),
-            );
-            assert_eq!(part.format_number(id, 0, &counters), expected);
+            set_word_layout_platform(platform);
+            let mut counters = NumberingCounter::new();
+            for (id, expected) in [("5", "1."), ("6", "Article IV) "), ("7", "8)"), ("6", last)] {
+                counters.increment_with(
+                    Some(&part),
+                    id,
+                    "4",
+                    0,
+                    part.start_value(id, 0),
+                    part.has_start_override(id, 0),
+                );
+                assert_eq!(part.format_number(id, 0, &counters), expected);
+            }
         }
     }
 }
