@@ -36194,7 +36194,6 @@ where
                                     && mixed_picture_breaks
                                     && is_picture_break(break_kind)
                                     || !before_content
-                                        && self.column_layout.count() > 1
                                         && paragraph_style.word_platform
                                             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows))
                     {

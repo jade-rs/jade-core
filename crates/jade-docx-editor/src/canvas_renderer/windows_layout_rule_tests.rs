@@ -227,3 +227,21 @@ fn a_bottom_border_past_the_page_foot_moves_its_line() {
     let early = [fill(30), paragraph(&ruled, "A")].concat();
     assert!(origins(WINDOWS, &early, "", "A")[0].1 > 670.0);
 }
+
+/// The top rule of a paragraph that opens a page after an automatic break
+/// pushes its text down like anywhere else.
+#[test]
+fn a_top_border_takes_its_room_after_an_automatic_page_break() {
+    let exact = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
+    let ruled = format!(
+        r#"<w:pBdr><w:top w:val="single" w:sz="48" w:space="4" w:color="auto"/></w:pBdr>{exact}"#
+    );
+    let opening =
+        |properties: &str| [paragraph(exact, "x").repeat(32), paragraph(properties, "A")].concat();
+    for (platform, room) in [(WINDOWS, 10.0), (MAC, 0.0)] {
+        let ruled = origins(platform, &opening(&ruled), "", "A")[0].1;
+        let plain = origins(platform, &opening(exact), "", "A")[0].1;
+        assert!(plain < 100.0, "{platform:?}: {plain}");
+        assert_near(&[ruled - plain], &[room]);
+    }
+}
