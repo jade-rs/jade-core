@@ -297,3 +297,30 @@ fn contextual_spacing_reaches_across_cells_and_tables() {
         &[13.8, 37.8, 25.8],
     );
 }
+
+/// Two tables in direct succession draw one rule, as wide as the wider one.
+#[test]
+fn tables_in_succession_share_the_rule_between_them() {
+    let body = |upper: u32, lower: u32| {
+        [
+            table("", upper, &[texts(&[2000], "A")]),
+            table("", lower, &[texts(&[2000], "B")]),
+            paragraph("", "C"),
+        ]
+        .concat()
+    };
+    for (upper, lower, step) in [(24, 24, 16.8), (24, 4, 16.8), (4, 24, 16.8), (48, 8, 19.8)] {
+        assert_near(&line_steps(WINDOWS, &body(upper, lower), "", "AB"), &[step]);
+    }
+    let mac = line_steps(MAC, &body(24, 24), "", "AB")[0];
+    assert!(mac > 18.0, "Mac keeps both rules: {mac}");
+    // A paragraph between the tables keeps both rules too.
+    let apart = [
+        table("", 24, &[texts(&[2000], "A")]),
+        paragraph("", "X"),
+        table("", 24, &[texts(&[2000], "B")]),
+        paragraph("", "C"),
+    ]
+    .concat();
+    assert_near(&line_steps(WINDOWS, &apart, "", "AXB"), &[16.8, 16.8]);
+}

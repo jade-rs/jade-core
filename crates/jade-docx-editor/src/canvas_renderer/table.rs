@@ -4319,6 +4319,14 @@ where
             &mut row_heights,
             true,
         );
+        if !self.spacing_scan_from_story && !at_table_frame_top(self) {
+            if let Some(BodyElement::Table(above)) = body_element_index
+                .checked_sub(1)
+                .and_then(|above| self.spacing_scan_body_elements().get(above))
+            {
+                self.current_y -= windows_shared_table_rule(above, table, compatibility_mode);
+            }
+        }
         let first_visible_row = hidden_rows.iter().position(|hidden| !hidden);
         let table_anchor_page = self.current_page_number;
         let keep_leading_rows = !self.pageless_mode
@@ -15945,6 +15953,70 @@ fn add_border_extents_with(
     last_visible
 }
 
+/// The rule two tables in direct succession share in Word for Windows
+/// 16.0.19127, in px: the lower one's top rule lies over the upper one's
+/// bottom rule, and the join is as tall as the wider of the two (3pt for 3pt
+/// and 0.5pt rules in either order, and for two 3pt ones; 6pt for 6pt and
+/// 1pt), whatever the tables' indents, cell margins and row height rules.
+fn windows_shared_table_rule(upper: &Table, lower: &Table, mode: Option<u32>) -> f64 {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        || [upper, lower]
+            .into_iter()
+            .any(|table| table_floats(table) || table.style.contains_key("margin-bottom"))
+    {
+        return 0.0;
+    }
+    let rule = |table: &Table, side: TableBorderSide| -> Option<f64> {
+        let visible = || table.rows.iter().filter(|row| !table_row_is_hidden(row));
+        let row_count = visible().count();
+        let (row_index, row) = if side == TableBorderSide::Top {
+            (0, visible().next()?)
+        } else {
+            (row_count - 1, visible().next_back()?)
+        };
+        if row_uses_separate_cell_borders(row, table)
+            || side == TableBorderSide::Bottom
+                && !row_grows_for_borders(row)
+                && !word_exact_row_hangs_bottom_border(mode)
+        {
+            return None;
+        }
+        let cell_count = row.cells.len();
+        row.cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.vertical_merge.as_deref() != Some("continue"))
+            .map(|(index, cell)| {
+                let format = table.table_style_cell_format(table_style_cell_position(
+                    row, row_index, row_count, index,
+                ));
+                let edges = [
+                    row_index == 0,
+                    row_index + 1 == row_count,
+                    index == 0,
+                    index + 1 == cell_count,
+                ];
+                let name = if side == TableBorderSide::Top {
+                    "top"
+                } else {
+                    "bottom"
+                };
+                visible_border_width(&resolve_cell_border_side(
+                    cell, row, table, &format, name, side, edges, 0.0,
+                ))
+            })
+            .reduce(f64::max)
+    };
+    match (
+        rule(upper, TableBorderSide::Bottom),
+        rule(lower, TableBorderSide::Top),
+    ) {
+        (Some(bottom), Some(top)) => bottom.min(top),
+        _ => 0.0,
+    }
+}
+
 /// Moves a row out of the prepared table for drawing: later rows never read
 /// its cells again, and the drawn row passes its own cells to the border
 /// lookups.
@@ -18406,7 +18478,7 @@ fn mark_vertical_border_joins(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum TableBorderSide {
     Top,
     Bottom,
