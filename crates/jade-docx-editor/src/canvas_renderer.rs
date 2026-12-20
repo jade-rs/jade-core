@@ -36111,9 +36111,14 @@ where
                                 borders
                                     .closing_edge_extent()
                                     .filter(|_| {
+                                        // Word for Windows fits the bottom
+                                        // rule and its space with the last
+                                        // line of any bordered paragraph.
                                         borders.incoming.is_some()
                                             || flexible_fit_line.is_some()
                                             || manual_line_picture_borders.is_some()
+                                            || paragraph_style.word_platform
+                                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                                     })
                                     .map(|extent| {
                                         // Reserve the closing edge with the fitting

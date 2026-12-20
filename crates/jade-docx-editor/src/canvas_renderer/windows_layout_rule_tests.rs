@@ -208,3 +208,22 @@ fn an_empty_label_keeps_its_suffix_space() {
         assert_near(&[origins(platform, &item, level, "A")[0].0], &[x]);
     }
 }
+
+/// The bottom rule and its space have to fit the page with the last line.
+#[test]
+fn a_bottom_border_past_the_page_foot_moves_its_line() {
+    let exact = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
+    let fill = |count: usize| paragraph(exact, "x").repeat(count);
+    let ruled = format!(
+        r#"<w:pBdr><w:bottom w:val="single" w:sz="48" w:space="4" w:color="auto"/></w:pBdr>{exact}"#
+    );
+    // 31 lines leave 28pt: 20pt for the line, and 10 for the rule.
+    let late = [fill(31), paragraph(&ruled, "A")].concat();
+    assert!(origins(WINDOWS, &late, "", "A")[0].1 < 100.0);
+    assert!(origins(MAC, &late, "", "A")[0].1 > 690.0);
+    // Without the rule it stays, and so does a ruled line one line earlier.
+    let plain = [fill(31), paragraph(exact, "A")].concat();
+    assert!(origins(WINDOWS, &plain, "", "A")[0].1 > 690.0);
+    let early = [fill(30), paragraph(&ruled, "A")].concat();
+    assert!(origins(WINDOWS, &early, "", "A")[0].1 > 670.0);
+}
