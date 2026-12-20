@@ -509,6 +509,32 @@ fn filled(count: usize) -> String {
     paragraph(EXACT, "x").repeat(count)
 }
 
+/// Rows stay with the next while the first paragraph of their first cell has
+/// `w:keepNext`, whatever the other cells say.
+#[test]
+fn rows_keep_with_the_next_by_their_first_cell() {
+    let row = |keep: [&str; 2], mark: char| {
+        vec![
+            cell(2000, "", &paragraph(keep[0], &mark.to_string())),
+            cell(2000, "", &paragraph(keep[1], "y")),
+        ]
+    };
+    let body = |keep: [&str; 2]| {
+        let rows: Vec<_> = "ABC"
+            .chars()
+            .map(|mark| row(keep, mark))
+            .chain([row(["", ""], 'D')])
+            .collect();
+        [filled(30), table("", 4, &rows), paragraph("", "z")].concat()
+    };
+    // Four rows of 14.3pt do not fit in the last 48pt.
+    let first = body(["<w:keepNext/>", ""]);
+    assert!(origins(WINDOWS, &first, "", "A")[0].1 < 100.0);
+    assert!(origins(MAC, &first, "", "A")[0].1 > 670.0);
+    let second = body(["", "<w:keepNext/>"]);
+    assert!(origins(WINDOWS, &second, "", "A")[0].1 > 670.0);
+}
+
 /// Text takes the space beside a floating table from 18pt on, and an anchor
 /// to the text column is one to the margins.
 #[test]

@@ -211,6 +211,29 @@ where
             .map_or(paragraph, |(first, _)| *first)
     }
 
+    /// The paragraph a table's kept last row stays with: the next one in the
+    /// same section, unless it starts a page itself.
+    pub(super) fn kept_paragraph_below(&self, table_index: usize) -> Option<BodyElement> {
+        let document = self.last_document.as_ref()?;
+        let index = table_index.checked_add(1)?;
+        let element = document.body.as_ref()?.elements.get(index)?;
+        let paragraph = element.as_paragraph()?;
+        let starts_page = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.page_break_before)
+            .unwrap_or(false)
+            || paragraph.runs.iter().any(|run| {
+                run.text
+                    .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+            });
+        let starts_section = document
+            .sections
+            .iter()
+            .any(|section| section.start == index);
+        (!starts_page && !starts_section).then(|| element.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn measure_keep_next_group(
         &mut self,

@@ -4879,6 +4879,20 @@ where
         };
         let last_visible_row = hidden_rows.iter().rposition(|hidden| !hidden);
         let table_paragraph_start = self.paragraph_counter;
+        // Word for Windows keeps rows together at any depth of the table; the
+        // rows a heading above is kept with are measured with the heading.
+        let keeps_rows = !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.measuring_keep_next
+            && !is_floating_table
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let kept_below = (keeps_rows
+            && !self.rendering_note_story
+            && last_visible_row.is_some_and(|index| table_row_keeps_with_next(&table.rows[index])))
+        .then(|| self.kept_paragraph_below(body_element_index))
+        .flatten();
+        let mut previous_row_kept = false;
         let mut last_visible_row_index = None;
         let mut previous_spaced_frame: Option<(usize, usize, f64)> = None;
         let mut first_floating_fragment_bottom = None;
@@ -4916,6 +4930,26 @@ where
                 continue;
             }
             last_visible_row_index = Some(row_index);
+            let row_kept = keeps_rows && table_row_keeps_with_next(row);
+            let mut kept_rows_move =
+                row_kept && !previous_row_kept && !at_table_frame_top(self) && {
+                    let moves = self.kept_rows_move_on(
+                        table,
+                        &prepared_rows,
+                        &hidden_rows,
+                        &row_heights,
+                        row_index,
+                        line_height,
+                        kept_below.as_ref(),
+                        options,
+                        numbering_part,
+                        numbering_counter,
+                        body_element_index.saturating_add(1),
+                    )?;
+                    self.configure_table_context();
+                    moves
+                };
+            previous_row_kept = row_kept;
 
             // Later rows never read this row's text again, so move it out.
             let mut pending_cells = take_prepared_row(&mut prepared_rows, row_index);
@@ -5023,6 +5057,7 @@ where
                     if pending_height > available_height
                         && !disallow_split
                         && !row_requires_page_break
+                        && !kept_rows_move
                         && available_height > MIN_ROW_HEIGHT_PX
                     {
                         let tail_has_header =
@@ -5285,7 +5320,7 @@ where
                     }
                 }
 
-                let required_height = if move_for_notes {
+                let required_height = if std::mem::take(&mut kept_rows_move) || move_for_notes {
                     f64::INFINITY
                 } else {
                     pending_height + floating_top_offset
@@ -5574,6 +5609,13 @@ where
                 last_row_bottom = Some(absolute_bottom);
                 break;
             }
+        }
+
+        if kept_below.is_some() {
+            // An edit of the paragraph below can move the rows kept with it.
+            let first = self.keep_next_group_owner(table_paragraph_start);
+            self.keep_next_group_surfaces
+                .insert(first, self.paragraph_counter);
         }
 
         if let Some(info) = self.table_layouts.get_mut(table_index) {
@@ -10672,6 +10714,67 @@ where
         }
     }
 
+    /// Whether the rows kept together from `row_index` on move to the next
+    /// page or column: every kept row whole, with at least the opening lines
+    /// of the row after them, or of the paragraph after a table whose last
+    /// row is kept. Only the first row of such a group is asked.
+    #[allow(clippy::too_many_arguments)]
+    fn kept_rows_move_on(
+        &mut self,
+        table: &Table,
+        rows: &[Vec<PreparedCell>],
+        hidden: &[bool],
+        heights: &[f64],
+        row_index: usize,
+        line_height: f64,
+        below: Option<&BodyElement>,
+        options: &Options,
+        numbering_part: Option<&NumberingPart>,
+        numbering_counter: &NumberingCounter,
+        below_index: usize,
+    ) -> Result<bool, JsValue> {
+        let available = self.table_row_bottom_limit() - self.current_y;
+        let full_page = self.table_full_page_content_height();
+        let mut height = 0.0;
+        for index in (row_index..rows.len()).filter(|&index| !hidden[index]) {
+            let row = &table.rows[index];
+            if table_row_keeps_with_next(row) {
+                height += heights[index];
+                if height > available {
+                    return Ok(row_index > 0 || height <= full_page);
+                }
+                continue;
+            }
+            if height + heights[index] <= available {
+                return Ok(false);
+            }
+            return Ok(!row_starts_in_space(
+                row,
+                &rows[index],
+                heights[index],
+                available - height,
+                line_height,
+                full_page,
+            ));
+        }
+        let Some(below) = below else {
+            return Ok(false);
+        };
+        let top = self.current_y;
+        self.current_y += height;
+        let lines = self.measure_keep_next_group(
+            std::slice::from_ref(below),
+            options,
+            numbering_part,
+            numbering_counter,
+            &HashMap::new(),
+            below_index,
+            self.active_section_index,
+        );
+        self.current_y = top;
+        Ok(height + lines? > available && height <= full_page)
+    }
+
     /// A cantSplit row that does not fit below earlier content moves on when
     /// the next page takes it whole; it is then judged on that page. Rows
     /// that fit no page split where they are, and a row directly below the
@@ -15646,6 +15749,32 @@ fn spans_merged_owner(row_spans: &[usize], cell_index: usize) -> bool {
     row_spans.get(cell_index).is_some_and(|&span| span > 1)
 }
 
+/// Whether a row that does not fit in `available` starts there and continues
+/// on the next page.
+fn row_starts_in_space(
+    row: &TableRow,
+    cells: &[PreparedCell],
+    height: f64,
+    available: f64,
+    line_height: f64,
+    full_page_height: f64,
+) -> bool {
+    available > MIN_ROW_HEIGHT_PX
+        && !row_height_blocks_content_split(row, cells)
+        && !cant_split_blocks_row_split(row.cant_split, height, full_page_height)
+        && split_prepared_row_for_available_height(
+            cells,
+            available,
+            line_height,
+            full_page_height,
+            false,
+            true,
+        )
+        .is_some_and(|split| {
+            split.starts_all_cells() || height > full_page_height + ROW_SPLIT_EPSILON
+        })
+}
+
 /// Word sizes the rows a `w:vMerge` owner spans from their other cells and
 /// adds only the part of the owner taller than all of them to the last row.
 fn grow_rows_for_vertical_merges(row_heights: &mut [f64], owners: &[(usize, usize, f64)]) {
@@ -16708,7 +16837,21 @@ pub(super) fn table_row_is_hidden(row: &TableRow) -> bool {
         })
 }
 
+/// Whether the row stays with the one below it. Word for Windows reads
+/// `w:keepNext` from the first paragraph of the row's first cell alone.
 fn table_row_keeps_with_next(row: &TableRow) -> bool {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return row
+            .cells
+            .first()
+            .and_then(|cell| cell.blocks.first())
+            .and_then(BodyElement::as_paragraph)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|props| props.keep_next)
+            .unwrap_or(false);
+    }
     row.cells.iter().all(|cell| {
         cell.blocks
             .last()
