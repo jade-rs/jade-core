@@ -874,7 +874,11 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    if text.requires_windows_control_paint() || style.literal_soft_hyphen {
+    if text.requires_windows_control_paint()
+        || (style.literal_soft_hyphen
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+    {
         return execute_windows_control_text(context, text, x, y, style, fonts, glyphs, font_state);
     }
     execute_text_run_with_font_state(
