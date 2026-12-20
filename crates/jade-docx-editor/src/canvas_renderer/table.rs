@@ -1798,6 +1798,8 @@ struct NestedTableLayout {
     margin_top: f64,
     margin_bottom: f64,
     line_height: f64,
+    /// See [`windows_nested_border_halves`].
+    border_halves: [f64; 2],
 }
 
 /// A real table in a drawing's text story, prepared against its content box.
@@ -1830,6 +1832,7 @@ impl NestedTableLayout {
             margin_top,
             margin_bottom,
             line_height: self.line_height,
+            border_halves: self.border_halves,
         }
     }
 
@@ -1863,6 +1866,13 @@ impl NestedTableLayout {
             windows_placement,
             alignment,
         );
+        let [leading, trailing] = self.border_halves;
+        let left = left
+            + match alignment.map(str::trim) {
+                Some("center" | "centre") => (leading - trailing) * 0.5,
+                Some("right" | "end") => -trailing,
+                _ => leading,
+            };
         // Word keeps the inner table's aligned position even when its
         // frame extends beyond the content area of the enclosing cell.
         if !windows_placement
@@ -1873,6 +1883,25 @@ impl NestedTableLayout {
         }
         left
     }
+}
+
+/// Modern Word for Windows sets the outer edge of a nested table's rules at
+/// the edge of the cell's text, as it does at the margin for a table in the
+/// body: half of the leading and of the trailing rule, which is how far the
+/// grid moves in from each side.
+fn windows_nested_border_halves(table: &Table, modern: bool) -> [f64; 2] {
+    if !modern
+        || table.bidi_visual
+        || table_floats(table)
+        || jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return [0.0; 2];
+    }
+    [
+        leading_cell_border_half_px(table, false),
+        trailing_cell_border_half_px(table),
+    ]
 }
 
 /// Prepared data for a single nested table row.
@@ -17173,9 +17202,23 @@ fn split_nested_table_for_available_height(
             }
         }
     }
+    // The continued grid opens with its rule, as it does under the body's own
+    // page break. The row above holds that rule where the rows stay together.
+    let opening_rule = if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        tail_rows[0]
+            .cells
+            .iter()
+            .filter(|cell| !cell.skip_render && !cell.has_separate_borders())
+            .map(PreparedCell::top_border_extent)
+            .fold(0.0_f64, f64::max)
+    } else {
+        0.0
+    };
     Some((
         layout.fragment(head_rows, layout.margin_top, 0.0),
-        layout.fragment(tail_rows, 0.0, layout.margin_bottom),
+        layout.fragment(tail_rows, opening_rule, layout.margin_bottom),
     ))
 }
 
@@ -21289,6 +21332,17 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
     autofit: Option<&WindowsNestedAutofit>,
 ) -> Result<NestedTableLayout, JsValue> {
     let column_count = compute_column_count(table).max(1);
+    let border_halves = windows_nested_border_halves(table, config.word_modern_border_insets);
+    // The frame a percentage of the cell gives includes the outer rules.
+    let available_width = if table
+        .style
+        .get("width")
+        .is_some_and(|width| width.trim().ends_with('%'))
+    {
+        (available_width - border_halves[0] - border_halves[1]).max(1.0)
+    } else {
+        available_width
+    };
     let preferred_grid =
         word_windows_nested_grid(table, column_count, available_width, autofit.is_none());
     let windows_preferred_grid = preferred_grid.is_some();
@@ -21505,6 +21559,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
     let table_width = column_widths.iter().sum::<f64>().max(1.0);
 
     Ok(NestedTableLayout {
+        border_halves,
         table: Box::new(table.clone()),
         order: None,
         resize_geometry: autofit.filter(|_| windows_preferred_grid).map(|autofit| {
@@ -30022,6 +30077,7 @@ mod tests {
             margin_top: 0.0,
             margin_bottom: 0.0,
             line_height: 12.0,
+            border_halves: [0.0; 2],
         }
     }
 
@@ -35793,7 +35849,8 @@ mod tests {
             collect_cell_paragraph_indices(&tail.rows[0].cells[0]),
             vec![12]
         );
-        assert_eq!(tail.height, 48.0);
+        // Three rows and, in Word for Windows, the rule the page opens with.
+        assert_eq!(tail.height, 49.0);
         let (next_head, next_tail) =
             split_nested_table_for_available_height(tail, 33.0, 800.0, false).unwrap();
         assert_eq!(next_head.rows[0].source_index, 2);

@@ -569,6 +569,18 @@ fn a_justified_page_keeps_the_last_space_after() {
     assert_near(&[step(MAC, 0) - step(MAC, 400)], &[0.0]);
 }
 
+/// Half of a nested table's outer rule moves its text once more.
+#[test]
+fn a_nested_tables_wide_rule_moves_its_text() {
+    let x = |platform, size: u32| {
+        let inner = table("", size, &[texts(&[1000], "A")]);
+        let outer = vec![vec![cell(4000, "", &(inner + "<w:p/>"))]];
+        let body = [table("", 4, &outer), paragraph("", "z")].concat();
+        styled_origins(platform, &body, "", "", Some(15), "A")[0].0
+    };
+    assert_near(&[x(WINDOWS, 36) - x(WINDOWS, 4)], &[3.75]);
+}
+
 /// A numbering without a level prints no number and leaves the paragraph its
 /// own hanging indent.
 #[test]
