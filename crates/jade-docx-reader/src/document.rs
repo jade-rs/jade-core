@@ -6638,6 +6638,11 @@ pub struct RunProperties {
     /// Source identity lives on `Run::text_controls`, not inherited formatting.
     #[serde(skip)]
     pub literal_soft_hyphen: bool,
+    /// Layout-only flag on a derived style slice: the lowercase letters of a
+    /// `w:smallCaps` run as Word for Windows sets them, reduced capitals in a
+    /// run that keeps its own `font_size`.
+    #[serde(skip)]
+    pub small_caps_reduced: bool,
     /// Unmodeled `w:rPr` children preserved verbatim (see [`PreservedRunProps`]).
     /// Not serialized: this is an in-memory preservation bridge, reconstructed at
     /// load and consulted only by the export writer.

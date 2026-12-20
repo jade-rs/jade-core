@@ -1131,6 +1131,15 @@ fn word_mac_clamped_script_move_half_points(
         .map(|(_, _, moves)| moves[half_points as usize - 12])
 }
 
+/// The size of the small capitals Word for Windows sets for the lowercase
+/// letters of a `w:smallCaps` run: four fifths of the run's size rounded to a
+/// half point (9.5pt in 12pt text, 5.5pt in 7pt, 21pt in 26pt). In a
+/// superscript or subscript run that is the script size: 6.5pt for the 8pt
+/// script of 12pt Times New Roman.
+pub fn word_windows_small_caps_size_pt(size_pt: f32) -> f32 {
+    ((size_pt * 1.6).round() / 2.0).max(0.5)
+}
+
 /// The source-matched script size. Windows Arial and the four captured
 /// families use their measured half points; other Windows faces/sizes retain
 /// the established 0.66 fallback. Mac retains its face-dependent half points.

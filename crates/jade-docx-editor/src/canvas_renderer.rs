@@ -943,7 +943,7 @@ fn small_caps_font_size(size: f32) -> f32 {
     if jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
     {
-        return ((size * 1.6).round() / 2.0).max(0.5);
+        return jade_docx_layout::line_metrics::word_windows_small_caps_size_pt(size);
     }
     (size - 2.0).max(0.5)
 }
@@ -14020,6 +14020,9 @@ where
                 if props.literal_soft_hyphen {
                     0x4c49_5445_5241_4cad_u64.hash(&mut hasher);
                 }
+                if props.small_caps_reduced {
+                    0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+                }
                 // Hash the Options themselves: skipping absent fields aliases
                 // e.g. bold-only and italic-only runs with identical boundaries.
                 // Keep exact float bits, too: the cached lines retain the original
@@ -16001,6 +16004,9 @@ where
                 hash_optional!(13, props.kerning.map(f32::to_bits));
                 hash_optional!(14, props.text_scale.map(f32::to_bits));
                 hash_optional!(15, props.font_size.map(f32::to_bits));
+                if props.small_caps_reduced {
+                    0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+                }
                 hash_optional!(16, props.font_size_complex.map(f32::to_bits));
                 hash_optional!(17, props.style.as_deref());
                 hash_optional!(18, props.fit_text.as_ref().map(|fit| (fit.val, fit.id)));
@@ -27471,9 +27477,19 @@ where
                         let mut chunk_props = effective_props.clone();
                         if scaled {
                             let props = Rc::make_mut(chunk_props.get_or_insert_with(Rc::default));
-                            props.font_size = Some(small_caps_font_size(base_size));
-                            props.font_size_complex =
-                                props.font_size_complex.map(small_caps_font_size);
+                            if paragraph_style.word_platform
+                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                            {
+                                // Word for Windows keeps the run's size for
+                                // the line and for a superscript's or
+                                // subscript's shift, and reduces the
+                                // capitals from the size the run is drawn at.
+                                props.small_caps_reduced = true;
+                            } else {
+                                props.font_size = Some(small_caps_font_size(base_size));
+                                props.font_size_complex =
+                                    props.font_size_complex.map(small_caps_font_size);
+                            }
                         }
                         run_styles.push(RunStyle {
                             start: start_pos,
@@ -35225,16 +35241,21 @@ where
                 };
                 let mut top = prepared.top_offset - script_shift;
                 let mut bottom = prepared.bottom_offset - script_shift;
-                if !mac_line_ignores_script_shift
-                    && prepared.style.script_shift_px != 0.0
-                    && prepared.segment.text.is_ascii()
-                    && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
-                        prepared.style.families.latin_ascii_stack(),
-                    )
+                if prepared.style.small_caps_reduced
+                    || (!mac_line_ignores_script_shift
+                        && prepared.style.script_shift_px != 0.0
+                        && prepared.segment.text.is_ascii()
+                        && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
+                            prepared.style.families.latin_ascii_stack(),
+                        ))
                 {
                     // Windows keeps the unscaled face's box for a script run.
                     // A Yu Mincho note mark beside Arial text can therefore
                     // enlarge the first line even though its glyph is small.
+                    // Its small capitals keep the run's box too: a line of
+                    // nothing but 12pt small capitals has the baseline of
+                    // 12pt text, 13.8pt below the line before it in Times
+                    // New Roman.
                     let size = prepared
                         .segment
                         .properties
@@ -44396,7 +44417,13 @@ where
         let mut chunks: Vec<(String, bool)> = Vec::new();
         for ch in text.chars() {
             let (display, scaled) = if ch.is_lowercase() {
-                (ch.to_uppercase().collect::<String>(), true)
+                let mut upper = ch.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    // Word for Windows keeps a letter with no single capital
+                    // (`ß`) and sets it at the reduced size.
+                    (Some(_), Some(_)) if small_spaces => (ch.to_string(), true),
+                    _ => (ch.to_uppercase().collect::<String>(), true),
+                }
             } else {
                 (ch.to_string(), small_spaces && ch == ' ')
             };
@@ -46501,6 +46528,14 @@ where
 
             script_shift_px = baseline_shift_px;
 
+            // Windows small capitals are reduced from the script size.
+            if props.small_caps_reduced {
+                font_size_pt =
+                    jade_docx_layout::line_metrics::word_windows_small_caps_size_pt(font_size_pt);
+                font_size_complex_pt = font_size_complex_pt
+                    .map(jade_docx_layout::line_metrics::word_windows_small_caps_size_pt);
+            }
+
             // `w:position` (§17.3.2.24) raises (positive) or lowers (negative)
             // the baseline without changing the font size, combining additively
             // with any super/subscript shift above. Canvas y grows downward, so a
@@ -46607,6 +46642,7 @@ where
                 .cloned()
                 .map(Rc::new),
             caps: properties.and_then(|props| props.caps).unwrap_or(false),
+            small_caps_reduced: properties.is_some_and(|props| props.small_caps_reduced),
             literal_soft_hyphen: properties.is_some_and(|p| p.literal_soft_hyphen)
                 && jade_docx_layout::line_metrics::word_layout_platform()
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows,
@@ -46682,6 +46718,9 @@ where
             props.double_strike.hash(&mut hasher);
             props.caps.hash(&mut hasher);
             props.small_caps.hash(&mut hasher);
+            if props.small_caps_reduced {
+                0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+            }
             props.vanish.hash(&mut hasher);
             props.spec_vanish.hash(&mut hasher);
             props.shadow.hash(&mut hasher);
@@ -56244,6 +56283,9 @@ struct DisplayMathNoteMarker<'a> {
 struct AppliedRunStyle {
     small_caps_props: Option<Rc<RunProperties>>,
     caps: bool,
+    /// Reduced capitals of a Windows `w:smallCaps` run (see
+    /// [`RunProperties::small_caps_reduced`]).
+    small_caps_reduced: bool,
     literal_soft_hyphen: bool,
     font_size_pt: f32,
     letter_spacing_px: f64,
@@ -72251,6 +72293,7 @@ mod tests {
         AppliedRunStyle {
             small_caps_props: None,
             caps: false,
+            small_caps_reduced: false,
             literal_soft_hyphen: false,
             font_size_pt,
             letter_spacing_px: 0.0,
@@ -74760,10 +74803,15 @@ mod tests {
         .map(small_caps_font_size)
         .collect();
         let chunks = <CanvasRenderer>::split_small_caps_segments("Ab C 12");
+        // A letter with no single capital stays as it is, at the reduced size.
+        let sharp_s = <CanvasRenderer>::split_small_caps_segments("aß");
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let mac_size = small_caps_font_size(12.0);
         let mac_chunks = <CanvasRenderer>::split_small_caps_segments("Ab C 12");
+        let mac_sharp_s = <CanvasRenderer>::split_small_caps_segments("aß");
         set_word_layout_platform(saved);
+        assert_eq!(sharp_s, vec![("Aß".to_string(), true)]);
+        assert_eq!(mac_sharp_s, vec![("ASS".to_string(), true)]);
         assert_eq!(
             sizes,
             [

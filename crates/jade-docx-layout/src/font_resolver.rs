@@ -661,6 +661,10 @@ fn hash_run_properties(properties: Option<&RunProperties>, hasher: &mut CacheKey
             .hash(hasher);
         props.font_size.map(f32::to_bits).hash(hasher);
         props.font_size_complex.map(f32::to_bits).hash(hasher);
+        if props.small_caps_reduced {
+            // Ordinary style keys stay unchanged.
+            0x534d_414c_4c43_4150_u64.hash(hasher);
+        }
         props.bold_complex.hash(hasher);
         props.italic_complex.hash(hasher);
         props.font_family.hash(hasher);
@@ -1232,6 +1236,13 @@ fn resolve_run_style_for_wrap_uncached(
             font_size_pt = crate::line_metrics::word_shifted_script_size_pt(font_size_pt, stack);
             font_size_complex_pt = font_size_complex_pt
                 .map(|size| crate::line_metrics::word_shifted_script_size_pt(size, stack));
+        }
+
+        // Windows small capitals are reduced from the script size.
+        if props.small_caps_reduced {
+            font_size_pt = crate::line_metrics::word_windows_small_caps_size_pt(font_size_pt);
+            font_size_complex_pt =
+                font_size_complex_pt.map(crate::line_metrics::word_windows_small_caps_size_pt);
         }
     }
 
@@ -2837,6 +2848,39 @@ mod tests {
         };
         let small_style = resolve_run_style_for_wrap(Some(&small_props), None);
         assert!(!small_style.enable_pair_kerning);
+    }
+
+    /// Word 16.0.19127.20936 for Windows: the small capitals of a 12pt run are
+    /// 9.5pt, and those of its 8pt Times New Roman superscript 6.5pt.
+    #[test]
+    fn windows_small_capitals_are_reduced_from_the_size_the_run_is_drawn_at() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let descriptor = |baseline: Option<&str>, reduced: bool| {
+            let props = RunProperties {
+                font_family: Some("Times New Roman".into()),
+                font_size: Some(12.0),
+                baseline: baseline.map(Into::into),
+                small_caps: Some(true),
+                small_caps_reduced: reduced,
+                ..RunProperties::default()
+            };
+            resolve_run_style_for_wrap(Some(&props), None)
+                .font_descriptor_latin_ascii
+                .to_string()
+        };
+        let plain = descriptor(None, false);
+        let reduced = descriptor(None, true);
+        let script = descriptor(Some("superscript"), false);
+        let reduced_script = descriptor(Some("superscript"), true);
+        set_word_layout_platform(saved);
+        assert!(plain.contains("12.00pt"), "{plain}");
+        assert!(reduced.contains("9.50pt"), "{reduced}");
+        assert!(script.contains("8.00pt"), "{script}");
+        assert!(reduced_script.contains("6.50pt"), "{reduced_script}");
     }
 
     #[test]

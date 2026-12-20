@@ -68,6 +68,15 @@ fn build_docx(body: &str) -> Vec<u8> {
 
 /// Top of the first line of every paragraph, in points.
 fn paragraph_tops(body: &str, platform: WordLayoutPlatform) -> Vec<f64> {
+    first_lines(body, platform, |line| line.absolute_top)
+}
+
+/// A value of the first line of every paragraph, in points.
+fn first_lines(
+    body: &str,
+    platform: WordLayoutPlatform,
+    value: fn(&SelectionLineLayout) -> f64,
+) -> Vec<f64> {
     let saved = word_layout_platform();
     set_word_layout_platform(platform);
     let data = build_docx(body);
@@ -84,7 +93,7 @@ fn paragraph_tops(body: &str, platform: WordLayoutPlatform) -> Vec<f64> {
         .selection
         .paragraphs()
         .iter()
-        .map(|paragraph| paragraph.lines[0].absolute_top * 72.0 / 96.0)
+        .map(|paragraph| value(&paragraph.lines[0]) * 72.0 / 96.0)
         .collect();
     set_word_layout_platform(saved);
     tops
@@ -203,4 +212,31 @@ fn visible_text_scan_agrees_with_unicode_white_space() {
             "{text:?}"
         );
     }
+}
+
+/// A line of nothing but small capitals keeps the baseline of the run's own
+/// size: 13.8pt below the 12pt line before it, like the plain line after it
+/// (probe-sc-line-height). Word for Mac sets it by the reduced capitals.
+#[test]
+fn windows_small_capitals_keep_the_baseline_of_the_runs_size() {
+    let small_caps = "<w:smallCaps/>";
+    let body = format!(
+        "{}{}{}{}",
+        paragraph(240, &run("Plain line", "")),
+        paragraph(240, &run("lower only", small_caps)),
+        paragraph(240, &run("lower only", small_caps)),
+        paragraph(240, &run("Plain line", "")),
+    );
+    let steps = |platform| {
+        first_lines(&body, platform, |line| line.baseline)
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>()
+    };
+    let windows = steps(WordLayoutPlatform::Windows);
+    for step in &windows {
+        assert!((step - 13.8).abs() < 0.05, "{windows:?}");
+    }
+    let mac = steps(WordLayoutPlatform::Mac);
+    assert!(mac[0] < 13.0, "{mac:?}");
 }
