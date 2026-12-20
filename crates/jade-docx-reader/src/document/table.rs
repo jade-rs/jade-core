@@ -157,6 +157,38 @@ impl Table {
         }
     }
 
+    /// The conditional regions `style` applies. Windows Word takes a first or
+    /// last row or column out of the bands only when the style formats it, or
+    /// a corner cell in it: otherwise the row or column is banded like the rest.
+    fn table_style_look(&self, style: &TableStyleDisplay) -> TableLook {
+        use super::TableStyleCondition as Condition;
+        let mut look = self.look;
+        if style.conditional.is_empty()
+            || crate::word_platform::word_layout_platform()
+                != crate::word_platform::WordLayoutPlatform::Windows
+        {
+            return look;
+        }
+        let defined = |conditions: [Condition; 3]| {
+            conditions
+                .iter()
+                .any(|condition| style.conditional.contains_key(condition))
+        };
+        if !defined([Condition::FirstRow, Condition::NwCell, Condition::NeCell]) {
+            look.first_row = Some(false);
+        }
+        if !defined([Condition::LastRow, Condition::SwCell, Condition::SeCell]) {
+            look.last_row = Some(false);
+        }
+        if !defined([Condition::FirstCol, Condition::NwCell, Condition::SwCell]) {
+            look.first_column = Some(false);
+        }
+        if !defined([Condition::LastCol, Condition::NeCell, Condition::SeCell]) {
+            look.last_column = Some(false);
+        }
+        look
+    }
+
     /// The table style's conditional formatting for one cell, layered in
     /// Word's order and gated by `w:tblLook`. Direct cell, row-exception and
     /// table formatting remain the caller's responsibility to apply on top.
@@ -167,8 +199,11 @@ impl Table {
         let Some(style) = self.resolved_style.as_ref() else {
             return TableStyleCellFormat::default();
         };
-        let matches =
-            table_style_condition_matches(&self.look, self.table_style_band_sizes(), position);
+        let matches = table_style_condition_matches(
+            &self.table_style_look(style),
+            self.table_style_band_sizes(),
+            position,
+        );
         let mut format = TableStyleCellFormat::resolve(
             matches.into_iter().filter_map(|matched| {
                 style

@@ -2243,6 +2243,21 @@ fn initialize_table_style_metadata(
 }
 
 fn handle_table_style_start(element: &BytesStart, state: &mut TableStyleParseState) {
+    if state.condition.is_some()
+        && matches!(
+            state.path.last(),
+            Some(
+                TableStyleAncestor::TableProperties
+                    | TableStyleAncestor::CellProperties
+                    | TableStyleAncestor::ParagraphProperties
+                    | TableStyleAncestor::RunProperties
+            )
+        )
+    {
+        // Any property makes the region a defined one, which moves the bands
+        // (see `Table::table_style_cell_format`), even one Jade ignores.
+        active_conditional_format(state);
+    }
     match element.name().as_ref() {
         b"w:tblInd"
             if state.condition.is_none()
