@@ -21952,6 +21952,15 @@ where
                             self.current_y = y_before;
                             self.last_line_baseline = baseline_before;
                             self.last_body_line_px = body_line_before;
+                            // The mark keeps its after spacing, which the
+                            // next paragraph's before spacing takes in.
+                            if let Some(tail) = self
+                                .trailing_spacing_after
+                                .as_mut()
+                                .filter(|tail| tail.flow == flow_before)
+                            {
+                                tail.end_y = y_before;
+                            }
                         }
                     }
                     self.float_lookahead.clear();
@@ -24637,6 +24646,23 @@ where
             .section_top
             .filter(|(page, _)| *page == self.current_page_number)
             .map_or(page_top, |(_, top)| top.max(page_top))
+    }
+
+    /// Whether the flow stands at the top of a later column of a Windows
+    /// section that starts down the current page.
+    fn at_windows_section_column_top(&self) -> bool {
+        const EPS: f64 = 1e-3;
+        jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self.column_index > 0
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.paragraph_frame_column.is_none()
+            && self.column_layout.section_top.is_some_and(|(page, top)| {
+                page == self.current_page_number
+                    && top > self.effective_body_top() + self.current_page_valign_offset() + EPS
+                    && (self.current_y - top).abs() <= EPS
+            })
     }
 
     fn current_column_bottom(&self) -> f64 {
@@ -36529,6 +36555,15 @@ where
                         }
                     }
                 }
+            }
+            if line_index == 0
+                && spacing_before > 0.0
+                && (self.current_page_number, self.column_index) != entry_flow
+                && self.at_windows_section_column_top()
+            {
+                // A paragraph that moves to a later column of a section
+                // starting down the page keeps its before spacing there.
+                self.current_y += spacing_before;
             }
             if line_index < leading_page_breaks && self.current_page_number != page_before_space {
                 // A leading break's line box can fail to fit at the foot of

@@ -722,3 +722,49 @@ fn a_table_styles_size_sets_the_line_height() {
     assert_near(&[step("")], &[28.1]);
     assert_near(&[step(r#"<w:rPr><w:sz w:val="22"/></w:rPr>"#)], &[13.1]);
 }
+
+/// A continuous section of columns starting down the page: its first
+/// paragraph's before spacing collapses against the after spacing of the
+/// empty paragraph ending the previous section, and a paragraph that
+/// balancing moves to the next column keeps its before spacing there.
+#[test]
+fn a_column_section_keeps_before_spacing_at_each_column_top() {
+    let section = |kind: &str, columns: &str| {
+        format!(
+            r#"<w:sectPr>{kind}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>{columns}</w:sectPr>"#
+        )
+    };
+    let before = r#"<w:spacing w:before="240" w:after="0"/>"#;
+    let body = [
+        paragraph(r#"<w:spacing w:after="200"/>"#, "A"),
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:after="120"/>{}</w:pPr></w:p>"#,
+            section("", "")
+        ),
+        paragraph(before, "B"),
+        paragraph(before, "C"),
+        paragraph(before, "D"),
+        paragraph(before, "E"),
+        format!(
+            r#"<w:p><w:pPr>{}</w:pPr></w:p>"#,
+            section(
+                r#"<w:type w:val="continuous"/>"#,
+                r#"<w:cols w:num="2" w:space="720"/>"#
+            )
+        ),
+        // A continuous section after them balances the columns.
+        format!(
+            r#"<w:p><w:pPr>{}</w:pPr><w:r><w:t>z</w:t></w:r></w:p>"#,
+            section(r#"<w:type w:val="continuous"/>"#, "")
+        ),
+    ]
+    .concat();
+    let found = origins(WINDOWS, &body, "", "ABCDE");
+    assert!(found[3].0 > 300.0 && found[2].0 < 100.0, "{found:?}");
+    // 13.8pt of line, 10pt after A and the 6pt of before left after the
+    // mark's 6pt; the next column's first paragraph takes all of its 12pt.
+    assert_near(
+        &[found[1].1 - found[0].1, found[3].1 - found[1].1],
+        &[29.8, 6.0],
+    );
+}
