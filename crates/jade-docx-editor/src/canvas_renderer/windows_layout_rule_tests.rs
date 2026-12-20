@@ -245,3 +245,55 @@ fn a_top_border_takes_its_room_after_an_automatic_page_break() {
         assert_near(&[ruled - plain], &[room]);
     }
 }
+
+/// A cell's paragraphs take the neighbours of `w:contextualSpacing` in
+/// document order: the paragraphs around the table and the cells beside them.
+#[test]
+fn contextual_spacing_reaches_across_cells_and_tables() {
+    let spaced = |mark: &str| {
+        paragraph(
+            r#"<w:spacing w:before="240" w:after="240"/><w:contextualSpacing/>"#,
+            mark,
+        )
+    };
+    let rows = |marks: [&str; 4]| {
+        marks
+            .chunks(2)
+            .map(|row| {
+                row.iter()
+                    .map(|mark| cell(2000, "", &spaced(mark)))
+                    .collect()
+            })
+            .collect::<Vec<_>>()
+    };
+    let body = [
+        spaced("A"),
+        table("", 0, &rows(["B", "C", "D", "E"])),
+        spaced("F"),
+    ]
+    .concat();
+    assert_near(&line_steps(WINDOWS, &body, "", "ABDF"), &[13.8, 13.8, 13.8]);
+    assert_near(&line_steps(MAC, &body, "", "ABDF"), &[37.8, 37.8, 37.8]);
+
+    // A paragraph of another style after B restores B's space. D follows the
+    // mark that ends the row, not that paragraph.
+    let mut cells = rows(["B", "C", "D", "E"]);
+    cells[0][1] = cell(2000, "", &paragraph(r#"<w:pStyle w:val="Other"/>"#, "C"));
+    let body = [spaced("A"), table("", 0, &cells), spaced("F")].concat();
+    assert_near(&line_steps(WINDOWS, &body, "", "ABDF"), &[13.8, 25.8, 13.8]);
+
+    // That mark has the default style, so styled paragraphs keep their space
+    // between rows and below the table. D's own space after is still dropped
+    // before E, and E's stands beside D's space before.
+    let styled = [
+        spaced("A"),
+        table("", 0, &rows(["B", "C", "D", "E"])),
+        spaced("F"),
+    ]
+    .concat()
+    .replace("<w:spacing", r#"<w:pStyle w:val="Other"/><w:spacing"#);
+    assert_near(
+        &line_steps(WINDOWS, &styled, "", "ABDF"),
+        &[13.8, 37.8, 25.8],
+    );
+}

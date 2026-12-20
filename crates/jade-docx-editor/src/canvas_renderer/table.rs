@@ -2107,9 +2107,113 @@ struct LayoutConfig {
     /// Auto paragraph spacing collapses like HTML margins (no
     /// `doNotUseHTMLParagraphAutoSpacing`).
     html_auto_spacing: bool,
+    cell_contextual_spacing: CellContextualSpacing,
     override_table_style_font_size: bool,
     /// The document's automatic hyphenation, which cell text takes too.
     hyphenation: jade_docx_reader::HyphenationSettings,
+}
+
+/// The cell paragraphs whose space before or after Word for Windows drops for
+/// `w:contextualSpacing`, by paragraph address. Cells do not bound the
+/// comparison: the last paragraph of a cell is followed by the first one of
+/// the next cell. The last one of a row is followed by the mark that ends the
+/// row, which has the default style: `StyleA` paragraphs keep their space from
+/// one row to the next, paragraphs without `w:pStyle` drop it.
+#[derive(Default)]
+struct CellContextualSpacing {
+    before: rustc_hash::FxHashSet<usize>,
+    after: rustc_hash::FxHashSet<usize>,
+}
+
+/// What stands before a cell paragraph in document order.
+#[derive(Clone, Copy)]
+enum ContextualNeighbour<'a> {
+    Paragraph(&'a Paragraph),
+    RowEnd,
+}
+
+impl CellContextualSpacing {
+    /// `above` is the block before the table in its story.
+    fn for_table(table: &Table, above: Option<&BodyElement>) -> Self {
+        let mut spacing = Self::default();
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            let mut previous = above.and_then(|block| match block {
+                BodyElement::Paragraph(paragraph) => {
+                    Some(ContextualNeighbour::Paragraph(paragraph))
+                }
+                BodyElement::Table(_) => Some(ContextualNeighbour::RowEnd),
+                BodyElement::Math(_) => None,
+            });
+            spacing.visit_table(table, &mut previous);
+        }
+        spacing
+    }
+
+    fn visit_table<'a>(
+        &mut self,
+        table: &'a Table,
+        previous: &mut Option<ContextualNeighbour<'a>>,
+    ) {
+        for row in &table.rows {
+            for block in row.cells.iter().flat_map(|cell| &cell.blocks) {
+                match block {
+                    BodyElement::Paragraph(paragraph) => {
+                        self.visit_pair(*previous, paragraph);
+                        *previous = Some(ContextualNeighbour::Paragraph(paragraph));
+                    }
+                    BodyElement::Table(nested) => self.visit_table(nested, previous),
+                    BodyElement::Math(_) => *previous = None,
+                }
+            }
+            if let Some(ContextualNeighbour::Paragraph(last)) = previous {
+                if super::paragraph_is_contextual(last) && super::paragraph_style_id(last).is_none()
+                {
+                    self.after.insert(*last as *const Paragraph as usize);
+                }
+            }
+            *previous = Some(ContextualNeighbour::RowEnd);
+        }
+    }
+
+    fn visit_pair(&mut self, upper: Option<ContextualNeighbour<'_>>, lower: &Paragraph) {
+        let lower_drops = super::paragraph_is_contextual(lower);
+        match upper {
+            Some(ContextualNeighbour::Paragraph(upper)) => {
+                let upper_drops = super::paragraph_is_contextual(upper);
+                if !(upper_drops || lower_drops) || !super::same_paragraph_style(upper, lower) {
+                    return;
+                }
+                if upper_drops {
+                    self.after.insert(upper as *const Paragraph as usize);
+                }
+                if lower_drops {
+                    self.before.insert(lower as *const Paragraph as usize);
+                }
+            }
+            Some(ContextualNeighbour::RowEnd) => {
+                if lower_drops && super::paragraph_style_id(lower).is_none() {
+                    self.before.insert(lower as *const Paragraph as usize);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn drops_before(&self, paragraph: &Paragraph) -> bool {
+        !self.before.is_empty()
+            && self
+                .before
+                .contains(&(paragraph as *const Paragraph as usize))
+    }
+
+    fn drops_after(&self, paragraph: &Paragraph) -> bool {
+        !self.after.is_empty()
+            && self
+                .after
+                .contains(&(paragraph as *const Paragraph as usize))
+    }
 }
 
 /// Rendered reference marks ("1", "ⅰ", …) keyed by note id, one map per note
@@ -3078,6 +3182,7 @@ where
             windows_legacy_spaced_text_margins: false,
             word_mac_bidi_alignment: platform == WordLayoutPlatform::Mac,
             html_auto_spacing: self.document_html_auto_spacing,
+            cell_contextual_spacing: CellContextualSpacing::for_table(table, None),
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
         };
@@ -3311,6 +3416,21 @@ where
         // paragraph. Without this a footnote inserted in a cell was invisible
         // and its reserved body paragraph had nowhere to render.
         let note_markers = self.provisional_table_note_markers(table, options);
+        // A header or footer story is not at hand here; its tables compare
+        // their cells with each other only.
+        let cell_contextual_spacing = {
+            let body = if self.spacing_scan_from_story {
+                &[]
+            } else {
+                self.spacing_scan_body_elements()
+            };
+            CellContextualSpacing::for_table(
+                table,
+                body_element_index
+                    .checked_sub(1)
+                    .and_then(|above| body.get(above)),
+            )
+        };
         let mut layout_config = LayoutConfig {
             padding_x,
             padding_y,
@@ -3345,6 +3465,7 @@ where
                 self.document_east_asian_rules.compatibility_mode,
             ),
             html_auto_spacing: self.document_html_auto_spacing,
+            cell_contextual_spacing,
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
         };
@@ -19515,26 +19636,30 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             || cell
                                 .text_direction
                                 .is_some_and(direction_requires_vertical_stack);
-                        let before =
-                            if !uses_paragraph_spacing || suppress_before.contains(&block_index) {
-                                0.0
-                            } else {
-                                jade_docx_layout::text_extract::spacing_before_px_on_grid(
-                                    paragraph,
-                                    line_height_points,
-                                    config.spacing_grid_pitch_pt,
-                                )
-                            };
-                        let after =
-                            if !uses_paragraph_spacing || suppress_after.contains(&block_index) {
-                                0.0
-                            } else {
-                                jade_docx_layout::text_extract::spacing_after_px_on_grid(
-                                    paragraph,
-                                    line_height_points,
-                                    config.spacing_grid_pitch_pt,
-                                )
-                            };
+                        let before = if !uses_paragraph_spacing
+                            || suppress_before.contains(&block_index)
+                            || config.cell_contextual_spacing.drops_before(paragraph)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_before_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                config.spacing_grid_pitch_pt,
+                            )
+                        };
+                        let after = if !uses_paragraph_spacing
+                            || suppress_after.contains(&block_index)
+                            || config.cell_contextual_spacing.drops_after(paragraph)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                config.spacing_grid_pitch_pt,
+                            )
+                        };
                         // Adjacent paragraph margins collapse to their maximum;
                         // the preceding block has already reserved its after space.
                         cell_paragraph.spacing_before = (before - previous_after).max(0.0);
@@ -24611,6 +24736,7 @@ mod tests {
                 word_modern_border_insets: false,
                 word_mac_bidi_alignment: false,
                 html_auto_spacing: true,
+                cell_contextual_spacing: CellContextualSpacing::default(),
                 override_table_style_font_size: false,
                 hyphenation: Default::default(),
                 styles_part: None,
@@ -24726,6 +24852,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -26997,6 +27124,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -28657,6 +28785,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -30269,6 +30398,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -31856,6 +31986,7 @@ mod tests {
             word_modern_border_insets: true,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -31994,6 +32125,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32133,6 +32265,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32390,6 +32523,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32538,6 +32672,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -32723,6 +32858,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             styles_part: None,
@@ -34066,6 +34202,7 @@ mod tests {
             word_mac_bidi_alignment: false,
             windows_legacy_spaced_text_margins: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             available_width: 453.5,
@@ -34151,6 +34288,7 @@ mod tests {
             word_modern_border_insets: false,
             word_mac_bidi_alignment: false,
             html_auto_spacing: true,
+            cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
             available_width: 120.0,

@@ -57505,7 +57505,8 @@ impl ElementIndexSet {
 ///   paragraph).
 ///
 /// Only directly consecutive `Paragraph` elements are considered "adjacent";
-/// an intervening table breaks adjacency. Style identity compares the resolved
+/// an intervening table breaks adjacency, except in Word for Windows
+/// ([`windows_contextual_spacing_beside_table`]). Style identity compares the resolved
 /// `w:pStyle` (two default/`None` paragraphs count as identical).
 /// Body element indices whose paragraph shares a border box with the
 /// paragraph right after it ([`word_paragraphs_share_border_box`]).
@@ -57604,29 +57605,78 @@ fn contextual_spacing_suppression_at(
     html_auto_spacing: bool,
 ) -> (bool, bool) {
     let Some((upper, lower)) = adjacent_paragraphs(elements, upper_index) else {
-        return (false, false);
+        return windows_contextual_spacing_beside_table(elements, upper_index);
     };
     let (html_before, html_after) = if html_auto_spacing {
         html_auto_spacing_suppression(upper, lower)
     } else {
         (false, false)
     };
-    let upper_style = upper.properties.as_ref().and_then(|p| p.style.as_deref());
-    let lower_style = lower.properties.as_ref().and_then(|p| p.style.as_deref());
-    if upper_style != lower_style {
+    if !same_paragraph_style(upper, lower) {
         return (html_before, html_after);
     }
-    let contextual = |paragraph: &Paragraph| {
-        paragraph
-            .properties
-            .as_ref()
-            .and_then(|p| p.contextual_spacing)
-            .unwrap_or(false)
-    };
     (
-        contextual(lower) || html_before,
-        contextual(upper) || html_after,
+        paragraph_is_contextual(lower) || html_before,
+        paragraph_is_contextual(upper) || html_after,
     )
+}
+
+fn paragraph_style_id(paragraph: &Paragraph) -> Option<&str> {
+    paragraph.properties.as_ref()?.style.as_deref()
+}
+
+fn same_paragraph_style(upper: &Paragraph, lower: &Paragraph) -> bool {
+    paragraph_style_id(upper) == paragraph_style_id(lower)
+}
+
+/// Whether `paragraph` declares `w:contextualSpacing`.
+fn paragraph_is_contextual(paragraph: &Paragraph) -> bool {
+    paragraph
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.contextual_spacing)
+        .unwrap_or(false)
+}
+
+/// Word for Windows takes the neighbours of `w:contextualSpacing` in document
+/// order across table edges: the paragraph above a table is followed by the
+/// first paragraph of its first cell. The one below it follows the mark that
+/// ends the last row, which has the default style.
+fn windows_contextual_spacing_beside_table(
+    elements: &[BodyElement],
+    upper_index: usize,
+) -> (bool, bool) {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return (false, false);
+    }
+    // Paragraphs outside the body have no element index of their own.
+    let Some(lower_index) = upper_index.checked_add(1) else {
+        return (false, false);
+    };
+    match (elements.get(upper_index), elements.get(lower_index)) {
+        (Some(BodyElement::Paragraph(upper)), Some(BodyElement::Table(lower))) => (
+            false,
+            paragraph_is_contextual(upper)
+                && table_first_paragraph(lower)
+                    .is_some_and(|lower| same_paragraph_style(upper, lower)),
+        ),
+        (Some(BodyElement::Table(_)), Some(BodyElement::Paragraph(lower))) => (
+            paragraph_is_contextual(lower) && paragraph_style_id(lower).is_none(),
+            false,
+        ),
+        _ => (false, false),
+    }
+}
+
+/// The first paragraph of a table in document order.
+fn table_first_paragraph(table: &Table) -> Option<&Paragraph> {
+    match table.rows.first()?.cells.first()?.blocks.first()? {
+        BodyElement::Paragraph(paragraph) => Some(paragraph),
+        BodyElement::Table(nested) => table_first_paragraph(nested),
+        BodyElement::Math(_) => None,
+    }
 }
 
 /// The paragraph's spacing, when it has any.
