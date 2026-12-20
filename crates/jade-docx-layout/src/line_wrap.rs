@@ -12681,7 +12681,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             cluster.starts_text_run = starts_text_run;
             cluster.joins_word = windows_latin_words
                 && script == ScriptCategory::Latin
-                && !windows_latin_line_can_end_after(metric_grapheme);
+                && (!windows_latin_line_can_end_after(metric_grapheme)
+                    || (grapheme == " "
+                        && paragraph_style.east_asian_rules.kinsoku != Some(false)
+                        && windows_kinsoku_joins_space(text, grapheme_start_abs - base_offset)));
             cluster.ends_word = windows_latin_words
                 && matches!(metric_grapheme, "-" | "\u{2013}" | "\u{2014}" | "\u{200b}");
             cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
@@ -14014,6 +14017,39 @@ fn windows_latin_line_can_end_after(grapheme: &str) -> bool {
         "-" | "\u{2013}" | "\u{2014}" | "\u{200b}" | "\u{ad}"
     ) || (is_whitespace_text(grapheme)
         && !matches!(grapheme, "\u{a0}" | "\u{2007}" | "\u{2009}" | "\u{202f}"))
+}
+
+/// Whether the space at `offset` of `text` keeps the mark beside it on its
+/// line. Word for Windows 16.0.19127.20936 applies its kinsoku lists across
+/// the spaces of Western text too, unless `w:kinsoku` is off: no line ends at
+/// the spaces after an opening mark or a `$`, pound or yen sign (`US$ 250`),
+/// nor at those before a closing mark (`mot !`). Straight quotes, guillemets
+/// and `<` `>` are in neither list.
+fn windows_kinsoku_joins_space(text: &str, offset: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = offset;
+    while start > 0 && bytes[start - 1] == b' ' {
+        start -= 1;
+    }
+    let mut end = offset + 1;
+    while bytes.get(end) == Some(&b' ') {
+        end += 1;
+    }
+    let opens = start > 0
+        && match bytes[start - 1] {
+            b'(' | b'[' | b'{' | b'\\' | b'$' => true,
+            byte if byte.is_ascii() => false,
+            _ => text[..start].ends_with(['\u{201c}', '\u{2018}', '\u{a3}', '\u{a5}']),
+        };
+    // Spaces that end the text or stand before a break or tab stay spaces.
+    (opens && bytes.get(end).is_some_and(|&byte| byte >= b' '))
+        || bytes.get(end).is_some_and(|byte| match byte {
+            b')' | b']' | b'}' | b'!' | b'?' | b':' | b';' | b',' | b'.' | b'%' => true,
+            byte if byte.is_ascii() => false,
+            _ => text[end..].starts_with([
+                '\u{201d}', '\u{2019}', '\u{b0}', '\u{a2}', '\u{2030}', '\u{2032}',
+            ]),
+        })
 }
 
 fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
@@ -32786,6 +32822,64 @@ mod tests {
             .map(|line| line.text.trim_end_matches(' '))
             .collect::<Vec<_>>();
         assert_eq!(texts, ["abcc dd", "ee ff gg"]);
+    }
+
+    /// Word for Windows 16.0.19127.20936, 12pt Times New Roman: `abc ( value`
+    /// and `omega ) value` across the right edge, for every mark.
+    #[test]
+    fn windows_spaces_beside_kinsoku_marks_do_not_end_a_line() {
+        let ctx = TestContext::new(10.0);
+        let wrap = |text: &str, platform, kinsoku| {
+            let paragraph = ParagraphStyle {
+                word_platform: platform,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    kinsoku,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 100.0)
+                    .unwrap();
+            collect_line_infos(&lines)
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        let windows = crate::line_metrics::WordLayoutPlatform::Windows;
+        let mac = crate::line_metrics::WordLayoutPlatform::Mac;
+        for mark in "([{\\$\u{201c}\u{2018}\u{a3}\u{a5}".chars() {
+            let text = format!("aaa bbbb{mark} cc");
+            let kept = ["aaa".to_string(), format!("bbbb{mark} cc")];
+            let split = [format!("aaa bbbb{mark}"), "cc".to_string()];
+            assert_eq!(wrap(&text, windows, None), kept);
+            assert_eq!(wrap(&text, windows, Some(false)), split);
+            assert_eq!(wrap(&text, mac, None), split);
+            let text = format!("aaa bbbb{mark}  cc");
+            assert_eq!(wrap(&text, windows, None).len(), 2);
+            assert_eq!(wrap(&text, windows, None)[0], "aaa");
+        }
+        for mark in ")]}!?:;,.%\u{201d}\u{2019}\u{b0}\u{a2}\u{2030}\u{2032}".chars() {
+            let text = format!("aaa bbbbbb {mark} cc");
+            assert_eq!(
+                wrap(&text, windows, None),
+                [
+                    "aaa".to_string(),
+                    format!("bbbbbb {mark}"),
+                    "cc".to_string()
+                ]
+            );
+            assert_eq!(wrap(&text, windows, Some(false))[0], "aaa bbbbbb");
+        }
+        // These are in neither of Word's lists.
+        for mark in "\"'\u{ab}<+\u{20ac}#%&".chars() {
+            let text = format!("aaa bbbb{mark} cc");
+            assert_eq!(wrap(&text, windows, None)[1], "cc", "{mark}");
+        }
+        for mark in "\"*/\u{bb}>\u{2026}$".chars() {
+            let text = format!("aaa bbbbbb {mark} cc");
+            assert_eq!(wrap(&text, windows, None)[0], "aaa bbbbbb", "{mark}");
+        }
     }
 
     /// Word for Windows 16.0.19127.20936: the text after a tab near the line
