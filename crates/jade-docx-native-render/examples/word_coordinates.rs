@@ -11,6 +11,61 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// The text Word for Windows records for each soft or non-breaking hyphen
+/// of the body lines, by line, fragment and glyph index. The body's hyphens
+/// are matched in order with those of the main document part; a body that
+/// does not show exactly the part's hyphens keeps the model's characters.
+fn word_hyphen_records(
+    package: &[u8],
+    body_lines: &[jade_docx_layout::selection::LayoutLineDebug],
+) -> std::collections::HashMap<(usize, usize, usize), &'static str> {
+    let mut shown = Vec::new();
+    for (line_index, line) in body_lines.iter().enumerate() {
+        for (fragment_index, fragment) in line.fragments.iter().enumerate() {
+            for (glyph_index, glyph) in fragment.glyphs.iter().enumerate() {
+                let mut characters = glyph.text.chars();
+                if let (Some(character @ ('\u{ad}' | '\u{2011}')), None) =
+                    (characters.next(), characters.next())
+                {
+                    shown.push((
+                        (line.paragraph, glyph.start),
+                        character,
+                        (line_index, fragment_index, glyph_index),
+                    ));
+                }
+            }
+        }
+    }
+    if shown.is_empty() {
+        return Default::default();
+    }
+    shown.sort_by_key(|&(source_order, ..)| source_order);
+    let mut part = String::new();
+    let read = zip::ZipArchive::new(std::io::Cursor::new(package))
+        .ok()
+        .and_then(|mut archive| {
+            let mut file = archive.by_name("word/document.xml").ok()?;
+            std::io::Read::read_to_string(&mut file, &mut part).ok()
+        });
+    if read.is_none() {
+        return Default::default();
+    }
+    let sources = jade_docx_native_render::word_hyphen_records::hyphen_sources(&part);
+    if sources.len() != shown.len()
+        || sources
+            .iter()
+            .zip(&shown)
+            .any(|(source, &(_, character, _))| source.character() != character)
+    {
+        return Default::default();
+    }
+    sources
+        .iter()
+        .zip(shown)
+        .map(|(source, (_, _, glyph))| (glyph, source.word_record()))
+        .collect()
+}
+
 #[cfg(windows)]
 fn main() {
     // Nested text-box layout can exceed the default Windows executable stack.
@@ -147,14 +202,25 @@ fn collect_coordinates() {
     };
     assert!(snapshot.complete, "incomplete glyph capture");
     let mut lines = snapshot.body_lines;
+    let hyphen_records = if windows {
+        word_hyphen_records(&bytes, &lines)
+    } else {
+        Default::default()
+    };
     lines.extend(snapshot.auxiliary_lines.into_iter().map(|entry| entry.line));
     let detailed_lines = line_details.then(|| serde_json::to_value(&lines).unwrap());
     let mut glyphs = Vec::new();
-    for line in lines {
-        for fragment in line.fragments {
-            for glyph in fragment.glyphs {
+    for (line_index, line) in lines.into_iter().enumerate() {
+        for (fragment_index, fragment) in line.fragments.into_iter().enumerate() {
+            for (glyph_index, mut glyph) in fragment.glyphs.into_iter().enumerate() {
                 if glyph.text.is_empty() || glyph.text.chars().all(char::is_control) {
                     continue;
+                }
+                if let Some(record) = hyphen_records.get(&(line_index, fragment_index, glyph_index))
+                {
+                    if glyph.width > 0.0 {
+                        glyph.text = (*record).to_owned();
+                    }
                 }
                 // Word for Windows paints no glyph for a zero-width space
                 // or for an optional hyphen its line does not break at: its
