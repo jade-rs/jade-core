@@ -15150,7 +15150,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
                 let BodyElement::Paragraph(paragraph) = block else {
                     continue;
                 };
-                let (text, mut styled_runs, _) = collect_paragraph_text(
+                let (mut text, mut styled_runs, _) = collect_paragraph_text(
                     paragraph,
                     true,
                     false,
@@ -15162,8 +15162,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     continue;
                 }
                 let styles = config.and_then(|config| config.styles_part.as_deref());
-                apply_paragraph_style_runs(&mut styled_runs, paragraph, styles);
-                apply_table_style_conditional_runs(&mut styled_runs, &style_format);
+                apply_cell_run_styles(&mut styled_runs, &style_format, paragraph, styles);
                 apply_table_style_fonts(
                     &mut styled_runs,
                     &style_format,
@@ -15178,6 +15177,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     styles,
                     config.is_some_and(|config| config.override_table_style_font_size),
                 );
+                apply_windows_cell_capitals(&mut text, &mut styled_runs);
                 if let Some(config) = math_config {
                     context.measure_inline_math(paragraph, config, &mut styled_runs)?;
                 }
@@ -17673,8 +17673,209 @@ fn paint_cell_spacing_background<P: Painter>(
     }
 }
 
-/// Applies the table style's conditional run formatting (`w:tblStylePr/w:rPr`)
-/// to runs that do not specify the property themselves.
+/// Gives cell runs the character formatting the table style, their paragraph's
+/// style and their character style add to what loading wrote into them.
+fn apply_cell_run_styles(
+    styled_runs: &mut [StyledRunRange],
+    style_format: &TableStyleCellFormat,
+    paragraph: &Paragraph,
+    styles: Option<&StylesPart>,
+) {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        if let Some(styles) = styles {
+            apply_windows_cell_run_styles(styled_runs, style_format, paragraph, styles);
+            return;
+        }
+    }
+    apply_paragraph_style_runs(styled_runs, paragraph, styles);
+    apply_table_style_conditional_runs(styled_runs, style_format);
+}
+
+/// Windows Word's cascade in a table cell: document defaults, table style,
+/// paragraph style (the default one like any other), character style, direct
+/// formatting. A toggle property on an odd number of the three style levels
+/// is on; with a document default that is on, a level counts when it differs
+/// from the default.
+fn apply_windows_cell_run_styles(
+    styled_runs: &mut [StyledRunRange],
+    table: &TableStyleCellFormat,
+    paragraph: &Paragraph,
+    styles: &StylesPart,
+) {
+    let style_id = paragraph
+        .properties
+        .as_ref()
+        .and_then(|props| props.style.as_deref());
+    if style_id.is_none()
+        && table.bold.is_none()
+        && table.italic.is_none()
+        && table.text.is_empty()
+        && styles.default_cell_runs_are_plain()
+        && styled_runs
+            .iter()
+            .all(|run| run.properties.as_ref().is_none_or(|p| p.style.is_none()))
+    {
+        return;
+    }
+    let no_defaults = RunProperties::default();
+    let defaults = styles.doc_default_run_properties().unwrap_or(&no_defaults);
+    let paragraph_style = style_id
+        .or_else(|| styles.default_paragraph_style_id())
+        .and_then(|id| styles.resolve_run_properties(id));
+    let table = RunProperties {
+        bold: table.bold,
+        italic: table.italic,
+        caps: table.text.caps,
+        small_caps: table.text.small_caps,
+        strike: table.text.strike,
+        char_spacing: table.text.char_spacing,
+        ..RunProperties::default()
+    };
+    for run in styled_runs {
+        let properties = run.properties.get_or_insert_with(RunProperties::default);
+        let character_style = properties
+            .style
+            .as_deref()
+            .and_then(|id| styles.resolve_character_run_properties(id));
+        // Nearest first.
+        let levels = [
+            character_style.as_ref(),
+            paragraph_style.as_ref(),
+            Some(&table),
+        ];
+        macro_rules! toggle {
+            ($($field:ident),* $(,)?) => {
+                $(if properties.$field.is_none() {
+                    let default = defaults.$field.unwrap_or(false);
+                    properties.$field = levels
+                        .iter()
+                        .flatten()
+                        .filter_map(|level| level.$field)
+                        .map(|value| value != default)
+                        .reduce(|left, right| left ^ right)
+                        .map(|switched| switched ^ default)
+                        .or(defaults.$field);
+                })*
+            };
+        }
+        macro_rules! fill {
+            ($($field:ident),* $(,)?) => {
+                $(if properties.$field.is_none() {
+                    properties.$field = levels
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .chain([defaults])
+                        .find_map(|level| level.$field.clone());
+                })*
+            };
+        }
+        toggle!(
+            bold,
+            bold_complex,
+            italic,
+            italic_complex,
+            caps,
+            small_caps,
+            strike
+        );
+        fill!(
+            double_strike,
+            color,
+            char_spacing,
+            text_scale,
+            text_position,
+            snap_to_grid,
+            baseline,
+        );
+        if properties.underline.is_none() {
+            if let Some(level) = levels
+                .iter()
+                .flatten()
+                .copied()
+                .chain([defaults])
+                .find(|level| level.underline.is_some())
+            {
+                properties.underline = level.underline;
+                properties.underline_kind = level.underline_kind.clone();
+            }
+        }
+        if properties.underline_color.is_none() && properties.underline_theme_color.is_none() {
+            if let Some(level) = levels.iter().flatten().copied().find(|level| {
+                level.underline_color.is_some() || level.underline_theme_color.is_some()
+            }) {
+                properties.underline_color = level.underline_color.clone();
+                properties.underline_theme_color = level.underline_theme_color.clone();
+            }
+        }
+    }
+}
+
+/// Sets the cell text of `w:caps` and `w:smallCaps` runs in capitals as
+/// Windows Word does, the small ones at their reduced size. A letter without a
+/// single capital of the same encoded length keeps its form, so the text's
+/// offsets stay those of the document.
+fn apply_windows_cell_capitals(text: &mut String, styled_runs: &mut Vec<StyledRunRange>) {
+    let capitals = |run: &StyledRunRange| {
+        run.properties
+            .as_ref()
+            .is_some_and(|props| props.caps == Some(true) || props.small_caps == Some(true))
+    };
+    if !styled_runs.iter().any(capitals)
+        || jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        return;
+    }
+    let capital = |ch: char| {
+        let mut upper = ch.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(only), None) if only.len_utf8() == ch.len_utf8() => only,
+            _ => ch,
+        }
+    };
+    let mut runs = Vec::with_capacity(styled_runs.len());
+    for run in styled_runs.drain(..) {
+        let Some(segment) = text
+            .get(run.start..run.end)
+            .filter(|_| capitals(&run))
+            .map(str::to_owned)
+        else {
+            runs.push(run);
+            continue;
+        };
+        let all_capitals = run.properties.as_ref().and_then(|props| props.caps) == Some(true);
+        text.replace_range(
+            run.start..run.end,
+            &segment.chars().map(capital).collect::<String>(),
+        );
+        if all_capitals {
+            runs.push(run);
+            continue;
+        }
+        // Spaces take the reduced size with the letters that were lowercase.
+        let reduced = |ch: char| ch.is_lowercase() || ch == ' ';
+        let mut start = 0;
+        while let Some(first) = segment[start..].chars().next() {
+            let small = reduced(first);
+            let length = segment[start..]
+                .find(|ch| reduced(ch) != small)
+                .unwrap_or(segment.len() - start);
+            let mut chunk = run.clone();
+            chunk.start = run.start + start;
+            chunk.end = chunk.start + length;
+            if let Some(props) = chunk.properties.as_mut() {
+                props.small_caps_reduced = small;
+            }
+            runs.push(chunk);
+            start += length;
+        }
+    }
+    *styled_runs = runs;
+}
+
 /// Gives cell runs the character formatting of their paragraph's style —
 /// Heading 1's weight and colour — where the runs set none themselves.
 ///
@@ -17736,6 +17937,8 @@ fn apply_paragraph_style_runs(
     }
 }
 
+/// Applies the table style's conditional run formatting (`w:tblStylePr/w:rPr`)
+/// to runs that do not specify the property themselves.
 fn apply_table_style_conditional_runs(
     styled_runs: &mut [StyledRunRange],
     style_format: &TableStyleCellFormat,
@@ -19602,7 +19805,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 .text_direction
                                 .is_some_and(direction_requires_vertical_stack)
                         });
-                        let (text, mut styled_runs, note_anchors, floats) =
+                        let (mut text, mut styled_runs, note_anchors, floats) =
                             collect_paragraph_text_and_floats(
                                 paragraph,
                                 config.render_changes,
@@ -19630,12 +19833,12 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 (text.as_bytes().get(end) == Some(&b' ')).then_some(end)
                             })
                             .collect();
-                        apply_paragraph_style_runs(
+                        apply_cell_run_styles(
                             &mut styled_runs,
+                            &style_format,
                             paragraph,
                             config.styles_part.as_deref(),
                         );
-                        apply_table_style_conditional_runs(&mut styled_runs, &style_format);
                         apply_table_style_fonts(
                             &mut styled_runs,
                             &style_format,
@@ -19650,6 +19853,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             config.styles_part.as_deref(),
                             config.override_table_style_font_size,
                         );
+                        apply_windows_cell_capitals(&mut text, &mut styled_runs);
                         if let Some(math_context) = math_context {
                             math_context.plan_inline_runs(
                                 wrap_context.context,

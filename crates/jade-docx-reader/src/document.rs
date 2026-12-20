@@ -24,7 +24,7 @@ pub use table::{
 pub use table_conditional::{
     table_style_condition_matches, TableLook, TableStyleBandSizes, TableStyleCellBorders,
     TableStyleCellFormat, TableStyleCellPosition, TableStyleCondition, TableStyleConditionMatch,
-    TableStyleConditionalFormat, TableStyleRegionEdges,
+    TableStyleConditionalFormat, TableStyleRegionEdges, TableStyleTextFormat,
 };
 
 mod run_text_controls;

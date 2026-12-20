@@ -65,6 +65,8 @@ pub struct TableStyleDisplay {
     pub bold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "super::TableStyleTextFormat::is_empty")]
+    pub text: super::TableStyleTextFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +222,7 @@ impl Table {
         format.font_size_complex = format.font_size_complex.or(style.font_size_complex);
         format.bold = format.bold.or(style.bold);
         format.italic = format.italic.or(style.italic);
+        format.text = format.text.or(style.text);
         format.color = format.color.or_else(|| style.color.clone());
         format
     }

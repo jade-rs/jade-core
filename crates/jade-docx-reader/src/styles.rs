@@ -3,6 +3,7 @@ use crate::document::{
     ParagraphBorders, ParagraphProperties, RunFitText, RunFonts, RunProperties, Spacing, TabStop,
     TableBorders, TableCellMargins, TableStyleCondition, TableStyleConditionalFormat,
     TableStyleDisplay, TableStyleFirstRow, TableStyleIndentation, TableStyleIndentationType,
+    TableStyleTextFormat,
 };
 use crate::numbering::NumberingPart;
 use crate::parser::{parse_character_spacing_points, parse_text_position_points, DocumentParser};
@@ -49,6 +50,8 @@ pub struct StylesPart {
     paragraph_style_order: Vec<String>,
     #[serde(skip)]
     default_paragraph_style_id_cache: std::sync::OnceLock<Option<String>>,
+    #[serde(skip)]
+    default_cell_runs_are_plain_cache: std::sync::OnceLock<bool>,
     character_styles: HashMap<String, StyleDefinition>,
     /// Table styles, for the paragraph properties they give cell paragraphs.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -125,6 +128,7 @@ impl PartialEq for StylesPart {
             paragraph_styles,
             paragraph_style_order,
             default_paragraph_style_id_cache: _,
+            default_cell_runs_are_plain_cache: _,
             character_styles,
             table_paragraph_styles,
             table_cell_margin_styles,
@@ -260,6 +264,7 @@ impl StylesPart {
     /// Parses style information and stores the result in `self`.
     pub fn parse(&mut self, xml: &str) -> ParseResult<()> {
         self.default_paragraph_style_id_cache.take();
+        self.default_cell_runs_are_plain_cache.take();
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(true);
 
@@ -873,6 +878,21 @@ impl StylesPart {
                 switch_default_toggles(resolved, style, defaults);
             }
         }
+    }
+
+    /// Whether neither the document defaults nor the default paragraph style
+    /// give a table cell's run anything but its font, size, kerning and
+    /// language, which loading writes into the run.
+    pub fn default_cell_runs_are_plain(&self) -> bool {
+        *self.default_cell_runs_are_plain_cache.get_or_init(|| {
+            let style = self
+                .default_paragraph_style_id()
+                .and_then(|id| self.resolve_run_properties(id));
+            style.as_ref().is_none_or(run_formatting_is_plain)
+                && self
+                    .doc_default_run_properties()
+                    .is_none_or(run_formatting_is_plain)
+        })
     }
 
     fn resolve_style_run_properties(
@@ -2507,6 +2527,28 @@ fn handle_table_style_start(element: &BytesStart, state: &mut TableStyleParseSta
                 format.italic = Some(italic);
             }
         }
+        b"w:caps" | b"w:smallCaps" | b"w:strike" | b"w:spacing"
+            if state.path.last() == Some(&TableStyleAncestor::RunProperties) =>
+        {
+            let mut text = TableStyleTextFormat::default();
+            let on = || Some(parse_on_off_attr(element, b"w:val"));
+            match element.name().as_ref() {
+                b"w:caps" => text.caps = on(),
+                b"w:smallCaps" => text.small_caps = on(),
+                b"w:strike" => text.strike = on(),
+                _ => {
+                    text.char_spacing = parse_character_spacing_points(element.attributes());
+                }
+            }
+            if state.condition.is_none() {
+                if let Some(style) = state.current.as_mut() {
+                    style.display.text = text.or(style.display.text);
+                }
+            }
+            if let Some(format) = active_conditional_format(state) {
+                format.text = text.or(format.text);
+            }
+        }
         b"w:color" if state.path.contains(&TableStyleAncestor::RunProperties) => {
             if let Some(color) = resolve_style_text_color(element) {
                 if state.condition.is_none() {
@@ -2643,6 +2685,7 @@ fn merge_table_style_display(
         font_size_complex: child.font_size_complex.or(parent.font_size_complex),
         bold: child.bold.or(parent.bold),
         italic: child.italic.or(parent.italic),
+        text: child.text.or(parent.text),
         color: child.color.or(parent.color),
         conditional,
         row_band_size: child.row_band_size.or(parent.row_band_size),
@@ -3250,6 +3293,20 @@ fn switch_default_toggles(
             *toggle = toggle.map(|value| !value);
         }
     }
+}
+
+/// Whether `properties` hold nothing that [`StylesPart::default_cell_runs_are_plain`]
+/// has to report.
+fn run_formatting_is_plain(properties: &RunProperties) -> bool {
+    run_toggles!(properties).iter().all(Option::is_none)
+        && properties.underline.is_none()
+        && properties.double_strike.is_none()
+        && properties.baseline.is_none()
+        && properties.text_position.is_none()
+        && properties.char_spacing.is_none()
+        && properties.text_scale.is_none()
+        && properties.snap_to_grid.is_none()
+        && properties.color.is_none()
 }
 
 /// Merges `source` run properties into `target`, with `source` values taking
