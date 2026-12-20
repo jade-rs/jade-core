@@ -10899,20 +10899,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     && !authored_stop
                     && alignment == TabAlignment::Left;
                 let implicit_capacity = (line_origin + current_available - target_x).max(0.0);
-                // Word keeps a tab to a default stop on its line when the
-                // first word after it fits there.
-                let default_stop_after_text = windows_tabs
+                // Word keeps a tab to a default or left stop on its line when
+                // the first word after it fits there.
+                let left_stop_after_text = windows_tabs
                     && !legacy_tabs
                     && positional.is_none()
                     && paragraph_style.float_line_segments.is_empty()
                     && current_width > 0.0
                     && alignment == TabAlignment::Left
-                    && !authored_stop
                     && !implicit_stop_after_aligned_stop
                     && !fits_aligned_prefix;
                 let mut fitting_prefix = (fits_aligned_prefix
                     || implicit_stop_after_aligned_stop
-                    || default_stop_after_text)
+                    || left_stop_after_text)
                     .then(|| TabFieldPrefix {
                         capacity: if fits_aligned_prefix {
                             capacity
@@ -11196,7 +11195,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     };
                 let mut previous_width = current_width;
                 let mut wraps_authored_picture_field = false;
-                let word_fits_at_default_stop = default_stop_after_text
+                let word_fits_at_left_stop = left_stop_after_text
                     && fitting_prefix
                         .as_ref()
                         .and_then(|prefix| prefix.width)
@@ -11346,9 +11345,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         || retry_authored_picture_successor
                         || (next_desired_width + visible_segment_width
                             <= next_effective_available + WRAP_FIT_TOLERANCE_PX
-                            && !word_fits_at_default_stop)
+                            && !word_fits_at_left_stop)
                         || at_float_edge
-                        || move_tab_to_own_line
+                        || (move_tab_to_own_line && !word_fits_at_left_stop)
                         || follows_full_justified_line
                     {
                         wraps_authored_picture_field = follows_split_picture_field
@@ -31967,6 +31966,29 @@ mod tests {
             .leader,
             TabLeader::Heavy
         );
+    }
+
+    #[test]
+    fn windows_left_tab_keeps_the_first_words_after_it_on_its_line() {
+        let ctx = TestContext::new(10.0);
+        let text = "ab\tcc dd ee ff gg";
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            tab_stops: resolve_tab_stops(&[TabStop {
+                kind: Some("left".to_string()),
+                position: Some(37.5),
+                leader: None,
+            }]),
+            ..ParagraphStyle::default()
+        };
+        let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 120.0)
+            .unwrap();
+        let infos = collect_line_infos(&lines);
+        let texts = infos
+            .iter()
+            .map(|line| line.text.trim_end_matches(' '))
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["abcc dd", "ee ff gg"]);
     }
 
     #[test]
