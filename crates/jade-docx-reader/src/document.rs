@@ -6645,6 +6645,10 @@ pub struct RunProperties {
     /// run that keeps its own `font_size`.
     #[serde(skip)]
     pub small_caps_reduced: bool,
+    /// Layout-only flag on a derived style slice: the mark of a footnote or
+    /// endnote reference.
+    #[serde(skip)]
+    pub note_reference: bool,
     /// Unmodeled `w:rPr` children preserved verbatim (see [`PreservedRunProps`]).
     /// Not serialized: this is an in-memory preservation bridge, reconstructed at
     /// load and consulted only by the export writer.

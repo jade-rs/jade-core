@@ -6069,6 +6069,17 @@ impl WrappedLine {
         if extra <= 0.0 || !extra.is_finite() {
             return;
         }
+        if windows && self.segments.iter().any(is_note_reference) {
+            let growth = windows_note_line_growth(&self.clusters, &self.segments, interior, extra);
+            for (index, growth) in growth {
+                let cluster = &mut self.clusters[index];
+                cluster.width += growth;
+                if let Some(layout) = cluster.layout.as_mut() {
+                    layout.glyph_box_width += growth;
+                }
+            }
+            return;
+        }
         let per_space = extra / spaces as f64;
         for cluster in &mut self.clusters[interior] {
             if widens(cluster) {
@@ -13921,6 +13932,95 @@ fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
     cluster.kind == InlineClusterKind::Grapheme && cluster.text.as_str() == " "
 }
 
+/// Whether `segment` is a footnote or endnote reference, not text that only
+/// looks like one.
+pub fn is_note_reference(segment: &TextSegment) -> bool {
+    segment
+        .properties
+        .as_deref()
+        .is_some_and(|properties| properties.note_reference)
+}
+
+fn touches_note_reference(cluster: &InlineCluster, segments: &[TextSegment]) -> bool {
+    segments.iter().any(|segment| {
+        (segment.end == cluster.start || segment.start == cluster.end) && is_note_reference(segment)
+    })
+}
+
+/// What Word for Windows adds after each cluster of `interior` to widen a
+/// justified line with a note reference by `extra`. Each side of the
+/// reference is a place to widen like a word space, a space there being one
+/// with it, but the line start, the line end and the joint of two references
+/// are not: see [`windows_widen_in_two_passes`].
+fn windows_note_line_growth(
+    clusters: &[InlineCluster],
+    segments: &[TextSegment],
+    interior: std::ops::Range<usize>,
+    extra: f64,
+) -> Vec<(usize, f64)> {
+    let in_reference = |cluster: &InlineCluster| {
+        segments.iter().any(|segment| {
+            segment.start <= cluster.start
+                && cluster.start < segment.end
+                && is_note_reference(segment)
+        })
+    };
+    let mut places = Vec::new();
+    for index in interior.clone() {
+        let cluster = &clusters[index];
+        if is_shrinkable_word_space(cluster) {
+            let room = if touches_note_reference(cluster, segments) {
+                0.0
+            } else {
+                windows_first_space_growth_px(cluster.width, cluster_em_px(cluster, segments))
+            };
+            places.push((index, room));
+        } else if index + 1 < interior.end
+            && !is_shrinkable_word_space(&clusters[index + 1])
+            && in_reference(cluster) != in_reference(&clusters[index + 1])
+        {
+            places.push((index, 0.0));
+        }
+    }
+    windows_widen_in_two_passes(&mut places, extra);
+    places
+}
+
+/// Turns the room each place to widen has in the first pass into the width it
+/// gains of `extra`: the word spaces away from a note reference widen first,
+/// up to their [`windows_first_space_growth_px`], then every place takes an
+/// equal share of what is left.
+pub fn windows_widen_in_two_passes<T>(places: &mut [(T, f64)], extra: f64) {
+    let room: f64 = places.iter().map(|(_, room)| room).sum();
+    let share = if room > 0.0 {
+        (extra / room).min(1.0)
+    } else {
+        0.0
+    };
+    let rest = (extra - room * share).max(0.0) / places.len().max(1) as f64;
+    for (_, growth) in places {
+        *growth = *growth * share + rest;
+    }
+}
+
+fn cluster_em_px(cluster: &InlineCluster, segments: &[TextSegment]) -> f64 {
+    let size = segments
+        .iter()
+        .find(|segment| segment.start <= cluster.start && cluster.start < segment.end)
+        .and_then(|segment| segment.properties.as_deref()?.font_size)
+        .unwrap_or(11.0);
+    points_to_px(size)
+}
+
+/// How far Word for Windows widens the word spaces of a justified line before
+/// the two sides of a note reference take an equal share of what is left:
+/// half the space less a little, measured as 1.26pt, 1.47pt and 3.38pt for
+/// 12pt Times New Roman, Arial and Courier New, and in proportion at 9pt and
+/// 18pt.
+pub fn windows_first_space_growth_px(space_px: f64, em_px: f64) -> f64 {
+    (space_px * 0.5 - em_px * 0.018).max(0.0)
+}
+
 /// First cluster Word for Windows adjusts when it justifies a line. Text up
 /// to the line's last tab keeps its natural widths; only the words after that
 /// tab are spread or drawn together.
@@ -14392,8 +14492,30 @@ fn compress_justified_word_spaces_to_available_width<
                 }
                 >= overflow;
         if shrink_spaces {
-            let fraction =
-                (overflow / capacity).min(1.0) * justified_word_space_shrink_ratio(paragraph_style);
+            let ratio = justified_word_space_shrink_ratio(paragraph_style);
+            // Word for Windows leaves a space next to a footnote or endnote
+            // reference at its natural width and draws the others together by
+            // its share; beside a superscript digit it shrinks like them.
+            let has_note = paragraph_style.word_platform
+                == crate::line_metrics::WordLayoutPlatform::Windows
+                && line.segments.iter().any(is_note_reference);
+            let kept: f64 = if has_note {
+                line.clusters
+                    .iter()
+                    .filter(|cluster| {
+                        is_shrinkable_word_space(cluster)
+                            && touches_note_reference(cluster, &line.segments)
+                    })
+                    .map(|cluster| cluster.width * ratio)
+                    .sum()
+            } else {
+                0.0
+            };
+            let fraction = if kept > 0.0 && capacity - kept > f64::EPSILON {
+                (overflow / (capacity - kept) * ratio).min(1.0)
+            } else {
+                (overflow / capacity).min(1.0) * ratio
+            };
             let interior_end = line
                 .clusters
                 .iter()
@@ -14401,7 +14523,9 @@ fn compress_justified_word_spaces_to_available_width<
                 .map_or(0, |index| index + 1);
             let start = justified_space_start(&line.clusters, paragraph_style);
             for cluster in line.clusters.iter_mut().take(interior_end).skip(start) {
-                if !is_shrinkable_word_space(cluster) {
+                if !is_shrinkable_word_space(cluster)
+                    || kept > 0.0 && touches_note_reference(cluster, &line.segments)
+                {
                     continue;
                 }
                 let shrink = cluster.width * fraction;
@@ -33115,6 +33239,90 @@ mod tests {
             .clusters
             .iter()
             .all(|cluster| (cluster.width < 13.9) == (cluster.text == "の")));
+    }
+
+    #[test]
+    fn windows_keeps_the_space_after_a_note_reference_when_it_shrinks_a_line() {
+        let text = "aaa bbb1 ccc ddd eee";
+        let styled = |note_reference| RunStyle {
+            start: 7,
+            end: 8,
+            properties: Some(Rc::new(RunProperties {
+                note_reference,
+                ..RunProperties::default()
+            })),
+            ..make_run(text)
+        };
+        let spaces = |note_reference| {
+            let runs = [
+                RunStyle {
+                    end: 7,
+                    ..make_run(text)
+                },
+                styled(note_reference),
+                RunStyle {
+                    start: 8,
+                    ..make_run(text)
+                },
+            ];
+            let lines = windows_lines(text, &runs, 158.0, |_| {});
+            lines[0]
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.is_whitespace)
+                .map(|cluster| cluster.width)
+                .take(3)
+                .collect::<Vec<_>>()
+        };
+        let near =
+            |left: &[f64], right: &[f64]| left.iter().zip(right).all(|(a, b)| (a - b).abs() < 1e-6);
+        let third = 10.0 - 2.0 / 3.0;
+        assert!(near(&spaces(false), &[third, third, third]));
+        assert!(near(&spaces(true), &[9.0, 10.0, 9.0]));
+    }
+
+    #[test]
+    fn windows_widens_the_sides_of_a_note_reference_last() {
+        let text = "aaa bbb1 ccc ddd";
+        let reference = RunStyle {
+            start: 7,
+            end: 8,
+            properties: Some(Rc::new(RunProperties {
+                note_reference: true,
+                ..RunProperties::default()
+            })),
+            ..make_run(text)
+        };
+        let runs = [
+            RunStyle {
+                end: 7,
+                ..make_run(text)
+            },
+            reference,
+            RunStyle {
+                start: 8,
+                ..make_run(text)
+            },
+        ];
+        let room = windows_first_space_growth_px(10.0, points_to_px(11.0));
+        let spaces = |extra: f64| {
+            let mut line = windows_lines(text, &runs, 500.0, |_| {}).remove(0);
+            line.break_kind = LineBreakKind::Soft;
+            line.expand_interior_word_spaces(160.0 + extra, true);
+            line.clusters
+                .iter()
+                .filter(|cluster| cluster.is_whitespace || cluster.start == 6)
+                .map(|cluster| cluster.width - 10.0)
+                .collect::<Vec<_>>()
+        };
+        let close = |actual: Vec<f64>, expected: [f64; 4]| {
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} {expected}");
+            }
+        };
+        // The spaces and, second, the gap between `bbb` and its reference.
+        close(spaces(room), [room / 2.0, 0.0, 0.0, room / 2.0]);
+        close(spaces(room * 2.0 + 8.0), [room + 2.0, 2.0, 2.0, room + 2.0]);
     }
 
     #[test]

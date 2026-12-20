@@ -22426,6 +22426,7 @@ fn collect_paragraph_text_and_floats(
             if properties.baseline.is_none() {
                 properties.baseline = Some("superscript".into());
             }
+            properties.note_reference = true;
             let start = text.len();
             let mut marker_offset = start;
             for (footnote, ids, marks, ordinals) in [

@@ -14141,6 +14141,9 @@ where
                 if props.small_caps_reduced {
                     0x534d_414c_4c43_4150_u64.hash(&mut hasher);
                 }
+                if props.note_reference {
+                    0x4e4f_5445_5f52_4546_u64.hash(&mut hasher);
+                }
                 // Hash the Options themselves: skipping absent fields aliases
                 // e.g. bold-only and italic-only runs with identical boundaries.
                 // Keep exact float bits, too: the cached lines retain the original
@@ -16179,6 +16182,9 @@ where
                 hash_optional!(15, props.font_size.map(f32::to_bits));
                 if props.small_caps_reduced {
                     0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+                }
+                if props.note_reference {
+                    0x4e4f_5445_5f52_4546_u64.hash(&mut hasher);
                 }
                 hash_optional!(16, props.font_size_complex.map(f32::to_bits));
                 hash_optional!(17, props.style.as_deref());
@@ -27876,6 +27882,7 @@ where
                 if marker_props.baseline.is_none() {
                     marker_props.baseline = Some("superscript".into());
                 }
+                marker_props.note_reference = true;
                 let start_pos = current_pos;
                 let debug_start = debug_text.as_ref().map(String::len);
                 for (id, relative, mark) in fresh_footnotes.drain(..) {
@@ -34857,6 +34864,62 @@ where
                 }
 
                 let extra_per_space = extra_total / opportunities.len() as f64;
+                let has_note_reference = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && prepared_segments.iter().any(|prepared| {
+                        jade_docx_layout::line_wrap::is_note_reference(prepared.segment)
+                    });
+                // Width gained by each opportunity of such a line, which
+                // includes the sides of the reference.
+                let mut note_growth = Vec::new();
+                if has_note_reference {
+                    let note = |index: usize| {
+                        jade_docx_layout::line_wrap::is_note_reference(
+                            prepared_segments[index].segment,
+                        )
+                    };
+                    let edges = (0..prepared_segments.len().saturating_sub(1)).filter(|&index| {
+                        note(index) != note(index + 1)
+                            && prepared_segments[index].segment.end
+                                == prepared_segments[index + 1].segment.start
+                            && prepared_segments[index].segment.start >= from_offset
+                            && !prepared_segments[index].glyph_steps.is_empty()
+                            && !only_whitespace_from(index + 1, 0)
+                    });
+                    let mut sides = Vec::new();
+                    for index in edges {
+                        let last = (index, prepared_segments[index].glyph_steps.len() - 1);
+                        // A space on that side is one with it.
+                        let place = [last, (index + 1, 0)]
+                            .into_iter()
+                            .find(|place| opportunities.contains(place))
+                            .unwrap_or(last);
+                        sides.push(place);
+                    }
+                    opportunities.extend(sides.iter().copied());
+                    opportunities.sort_unstable();
+                    opportunities.dedup();
+                    note_growth.extend(opportunities.iter().map(|&(segment, glyph)| {
+                        let prepared = &prepared_segments[segment];
+                        let room = if sides.contains(&(segment, glyph)) {
+                            0.0
+                        } else {
+                            jade_docx_layout::line_wrap::windows_first_space_growth_px(
+                                prepared
+                                    .fragment
+                                    .glyphs
+                                    .get(glyph)
+                                    .map_or(0.0, |glyph| glyph.width),
+                                points_to_px(prepared.style.font_size_pt),
+                            )
+                        };
+                        ((), room)
+                    }));
+                    jade_docx_layout::line_wrap::windows_widen_in_two_passes(
+                        &mut note_growth,
+                        extra_total,
+                    );
+                }
                 let mut opportunity_cursor = 0usize;
                 let mut distributed = 0.0;
                 for (segment_index, prepared) in prepared_segments.iter_mut().enumerate() {
@@ -34875,13 +34938,16 @@ where
                                 op_segment == segment_index && op_glyph == glyph_index
                             },
                         ) {
+                            let growth = note_growth
+                                .get(opportunity_cursor)
+                                .map_or(extra_per_space, |(_, growth)| *growth);
                             if let Some(glyph) =
                                 Rc::make_mut(&mut prepared.fragment.glyphs).get_mut(glyph_index)
                             {
-                                glyph.width += extra_per_space;
+                                glyph.width += growth;
                             }
-                            accumulated_for_segment += extra_per_space;
-                            distributed += extra_per_space;
+                            accumulated_for_segment += growth;
+                            distributed += growth;
                             opportunity_cursor += 1;
                         }
                     }
