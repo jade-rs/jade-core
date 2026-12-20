@@ -15326,7 +15326,11 @@ fn ensure_lines_fit_available_width<C: LineWrapContext, const SHAPE_ARABIC: bool
                     if !detached.is_empty() {
                         prepend_detached_clusters_to_line(next, &mut detached);
                     }
-                    if move_trailing_latin_word_and_spaces_to_next_line(current, next) {
+                    if move_trailing_latin_word_and_spaces_to_next_line(
+                        current,
+                        next,
+                        windows_left_to_right,
+                    ) {
                         if character_borders {
                             apply_character_border_inline_spacing(current);
                         }
@@ -16356,6 +16360,7 @@ fn detach_remaining_split_latin_word(
 fn move_trailing_latin_word_and_spaces_to_next_line(
     current: &mut WrappedLine,
     next: &mut WrappedLine,
+    windows: bool,
 ) -> bool {
     if current.clusters.len() <= 1 {
         return false;
@@ -16376,6 +16381,19 @@ fn move_trailing_latin_word_and_spaces_to_next_line(
         } else {
             return moved;
         }
+    }
+
+    // A word that fills the line from its start has no earlier break to go
+    // down from. Word splits it at the edge, so only the spaces move here and
+    // the caller hands down the letters that do not fit.
+    if windows
+        && moved
+        && current
+            .clusters
+            .iter()
+            .all(|cluster| cluster.joins_word || is_latin_word_grapheme(&cluster.text))
+    {
+        return true;
     }
 
     let mut moved_word = false;
@@ -31826,6 +31844,31 @@ mod tests {
             texts(crate::line_metrics::WordLayoutPlatform::Windows),
             ["lead ", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX", "X"]
         );
+    }
+
+    #[test]
+    fn windows_justified_over_long_word_fills_every_line() {
+        // Word splits the word at the right edge of each line, also when
+        // other words follow it on its last line.
+        let ctx = TestContext::new(10.0);
+        for word in ["X".repeat(25), "1234567890".repeat(2) + "12345"] {
+            for alignment in ["both", "distribute", "left"] {
+                let text = format!("lead {word} aa bb");
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    alignment: alignment.to_string(),
+                    ..ParagraphStyle::default()
+                };
+                let lines =
+                    wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &paragraph, 0, 80.0)
+                        .unwrap();
+                let lengths = collect_line_infos(&lines)
+                    .iter()
+                    .map(|line| line.text.trim_end_matches(' ').chars().count())
+                    .collect::<Vec<_>>();
+                assert_eq!(lengths, [4, 8, 8, 8, 7], "{alignment} {word}");
+            }
+        }
     }
 
     #[test]
