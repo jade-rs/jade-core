@@ -831,3 +831,27 @@ fn a_row_level_control_of_rows_sets_them_apart() {
         ),
     );
 }
+
+/// Beside a centred floating table, a word that neither narrow side holds
+/// leaves the words before it in the first side and goes on below the table.
+#[test]
+fn a_word_too_wide_for_both_sides_of_a_floating_table_goes_below_it() {
+    let cell = |mark: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="4140" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{mark}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let rows: String = (0..3)
+        .map(|_| format!("<w:tr>{}{}</w:tr>", cell("R"), cell("S")))
+        .collect();
+    let body = format!(
+        r#"<w:p><w:r><w:t>H</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="8280" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblpPr w:horzAnchor="margin" w:vertAnchor="text" w:tblpXSpec="center" w:tblpY="0" w:leftFromText="0" w:rightFromText="0"/><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4140"/><w:gridCol w:w="4140"/></w:tblGrid>{rows}</w:tbl><w:p><w:r><w:t>A WXYZWORD B</w:t></w:r></w:p><w:p><w:r><w:t>N</w:t></w:r></w:p>"#
+    );
+    for mode in [Some(12), Some(15)] {
+        let found = styled_origins(WINDOWS, &body, "", "", mode, "RAWN");
+        // "A" shares the first row's line in the 27pt on the left.
+        assert_near(&[found[1].0, found[1].1 - found[0].1], &[72.0, 0.0]);
+        // The word starts the line below the table's three rows.
+        assert_near(&[found[2].0, found[2].1 - found[0].1], &[72.0, 41.4]);
+    }
+}

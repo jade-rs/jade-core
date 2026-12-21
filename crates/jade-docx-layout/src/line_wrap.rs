@@ -12106,6 +12106,13 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 let empty_float_segment = current_width <= f64::EPSILON
                     && float_word_width > effective_available + WRAP_FIT_TOLERANCE_PX
                     && (segment_fits_word(next_index)
+                        // A word that the band's earlier segment left to
+                        // its last one, and that does not fit there either,
+                        // goes on to the first later line that holds it.
+                        || (shares_float_band
+                            && paragraph_style.line_shares_float_band(current_index)
+                            && (next_index..paragraph_style.float_line_segments.len())
+                                .any(segment_fits_word))
                         || (paragraph_style.line_shares_float_band(next_index)
                             && (next_index + 1..paragraph_style.float_line_segments.len())
                                 .take_while(|&index| paragraph_style.line_shares_float_band(index))
