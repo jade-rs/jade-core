@@ -4102,6 +4102,7 @@ where
                 && !self.rendering_note_story
                 && !natural_paragraph_layouts.nested.is_empty(),
             row_heights: Vec::with_capacity(table.rows.len()),
+            vertical_merge_row_rects: Vec::new(),
         });
 
         let mut col_positions = Vec::with_capacity(column_count + 1);
@@ -6405,6 +6406,17 @@ where
                 spaced_cell_border_rect(x_start, y_top, cell_width, merged_height, cell);
             let draw_rect =
                 spaced_cell_border_rect(x_start, y_top, cell_width, draw_segment.height, cell);
+            let selection_target = CellSelectionTarget {
+                table_id: table_index,
+                row: row_index,
+                column: cell.column_index,
+                column_span: cell.span,
+                rect: (cell_rect.x, draw_rect.y, cell_rect.width, draw_rect.height),
+                row_bottom: y_top + row_height,
+            };
+            if row_span > 1 || cell.vertical_merge.as_deref() == Some("continue") {
+                self.record_vertical_merge_row_rect(&selection_target);
+            }
 
             if cell.skip_render {
                 if self.should_draw_current_page_for_render()
@@ -6440,16 +6452,13 @@ where
                     )?;
                 }
                 self.paint_vertical_merge_continuation_selection(&CellSelectionTarget {
-                    table_id: table_index,
-                    row: row_index,
-                    column: cell.column_index,
-                    column_span: cell.span,
                     rect: (
                         cell_rect.x,
                         draw_rect.y,
                         cell_rect.width,
                         draw_rect.height.min(row_height),
                     ),
+                    ..selection_target
                 })?;
                 // In pre-assigned mode `assign_row_paragraph_indices` already
                 // reserved this continuation cell's paragraphs, so advancing the
@@ -6534,14 +6543,6 @@ where
                 }
             }
 
-            // The same page fragment the cell registry records below.
-            let selection_target = CellSelectionTarget {
-                table_id: table_index,
-                row: row_index,
-                column: cell.column_index,
-                column_span: cell.span,
-                rect: (cell_rect.x, draw_rect.y, cell_rect.width, draw_rect.height),
-            };
             let selection_frame = self.begin_cell_selection(&selection_target, || {
                 indices_preassigned.then(|| {
                     if cell.selection_paragraph_indices.is_empty() {
@@ -10584,6 +10585,7 @@ where
                         && !self.rendering_header_footer_story
                         && !self.rendering_note_story,
                     row_heights: vec![0.0; layout.table.rows.len()],
+                    vertical_merge_row_rects: Vec::new(),
                 });
                 index
             });
@@ -10798,8 +10800,22 @@ where
                 let merged_height = row_heights[row_index..row_span_end].iter().sum::<f64>();
                 let cell_rect =
                     spaced_cell_border_rect(cell_x, y_top, cell_width, merged_height, cell);
+                let selection_target = CellSelectionTarget {
+                    table_id: table_index,
+                    row: row.source_index,
+                    column: column_index,
+                    column_span: span,
+                    rect: (cell_rect.x, cell_rect.y, cell_rect.width, cell_rect.height),
+                    row_bottom: y_top + row_height,
+                };
+                if row_span > 1 || cell.vertical_merge.as_deref() == Some("continue") {
+                    self.record_vertical_merge_row_rect(&selection_target);
+                }
 
                 if cell.skip_render {
+                    if cell.vertical_merge.as_deref() == Some("continue") {
+                        self.paint_crossed_vertical_merge_row(&selection_target)?;
+                    }
                     continue;
                 }
 
@@ -10846,13 +10862,6 @@ where
                     )?;
                 }
 
-                let selection_target = CellSelectionTarget {
-                    table_id: table_index,
-                    row: row.source_index,
-                    column: column_index,
-                    column_span: span,
-                    rect: (cell_rect.x, cell_rect.y, cell_rect.width, cell_rect.height),
-                };
                 // Nested rows number their paragraphs while painting.
                 let selection_frame = self.begin_cell_selection(&selection_target, || None)?;
                 self.set_structure_row(row_index);

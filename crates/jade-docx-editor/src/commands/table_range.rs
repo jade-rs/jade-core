@@ -5,6 +5,7 @@ use super::delete_table::DeleteTableCommand;
 use super::inline_objects::{inline_objects_in_range, InlineObject};
 use super::insert_text::InsertTextCommand;
 use super::range_notes::{note_marks_in_rendered_range, DeleteRangeNotesCommand};
+use super::snapshot_edit::{delete_orphaned_comments, EditScope, SnapshotEditCommand};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::BodyElement;
 use crate::docx_xml::XmlNodeId;
@@ -140,6 +141,37 @@ impl Command for ReplaceTableCellContentsCommand {
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.previous_selection = *ctx.selection;
+        // The comments whose reference marks the cells hold go with them, as
+        // in Word, rather than staying on an emptied cell. With changes
+        // tracked they stay until the deletion is accepted.
+        if ctx.document.revision_session().is_none() {
+            let mut comments: Vec<String> = self
+                .rectangle
+                .paragraphs(ctx.document)
+                .filter_map(|index| ctx.document.paragraph(index))
+                .flat_map(|paragraph| &paragraph.runs)
+                .flat_map(|run| run.comment_reference_ids.iter().cloned())
+                .collect();
+            comments.sort();
+            comments.dedup();
+            if !comments.is_empty() {
+                let command = SnapshotEditCommand::with_scope(
+                    "delete_comment",
+                    EditScope::Document,
+                    move |document| {
+                        let comments: Vec<&String> = comments
+                            .iter()
+                            .filter(|id| document.comments.contains_key(*id))
+                            .collect();
+                        delete_orphaned_comments(document, &comments)
+                    },
+                );
+                if let Err(error) = self.execute_child(Box::new(command), ctx) {
+                    self.undo(ctx)?;
+                    return Err(error);
+                }
+            }
+        }
         // Right to left keeps every earlier cell address stable. The first
         // selected cell runs last so its caret becomes the result.
         for cell in (0..self.rectangle.len()).rev() {
@@ -175,27 +207,6 @@ fn index_of(document: &WordDocument, id: XmlNodeId) -> Option<usize> {
         .find(|index| document.paragraph(*index).and_then(|p| p.node_id) == Some(id))
 }
 
-// The accepted-view coordinates used by server clients stop before trailing
-// deletions and start after leading deletions. Those invisible bytes do not
-// make a fully selected cell partial. Insertions and moved-to text still do.
-fn only_deleted_text(document: &WordDocument, paragraph: usize, from: usize, to: usize) -> bool {
-    let Some(paragraph) = document.paragraph(paragraph) else {
-        return false;
-    };
-    let mut offset = 0;
-    for run in &paragraph.runs {
-        let end = offset + run.text.len();
-        if offset < to
-            && end > from
-            && !run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
-        {
-            return false;
-        }
-        offset = end;
-    }
-    to <= offset
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum TableDeletion {
     Range,
@@ -224,9 +235,25 @@ pub(super) fn delete_range_with_tables(
         TableDeletion::Cell(cell) => raw.and_then(|raw| raw.path(cell)),
     };
     let mut tables = Vec::new();
+    let mut partial_rows: Vec<(XmlNodeId, std::ops::Range<usize>)> = Vec::new();
     let mut covered = HashSet::new();
+    // The paragraphs of a table only one end lies in, which the range
+    // takes whole rows of or nothing: none of them is text to delete,
+    // whatever their indices (a text box anchored in a kept row is indexed
+    // after its host, between the range's ends).
+    let mut row_tables = HashSet::new();
+    // The last paragraph of the table taken whole that the range ends in.
+    let mut end_table_last = None;
     ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
+            return;
+        }
+        // A table nested in a crossed table, in a cell or a text box, sits in
+        // a row the range keeps: the rows it takes are covered above. Tables
+        // are visited outermost first.
+        if matches!(scope, TableDeletion::Range)
+            && paragraphs.iter().all(|p| row_tables.contains(p))
+        {
             return;
         }
         let selected = match scope {
@@ -246,25 +273,66 @@ pub(super) fn delete_range_with_tables(
             TableDeletion::Range => paragraphs.iter().all(|p| {
                 *p >= start.paragraph
                 && *p <= end.paragraph
-                && (*p != start.paragraph || only_deleted_text(ctx.document, *p, 0, start.offset))
+                && (*p != start.paragraph || ctx.document.has_only_deleted_text(*p, 0, start.offset))
                 // The range end is exclusive. Reaching an empty cell at offset
                 // zero does not select that cell or its enclosing table.
                 && (*p != end.paragraph
                     || (end.offset > 0
-                        && only_deleted_text(ctx.document, *p, end.offset, len(ctx.document, *p))))
+                        && ctx.document.has_only_deleted_text(*p, end.offset, len(ctx.document, *p))))
             }),
         };
         if selected {
+            if paragraphs.contains(&end.paragraph) {
+                end_table_last = paragraphs.last().copied();
+            }
             covered.extend(paragraphs.iter().copied());
             tables.push(id);
+            return;
         }
+        if !matches!(scope, TableDeletion::Range) {
+            return;
+        }
+        // A range from outside a table into it selects whole rows, as in
+        // Word: those from the table's edge to the row the range ends (or
+        // starts) in. Rows a deletion selects go, or with changes tracked
+        // are marked deleted, rather than having just part of their text
+        // cleared. Both ends are exclusive: a range ending at the start of a
+        // row, or starting at the end of one, does not reach that row.
+        let start_inside = paragraphs.contains(&start.paragraph);
+        let end_inside = paragraphs.contains(&end.paragraph);
+        if start_inside == end_inside {
+            return;
+        }
+        row_tables.extend(paragraphs.iter().copied());
+        let Some(order) = ctx.document.table_order_for_node(id) else {
+            return;
+        };
+        let rows = ctx.document.table_row_paragraphs(order);
+        let Some(selected) = ctx.document.rows_in_crossing_range(&rows, start, end) else {
+            return;
+        };
+        if selected.is_empty() {
+            return;
+        }
+        if selected.len() == rows.len() {
+            if end_inside {
+                end_table_last = paragraphs.last().copied();
+            }
+            covered.extend(paragraphs.iter().copied());
+            tables.push(id);
+            return;
+        }
+        for row in &rows[selected.clone()] {
+            covered.extend(row.iter().copied());
+        }
+        partial_rows.push((id, selected));
     });
-    if tables.is_empty() {
+    if tables.is_empty() && partial_rows.is_empty() {
         return Ok(None);
     }
     // Stable raw IDs survive removal of preceding tables and paragraphs.
     let outside: Vec<_> = (start.paragraph..=end.paragraph)
-        .filter(|p| !covered.contains(p))
+        .filter(|p| !covered.contains(p) && !row_tables.contains(p))
         .filter_map(|p| {
             Some((
                 ctx.document.paragraph(p)?.node_id?,
@@ -281,14 +349,9 @@ pub(super) fn delete_range_with_tables(
             ))
         })
         .collect();
-    let following = covered
-        .contains(&end.paragraph)
-        .then(|| {
-            ctx.document
-                .paragraph(end.paragraph + 1)
-                .and_then(|p| p.node_id)
-        })
-        .flatten();
+    // A table taken whole up to the range's end joins the text before it
+    // to the paragraph after it.
+    let following = end_table_last.and_then(|last| ctx.document.paragraph(last + 1)?.node_id);
     let tracking = ctx.document.revision_session().is_some();
     let selected_tables = tables.iter().copied().collect();
     let table_boundaries: HashMap<_, _> = outside
@@ -310,6 +373,33 @@ pub(super) fn delete_range_with_tables(
         .ok_or(CommandError::DocumentUnavailable)?;
     let previous_selection = *ctx.selection;
     let result = (|| -> CommandResult<()> {
+        // Deleting a row rewrites its table under a new id, but no table
+        // goes, so each keeps its order.
+        let partial_rows: Vec<(usize, std::ops::Range<usize>)> = partial_rows
+            .into_iter()
+            .map(|(id, rows)| {
+                Ok((
+                    ctx.document
+                        .table_order_for_node(id)
+                        .ok_or(CommandError::DocumentUnavailable)?,
+                    rows,
+                ))
+            })
+            .collect::<CommandResult<_>>()?;
+        for (order, rows) in partial_rows.into_iter().rev() {
+            for row in rows.rev() {
+                let remove = !tracking
+                    || ctx
+                        .document
+                        .track_table_row_deletion(order, row)
+                        .map_err(CommandError::Custom)?;
+                if remove {
+                    ctx.document
+                        .delete_table_row(order, row)
+                        .map_err(CommandError::Custom)?;
+                }
+            }
+        }
         for id in tables.into_iter().rev() {
             let order = (0..)
                 .take_while(|order| ctx.document.table_by_order(*order).is_some())
