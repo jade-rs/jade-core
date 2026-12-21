@@ -19992,9 +19992,12 @@ impl WordDocument {
                 let index = self.bookmark_surface_index(bookmark.start_paragraph)?;
                 let mut left = bookmark.start_offset;
                 let mut breaks = 0;
+                // The break is one byte that never occurs inside another
+                // character, so the offset need not fall on a character edge.
+                let page_break = jade_docx_reader::PAGE_BREAK_CHAR as u8;
                 for run in &self.paragraph(index)?.runs {
-                    let text = run.text.get(..left).unwrap_or(&run.text);
-                    breaks += text.matches(jade_docx_reader::PAGE_BREAK_CHAR).count();
+                    let text = &run.text.as_bytes()[..left.min(run.text.len())];
+                    breaks += text.iter().filter(|&&byte| byte == page_break).count();
                     left -= text.len();
                     if left == 0 {
                         break;
