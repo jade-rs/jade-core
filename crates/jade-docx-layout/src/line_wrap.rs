@@ -8409,7 +8409,14 @@ impl TabLeaderSegment {
             properties: self.properties.clone(),
             glyph_advance: self.glyph_advance,
             glyph_positions: match page_grid_end_x {
-                Some(end) => page_grid_leader_positions(start_x, end, self.glyph_advance),
+                // Word for Windows moves the text before the gap by whole
+                // printer dots: the gap starts where it did, on its dot,
+                // plus the shift on its own dot.
+                Some(end) => page_grid_leader_positions(
+                    on_printer_dot(self.start_x) + on_printer_dot(offset),
+                    end,
+                    self.glyph_advance,
+                ),
                 None => self.glyph_positions.iter().map(|x| x + offset).collect(),
             },
             page_grid_end_x,
@@ -8417,11 +8424,21 @@ impl TabLeaderSegment {
     }
 }
 
+/// `x` (px) on the nearest dot of Word for Windows's 600 dpi printer.
+fn on_printer_dot(x: f64) -> f64 {
+    let dot = 96.0 / 600.0;
+    (x / dot).round() * dot
+}
+
 fn page_grid_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
     // Word compares the ends of the gap as whole dots of its 600 dpi printer.
-    let dot = 96.0 / 600.0;
-    let on_dot = |x: f64| (x / dot).round() * dot;
-    tab_leader_positions_with_tolerance(on_dot(start_x) - 1e-3, on_dot(end_x), advance, true, 1e-3)
+    tab_leader_positions_with_tolerance(
+        on_printer_dot(start_x) - 1e-3,
+        on_printer_dot(end_x),
+        advance,
+        true,
+        1e-3,
+    )
 }
 
 pub fn tab_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
@@ -32836,6 +32853,26 @@ mod tests {
                 assert!((a - b).abs() < 1e-6);
             }
         }
+
+        // A shift moves the gap by its own whole dots: a gap 24.4 dots in,
+        // moved 1.4 dots, starts at dot 25 (24 + 1), not 26, so a leader on
+        // a 12.5-dot grid starts at dot 25.
+        let dot = 0.16;
+        let gap = TabLeaderSegment {
+            start_x: 24.4 * dot,
+            end_x: 200.0 * dot,
+            leader: TabLeader::Dot,
+            properties: None,
+            glyph_advance: 12.5 * dot,
+            glyph_positions: Rc::from(Vec::new()),
+            page_grid_end_x: Some(200.0 * dot),
+        };
+        let moved = gap.shifted(1.4 * dot);
+        assert!(
+            (moved.glyph_positions[0] - 25.0 * dot).abs() < 1e-9,
+            "{:?}",
+            moved.glyph_positions
+        );
 
         assert_eq!(
             layout("heavy", 0.0, windows, RunProperties::default()).leader,
