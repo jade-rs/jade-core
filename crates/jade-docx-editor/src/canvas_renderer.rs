@@ -25019,11 +25019,14 @@ where
             .as_ref()
             .and_then(|props| props.page_break_before)
             .unwrap_or(false);
-        if page_break_before_requires_advance(
-            page_break_before,
-            self.current_y,
-            self.effective_body_top(),
-        ) {
+        // The body top is measured only for a paragraph that asks for a page.
+        if page_break_before
+            && page_break_before_requires_advance(
+                page_break_before,
+                self.current_y,
+                self.effective_body_top(),
+            )
+        {
             let preceding_after = self
                 .last_document
                 .as_deref()

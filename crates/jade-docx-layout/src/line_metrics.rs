@@ -1433,7 +1433,7 @@ pub(crate) fn word_windows_latin_auto_space_metrics(
     balanced: bool,
 ) -> Option<WordAutoSpace> {
     let (size_pt, family) = split_font_descriptor(font_descriptor)?;
-    let family = family.split(',').next()?.trim().trim_matches(['\'', '"']);
+    let family = unquoted_family(family.split(',').next()?);
     let family = windows_metric_family(family);
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
@@ -1544,7 +1544,7 @@ pub fn word_windows_legacy_justification_origin_px(
 /// whose original font programs were read.
 fn word_windows_average_width_units(descriptor: &str) -> Option<f64> {
     let (_, family) = split_font_descriptor(descriptor)?;
-    let family = family.split(',').next()?.trim().trim_matches(['\'', '"']);
+    let family = unquoted_family(family.split(',').next()?);
     let family = windows_metric_family(family);
     if family.eq_ignore_ascii_case("Courier New") {
         return Some(1229.0);
@@ -1635,7 +1635,7 @@ pub fn word_windows_legacy_justification_average_width_px(descriptor: &str) -> O
         return None;
     }
     let (_, family) = split_font_descriptor(descriptor)?;
-    let family = family.split(',').next()?.trim().trim_matches(['\'', '"']);
+    let family = unquoted_family(family.split(',').next()?);
     let family = windows_metric_family(family);
     if !matches!(
         family,
@@ -1676,7 +1676,7 @@ pub(crate) fn is_times_new_roman_descriptor(descriptor: &str) -> bool {
 /// Latin-letter boundaries. Mac policy remains separate.
 pub(crate) fn word_windows_numeric_auto_space_metrics(descriptor: &str) -> Option<WordAutoSpace> {
     let (size_pt, family) = split_font_descriptor(descriptor)?;
-    let family = family.split(',').next()?.trim().trim_matches(['\'', '"']);
+    let family = unquoted_family(family.split(',').next()?);
     let family = windows_metric_family(family);
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
@@ -3518,7 +3518,7 @@ fn parse_word_ascii_metrics(
 /// ＭＳ ゴシック under their Japanese, English and PostScript names. Their
 /// proportional siblings (ＭＳ Ｐ明朝, ＭＳ Ｐゴシック, MS UI Gothic) are not.
 pub fn is_word_monospace_family(family: &str) -> bool {
-    let family = metric_family_for_platform(family.trim().trim_matches(['\'', '"']));
+    let family = metric_family_for_platform(unquoted_family(family));
     matches!(
         family,
         "ＭＳ 明朝"
@@ -4161,11 +4161,35 @@ pub const WORD_EAST_ASIAN_FONT_LINE_BOX_MULTIPLIER: f32 = 1.3;
 /// shared layout input instead of being measured from the host. Values come
 /// from the fonts bundled with Word for Mac (`yumin.ttf`, `YuGoth*.ttc`,
 /// `msmincho.ttc`, `msgothic.ttc`).
+/// Whether `value` starts and ends with an ASCII letter or digit, so that
+/// trimming whitespace or quotes from it would change nothing. Layout asks
+/// this of font names and alignments many times per paragraph.
+#[inline]
+pub(crate) fn has_plain_ends(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// `family` without surrounding whitespace and quotes.
+#[inline]
+pub(crate) fn unquoted_family(family: &str) -> &str {
+    if has_plain_ends(family) {
+        family
+    } else {
+        family.trim().trim_matches(['\'', '"'])
+    }
+}
+
 pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f32)> {
-    let family = family
-        .trim()
-        .trim_matches(|ch| ch == '\'' || ch == '"')
-        .trim();
+    let family = if has_plain_ends(family) {
+        family
+    } else {
+        family
+            .trim()
+            .trim_matches(|ch| ch == '\'' || ch == '"')
+            .trim()
+    };
     let family = metric_family_for_platform(family);
     match family {
         // Captured Windows Word Malgun Gothic: OS/2/hhea 2229/-495,
@@ -4421,10 +4445,14 @@ fn word_latin_font_vertical_units(
     family: &str,
     font_descriptor: Option<&str>,
 ) -> Option<(f32, f32)> {
-    let family = family
-        .trim()
-        .trim_matches(|ch| ch == '\'' || ch == '"')
-        .trim();
+    let family = if has_plain_ends(family) {
+        family
+    } else {
+        family
+            .trim()
+            .trim_matches(|ch| ch == '\'' || ch == '"')
+            .trim()
+    };
     match family {
         "Calibri" | "Calibri Light" => Some((1950.0, 550.0)),
         "Cambria" => Some((1946.0, 455.0)),

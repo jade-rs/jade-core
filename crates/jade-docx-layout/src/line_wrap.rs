@@ -71,7 +71,11 @@ fn is_word_mac_join_control(text: &str) -> bool {
 pub fn is_justified_alignment(alignment: &str) -> bool {
     // Compared in place: the wrap loop asks this for overflowing graphemes, and
     // lowercasing into a new string allocated on every call.
-    let alignment = alignment.trim();
+    let alignment = if crate::line_metrics::has_plain_ends(alignment) {
+        alignment
+    } else {
+        alignment.trim()
+    };
     [
         "both",
         "justify",
@@ -123,7 +127,11 @@ pub fn resolve_physical_paragraph_alignment(
     alignment: &str,
     bidi: bool,
 ) -> PhysicalParagraphAlignment {
-    let alignment = alignment.trim();
+    let alignment = if crate::line_metrics::has_plain_ends(alignment) {
+        alignment
+    } else {
+        alignment.trim()
+    };
     if is_justified_alignment(alignment) {
         PhysicalParagraphAlignment::Justify
     } else if alignment.eq_ignore_ascii_case("center") {
@@ -1400,7 +1408,14 @@ impl ParagraphStyle {
             && !windows_punctuation_squeeze_enabled(self)
             && self.east_asian_rules.overflow_punctuation != Some(false)
             && self.float_line_segments.is_empty()
-            && matches!(self.alignment.trim(), "both" | "justify" | "distribute")
+            && matches!(
+                if crate::line_metrics::has_plain_ends(&self.alignment) {
+                    self.alignment.as_str()
+                } else {
+                    self.alignment.trim()
+                },
+                "both" | "justify" | "distribute"
+            )
     }
 
     /// Whether a line ending with `break_kind` may hang its final punctuation:
@@ -2245,7 +2260,7 @@ fn windows_balanced_latin_trailing_gap(
     let Some((_, family)) = crate::line_metrics::split_font_descriptor(descriptor) else {
         return trailing;
     };
-    let family = family.trim().trim_matches(['\'', '"']);
+    let family = crate::line_metrics::unquoted_family(family);
     let family = crate::line_metrics::windows_metric_family(family);
     match family {
         "Arial" if windows_balanced_distinct_script_face(style) => {

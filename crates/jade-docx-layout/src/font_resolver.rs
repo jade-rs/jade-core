@@ -485,11 +485,12 @@ fn format_font_name(name: &str) -> String {
 }
 
 fn normalize_font_identifier(name: &str) -> String {
-    name.trim()
-        .trim_matches('\'')
-        .trim_matches('"')
-        .trim()
-        .to_ascii_lowercase()
+    let name = if crate::line_metrics::has_plain_ends(name) {
+        name
+    } else {
+        name.trim().trim_matches('\'').trim_matches('"').trim()
+    };
+    name.to_ascii_lowercase()
 }
 
 /// Places each host fallback for one of `requested` right after the last of
