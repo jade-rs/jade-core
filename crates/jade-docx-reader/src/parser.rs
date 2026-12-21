@@ -534,6 +534,9 @@ impl DocumentParser {
         let mut current_section_props: Option<SectionProperties> = None;
         let mut default_section_props: Option<SectionProperties> = None;
         let mut container_stack: Vec<ContainerContext> = Vec::new();
+        // The first row of each open row-level content control (`w:sdt`
+        // directly in a table); `None` for other controls.
+        let mut row_control_starts: Vec<Option<usize>> = Vec::new();
         let mut parsing_section_props = false;
         let mut current_run_field: Option<RunFieldKind> = None;
         let mut current_simple_wrapper_id = None;
@@ -650,6 +653,12 @@ impl DocumentParser {
                         b"w:tr" => {
                             container_stack.push(ContainerContext::TableRow(TableRow::default()));
                         }
+                        b"w:sdt" => {
+                            row_control_starts.push(match container_stack.last() {
+                                Some(ContainerContext::Table(table)) => Some(table.rows.len()),
+                                _ => None,
+                            });
+                        }
                         b"w:tc" => {
                             container_stack.push(ContainerContext::TableCell(TableCell::default()));
                         }
@@ -710,8 +719,11 @@ impl DocumentParser {
                             props.has_format_change = true;
                             props.format_change_author = author.map(Into::into);
                             let raw = Self::capture_element_xml(reader, e.to_owned())?;
-                            props.numbering_before_change =
-                                self.parse_previous_paragraph_numbering(&raw);
+                            let previous = self.parse_previous_paragraph_properties(&raw);
+                            props.numbering_before_change = previous
+                                .as_ref()
+                                .and_then(|previous| previous.numbering.clone());
+                            props.properties_before_change = previous.map(Box::new);
                         }
                         // A tracked change to a run's formatting: what the
                         // run's formatting was before it, for review.
@@ -4179,6 +4191,13 @@ impl DocumentParser {
                             }
                         }
                     }
+                    b"w:sdt" => {
+                        if let (Some(Some(start)), Some(ContainerContext::Table(table))) =
+                            (row_control_starts.pop(), container_stack.last_mut())
+                        {
+                            Self::mark_row_control_group(table, start);
+                        }
+                    }
                     b"w:tr" => {
                         if let Some(ContainerContext::TableRow(mut row)) = container_stack.pop() {
                             // Word keeps `w:hMerge` only for compatibility with
@@ -4575,7 +4594,7 @@ impl DocumentParser {
         Ok(String::from_utf8(bytes)?)
     }
 
-    fn parse_previous_paragraph_numbering(&self, xml: &str) -> Option<crate::document::Numbering> {
+    fn parse_previous_paragraph_properties(&self, xml: &str) -> Option<ParagraphProperties> {
         let inner_start = xml.find('>')? + 1;
         let inner_end = xml.rfind("</")?.max(inner_start);
         let inner = &xml[inner_start..inner_end];
@@ -4591,7 +4610,7 @@ impl DocumentParser {
                 let crate::document::BodyElement::Paragraph(paragraph) = element else {
                     return None;
                 };
-                paragraph.properties?.numbering
+                Some(paragraph.properties.unwrap_or_default())
             })
     }
 
@@ -12232,6 +12251,20 @@ mod tests {
         let previous = properties.numbering_before_change.as_ref().unwrap();
         assert_eq!(previous.id.as_deref(), Some("7"));
         assert_eq!(previous.level, Some(2));
+        // A paragraph whose only property is the change keeps its history.
+        let document = parse_document_from_body(
+            r#"<w:p><w:pPr><w:pPrChange w:id="5"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p>"#,
+        );
+        let BodyElement::Paragraph(paragraph) = &document.body.unwrap().elements[0] else {
+            panic!("paragraph missing")
+        };
+        let properties = paragraph.properties.as_ref().unwrap();
+        assert!(properties.has_format_change);
+        let previous = properties.properties_before_change.as_ref().unwrap();
+        assert_eq!(
+            previous.numbering.as_ref().unwrap().id.as_deref(),
+            Some("1")
+        );
     }
 
     fn read_document_xml(path: &std::path::Path) -> Option<String> {

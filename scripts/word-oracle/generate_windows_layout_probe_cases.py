@@ -15,6 +15,9 @@ from generate_windows_layout_document_cases import (
 from generate_windows_layout_feature_cases import (
     CONTENT, PREFIX, R, REL, ROOT, W, field, lines, package, para, reference, run, section, section_break, words)
 from generate_windows_layout_feature_cases import write as write_parts
+from generate_windows_layout_wave6_cases import (
+    autofit_table_cases, compatibility_cases, content_control_cases, field_result_cases, latin_line_break_cases,
+    note_layout_cases, office_document_cases, tracked_change_cases)
 
 BR = '<w:r><w:br w:type="page"/></w:r>'
 CB = '<w:r><w:br w:type="column"/></w:r>'
@@ -3040,8 +3043,20 @@ COHORTS = {
     'probe-w5-sections': ('agent-w5/w5-sections', stems('w5-sections-', section_cases)),
     'probe-w5-styles': ('agent-w5/w5-styles', stems('w5-styles-', style_cases)),
     'probe-w5-tablepages': ('agent-w5/w5-tablepages', stems('w5-tablepages-', page_table_cases)),
+    'probe-w6-autofit': ('agent-w6/w6-autofit', stems('w6-autofit-', autofit_table_cases)),
+    'probe-w6-compat': ('agent-w6/w6-compat', stems('w6-compat-', compatibility_cases)),
+    'probe-w6-fields': ('agent-w6/w6-fields', stems('w6-fields-', field_result_cases)),
+    'probe-w6-linebreaks': ('agent-w6/w6-linebreaks', stems('w6-linebreaks-', latin_line_break_cases)),
+    'probe-w6-mixed': ('agent-w6/w6-mixed', stems('w6-mixed-', office_document_cases)),
+    'probe-w6-notes': ('agent-w6/w6-notes', stems('w6-notes-', note_layout_cases)),
+    'probe-w6-revisions-final': ('agent-w6/w6-revisions-final', stems('w6-revisions-final-', tracked_change_cases)),
+    'probe-w6-revisions-original': ('agent-w6/w6-revisions-original', stems('w6-revisions-original-', tracked_change_cases)),
+    'probe-w6-sdt': ('agent-w6/w6-sdt', stems('w6-sdt-', content_control_cases)),
 }
 SOURCES = {cohort: folder for cohort, (folder, _) in COHORTS.items()}
+
+# A case label that would make a fixture name of 100 characters, and its short form.
+LONG_LABEL, SHORT_LABEL = 'donotusehtmlparagraphautospacing-plain-spacing', 'donotusehtmlparagraphautospacing-plain'
 
 
 def fixture_name(cohort, stem):
@@ -3049,7 +3064,7 @@ def fixture_name(cohort, stem):
     for lead in ('word-windows-', 'probe-'):
         if stem.startswith(lead):
             stem = stem[len(lead):]
-    return f'{PREFIX}{cohort}-{stem.lower()}'
+    return f'{PREFIX}{cohort}-{stem.lower().replace(LONG_LABEL, SHORT_LABEL)}'
 
 
 def originals(cohort):

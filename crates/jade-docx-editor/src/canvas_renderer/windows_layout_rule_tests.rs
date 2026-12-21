@@ -15,7 +15,7 @@ const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
 
 /// A 12pt Times New Roman document on a Letter page with 1in margins, whose
 /// list 1 has `level` as the content of its first level.
-fn package(body: &str, level: &str) -> Vec<u8> {
+fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     let part = |name: &str, kind: &str| {
         format!(
@@ -32,7 +32,7 @@ fn package(body: &str, level: &str) -> Vec<u8> {
                 r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>{}{}{}</Types>"#,
                 part("document", "document.main"),
                 part("styles", "styles"),
-                part("numbering", "numbering"),
+                part("numbering", "numbering") + &part("settings", "settings"),
             ),
         ),
         (
@@ -47,19 +47,29 @@ fn package(body: &str, level: &str) -> Vec<u8> {
             format!(
                 r#"<Relationships xmlns="{PACKAGE}/relationships">{}{}</Relationships>"#,
                 relation("r1", "styles", "styles.xml"),
-                relation("r2", "numbering", "numbering.xml"),
+                relation("r2", "numbering", "numbering.xml")
+                    + &relation("r3", "settings", "settings.xml"),
             ),
         ),
         (
             "word/styles.xml",
             format!(
-                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>{styles}</w:styles>"#
             ),
         ),
         (
             "word/numbering.xml",
             format!(
                 r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/>{level}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+            ),
+        ),
+        (
+            "word/settings.xml",
+            format!(
+                r#"<w:settings xmlns:w="{W}">{}</w:settings>"#,
+                mode.map_or(String::new(), |mode| format!(
+                    r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+                )),
             ),
         ),
         (
@@ -94,10 +104,23 @@ impl Drop for Platform {
 /// The origin, in points, of the first glyph drawn as each of `marks` on
 /// `platform`. Every character is 7.5pt wide.
 fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -> Vec<(f64, f64)> {
+    styled_origins(platform, body, level, "", None, marks)
+}
+
+/// [`origins`] in a document that also defines `styles` and may declare a
+/// compatibility mode.
+fn styled_origins(
+    platform: WordLayoutPlatform,
+    body: &str,
+    level: &str,
+    styles: &str,
+    mode: Option<u32>,
+    marks: &str,
+) -> Vec<(f64, f64)> {
     let _restore = Platform;
     set_word_layout_platform(platform);
     let model = futures::executor::block_on(WordDocument::load(
-        &package(body, level),
+        &package(body, level, styles, mode),
         &Options::default(),
     ))
     .expect("load");
@@ -110,6 +133,7 @@ fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -
     )
     .expect("paged recording renderer");
     renderer.set_style_context(model.styles_part.clone().map(Rc::new), None);
+    renderer.mark_full_repaint();
     renderer
         .render_with_numbering(
             model.document.as_ref().expect("document"),
@@ -476,4 +500,358 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
         &line_steps(WINDOWS, &empty, level, "A12B"),
         &[19.4, 19.4, 13.8],
     );
+}
+
+const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
+
+/// `count` lines of 20pt; 32 of them fill a page to its last 8pt.
+fn filled(count: usize) -> String {
+    paragraph(EXACT, "x").repeat(count)
+}
+
+/// Rows stay with the next while the first paragraph of their first cell has
+/// `w:keepNext`, whatever the other cells say.
+#[test]
+fn rows_keep_with_the_next_by_their_first_cell() {
+    let row = |keep: [&str; 2], mark: char| {
+        vec![
+            cell(2000, "", &paragraph(keep[0], &mark.to_string())),
+            cell(2000, "", &paragraph(keep[1], "y")),
+        ]
+    };
+    let body = |keep: [&str; 2]| {
+        let rows: Vec<_> = "ABC"
+            .chars()
+            .map(|mark| row(keep, mark))
+            .chain([row(["", ""], 'D')])
+            .collect();
+        [filled(30), table("", 4, &rows), paragraph("", "z")].concat()
+    };
+    // Four rows of 14.3pt do not fit in the last 48pt.
+    let first = body(["<w:keepNext/>", ""]);
+    assert!(origins(WINDOWS, &first, "", "A")[0].1 < 100.0);
+    assert!(origins(MAC, &first, "", "A")[0].1 > 670.0);
+    let second = body(["", "<w:keepNext/>"]);
+    assert!(origins(WINDOWS, &second, "", "A")[0].1 > 670.0);
+}
+
+/// The text of a merged cell goes on beside the rows of the next page.
+#[test]
+fn a_merged_cell_continues_on_the_next_page_with_its_rows() {
+    let merged: String = "ABCDEF"
+        .chars()
+        .map(|mark| paragraph("", &mark.to_string()))
+        .collect();
+    let rows: Vec<_> = "12345"
+        .chars()
+        .map(|mark| {
+            let owner = if mark == '1' {
+                cell(2000, r#"<w:vMerge w:val="restart"/>"#, &merged)
+            } else {
+                cell(2000, "<w:vMerge/>", "<w:p/>")
+            };
+            vec![owner, cell(2000, "", &paragraph("", &mark.to_string()))]
+        })
+        .collect();
+    let body = [filled(30), table("", 4, &rows), paragraph("", "z")].concat();
+    let found = origins(WINDOWS, &body, "", "ACDF1345z");
+    let y = |index: usize| found[index].1;
+    assert!(y(1) > 690.0 && y(5) > 690.0, "three rows stay: {found:?}");
+    assert_near(&[y(0) - y(4), y(2) - y(6)], &[0.0, 0.0]);
+    assert!(y(2) < 100.0, "{found:?}");
+    // Two rows hold the last three lines: the last row grows for them.
+    assert_near(
+        &[y(3) - y(2), y(7) - y(6), y(8) - y(3)],
+        &[27.6, 14.3, 14.3],
+    );
+}
+
+/// Text takes the space beside a floating table from 18pt on, and an anchor
+/// to the text column is one to the margins.
+#[test]
+fn text_beside_a_floating_table_needs_eighteen_points() {
+    let body = |anchor: &str, x: u32| {
+        let position = format!(
+            r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="{anchor}" w:tblpX="{x}" w:tblpY="1"/>"#
+        );
+        [
+            table(&position, 4, &[texts(&[2000], "T")]),
+            paragraph("", "A b c d e f g h i j k l m n o p q r s t u v w x y z"),
+        ]
+        .concat()
+    };
+    for anchor in ["margin", "text"] {
+        assert_near(
+            &[origins(WINDOWS, &body(anchor, 700), "", "A")[0].0],
+            &[72.0],
+        );
+        assert!(origins(WINDOWS, &body(anchor, 300), "", "A")[0].0 > 180.0);
+    }
+    assert_eq!(
+        origins(WINDOWS, &body("margin", 700), "", "T"),
+        origins(WINDOWS, &body("text", 700), "", "T"),
+    );
+}
+
+/// A table at the page foot narrows no line of the next page.
+#[test]
+fn a_table_at_the_page_foot_leaves_the_next_page_alone() {
+    let position = r#"<w:tblpPr w:vertAnchor="margin" w:horzAnchor="margin" w:tblpX="1" w:tblpYSpec="bottom"/>"#;
+    let lines = "<w:r><w:t>x</w:t><w:br/></w:r>".repeat(33);
+    let body = format!(
+        r#"{}<w:p><w:pPr>{EXACT}</w:pPr>{lines}<w:r><w:t>A</w:t></w:r></w:p>"#,
+        table(position, 4, &[texts(&[2000], "T")]),
+    );
+    let found = origins(WINDOWS, &body, "", "TA");
+    assert!(found[0].1 > 690.0 && found[1].1 < 130.0, "{found:?}");
+    assert_near(&[found[1].0], &[72.0]);
+}
+
+/// The space after the last paragraph counts when a page is justified.
+#[test]
+fn a_justified_page_keeps_the_last_space_after() {
+    let body = |after: u32| {
+        let section = format!(
+            r#"<w:spacing w:after="{after}"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:vAlign w:val="both"/></w:sectPr>"#
+        );
+        [
+            paragraph("", "A"),
+            paragraph(&section, "B"),
+            paragraph("", "C"),
+        ]
+        .concat()
+    };
+    let step = |platform, after| line_steps(platform, &body(after), "", "AB")[0];
+    assert_near(&[step(WINDOWS, 0) - step(WINDOWS, 400)], &[20.0]);
+    assert_near(&[step(MAC, 0) - step(MAC, 400)], &[0.0]);
+}
+
+/// Half of a nested table's outer rule moves its text once more.
+#[test]
+fn a_nested_tables_wide_rule_moves_its_text() {
+    let x = |platform, size: u32| {
+        let inner = table("", size, &[texts(&[1000], "A")]);
+        let outer = vec![vec![cell(4000, "", &(inner + "<w:p/>"))]];
+        let body = [table("", 4, &outer), paragraph("", "z")].concat();
+        styled_origins(platform, &body, "", "", Some(15), "A")[0].0
+    };
+    assert_near(&[x(WINDOWS, 36) - x(WINDOWS, 4)], &[3.75]);
+}
+
+/// Two columns share a table between its rows, and lines that stay together
+/// move together.
+#[test]
+fn balanced_columns_split_tables_and_keep_lines() {
+    let balanced = |content: &str| {
+        let section = |columns: &str| {
+            format!(
+                r#"<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>{columns}</w:sectPr>"#
+            )
+        };
+        format!(
+            "{content}<w:p><w:pPr>{}</w:pPr></w:p>{}{}",
+            section(r#"<w:cols w:num="2" w:space="720"/>"#),
+            paragraph(&section(""), "Z"),
+            paragraph("", "z"),
+        )
+    };
+    let rows: Vec<_> = "ABCD"
+        .chars()
+        .map(|mark| texts(&[2000], &mark.to_string()))
+        .collect();
+    let found = origins(WINDOWS, &balanced(&table("", 4, &rows)), "", "ABCD");
+    assert!(found[1].0 < 100.0 && found[2].0 > 300.0, "{found:?}");
+    assert_near(
+        &[found[0].1 - found[2].1, found[1].1 - found[3].1],
+        &[0.0, 0.0],
+    );
+
+    let kept = [
+        paragraph("", "A"),
+        paragraph("<w:keepNext/>", "B"),
+        paragraph("<w:keepNext/>", "C"),
+        paragraph("<w:keepNext/>", "D"),
+        paragraph("", "E"),
+    ]
+    .concat();
+    let found = origins(WINDOWS, &balanced(&kept), "", "ABE");
+    assert!(
+        found[0].0 < 100.0 && found[1].0 > 300.0 && found[2].0 > 300.0,
+        "{found:?}"
+    );
+    assert_near(&[found[0].1 - found[1].1], &[0.0]);
+}
+
+/// A numbering without a level prints no number and leaves the paragraph its
+/// own hanging indent.
+#[test]
+fn a_numbering_without_a_level_keeps_the_hanging_indent() {
+    let level = r#"<w:pStyle w:val="Other"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>"#;
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Other"><w:name w:val="Other"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Own"><w:name w:val="Own"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:style>"#;
+    let body = paragraph(r#"<w:pStyle w:val="Own"/>"#, "A");
+    for (platform, x) in [(WINDOWS, 90.0), (MAC, 108.0)] {
+        assert_near(
+            &[styled_origins(platform, &body, level, styles, None, "A")[0].0],
+            &[x],
+        );
+    }
+}
+
+/// A table style's size sets the height of the lines in its cells, unless
+/// the Normal style names a size.
+#[test]
+fn a_table_styles_size_sets_the_line_height() {
+    let style = |normal: &str| {
+        format!(
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Body"><w:name w:val="Body"/>{normal}</w:style><w:style w:type="table" w:styleId="Large"><w:name w:val="Large"/><w:rPr><w:sz w:val="48"/></w:rPr></w:style>"#
+        )
+    };
+    let body = [
+        table(
+            r#"<w:tblStyle w:val="Large"/>"#,
+            4,
+            &[texts(&[2000], "A"), texts(&[2000], "B")],
+        ),
+        paragraph("", "z"),
+    ]
+    .concat();
+    let step = |normal: &str| {
+        let found = styled_origins(WINDOWS, &body, "", &style(normal), None, "AB");
+        found[1].1 - found[0].1
+    };
+    assert_near(&[step("")], &[28.1]);
+    assert_near(&[step(r#"<w:rPr><w:sz w:val="22"/></w:rPr>"#)], &[13.1]);
+}
+
+/// An automatic table sizes its columns from their contents, whatever its
+/// saved grid: here each column is its text and its 5.4pt side margins.
+#[test]
+fn automatic_tables_size_columns_from_their_contents() {
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}{}</w:tr></w:tbl>{}"#,
+        cell("Axx"),
+        cell("Byyyyy"),
+        cell("C"),
+        paragraph("", "z"),
+    );
+    let steps = |platform| {
+        origins(platform, &body, "", "ABC")
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect::<Vec<_>>()
+    };
+    assert_near(&steps(WINDOWS), &[33.3, 55.8]);
+    assert_near(&steps(MAC), &[100.0, 100.0]);
+}
+
+/// A continuous section of columns starting down the page: its first
+/// paragraph's before spacing collapses against the after spacing of the
+/// empty paragraph ending the previous section, and a paragraph that
+/// balancing moves to the next column keeps its before spacing there.
+#[test]
+fn a_column_section_keeps_before_spacing_at_each_column_top() {
+    let section = |kind: &str, columns: &str| {
+        format!(
+            r#"<w:sectPr>{kind}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>{columns}</w:sectPr>"#
+        )
+    };
+    let before = r#"<w:spacing w:before="240" w:after="0"/>"#;
+    let body = [
+        paragraph(r#"<w:spacing w:after="200"/>"#, "A"),
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:after="120"/>{}</w:pPr></w:p>"#,
+            section("", "")
+        ),
+        paragraph(before, "B"),
+        paragraph(before, "C"),
+        paragraph(before, "D"),
+        paragraph(before, "E"),
+        format!(
+            r#"<w:p><w:pPr>{}</w:pPr></w:p>"#,
+            section(
+                r#"<w:type w:val="continuous"/>"#,
+                r#"<w:cols w:num="2" w:space="720"/>"#
+            )
+        ),
+        // A continuous section after them balances the columns.
+        format!(
+            r#"<w:p><w:pPr>{}</w:pPr><w:r><w:t>z</w:t></w:r></w:p>"#,
+            section(r#"<w:type w:val="continuous"/>"#, "")
+        ),
+    ]
+    .concat();
+    let found = origins(WINDOWS, &body, "", "ABCDE");
+    assert!(found[3].0 > 300.0 && found[2].0 < 100.0, "{found:?}");
+    // 13.8pt of line, 10pt after A and the 6pt of before left after the
+    // mark's 6pt; the next column's first paragraph takes all of its 12pt.
+    assert_near(
+        &[found[1].1 - found[0].1, found[3].1 - found[1].1],
+        &[29.8, 6.0],
+    );
+}
+
+/// The rows of a row-level content control holding two or more rows stand
+/// apart from the rows around them by the rule between.
+#[test]
+fn a_row_level_control_of_rows_sets_them_apart() {
+    let row = |mark: &str| format!("<w:tr>{}</w:tr>", texts(&[2000], mark)[0]);
+    let control =
+        |rows: &str| format!("<w:sdt><w:sdtPr/><w:sdtContent>{rows}</w:sdtContent></w:sdt>");
+    let body = |rows: String| {
+        let table = table("", 4, &[texts(&[2000], "@")])
+            .replace(&format!("<w:tr>{}</w:tr>", texts(&[2000], "@")[0]), &rows);
+        [table, paragraph("", "z")].concat()
+    };
+    let grouped = body(row("A") + &control(&(row("B") + &row("C"))) + &row("D"));
+    let single = body(row("A") + &control(&row("B")) + &row("C") + &row("D"));
+    let plain = line_steps(
+        WINDOWS,
+        &body(row("A") + &row("B") + &row("C") + &row("D")),
+        "",
+        "ABCD",
+    );
+    let step = plain[0];
+    assert_near(
+        &line_steps(WINDOWS, &grouped, "", "ABCD"),
+        &[step + 0.5, step, step + 0.5],
+    );
+    assert_near(&line_steps(WINDOWS, &single, "", "ABCD"), &[step; 3]);
+    assert_near(
+        &line_steps(MAC, &grouped, "", "ABCD"),
+        &line_steps(
+            MAC,
+            &body(row("A") + &row("B") + &row("C") + &row("D")),
+            "",
+            "ABCD",
+        ),
+    );
+}
+
+/// Beside a centred floating table, a word that neither narrow side holds
+/// leaves the words before it in the first side and goes on below the table.
+#[test]
+fn a_word_too_wide_for_both_sides_of_a_floating_table_goes_below_it() {
+    let cell = |mark: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="4140" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{mark}</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let rows: String = (0..3)
+        .map(|_| format!("<w:tr>{}{}</w:tr>", cell("R"), cell("S")))
+        .collect();
+    let body = format!(
+        r#"<w:p><w:r><w:t>H</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="8280" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblpPr w:horzAnchor="margin" w:vertAnchor="text" w:tblpXSpec="center" w:tblpY="0" w:leftFromText="0" w:rightFromText="0"/><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4140"/><w:gridCol w:w="4140"/></w:tblGrid>{rows}</w:tbl><w:p><w:r><w:t>A WXYZWORD B</w:t></w:r></w:p><w:p><w:r><w:t>N</w:t></w:r></w:p>"#
+    );
+    for mode in [Some(12), Some(15)] {
+        let found = styled_origins(WINDOWS, &body, "", "", mode, "RAWN");
+        // "A" shares the first row's line in the 27pt on the left.
+        assert_near(&[found[1].0, found[1].1 - found[0].1], &[72.0, 0.0]);
+        // The word starts the line below the table's three rows.
+        assert_near(&[found[2].0, found[2].1 - found[0].1], &[72.0, 41.4]);
+    }
 }

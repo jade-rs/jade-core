@@ -136,6 +136,31 @@ pub fn format_number_value(format: &str, value: u32, language: Option<&str>) -> 
     }
 }
 
+/// The counters Word for Windows writes differently from
+/// [`format_number_value`], captured from 16.0.19127 list labels and page
+/// numbers; `None` for every other format. `japaneseLegal` keeps the one
+/// before each unit and writes 阡 for a thousand (壱阡壱拾),
+/// `chineseCountingThousand` counts as `chineseCounting` does, the stems and
+/// the branches go on in decimal digits instead of starting over, and the
+/// eleventh branch is 戍 (U+620D), not 戌.
+pub fn format_windows_number_value(format: &str, value: u32) -> Option<String> {
+    if value == 0 {
+        return None;
+    }
+    match canonical_number_format(format).unwrap_or(format) {
+        "japaneseLegal" => Some(to_japanese_counting(
+            value,
+            JapaneseKanjiStyle::LegalWindows,
+        )),
+        "chineseCountingThousand" => Some(to_chinese_counting(value, ChineseNumerals::COUNTING)),
+        "ideographTraditional" if value > 10 => Some(value.to_string()),
+        "ideographZodiac" if value > 12 => Some(value.to_string()),
+        "ideographZodiac" => Some(cycle_char(value, EARTHLY_BRANCHES).replace('戌', "戍")),
+        "ideographZodiacTraditional" => Some(to_sexagenary(value).replace('戌', "戍")),
+        _ => None,
+    }
+}
+
 /// Every `ST_NumberFormat` token this module formats, in schema spelling.
 const NUMBER_FORMAT_TOKENS: &[&str] = &[
     "decimal",
@@ -741,6 +766,8 @@ fn to_enclosed_ideograph(value: u32) -> String {
 enum JapaneseKanjiStyle {
     Standard,
     Legal,
+    /// 壱拾, 壱百 and 壱阡: Word for Windows.
+    LegalWindows,
 }
 
 impl JapaneseKanjiStyle {
@@ -750,7 +777,9 @@ impl JapaneseKanjiStyle {
             // Word's Japanese legal numbering uses the modern financial forms
             // for the digits that need tamper resistance. Four, six, seven,
             // eight, and nine remain the ordinary common-use characters.
-            Self::Legal => &["", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"],
+            Self::Legal | Self::LegalWindows => {
+                &["", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"]
+            }
         }
     }
 
@@ -761,13 +790,14 @@ impl JapaneseKanjiStyle {
             // in this numbering style (as opposed to rarer accounting glyphs
             // such as 佰 and 阡).
             Self::Legal => &["千", "百", "拾", ""],
+            Self::LegalWindows => &["阡", "百", "拾", ""],
         }
     }
 
     fn large_units(self) -> &'static [&'static str; 3] {
         match self {
             Self::Standard => &["", "万", "億"],
-            Self::Legal => &["", "萬", "億"],
+            Self::Legal | Self::LegalWindows => &["", "萬", "億"],
         }
     }
 }
@@ -809,8 +839,9 @@ fn format_japanese_four_digit_group(group: u32, style: JapaneseKanjiStyle) -> St
 
         // Japanese omits the leading one before 千/百/十: 10 is 十, not 一十.
         // The ones position and large-unit groups keep it, yielding 一万 and
-        // 壱萬 rather than a bare unit marker.
-        if divisor == 1 || digit != 1 {
+        // 壱萬 rather than a bare unit marker. Word for Windows keeps every
+        // one of its legal numbers.
+        if divisor == 1 || digit != 1 || matches!(style, JapaneseKanjiStyle::LegalWindows) {
             result.push_str(digits[digit as usize]);
         }
         result.push_str(units[index]);

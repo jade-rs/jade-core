@@ -2091,3 +2091,88 @@ fn windows_reference_lines_move_with_the_lines_widow_control_keeps() {
     assert_eq!(left(4, 1, false), [1, 2, 3]);
     assert_eq!(left(5, 4, false), [1, 2, 3, 4]);
 }
+
+/// Word for Windows keeps a line citing several notes only where every note
+/// but the last fits whole beside it; only the last may continue on the next
+/// page.
+#[test]
+fn only_the_last_of_several_notes_on_a_line_continues() {
+    let fixture = load_fixture("footnote-long-continuation.docx");
+    let source = fixture.document.as_ref().expect("document");
+    let elements = &source.body.as_ref().expect("body").elements;
+    let filler = elements[0].clone();
+    // "Reference to a long note" cites note 2, here of ten paragraphs;
+    // "Page two reference" the one-line note 3. One line cites both.
+    let starting = |prefix: &str| {
+        elements
+            .iter()
+            .find_map(|element| match element {
+                BodyElement::Paragraph(paragraph)
+                    if paragraph
+                        .runs
+                        .first()
+                        .is_some_and(|run| run.text.starts_with(prefix)) =>
+                {
+                    Some(paragraph.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no paragraph starts with {prefix:?}"))
+    };
+    let mut target = starting("Reference to a long note");
+    let short = starting("Page two reference");
+    target
+        .runs
+        .push(short.runs.last().expect("reference run").clone());
+    let both = BodyElement::from_paragraph(*target);
+    let mut split_kept = 0;
+    for fillers in 1..40 {
+        let mut document = (**source).clone();
+        document
+            .footnotes
+            .get_mut("2")
+            .expect("note 2")
+            .body
+            .truncate(10);
+        let body = document.body.as_mut().expect("body");
+        body.elements = std::iter::repeat_n(filler.clone(), fillers)
+            .chain([both.clone(), filler.clone()])
+            .collect();
+        let element_count = body.elements.len();
+        document.sections[0].start = 0;
+        document.sections[0].end = element_count;
+        let model = WordDocument::from_document(document.clone());
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(RecordingHost {
+                painter: RecordingPainter::new(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        renderer
+            .render(&document, &Options::default())
+            .expect("render");
+        let reference = surface_starting_with(&renderer, "Reference to a long note");
+        let page = surface_page(&renderer, reference).expect("reference line");
+        let long = model.footnote_paragraph_index("2").expect("note 2");
+        let short = model.footnote_paragraph_index("3").expect("note 3");
+        for surface in long..short {
+            for (note_page, _) in surface_line_bottoms(&renderer, surface) {
+                assert_eq!(
+                    note_page, page,
+                    "{fillers} fillers: note 2 paragraph {surface}"
+                );
+            }
+        }
+        let first_of_last = surface_line_bottoms(&renderer, short)[0].0;
+        assert_eq!(
+            first_of_last, page,
+            "{fillers} fillers: note 3 starts by its reference"
+        );
+        split_kept += usize::from(surface_page(&renderer, fillers - 1) == Some(page));
+    }
+    assert!(
+        split_kept > 0,
+        "some reference lines stay below their fillers"
+    );
+}

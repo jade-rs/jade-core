@@ -24,7 +24,7 @@ pub use table::{
 pub use table_conditional::{
     table_style_condition_matches, TableLook, TableStyleBandSizes, TableStyleCellBorders,
     TableStyleCellFormat, TableStyleCellPosition, TableStyleCondition, TableStyleConditionMatch,
-    TableStyleConditionalFormat, TableStyleRegionEdges,
+    TableStyleConditionalFormat, TableStyleRegionEdges, TableStyleTextFormat,
 };
 
 mod run_text_controls;
@@ -5435,6 +5435,10 @@ pub struct ParagraphProperties {
     /// list marker in review without applying historical paragraph properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbering_before_change: Option<Numbering>,
+    /// The direct formatting before the tracked change (`w:pPrChange`), for
+    /// the view of the original document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties_before_change: Option<Box<ParagraphProperties>>,
     pub section: Option<SectionProperties>,
     /// First-letter drop cap (`w:framePr w:dropCap="drop|margin"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6645,6 +6649,10 @@ pub struct RunProperties {
     /// run that keeps its own `font_size`.
     #[serde(skip)]
     pub small_caps_reduced: bool,
+    /// Layout-only flag on a derived style slice: the mark of a footnote or
+    /// endnote reference.
+    #[serde(skip)]
+    pub note_reference: bool,
     /// Unmodeled `w:rPr` children preserved verbatim (see [`PreservedRunProps`]).
     /// Not serialized: this is an in-memory preservation bridge, reconstructed at
     /// load and consulted only by the export writer.

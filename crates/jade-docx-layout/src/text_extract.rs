@@ -14,7 +14,7 @@ use crate::line_wrap::{
     ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use crate::section_transition::{
-    parity_page_advances, resolve_page_margins, resolve_section_transition,
+    parity_page_advances, resolve_page_margins, resolve_section_transition, section_start_number,
     word_section_text_direction, SectionBreakType, SectionTransition,
 };
 use crate::units::points_to_px;
@@ -559,6 +559,11 @@ fn apply_document_settings(document: &mut Document, settings: &DocumentSettings)
     document.no_tab_hanging_indent = settings.no_tab_hanging_indent;
     document.adjust_line_height_in_table = settings.adjust_line_height_in_table;
     document.compat = settings.compat.clone();
+    crate::line_metrics::set_document_fixed_paragraph_spacing(&settings.compat);
+    crate::line_metrics::set_document_external_leading(
+        &settings.compat,
+        settings.compatibility_mode,
+    );
     crate::font_resolver::set_document_opentype_features_enabled(
         crate::font_resolver::word_document_opentype_features_apply(
             settings.compatibility_mode,
@@ -674,6 +679,10 @@ impl ParagraphSpacingAmount {
 pub fn paragraph_spacing_before(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
+    if spacing.before_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+        let values = spacing.before_auto_fallback.unwrap_or_default();
+        return resolve_paragraph_spacing(values.points, values.lines);
+    }
     resolve_paragraph_spacing(spacing.before, spacing.before_lines)
 }
 
@@ -681,6 +690,10 @@ pub fn paragraph_spacing_before(
 pub fn paragraph_spacing_after(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
+    if spacing.after_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+        let values = spacing.after_auto_fallback.unwrap_or_default();
+        return resolve_paragraph_spacing(values.points, values.lines);
+    }
     resolve_paragraph_spacing(spacing.after, spacing.after_lines)
 }
 
@@ -1236,8 +1249,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                 props
                     .numbering
                     .as_ref()
-                    .and_then(jade_docx_reader::document::Numbering::list_id)
-                    .is_some(),
+                    .is_some_and(crate::line_wrap::numbering_sets_first_line),
                 char_unit_pt,
             );
             let offsets = word_oracle_non_numbered_left_indent_report_offsets(document, paragraph);
@@ -1496,6 +1508,8 @@ pub fn manual_page_break_preserves_spacing_collapse(
 
 /// A final manual break on the section mark shares the incoming section's page
 /// advance. The section still decides whether to insert an odd/even filler.
+/// Not when the paragraph mark is split from the break
+/// ([`windows_splits_page_break_and_mark`]): it takes a page of its own.
 pub fn windows_section_consumes_final_manual_page_break(
     document: &Document,
     element_index: usize,
@@ -1508,6 +1522,19 @@ pub fn windows_section_consumes_final_manual_page_break(
                 .get(section_index + 1)
                 .is_some_and(|next| next.start == next_index)
         })
+        && !windows_splits_page_break_and_mark(document)
+}
+
+/// Whether the mark of a paragraph ending in a page break follows the break:
+/// `w:splitPgBreakAndParaMark` before compatibility mode 15. Word for Windows
+/// 16.0.19127.20936 then sets it as an empty line, with the paragraph's
+/// spacing after below, at the top of the new page.
+pub fn windows_splits_page_break_and_mark(document: &Document) -> bool {
+    crate::line_metrics::windows_legacy_compat_option(
+        &document.compat,
+        document.east_asian_line_breaking.compatibility_mode,
+        "splitPgBreakAndParaMark",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2593,7 +2620,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 } else {
                     section_type
                 };
-                let target_restart = restart(target_section.properties.as_ref());
+                let target_restart = restart(target_section.properties.as_ref())
+                    .map(|start| section_start_number(section_type, start));
                 let displayed = (current_page_0 as i64 + page_number_offset).max(0) as usize;
                 let transition = match resolve_section_transition(
                     section_type,
@@ -2615,6 +2643,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                                 section_type,
                                 displayed,
                                 target_restart,
+                                document.mirror_margins || document.book_fold_printing,
                             ),
                         }
                     }

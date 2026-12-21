@@ -18,6 +18,22 @@ fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
         .map(|a| a.value.as_str())
 }
 
+/// Switches the toggle properties `names` a style's `w:rPr` elements set.
+fn switch_style_toggles(element: &mut XmlElement, names: &[&str]) {
+    let in_run_properties = element.name == "w:rPr";
+    for node in &mut element.children {
+        let XmlNode::Element(value) = node else {
+            continue;
+        };
+        if in_run_properties && names.contains(&value.name.as_str()) {
+            let off = matches!(get_attr(value, "w:val"), Some("0" | "false" | "off"));
+            set_attr(value, "w:val", Some(if off { "1" } else { "0" }.into()));
+        } else {
+            switch_style_toggles(value, names);
+        }
+    }
+}
+
 fn style_reference(name: &str) -> bool {
     matches!(
         name,
@@ -340,6 +356,12 @@ impl WordDocument {
         // A style toggle is relative to the destination document defaults.
         // Encode the difference, rather than treating an absolute default as
         // another toggle (which would invert bold/italic on repeated imports).
+        // Windows Word takes the nearest value of a paragraph style's chain as
+        // it is. There the character and table styles compare with the
+        // document default, so theirs change sides with it.
+        let windows = jade_docx_reader::word_platform::word_layout_platform()
+            == jade_docx_reader::word_platform::WordLayoutPlatform::Windows;
+        let mut changed_defaults = Vec::new();
         for name in [
             "w:b",
             "w:bCs",
@@ -359,12 +381,26 @@ impl WordDocument {
                     !matches!(get_attr(value, "w:val"), Some("0" | "false" | "off"))
                 })
             };
-            let toggle = enabled(&run) ^ enabled(&old_run);
+            let on = enabled(&run);
+            let toggle = on ^ enabled(&old_run);
             run.children
                 .retain(|node| !matches!(node, XmlNode::Element(value) if value.name == name));
             if toggle {
+                let value = if on || !windows { "1" } else { "0" };
                 run.children
-                    .push(XmlNode::Element(detached(name, vec![attr("w:val", "1")])));
+                    .push(XmlNode::Element(detached(name, vec![attr("w:val", value)])));
+                if windows {
+                    changed_defaults.push(name);
+                }
+            }
+        }
+        if !changed_defaults.is_empty() {
+            for node in &mut source.children {
+                if let XmlNode::Element(style) = node {
+                    if matches!(get_attr(style, "w:type"), Some("character" | "table")) {
+                        switch_style_toggles(style, &changed_defaults);
+                    }
+                }
             }
         }
         // Explicit neutral values stop removed source defaults from leaking

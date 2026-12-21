@@ -1,4 +1,4 @@
-pub use jade_number_format::{canonical_number_format, format_number_value, CUSTOM_FORMAT_PREFIX};
+pub use jade_number_format::{canonical_number_format, CUSTOM_FORMAT_PREFIX};
 pub(crate) use jade_number_format::{
     is_english_language, to_english_cardinal, to_english_ordinal, to_english_ordinal_text, to_hex,
     to_letter, to_roman,
@@ -14,6 +14,20 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Formats a list, page or note number as the Word platform laid out for
+/// writes it: [`jade_number_format::format_number_value`], except for the
+/// counters of [`jade_number_format::format_windows_number_value`].
+pub fn format_number_value(format: &str, value: u32, language: Option<&str>) -> String {
+    use crate::word_platform::{word_layout_platform, WordLayoutPlatform};
+    // Every format that differs is an East Asian one; decimal is the usual.
+    if !format.starts_with("decimal") && word_layout_platform() == WordLayoutPlatform::Windows {
+        if let Some(number) = jade_number_format::format_windows_number_value(format, value) {
+            return number;
+        }
+    }
+    jade_number_format::format_number_value(format, value, language)
+}
 
 type ParseResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1898,6 +1912,8 @@ mod additional_word_number_format_tests {
 
     #[test]
     fn stems_branches_and_the_sexagenary_cycle() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(format_at_start("ideographTraditional", 1), "甲");
         assert_eq!(format_at_start("ideographTraditional", 10), "癸");
         assert_eq!(format_at_start("ideographTraditional", 11), "甲");
@@ -2037,6 +2053,8 @@ mod additional_word_number_format_tests {
 
     #[test]
     fn japanese_legal_uses_financial_digits_and_units() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(format_at_start("japaneseLegal", 1), "壱");
         assert_eq!(format_at_start("japaneseLegal", 2), "弐");
         assert_eq!(format_at_start("japaneseLegal", 3), "参");
@@ -2045,6 +2063,36 @@ mod additional_word_number_format_tests {
         assert_eq!(format_at_start("japaneseLegal", 11), "拾壱");
         assert_eq!(format_at_start("japaneseLegal", 20), "弐拾");
         assert_eq!(format_at_start("japaneseLegal", 10_000), "壱萬");
+    }
+
+    #[test]
+    fn windows_word_writes_some_east_asian_numbers_its_own_way() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let windows = [
+            ("japaneseLegal", 4, "四"),
+            ("japaneseLegal", 10, "壱拾"),
+            ("japaneseLegal", 111, "壱百壱拾壱"),
+            ("japaneseLegal", 1_995, "壱阡九百九拾伍"),
+            ("japaneseLegal", 20_010, "弐萬壱拾"),
+            ("ideographTraditional", 10, "癸"),
+            ("ideographTraditional", 11, "11"),
+            ("ideographZodiac", 11, "\u{620d}"),
+            ("ideographZodiac", 12, "亥"),
+            ("ideographZodiac", 13, "13"),
+            ("ideographZodiacTraditional", 11, "甲\u{620d}"),
+            ("ideographZodiacTraditional", 61, "甲子"),
+            ("chineseCountingThousand", 15, "十五"),
+            ("chineseCountingThousand", 1_010, "一千〇一十"),
+            ("japaneseCounting", 1_010, "千十"),
+        ]
+        .map(|(format, value, label)| (format_at_start(format, value), label));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (written, label) in windows {
+            assert_eq!(written, label);
+        }
+        assert_eq!(format_at_start("ideographTraditional", 11), "甲");
+        assert_eq!(format_at_start("ideographZodiac", 11), "\u{620c}");
     }
 
     #[test]
