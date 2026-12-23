@@ -5074,6 +5074,18 @@ impl ParagraphRenderCache {
         }
     }
 
+    /// Drops the paragraph's entry when it was recorded for other content.
+    fn forget_unless(&mut self, paragraph_index: usize, render_hash: ContentHash) {
+        if let Some(slot) = self.entries.get_mut(paragraph_index) {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.render_hash != render_hash)
+            {
+                *slot = None;
+            }
+        }
+    }
+
     fn offset_preserves_clip_alignment(offset: f64, raster_scale: f64) -> bool {
         // Line clips were snapped to the device grid when recorded. A
         // fractional device-pixel translation cannot replay that clip with
@@ -26110,6 +26122,12 @@ where
         };
 
         if let (true, Some(render_hash)) = (cache_eligible, cache_render_hash) {
+            // A paragraph that crosses a page stores no entry, so one its index
+            // held before an edit would stay, and an unchecked replay compares
+            // no content.
+            self.paragraph_render_cache
+                .borrow_mut()
+                .forget_unless(paragraph_index, render_hash);
             if !self.pageless_mode
                 && !self.rendering_header_footer_story
                 && !should_draw_cached_replay
@@ -68911,6 +68929,71 @@ mod tests {
             glyphs.len() > 1 && wrong.is_empty(),
             "glyphs drawn outside the run font {run_font:?}: {wrong:?}"
         );
+    }
+
+    /// A paragraph that crosses a page has no entry in the render cache. The
+    /// entry its index held before the edit must not be replayed in its place.
+    #[test]
+    fn a_paragraph_grown_across_a_page_is_not_replayed_as_it_was() {
+        use jade_painter::recording::Op;
+        let paged_renderer = || {
+            let painter = jade_painter::recording::RecordingPainter::new();
+            let renderer = CanvasRenderer::with_host(
+                Box::new(NonCanvasHost {
+                    painter: painter.clone(),
+                }),
+                false,
+            )
+            .expect("paged recording renderer");
+            (renderer, painter)
+        };
+        let drawn = |painter: &jade_painter::recording::RecordingPainter| {
+            painter
+                .ops()
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::FillText(text, _, _) => Some(text),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        let options = Options {
+            show_formatting_marks: false,
+            ..Options::default()
+        };
+        let mut texts = vec!["line"; 120];
+        let (mut renderer, painter) = paged_renderer();
+        renderer
+            .render(&doc_with_paragraph_texts(&texts), &options)
+            .expect("measure the first page");
+        // Two lines above the bottom of page 1.
+        let edited = (0..texts.len())
+            .rfind(|&index| renderer.cached_paragraph_start_page(index) == Some(1))
+            .expect("a paragraph on page 1")
+            - 2;
+
+        texts[edited] = "old";
+        renderer
+            .render(&doc_with_paragraph_texts(&texts), &options)
+            .expect("cache the old paragraph");
+        assert!(renderer.paragraph_render_cache.borrow().entries[edited].is_some());
+
+        let grown = "grown ".repeat(200);
+        texts[edited] = &grown;
+        let document = doc_with_paragraph_texts(&texts);
+        renderer.set_incremental_dirty_from(edited);
+        renderer.mark_full_repaint();
+        renderer.render(&document, &options).expect("edit render");
+
+        painter.clear();
+        renderer.skip_change_detection_once();
+        renderer.mark_full_repaint();
+        renderer.render(&document, &options).expect("repaint");
+
+        let (mut fresh, fresh_painter) = paged_renderer();
+        fresh.render(&document, &options).expect("fresh render");
+        assert_eq!(fresh.cached_paragraph_start_page(edited), Some(1));
+        assert_eq!(drawn(&painter), drawn(&fresh_painter));
     }
 
     #[test]
