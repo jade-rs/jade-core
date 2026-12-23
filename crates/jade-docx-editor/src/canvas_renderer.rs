@@ -31,7 +31,7 @@ use jade_docx_layout::line_metrics::resolve_line_height_points;
 use jade_docx_layout::line_metrics::{
     apply_word_east_asian_font_line_height, apply_word_font_proportional_line_height,
     collapsed_spacing_before, doc_grid_has_active_char_grid, doc_grid_has_active_line_grid,
-    resolve_effective_snap_to_grid, resolve_line_height_points_with_default_multiplier,
+    resolve_line_height_points_with_default_multiplier, resolve_paragraph_snap_to_grid,
     resolve_widow_orphan_decision, run_font_slots, word_east_asian_fe_font_size_floor,
     word_east_asian_font_line_box_applies, word_empty_paragraph_line_height_pt,
     word_font_lines_affect_line_height, word_grid_line_centres_text,
@@ -1047,6 +1047,47 @@ const FOOTNOTE_SEPARATOR_HEIGHT_PT: f32 = 12.0;
 const MAX_FOOTNOTE_CONTINUATION_PAGES: usize = 64;
 const REVISION_INSERTED_COLOR: &str = "#1b5e20";
 const REVISION_DELETED_COLOR: &str = "#b71c1c";
+
+/// Whether Word for Mac sets the spaces that open a paragraph or flank a field
+/// at half an em.
+fn balances_field_spaces(style: &ParagraphStyle) -> bool {
+    style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        && style.east_asian_rules.balance_single_byte_double_byte_width
+}
+
+/// Records the offsets of those spaces at the start of `segment`, a run's text
+/// that follows `before`.
+fn record_balanced_field_spaces(
+    before: &str,
+    segment: &str,
+    follows_field: bool,
+    is_field: bool,
+    offsets: &mut Vec<usize>,
+) {
+    if is_field && !follows_field && before.ends_with(' ') {
+        let space = before.len() - 1;
+        if offsets.last() != Some(&space) {
+            offsets.push(space);
+        }
+    }
+    if segment.starts_with(' ')
+        && (before.is_empty() || (follows_field && !is_field))
+        && offsets.last() != Some(&before.len())
+    {
+        offsets.push(before.len());
+    }
+}
+
+/// Distance from a number superseded by a tracked deletion to the new one.
+fn superseded_numbering_gap_px(
+    platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+) -> f64 {
+    use jade_docx_layout::line_metrics::WordLayoutPlatform;
+    match platform {
+        WordLayoutPlatform::Mac => 0.0,
+        WordLayoutPlatform::Windows => 4.0,
+    }
+}
 const REVISION_INSERTED_FILL: &str = "rgba(129, 199, 132, 0.35)";
 const REVISION_DELETED_FILL: &str = "rgba(239, 154, 154, 0.35)";
 // Moved content is tracked like an insert/delete pair but tinted in a distinct
@@ -1104,19 +1145,13 @@ enum SectionVerticalAlign {
 
 /// Whether `elements[index]`, the last block of a section starting at
 /// `section_start`, is a section-break paragraph without a line of its own
-/// in Word for Windows: an empty paragraph that only carries the section
+/// in Word: an empty paragraph that only carries the section
 /// properties and follows another paragraph of its section. Word sets the
 /// next section's first line, or the columns it balances, directly below
 /// that paragraph. As the section's first block or below a table the mark
 /// keeps its line.
-fn windows_section_mark_collapses(
-    elements: &[BodyElement],
-    section_start: usize,
-    index: usize,
-) -> bool {
-    jade_docx_layout::line_metrics::word_layout_platform()
-        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-        && index > section_start
+fn section_mark_collapses(elements: &[BodyElement], section_start: usize, index: usize) -> bool {
+    index > section_start
         && matches!(elements.get(index), Some(BodyElement::Paragraph(paragraph))
             if is_empty_section_mark(paragraph))
         && matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
@@ -5510,11 +5545,13 @@ fn first_family(stack: &str) -> String {
 type InlineMaths = HashMap<usize, (usize, Rc<math::OwnedMathPlan>)>;
 
 /// A text box paragraph's inline equations and in-line pictures, by their
-/// offset in its layout text, with their run.
+/// offset in its layout text, with their run, and the offsets of the spaces
+/// [`record_balanced_field_spaces`] finds in it.
 #[derive(Default)]
 struct TextBoxInlines<'p> {
     maths: InlineMaths,
     pictures: HashMap<usize, (usize, &'p RunImage)>,
+    field_space_offsets: Vec<usize>,
 }
 type AppliedRunStyleIdentityKey = (usize, Option<u64>);
 type AppliedRunStyleIdentityCache =
@@ -8939,7 +8976,6 @@ where
     /// What a `w:beforeLines`/`w:afterLines` unit measures in the current
     /// section, when its line grid is active.
     fn paragraph_spacing_grid_pitch_pt(&self, paragraph: &Paragraph) -> Option<f32> {
-        // The font size only vets a tiny pitch, and walks the runs to get it.
         paragraph
             .properties
             .as_ref()
@@ -8948,7 +8984,6 @@ where
         jade_docx_layout::line_metrics::doc_grid_line_unit_pitch_pt(
             self.current_doc_grid.as_ref(),
             Some(((self.page_height - self.margin_top - self.margin_bottom) * 72.0 / 96.0) as f32),
-            Self::estimate_paragraph_font_size(paragraph),
         )
     }
 
@@ -21867,16 +21902,14 @@ where
                     // continuous section ignore its height.
                     let endnote_section_mark =
                         empty_boundary && windows_section_endnotes && next_section.is_some();
-                    let hanging_section_mark = empty_boundary
-                        && next_section.is_some()
-                        && word_layout_platform() == WordLayoutPlatform::Windows;
                     let collapsed_section_mark = endnote_section_mark
-                        || (hanging_section_mark
-                            && windows_section_mark_collapses(
-                                &body.elements,
-                                start,
-                                body_element_index,
-                            ));
+                        || (empty_boundary
+                            && next_section.is_some()
+                            && section_mark_collapses(&body.elements, start, body_element_index));
+                    let hanging_section_mark = collapsed_section_mark
+                        || (empty_boundary
+                            && next_section.is_some()
+                            && word_layout_platform() == WordLayoutPlatform::Windows);
                     let empty_section_mark = empty_boundary
                         && next_section.is_some_and(|next| {
                             endnote_section_mark
@@ -26756,7 +26789,6 @@ where
                     ((self.page_height - self.margin_top - self.margin_bottom).max(0.0) * 72.0
                         / 96.0) as f32,
                 ),
-                Self::estimate_paragraph_font_size(paragraph),
             );
         let line_height = points_to_px(line_height_points);
 
@@ -27125,10 +27157,43 @@ where
                                     level_alignment,
                                     &paragraph_style,
                                 );
-                                let desired_start = number_x + number_width + 8.0;
-                                if desired_start > body_start {
+                                if paragraph_style.word_platform
+                                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                                {
+                                    // Word for Mac 16.114 sets a deleted
+                                    // paragraph's label and suffix as any other.
+                                    let suffix =
+                                        level_info.as_ref().and_then(|info| info.suffix.as_deref());
+                                    let marker_width = self.measure_numbering_text_plan(
+                                        Self::numbering_text_for_tab_measurement(
+                                            number_text,
+                                            suffix,
+                                            &paragraph_style,
+                                        ),
+                                        &style,
+                                        numbering_context,
+                                    )?;
                                     numbering_first_line_offset =
-                                        numbering_first_line_offset.max(desired_start - body_start);
+                                        jade_docx_layout::line_wrap::numbering_first_line_offset(
+                                            body_start,
+                                            number_x + marker_width,
+                                            numbering_first_line_offset,
+                                            suffix,
+                                            &paragraph_style,
+                                            tab_base_x,
+                                            level_info
+                                                .as_ref()
+                                                .and_then(|level| level.paragraph_props.as_ref())
+                                                .map(|level| {
+                                                    (level.tabs.as_slice(), props.tabs.as_slice())
+                                                }),
+                                        );
+                                } else {
+                                    let desired_start = number_x + number_width + 8.0;
+                                    if desired_start > body_start {
+                                        numbering_first_line_offset = numbering_first_line_offset
+                                            .max(desired_start - body_start);
+                                    }
                                 }
                                 pending_numbering = Some(PendingNumberingRender {
                                     paragraph_index,
@@ -27165,7 +27230,11 @@ where
                             let deleted_text = if render_changes
                                 && old_number_text.as_deref() != Some(new_number_text.as_str())
                             {
-                                old_number_text.clone()
+                                old_number_text.clone().map(|old| {
+                                    let suffix =
+                                        level_info.as_ref().and_then(|info| info.suffix.as_deref());
+                                    Self::superseded_numbering_label(old, suffix, &paragraph_style)
+                                })
                             } else {
                                 None
                             };
@@ -27189,11 +27258,12 @@ where
                                 }
                                 let deleted_props = Some(deleted_props);
                                 let deleted_style = self.apply_run_style(deleted_props.as_ref())?;
-                                numbering_span_width += self.measure_numbering_text_plan(
-                                    old_text,
-                                    &deleted_style,
-                                    numbering_context,
-                                )? + 4.0;
+                                numbering_span_width +=
+                                    self.measure_numbering_text_plan(
+                                        old_text,
+                                        &deleted_style,
+                                        numbering_context,
+                                    )? + superseded_numbering_gap_px(paragraph_style.word_platform);
                             }
                             let style = self.apply_run_style(numbering_run_props.as_ref())?;
                             // A picture bullet stands as tall as the bullet's
@@ -27338,6 +27408,8 @@ where
         let mut segment = String::new();
         let mut note_marker_text = String::new();
         let mut pending_note_separator = None;
+        let balances_field_spaces = balances_field_spaces(&paragraph_style);
+        let mut follows_field = false;
         // Where the changes the layout leaves out stood, for change bars.
         let mut dropped_change_offsets: Vec<usize> = Vec::new();
         // Where formatting changes (`w:rPrChange`) lie, for change bars.
@@ -27818,6 +27890,17 @@ where
                         .push(current_pos);
                 }
                 pending_note_separator = None;
+                if balances_field_spaces {
+                    let is_field = run.field.is_some();
+                    record_balanced_field_spaces(
+                        &layout_text,
+                        &segment,
+                        follows_field,
+                        is_field,
+                        &mut paragraph_style.inline_note_separator_offsets,
+                    );
+                    follows_field = is_field;
+                }
                 let segment_start = current_pos;
                 let first_segment_style = run_styles.len();
                 let suppress_line_height = run.suppresses_line_height_contribution();
@@ -31064,12 +31147,24 @@ where
 
     /// Whether a list item does not count because its text is deleted. Word
     /// for Windows counts it in the view of the original document, which
-    /// still shows it.
+    /// still shows it. Word for Mac 16.114, with the changes marked up, goes by
+    /// the paragraph's mark: an item keeps its number while the mark stands,
+    /// however much of its text is deleted, and loses it with the mark.
     fn paragraph_loses_its_number(paragraph: &Paragraph, options: &Options) -> bool {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        let platform = word_layout_platform();
+        if options.render_changes && platform == WordLayoutPlatform::Mac {
+            return paragraph
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.mark_revision.as_ref())
+                .is_some_and(|mark| {
+                    matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
+                });
+        }
         let shown = options.render_original
             && !options.render_changes
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            && platform == WordLayoutPlatform::Windows;
         !shown && Self::paragraph_is_entirely_deleted(paragraph)
     }
 
@@ -31136,15 +31231,19 @@ where
         run.text.chars().any(|ch| !ch.is_whitespace())
     }
 
-    /// The positioned `w:framePr` frame of a main-body paragraph. Drop caps,
-    /// note/header stories and vertical sections keep the in-flow path.
+    /// The positioned `w:framePr` frame of a body, header or footer paragraph.
+    /// Drop caps, notes, vertical sections and, in Word for Windows, headers
+    /// and footers keep the in-flow path. Word for Mac 16.114 centres a framed
+    /// page number on the footer line after it, which then has one line.
     fn body_paragraph_frame(
         &self,
         paragraph: &Paragraph,
         body_element_index: usize,
     ) -> Option<ParagraphFrame> {
         if body_element_index == usize::MAX
-            || self.rendering_header_footer_story
+            || (self.rendering_header_footer_story
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
             || self.rendering_note_story
             || self.pageless_mode
             || matches!(
@@ -31212,10 +31311,16 @@ where
         frame: &ParagraphFrame,
         body_element_index: usize,
     ) -> Vec<Paragraph> {
-        let Some(document) = self.last_document.as_ref() else {
-            return Vec::new();
+        let body = if self.rendering_header_footer_story {
+            self.header_footer_story_bodies()
+                .find(|body| Rc::as_ptr(body) as usize == self.style_ref_story)
+                .map(Rc::as_ref)
+        } else {
+            self.last_document
+                .as_ref()
+                .and_then(|document| document.body.as_ref())
         };
-        let Some(body) = document.body.as_ref() else {
+        let Some(body) = body else {
             return Vec::new();
         };
         body.elements
@@ -31252,12 +31357,21 @@ where
         let mut widest: f64 = 0.0;
         let mut line_count = 0usize;
         for paragraph in paragraphs {
-            let (text, run_styles, _) = self.text_box_paragraph_layout(paragraph)?;
-            let format = self.text_box_paragraph_format(
+            let (text, run_styles, inlines) = self.text_box_paragraph_layout(paragraph)?;
+            let mut format = self.text_box_paragraph_format(
                 paragraph,
                 content_left,
                 &mut NumberingCounter::new(),
             )?;
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            {
+                format.style.east_asian_rules =
+                    self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
+                if balances_field_spaces(&format.style) {
+                    format.style.inline_note_separator_offsets = inlines.field_space_offsets;
+                }
+            }
             let indent = paragraph
                 .properties
                 .as_ref()
@@ -31435,7 +31549,7 @@ where
         {
             self.band_redraw_escalate = true;
         }
-        if !self.pageless_mode {
+        if !self.pageless_mode && !self.rendering_header_footer_story {
             self.promote_page_to_dirty_for_current_render(self.current_page_number)?;
         }
 
@@ -31497,7 +31611,9 @@ where
                 paragraph_frame_wrap_exclusion(&active.frame, &rect)
             };
             if let Some(bounds) = exclusion {
-                self.paragraph_frame_wrap_guard = Some((active.page_number, bounds.bottom));
+                if !self.rendering_header_footer_story {
+                    self.paragraph_frame_wrap_guard = Some((active.page_number, bounds.bottom));
+                }
                 self.active_float_exclusions.push(PageFloatExclusion {
                     is_table: false,
                     page_number: active.page_number,
@@ -31541,12 +31657,8 @@ where
     }
 
     fn resolve_paragraph_snap_to_grid(&self, paragraph: &Paragraph) -> bool {
-        let paragraph_snap_to_grid = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.snap_to_grid);
-        resolve_effective_snap_to_grid(
-            paragraph_snap_to_grid,
+        resolve_paragraph_snap_to_grid(
+            paragraph.properties.as_ref(),
             self.document_snap_to_grid_default,
             self.current_doc_grid.as_ref(),
         )
@@ -31600,11 +31712,8 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.spacing.as_ref());
-        let snap_to_grid = resolve_effective_snap_to_grid(
-            paragraph
-                .properties
-                .as_ref()
-                .and_then(|props| props.snap_to_grid),
+        let snap_to_grid = resolve_paragraph_snap_to_grid(
+            paragraph.properties.as_ref(),
             self.document_snap_to_grid_default,
             current_doc_grid,
         );
@@ -35554,16 +35663,6 @@ where
         // `(page, column, top, bottom)` of the previous line's band, for lines
         // that continue it on the far side of a `bothSides` float.
         let mut float_band: Option<(usize, usize, f64, f64)> = None;
-        let trim_mac_soft_spaces = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            && paragraph_style.first_line_indent < 0.0
-            && lines.iter().any(|line| {
-                line.hyphen.is_some()
-                    && line
-                        .clusters
-                        .last()
-                        .is_some_and(|cluster| cluster.text == "\u{ad}")
-            });
         let mut spacing_after_leading_breaks = if opens_with_page_break {
             spacing_before
         } else {
@@ -37328,8 +37427,8 @@ where
                 .flatten()
             {
                 width
-            } else if trim_mac_soft_spaces {
-                wrapped_line.soft_line_alignment_width_px(line_width)
+            } else if paragraph_style.aligns_trailing_spaces() {
+                line_width
             } else {
                 wrapped_line.alignment_width_px(line_width, paragraph_style.word_platform)
             };
@@ -42648,6 +42747,8 @@ where
         let mut run_styles = Vec::with_capacity(paragraph.runs.len());
         let mut inline_maths = InlineMaths::new();
         let mut pictures = HashMap::new();
+        let mut field_space_offsets = Vec::new();
+        let mut follows_field = false;
         let alone = paragraph
             .runs
             .iter()
@@ -42732,6 +42833,15 @@ where
                 None => text.push_str(&run.text),
             }
             if text.len() > start {
+                let is_field = run.field.is_some();
+                record_balanced_field_spaces(
+                    &text[..start],
+                    &text[start..],
+                    follows_field,
+                    is_field,
+                    &mut field_space_offsets,
+                );
+                follows_field = is_field;
                 let first_style = run_styles.len();
                 run_styles.push(RunStyle {
                     start,
@@ -42757,6 +42867,7 @@ where
             TextBoxInlines {
                 maths: inline_maths,
                 pictures,
+                field_space_offsets,
             },
         ))
     }
@@ -48717,7 +48828,7 @@ where
     ) -> Result<PlannedSegmentLayout<'arena>, JsValue> {
         let marker_style = context
             .paragraph_style
-            .map(ParagraphStyle::for_numbering_marker);
+            .map(|style| style.for_numbering_marker(text));
         let paragraph_style = marker_style.as_deref();
         let suffix_start = context
             .suffix_space
@@ -48890,6 +49001,23 @@ where
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
             return " ".to_owned();
+        }
+        label
+    }
+
+    /// The number a tracked deletion above has superseded, as it stands before
+    /// the new one: Word for Mac 16.114 gives it no suffix of its own.
+    fn superseded_numbering_label(
+        mut label: String,
+        suffix: Option<&str>,
+        paragraph_style: &ParagraphStyle,
+    ) -> String {
+        if matches!(suffix, Some("space" | "tab"))
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && label.ends_with(' ')
+        {
+            label.pop();
         }
         label
     }
@@ -49270,7 +49398,6 @@ where
         paragraph_style: Option<&ParagraphStyle>,
         commands_out: &mut Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
-        const DELETED_INSERT_GAP_PX: f64 = 4.0;
         let context = self.host.painter();
         let mut current_x = pending.number_x;
         let numbering_context = NumberingTextContext {
@@ -49334,7 +49461,10 @@ where
                     });
                 }
             }
-            current_x += deleted_width + DELETED_INSERT_GAP_PX;
+            current_x += deleted_width
+                + superseded_numbering_gap_px(
+                    jade_docx_layout::line_metrics::word_layout_platform(),
+                );
         }
 
         if let Some(picture) = pending.picture.as_ref() {
@@ -66451,6 +66581,44 @@ mod tests {
         }
     }
 
+    /// Word for Mac 16.114: a generated label gets no auto-space between its
+    /// East Asian text and digits.
+    #[test]
+    fn mac_generated_numbering_label_is_not_auto_spaced() {
+        let renderer = CanvasRenderer::with_host(
+            Box::new(NonCanvasHost {
+                painter: jade_painter::recording::RecordingPainter::with_width_per_char(7.0),
+            }),
+            true,
+        )
+        .unwrap();
+        let style = renderer.resolve_applied_run_style_cached(Some(&RunProperties {
+            font_size: Some(10.5),
+            ..RunProperties::default()
+        }));
+        let paragraph_style = ParagraphStyle {
+            word_platform: jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
+            enable_line_break_rules: true,
+            ..ParagraphStyle::default()
+        };
+        let width = |label| {
+            renderer
+                .measure_numbering_text_plan(
+                    label,
+                    &style,
+                    NumberingTextContext {
+                        margin_line_number: false,
+                        paragraph_style: Some(&paragraph_style),
+                        suffix_space: false,
+                        following_grapheme: None,
+                    },
+                )
+                .unwrap()
+        };
+        let parts = width("第") + width("1") + width("条");
+        assert!((width("第1条") - parts).abs() < 1e-9);
+    }
+
     #[test]
     fn numbering_space_suffix_paints_in_hansi_font_with_following_tracking() {
         use jade_painter::recording::Op;
@@ -82919,6 +83087,59 @@ mod tests {
         assert_eq!(serde_json::to_value(&document).unwrap(), original);
     }
 
+    /// Word for Mac 16.114: a balanced space that opens a paragraph or stands
+    /// beside a field is half an em although its neighbours are single-byte.
+    #[test]
+    fn mac_balanced_spaces_open_a_paragraph_and_flank_a_field_at_half_an_em() {
+        let _platform = RestoreWordPlatform::mac();
+        for (balance, wide) in [(true, 7.0), (false, 3.63671875)] {
+            let mut document = note_test_document();
+            document
+                .east_asian_line_breaking
+                .balance_single_byte_double_byte_width = balance;
+            let paragraph = document.body.as_mut().unwrap().elements[1]
+                .as_paragraph_mut()
+                .unwrap();
+            let mut page = note_test_run("", None);
+            page.field = Some(RunField {
+                word_mac_body_result: None,
+                kind: RunFieldKind::PageNumber,
+                source_field_id: None,
+                cached_text: None,
+                resolved_value: None,
+            });
+            paragraph.runs = vec![
+                note_test_run(" A - ", None),
+                page,
+                note_test_run(" - B", None),
+            ];
+            for run in &mut paragraph.runs {
+                run.properties = Some(RunProperties {
+                    font_size: Some(10.5),
+                    font_family: Some(Rc::from("Yu Mincho")),
+                    ..Default::default()
+                });
+            }
+            let (mut renderer, _) = recording_renderer();
+            renderer.render(&document, &Options::default()).unwrap();
+            let snapshot = renderer.capture_full_layout_debug().unwrap();
+            let line = snapshot
+                .body_lines
+                .iter()
+                .find(|line| line.text.contains("A -"))
+                .unwrap();
+            let widths: Vec<_> = line
+                .fragments
+                .iter()
+                .flat_map(|fragment| &fragment.glyphs)
+                .filter(|glyph| glyph.text == " ")
+                .map(|glyph| glyph.width)
+                .collect();
+            let narrow = 3.63671875;
+            assert_eq!(widths, [wide, narrow, wide, wide, narrow], "{}", line.text);
+        }
+    }
+
     #[test]
     fn automatic_note_separator_has_a_distinct_wrap_cache_key() {
         let ordinary = ParagraphStyle::default();
@@ -89301,6 +89522,137 @@ mod tests {
         assert!(renderer.auxiliary_story_debug_lines().is_empty());
     }
 
+    /// Word for Mac 16.114, `第%1条` at 10.5pt under a tracked deletion of the
+    /// numbered paragraph above: the superseded number runs straight into the
+    /// new one, and the deleted paragraph's text stands where it would have.
+    #[test]
+    fn mac_tracked_deletion_adds_no_gap_after_numbering_labels() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        use jade_painter::recording::Op;
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        let numbered = |mark: &str, run: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{mark}</w:pPr>{run}</w:p>"#
+            )
+        };
+        let deleted = numbered(
+            r#"<w:rPr><w:del w:id="1" w:author="Alice"/></w:rPr>"#,
+            r#"<w:del w:id="2" w:author="Alice"><w:r><w:delText>gone</w:delText></w:r></w:del>"#,
+        );
+        let kept = numbered("", "<w:r><w:t>kept</w:t></w:r>");
+        let parse = |body: &str| {
+            jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+                ))
+                .unwrap()
+        };
+        for suffix in ["space", "nothing"] {
+            let numbering = NumberingPart::from_xml(&format!(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/>
+                <w:numFmt w:val="decimal"/><w:lvlText w:val="No%1"/><w:suff w:val="{suffix}"/></w:lvl></w:abstractNum>
+                <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ))
+            .unwrap();
+            let text_starts = |platform, body: &str| {
+                set_word_layout_platform(platform);
+                let (mut renderer, painter) = recording_renderer();
+                let document = parse(body);
+                let mut counter = NumberingCounter::new();
+                let mut offsets = HashMap::new();
+                for (index, element) in document.body.as_ref().unwrap().elements.iter().enumerate()
+                {
+                    renderer
+                        .render_paragraph_with_numbering(
+                            element.as_paragraph().unwrap(),
+                            &Options {
+                                render_changes: true,
+                                ..Default::default()
+                            },
+                            Some(&numbering),
+                            &mut counter,
+                            &mut offsets,
+                            index,
+                            index,
+                            index,
+                        )
+                        .unwrap();
+                }
+                painter
+                    .ops()
+                    .into_iter()
+                    .filter_map(|op| match op {
+                        Op::FillText(text, x, _) if text.starts_with(['g', 'k']) => Some(x),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mac = WordLayoutPlatform::Mac;
+            let plain = text_starts(mac, &kept)[0];
+            let tracked = text_starts(mac, &format!("{deleted}{kept}"));
+            assert!(
+                (tracked[0] - plain).abs() < 0.01,
+                "{suffix}: {tracked:?} {plain}"
+            );
+            let windows = text_starts(WordLayoutPlatform::Windows, &format!("{deleted}{kept}"));
+            assert!(
+                (windows[0] - tracked[0] - 8.0).abs() < 0.01,
+                "{suffix}: {windows:?}"
+            );
+            assert!(
+                tracked[1] < windows[1] - 3.9,
+                "{suffix}: {tracked:?} {windows:?}"
+            );
+        }
+    }
+
+    /// Word for Mac 16.114, all markup: an item whose mark is deleted stops
+    /// counting even with text left in it, and one whose text alone is deleted
+    /// keeps its number.
+    #[test]
+    fn mac_markup_counts_list_items_by_their_paragraph_mark() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        let paragraph = |mark: &str, run: &str| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:rPr>{mark}</w:rPr></w:pPr>{run}</w:p></w:body></w:document>"#
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            document.body.unwrap().elements[0]
+                .as_paragraph()
+                .unwrap()
+                .clone()
+        };
+        let mark_deleted = paragraph(
+            r#"<w:del w:id="1" w:author="Alice"/>"#,
+            "<w:r><w:t>left</w:t></w:r>",
+        );
+        let text_deleted = paragraph(
+            "",
+            r#"<w:del w:id="1" w:author="Alice"><w:r><w:delText>gone</w:delText></w:r></w:del>"#,
+        );
+        let markup = Options {
+            render_changes: true,
+            ..Default::default()
+        };
+        let loses =
+            CanvasRenderer::<jade_painter::recording::RecordingPainter>::paragraph_loses_its_number;
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert!(loses(&mark_deleted, &markup));
+        assert!(!loses(&text_deleted, &markup));
+        assert!(loses(&text_deleted, &Options::default()));
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert!(!loses(&mark_deleted, &markup));
+        assert!(loses(&text_deleted, &markup));
+    }
+
     #[test]
     fn deleted_numbering_history_is_drawn_only_in_markup_without_changing_current_properties() {
         use jade_painter::recording::Op;
@@ -89629,6 +89981,79 @@ mod tests {
             }
         }
         document
+    }
+
+    /// Word for Mac 16.114 centres a page number framed as its フッター command
+    /// writes it on the line of the paragraph after it, so the footer is one
+    /// line tall.
+    #[test]
+    fn mac_framed_footer_paragraph_shares_the_line_after_it() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let _platform = RestoreWordPlatform(word_layout_platform());
+        let frame = ParagraphFrame {
+            x_align: Some(FrameAlign::Center),
+            y_twips: Some(1),
+            h_anchor: Some(FrameAnchor::Margin),
+            v_anchor: Some(FrameAnchor::Text),
+            wrap: Some(FrameWrap::Around),
+            ..ParagraphFrame::default()
+        };
+        let mut footer = framed_paragraph_document(frame, "After").body.unwrap();
+        footer.elements.remove(1);
+        let mut page = note_test_run("", None);
+        page.field = Some(RunField {
+            word_mac_body_result: None,
+            kind: RunFieldKind::PageNumber,
+            source_field_id: None,
+            cached_text: None,
+            resolved_value: None,
+        });
+        footer.elements[0].as_paragraph_mut().unwrap().runs =
+            vec![note_test_run("- ", None), page, note_test_run(" -", None)];
+        let footer = Rc::new(footer);
+        let settings = jade_docx_reader::document::PageSettings {
+            width: Some(400.0),
+            height: Some(500.0),
+            ..Default::default()
+        };
+        let mut document = doc_with_paragraph_texts(&["Body"]);
+        document
+            .east_asian_line_breaking
+            .balance_single_byte_double_byte_width = true;
+        document.page_settings = Some(settings.clone());
+        document.default_section = Some(SectionProperties {
+            page_settings: Some(settings),
+            ..Default::default()
+        });
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            let (mut renderer, _painter) = recording_renderer();
+            renderer.pageless_mode = false;
+            renderer.set_header_footer_bodies(
+                None,
+                Some(Rc::clone(&footer)),
+                None,
+                None,
+                None,
+                None,
+            );
+            let mut options = Options::default();
+            options.set_pageless(false);
+            renderer.render(&document, &options).unwrap();
+            let layout = renderer.hf_story_layouts[&(0, false)].borrow();
+            let [framed, after] = [0, 1].map(|index| layout.paragraphs()[index].lines[0].clone());
+            assert_eq!(layout.paragraphs()[0].lines.len(), 1, "{platform:?}");
+            let drop = after.absolute_top - framed.absolute_top;
+            if platform == WordLayoutPlatform::Mac {
+                assert!(drop.abs() < 0.2, "{drop}");
+                assert!(framed.start_x > after.start_x + 50.0);
+            } else {
+                assert!((drop - framed.height).abs() < 0.2, "{drop}");
+                assert_eq!(framed.start_x, after.start_x);
+            }
+        }
     }
 
     fn render_framed_paragraph_document(
@@ -97914,7 +98339,7 @@ mod tests {
     /// only run is `<w:r><w:t/></w:r>` no line, like one without runs: the
     /// next continuous section starts directly below the text before it.
     #[test]
-    fn windows_section_mark_with_an_empty_run_collapses() {
+    fn section_mark_after_a_paragraph_collapses() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
@@ -97929,11 +98354,13 @@ mod tests {
             });
             std::mem::take(&mut body.elements)
         };
-        assert!(windows_section_mark_collapses(&elements(""), 0, 1));
-        assert!(!windows_section_mark_collapses(&elements("x"), 0, 1));
-        assert!(!windows_section_mark_collapses(&elements(""), 1, 1));
+        assert!(section_mark_collapses(&elements(""), 0, 1));
+        assert!(!section_mark_collapses(&elements("x"), 0, 1));
+        assert!(!section_mark_collapses(&elements(""), 1, 1));
+        let mut without_runs = elements("");
+        without_runs[1].as_paragraph_mut().unwrap().runs.clear();
         set_word_layout_platform(WordLayoutPlatform::Mac);
-        assert!(!windows_section_mark_collapses(&elements(""), 0, 1));
+        assert!(section_mark_collapses(&without_runs, 0, 1));
     }
 
     #[test]

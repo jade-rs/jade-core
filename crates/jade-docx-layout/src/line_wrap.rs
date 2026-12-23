@@ -350,7 +350,9 @@ pub struct ParagraphStyle {
     pub automatic_note_separator_offset: Option<usize>,
     /// Windows' balanced cell for an explicitly matched proportional run.
     pub windows_note_separator_uses_font_average: bool,
-    /// Logical UTF-8 offsets of authored ASCII spaces after inline note marks.
+    /// Logical UTF-8 offsets of authored ASCII spaces after inline note marks,
+    /// and of those Word for Mac balances although no East Asian neighbour
+    /// asks for it: a paragraph's first character and spaces beside a field.
     pub inline_note_separator_offsets: Vec<usize>,
     pub east_asian_advance_scale: f64,
     /// Whether glyphs set in a face Word's metrics are known for take Word's
@@ -631,7 +633,18 @@ impl ParagraphStyle {
 
     /// Generated numbering retains grid and boundary spacing, but Word does
     /// not widen its ASCII digits/symbols with the body's balanced-SBCS rule.
-    pub fn for_numbering_marker(&self) -> Cow<'_, Self> {
+    pub fn for_numbering_marker(&self, label: &str) -> Cow<'_, Self> {
+        // Word for Mac leaves a generated label's East Asian text and digits
+        // unspaced: `第1条` is 2.5em wide, where the same typed text takes 3em.
+        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+            if label.is_ascii() {
+                return Cow::Borrowed(self);
+            }
+            let mut marker = self.clone();
+            marker.east_asian_rules.auto_space_de = Some(false);
+            marker.east_asian_rules.auto_space_dn = Some(false);
+            return Cow::Owned(marker);
+        }
         if !self.enable_line_break_rules
             || !self.east_asian_rules.balance_single_byte_double_byte_width
             || !crate::line_metrics::word_widens_balanced_single_byte_glyphs(self.word_platform)
@@ -1373,6 +1386,14 @@ impl ParagraphStyle {
         // Word-compatible default: missing `w:wordWrap` behaves like ON
         // (mid-word wrapping is allowed). Only explicit false disables it.
         self.east_asian_rules.word_wrap != Some(false)
+    }
+
+    /// Word for Mac counts a line's trailing spaces towards its width only
+    /// where `w:wordWrap` is off: a right-aligned `年　月　日　` ends at the
+    /// edge with `日`, and one ideographic space before it with the setting.
+    pub fn aligns_trailing_spaces(&self) -> bool {
+        self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && self.east_asian_rules.word_wrap == Some(false)
     }
 
     /// Returns whether the paragraph enables Word's single-character
@@ -2637,23 +2658,18 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // character grid or off it, and one without: 12pt MS Mincho kana tracked
     // by -1pt are 10pt apart balanced and 11pt apart otherwise, and an 11pt
     // full-width ellipsis on a 3pt grid takes 12pt balanced and 13pt
-    // otherwise, with `w:useFELayout` or without.
+    // otherwise, with `w:useFELayout` or without. Word for Mac 16.114 agrees:
+    // balanced 10.5pt kana tracked by -0.2pt are 10.1pt apart.
     let extra_spacing = if extra_spacing != 0.0
         && full_grid_cell
         && paragraph_style.is_some_and(|style| {
-            if style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
-                (style.east_asian_rules.balance_single_byte_double_byte_width
-                    || style.doc_grid_balanced_numbering_marker)
-                    && !style.doc_grid_snap_to_chars
-            } else {
-                SNAP_TO_GRID
-                    && (style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                        || windows_fixed_cjk
-                        || (grapheme == "…" && observed_unicode_width.is_some()))
-                    && style.east_asian_rules.use_east_asian_layout
-                    && !style.doc_grid_snap_to_chars
-                    && style.doc_grid_char_space_px.is_some()
-            }
+            !style.doc_grid_snap_to_chars
+                && (style.east_asian_rules.balance_single_byte_double_byte_width
+                    || style.doc_grid_balanced_numbering_marker
+                    || (SNAP_TO_GRID
+                        && style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                        && style.east_asian_rules.use_east_asian_layout
+                        && style.doc_grid_char_space_px.is_some()))
         }) {
         extra_spacing * 2.0
     } else {
@@ -6488,7 +6504,7 @@ impl WrappedLine {
         shares
     }
 
-    /// Windows Word excludes trailing spaces even on the final line, and
+    /// Word excludes trailing spaces even on the final line. Windows Word also
     /// counts the character spacing (`w:spacing`) after the last character:
     /// a right-aligned line expanded by 1pt ends 1pt before the edge and one
     /// condensed by 1pt 1pt past it; a centred line moves by half of that.
@@ -6498,9 +6514,9 @@ impl WrappedLine {
         natural_advance: f64,
         platform: crate::line_metrics::WordLayoutPlatform,
     ) -> f64 {
-        if platform == crate::line_metrics::WordLayoutPlatform::Windows {
-            let last_character_spacing = self
-                .clusters
+        let last_character_spacing = if platform == crate::line_metrics::WordLayoutPlatform::Windows
+        {
+            self.clusters
                 .iter()
                 .rev()
                 .find(|cluster| !cluster.is_whitespace)
@@ -6511,22 +6527,12 @@ impl WrappedLine {
                 })
                 .and_then(|segment| segment.properties.as_deref())
                 .and_then(|properties| properties.char_spacing)
-                .map_or(0.0, |spacing| f64::from(spacing) * 96.0 / 72.0);
-            (natural_advance - trailing_whitespace_width(&self.clusters) + last_character_spacing)
-                .max(0.0)
+                .map_or(0.0, |spacing| f64::from(spacing) * 96.0 / 72.0)
         } else {
-            natural_advance
-        }
-    }
-
-    /// Mac Word excludes trailing spaces on soft lines of hanging paragraphs
-    /// with a rendered discretionary break.
-    pub fn soft_line_alignment_width_px(&self, natural_advance: f64) -> f64 {
-        if self.break_kind == LineBreakKind::Soft {
-            (natural_advance - trailing_whitespace_width(&self.clusters)).max(0.0)
-        } else {
-            natural_advance
-        }
+            0.0
+        };
+        (natural_advance - trailing_whitespace_width(&self.clusters) + last_character_spacing)
+            .max(0.0)
     }
 
     /// Source offset from which Word for Windows justifies this line: the
@@ -22120,7 +22126,7 @@ mod tests {
                     word_platform: platform,
                     numbering_border_box: Some((40.0, 30.0)),
                     word_grid_line_sizing: snapped
-                        .then(|| WordGridLineSizing::new(None, true, Some(&grid), None, 10.5))
+                        .then(|| WordGridLineSizing::new(None, true, Some(&grid), None))
                         .flatten(),
                     ..Default::default()
                 };
@@ -22194,7 +22200,7 @@ mod tests {
             char_space: None,
         };
         let mut style = ParagraphStyle {
-            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None, 10.5),
+            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
             word_platform: WordLayoutPlatform::Mac,
             ..Default::default()
         };
@@ -22351,7 +22357,7 @@ mod tests {
             char_space: None,
         };
         let paragraph = ParagraphStyle {
-            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None, 10.5),
+            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
             ..ParagraphStyle::default()
         };
         let text = "\u{fffc}";
@@ -22621,7 +22627,7 @@ mod tests {
             char_space: None,
         };
         let paragraph = ParagraphStyle {
-            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None, 10.5),
+            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
             ..ParagraphStyle::default()
         };
         assert_eq!(
@@ -28826,13 +28832,13 @@ mod tests {
             );
             assert_eq!(
                 lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Mac),
-                4.0 + trailing
+                4.0
             );
         }
     }
 
     #[test]
-    fn windows_alignment_excludes_trailing_spaces_and_preserves_mac_width() {
+    fn alignment_excludes_trailing_spaces() {
         use crate::line_metrics::WordLayoutPlatform;
         let ctx = TestContext::new(2.0);
         let text = "AB  ";
@@ -28847,14 +28853,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lines.len(), 1);
-        assert_eq!(
-            lines[0].alignment_width_px(8.0, WordLayoutPlatform::Windows),
-            4.0
-        );
-        assert_eq!(
-            lines[0].alignment_width_px(8.0, WordLayoutPlatform::Mac),
-            8.0
-        );
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            assert_eq!(lines[0].alignment_width_px(8.0, platform), 4.0);
+        }
     }
 
     #[test]
@@ -36234,7 +36235,7 @@ mod tests {
             ..ParagraphStyle::default()
         };
         style.east_asian_rules.balance_single_byte_double_byte_width = true;
-        let marker = style.for_numbering_marker().into_owned();
+        let marker = style.for_numbering_marker("1.").into_owned();
         assert!(
             !marker
                 .east_asian_rules

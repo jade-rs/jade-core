@@ -383,7 +383,12 @@ impl LineLayout {
         let alignment_width = if !matches!(align, TextAlign::Left) && hanging_width == 0.0 {
             jade_docx_layout::line_wrap::soft_line_alignment_width_px(
                 self.visual_width,
-                self.break_kind,
+                // Word for Mac leaves the spaces that end a paragraph out too.
+                if mac {
+                    LineBreakKind::Soft
+                } else {
+                    self.break_kind
+                },
                 self.glyphs.iter().rev().map(|glyph| {
                     let text = glyph
                         .start
@@ -397,6 +402,23 @@ impl LineLayout {
         } else {
             self.visual_width
         };
+        self.start_x_for_width(
+            cell_start,
+            content_width,
+            align,
+            alignment_width,
+            hanging_width,
+        )
+    }
+
+    fn start_x_for_width(
+        &self,
+        cell_start: f64,
+        content_width: f64,
+        align: TextAlign,
+        alignment_width: f64,
+        hanging_width: f64,
+    ) -> f64 {
         let remaining = (content_width - self.left_inset - self.right_inset - alignment_width)
             .max(-hanging_width);
         cell_start
@@ -602,6 +624,8 @@ pub(super) struct CellParagraph {
     line_height: f64,
     /// Authored fixed pitch also applies to inline pictures and page fragments.
     exact_line_spacing: bool,
+    /// [`ParagraphStyle::aligns_trailing_spaces`]
+    aligns_trailing_spaces: bool,
     // Keep uncommon column geometry out of every cached paragraph.
     vertical_layout: Option<Box<VerticalTextLayout>>,
     /// Byte boundary already painted by an earlier page of this paragraph.
@@ -677,6 +701,20 @@ impl CellParagraph {
         line.advance(self.line_height, self.exact_line_spacing)
     }
 
+    fn line_start_x(
+        &self,
+        line: &LineLayout,
+        cell_start: f64,
+        content_width: f64,
+        align: TextAlign,
+    ) -> f64 {
+        if self.aligns_trailing_spaces {
+            line.start_x_for_width(cell_start, content_width, align, line.visual_width, 0.0)
+        } else {
+            line.aligned_start_x(cell_start, content_width, align)
+        }
+    }
+
     /// The height of `lines` laid out in this paragraph.
     fn lines_height(&self, lines: &[LineLayout]) -> f64 {
         lines.iter().map(|line| self.line_advance(line)).sum()
@@ -708,6 +746,7 @@ impl CellParagraph {
             height,
             line_height: self.line_height,
             exact_line_spacing: self.exact_line_spacing,
+            aligns_trailing_spaces: self.aligns_trailing_spaces,
             vertical_layout: self.vertical_layout.clone(),
             segment_start,
             keep_lines: self.keep_lines,
@@ -2333,12 +2372,8 @@ impl LayoutConfig {
         if let Some(numbering) = self.paragraph_numbering(paragraph) {
             return (numbering.left_inset, numbering.style.clone());
         }
-        let authored = paragraph
-            .properties
-            .as_ref()
-            .and_then(|properties| properties.snap_to_grid);
-        let enabled = jade_docx_layout::line_metrics::resolve_effective_snap_to_grid(
-            authored,
+        let enabled = jade_docx_layout::line_metrics::resolve_paragraph_snap_to_grid(
+            paragraph.properties.as_ref(),
             self.document_snap_to_grid_default,
             self.doc_grid.as_ref(),
         );
@@ -2428,18 +2463,6 @@ impl LayoutConfig {
                 self.doc_grid.as_ref(),
             )
         {
-            let base_size = paragraph
-                .runs
-                .iter()
-                .filter(|run| !run.suppresses_line_height_contribution())
-                .filter_map(|run| run.properties.as_ref().and_then(|props| props.font_size))
-                .reduce(f32::max)
-                .or_else(|| {
-                    self.styles_part
-                        .as_ref()
-                        .and_then(|styles| styles.doc_default_font_size())
-                })
-                .unwrap_or(12.0);
             style.word_grid_line_sizing = jade_docx_layout::line_metrics::WordGridLineSizing::new(
                 paragraph
                     .properties
@@ -2448,7 +2471,6 @@ impl LayoutConfig {
                 enabled,
                 self.doc_grid.as_ref(),
                 None,
-                base_size,
             );
         }
         if enabled
@@ -3249,10 +3271,6 @@ where
             spacing_grid_pitch_pt: doc_grid_line_unit_pitch_pt(
                 self.current_doc_grid.as_ref(),
                 Some(section_height),
-                self.styles_part
-                    .as_ref()
-                    .and_then(|styles| styles.doc_default_font_size())
-                    .unwrap_or(10.5),
             ),
             styles_part: self.styles_part.clone(),
             theme_part: self.theme_part.clone(),
@@ -3539,10 +3557,6 @@ where
                     ((self.page_height - self.margin_top - self.margin_bottom) * 72.0 / 96.0)
                         as f32,
                 ),
-                self.styles_part
-                    .as_ref()
-                    .and_then(|styles| styles.doc_default_font_size())
-                    .unwrap_or(10.5),
             ),
             styles_part: self.styles_part.clone(),
             theme_part: self.theme_part.clone(),
@@ -6993,7 +7007,8 @@ where
                         for (line_index, line) in paragraph.lines.iter().enumerate() {
                             let line_height = paragraph.line_advance(line);
                             let line_top = text_y;
-                            let text_x = line.aligned_start_x(
+                            let text_x = paragraph.line_start_x(
+                                line,
                                 x_start + pad_left,
                                 cell_width - pad_horizontal,
                                 align,
@@ -8375,7 +8390,8 @@ where
                 for (line_index, line) in paragraph.lines.iter().enumerate() {
                     let line_height = paragraph.line_advance(line);
                     let line_top = text_y;
-                    let text_x = line.aligned_start_x(
+                    let text_x = paragraph.line_start_x(
+                        line,
                         x_start + pad_left,
                         cell_width - pad_horizontal,
                         align,
@@ -24397,6 +24413,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
         max_line_width: max_line_width.max(line_height),
         line_height,
         exact_line_spacing: paragraph_style.exact_line_spacing,
+        aligns_trailing_spaces: paragraph_style.aligns_trailing_spaces(),
         vertical_layout: None,
         ..CellParagraph::default()
     };
@@ -28793,7 +28810,7 @@ mod tests {
         };
         let mut style = ParagraphStyle {
             word_east_asian_font_line_box: true,
-            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None, 10.5),
+            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
             ..Default::default()
         };
         let layout = |line: &WrappedLine, style: &ParagraphStyle| {
@@ -28879,7 +28896,7 @@ mod tests {
         wrapped.clusters[0].layout.as_mut().unwrap().font_descent = Some(4.0);
         style.word_grid_line_sizing = None;
         assert_eq!(layout(&wrapped, &style), Some(12.0));
-        style.word_grid_line_sizing = WordGridLineSizing::new(None, true, Some(&grid), None, 10.5);
+        style.word_grid_line_sizing = WordGridLineSizing::new(None, true, Some(&grid), None);
         wrapped.clusters[0].layout.as_mut().unwrap().font_descent = None;
         assert_eq!(
             layout(&wrapped, &style),
@@ -29458,7 +29475,7 @@ mod tests {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
-        let line = LineLayout {
+        let mut line = LineLayout {
             hyphen: None,
             tab_leaders: None,
             min_advance: 0.0,
@@ -29517,6 +29534,18 @@ mod tests {
         assert_eq!(windows_caret, 68.0);
         assert_eq!(line.visual_width, 23.0);
         assert_eq!(line.glyphs[2].width, 3.0);
+
+        // Word for Mac 16.114 leaves them out of a paragraph's last line as
+        // well, unless the paragraph turns `w:wordWrap` off.
+        line.break_kind = LineBreakKind::ParagraphEnd;
+        let mut paragraph = CellParagraph::default();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let last_line = paragraph.line_start_x(&line, 5.0, 100.0, TextAlign::Right);
+        paragraph.aligns_trailing_spaces = true;
+        let word_wrap_off = paragraph.line_start_x(&line, 5.0, 100.0, TextAlign::Right);
+        set_word_layout_platform(previous);
+        assert_eq!(last_line, 85.0);
+        assert_eq!(word_wrap_off, 82.0);
     }
 
     #[test]

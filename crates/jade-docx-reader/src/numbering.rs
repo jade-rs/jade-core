@@ -1181,18 +1181,19 @@ impl NumberingPart {
                         if counters.counter_value(num_id, placeholder_level).is_none()
                             && self.get_level_info(num_id, placeholder_level).is_some()
                         {
-                            // In Word for Windows a level whose start
-                            // override is still unused shows the shared
-                            // list's value when it has one.
-                            value = (start_override_joins_shared_list()
-                                && self.has_start_override(num_id, placeholder_level))
-                            .then(|| {
-                                counters
-                                    .shared_value(self.abstract_num_id(num_id)?, placeholder_level)
-                            })
-                            .flatten()
-                            .or_else(|| self.start_value(num_id, placeholder_level))
-                            .unwrap_or(1);
+                            // A level whose start override is still unused
+                            // shows the shared list's value when it has one.
+                            value = self
+                                .has_start_override(num_id, placeholder_level)
+                                .then(|| {
+                                    counters.shared_value(
+                                        self.abstract_num_id(num_id)?,
+                                        placeholder_level,
+                                    )
+                                })
+                                .flatten()
+                                .or_else(|| self.start_value(num_id, placeholder_level))
+                                .unwrap_or(1);
                         }
                         if let Some(offsets) = offsets {
                             if let Some(level_offsets) = offsets.get(num_id) {
@@ -1598,14 +1599,9 @@ impl NumberingCounter {
                 // An overridden level restarts this num alone; seeding it
                 // must not move the definition's shared list (a num that
                 // restarts chapter 7 but only numbers articles leaves the
-                // chapters where they were). In Word for Windows it stays
-                // unused until the num numbers it, and a label that names it
-                // shows the shared list.
-                if let Some(start) = level_override.and_then(|value| value.start) {
-                    if !start_override_joins_shared_list() {
-                        concrete[index] = Some(start);
-                    }
-                } else {
+                // chapters where they were). It stays unused until the num
+                // numbers it, and a label that names it shows the shared list.
+                if level_override.is_none_or(|value| value.start.is_none()) {
                     concrete[index] = Some(shared[index].unwrap_or_else(|| {
                         abstract_level.and_then(|level| level.start).unwrap_or(1)
                     }));
@@ -2469,19 +2465,17 @@ mod tests {
         let state = counter.state_for("a", "0");
         counter.initialize_ancestor_levels(Some(&numbering), "a", 2);
         assert!(counter.matches_state("a", "0", &state));
-        // Word for Windows 16.0.19127: the overridden level stays unused
-        // until the num numbers it, and then starts at the override.
+        // Word for Windows 16.0.19127 and Word for Mac 16.114: the overridden
+        // level stays unused until the num numbers it, and then starts at the
+        // override.
         use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
-        for (platform, seeded, next) in [
-            (WordLayoutPlatform::Mac, Some(9), 10),
-            (WordLayoutPlatform::Windows, None, 9),
-        ] {
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
             set_word_layout_platform(platform);
             let mut counter = counter.clone();
             counter.initialize_ancestor_levels(Some(&numbering), "b", 2);
-            assert_eq!(counter.counter_value("b", 0), seeded, "{platform:?}");
+            assert_eq!(counter.counter_value("b", 0), None, "{platform:?}");
             assert_eq!(counter.counter_value("b", 1), Some(7), "{platform:?}");
-            assert_eq!(counter.increment("b", "0", 0, Some(9), true), next);
+            assert_eq!(counter.increment("b", "0", 0, Some(9), true), 9);
         }
     }
 
@@ -3439,8 +3433,16 @@ mod tests {
             &over(2, 0, 5),
             &[("1", 0), ("1", 0), ("2", 0), ("1", 0), ("2", 0)],
         );
+        // Until it numbers the overridden level, its labels show the shared
+        // list there too (Word for Mac 16.114).
+        let unused_parent = labels(
+            "%1.%2)",
+            &over(2, 0, 1),
+            &[("1", 0), ("1", 1), ("1", 0), ("2", 1), ("2", 0)],
+        );
         set_word_layout_platform(WordLayoutPlatform::Windows);
         assert_eq!(mac, ["1.", "2.", "5.", "6.", "6."]);
+        assert_eq!(unused_parent, ["1.", "1.a)", "2.", "2.a)", "1."]);
     }
 }
 

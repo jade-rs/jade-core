@@ -170,7 +170,7 @@ mod tests {
         };
         let style = ParagraphStyle {
             word_platform: WordLayoutPlatform::Windows,
-            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None, 12.0),
+            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
             ..Default::default()
         };
         let text = "ab\ncd";
