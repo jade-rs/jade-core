@@ -15087,6 +15087,7 @@ where
                 &mut self.deferred_cached_draw_commands,
                 self.use_selection_overlay,
             );
+            self.invalidate_context_state_tracking();
         }
         Ok(())
     }
@@ -22188,6 +22189,7 @@ where
                     self.use_selection_overlay,
                 )
                 .map_err(PainterError::into_js_value)?;
+                self.invalidate_context_state_tracking();
             }
             self.render_footer_simple()?;
             // A footnote still continuing after the last body page gets pages
@@ -24935,11 +24937,17 @@ where
             body_element_index,
             section_index,
         );
-        if std::mem::take(&mut self.paragraph_replayed) && options.any_formatting_marks() {
-            // A replayed paragraph commits its lines on this page as a
-            // painted one does (see `note_mid_page_section_line`). Replays
-            // that hide marks keep the behaviour they have always had.
-            self.note_mid_page_section_line(self.active_section_index);
+        if std::mem::take(&mut self.paragraph_replayed) {
+            // The replay set its own fonts and colours on the painter. Without
+            // this, the next painted paragraph trusts the ones set before it,
+            // and a list number takes the colour of the paragraph mark above.
+            self.invalidate_context_state_tracking();
+            if options.any_formatting_marks() {
+                // A replayed paragraph commits its lines on this page as a
+                // painted one does (see `note_mid_page_section_line`). Replays
+                // that hide marks keep the behaviour they have always had.
+                self.note_mid_page_section_line(self.active_section_index);
+            }
         }
         result
     }
@@ -68911,6 +68919,53 @@ mod tests {
             glyphs.len() > 1 && wrong.is_empty(),
             "glyphs drawn outside the run font {run_font:?}: {wrong:?}"
         );
+    }
+
+    #[test]
+    fn a_paragraph_painted_after_a_replayed_one_keeps_its_own_colour() {
+        use jade_painter::recording::Op;
+        // Paged: a pageless host re-activates its canvas per line, which
+        // resets the tracker and hides the leak.
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(NonCanvasHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        let document = doc_with_paragraph_texts(&["first", "second", "third"]);
+        let options = Options {
+            show_formatting_marks: true,
+            ..Options::default()
+        };
+        let text_colours = |ops: Vec<Op>| {
+            let mut fill = String::new();
+            let mut saved = Vec::new();
+            let mut drawn = Vec::new();
+            for op in ops {
+                match op {
+                    Op::Save => saved.push(fill.clone()),
+                    Op::Restore => fill = saved.pop().unwrap_or_default(),
+                    Op::SetFillStyle(value) => fill = value,
+                    Op::FillText(text, _, _) if text != "↵" => drawn.push((text, fill.clone())),
+                    _ => {}
+                }
+            }
+            drawn
+        };
+        renderer.render(&document, &options).expect("first render");
+        let expected = text_colours(painter.ops());
+        assert!(!expected.is_empty());
+
+        // Paint the first and third paragraphs, and replay the second.
+        renderer.invalidate_paragraph_render_cache_indices(&[0, 2]);
+        renderer.reset_paragraph_render_cache_stats();
+        renderer.mark_full_repaint();
+        painter.clear();
+        renderer.render(&document, &options).expect("mixed repaint");
+        assert!(renderer.paragraph_render_cache_stats().hits > 0);
+        assert_eq!(text_colours(painter.ops()), expected);
     }
 
     #[test]
