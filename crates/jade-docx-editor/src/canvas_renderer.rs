@@ -13227,6 +13227,26 @@ where
         }
     }
 
+    /// Every page (0-indexed) the just-completed edit render painted whole.
+    /// Empty when it painted a band, or reported no page: only a full paint of
+    /// the edited page vouches for the others the same walk cleared and drew.
+    pub fn last_edit_fully_painted_pages(&self) -> Vec<usize> {
+        if !matches!(
+            self.last_edit_full_page_valid,
+            Some((_, EditRenderKind::Full))
+        ) {
+            return Vec::new();
+        }
+        let mut pages: Vec<usize> = self
+            .edit_render_painted_pages
+            .iter()
+            .map(|page| page.saturating_sub(1))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
     fn record_edit_render_page(
         &mut self,
         edited_paragraph: Option<usize>,
@@ -95399,6 +95419,13 @@ mod tests {
             Some((3, EditRenderKind::Full)),
             "the forced full repaint validates the edited paragraph's page"
         );
+
+        renderer.edit_render_painted_pages.extend([5, 4]);
+        assert_eq!(renderer.last_edit_fully_painted_pages(), [3, 4]);
+        renderer.last_edit_full_page_valid = Some((3, EditRenderKind::Band));
+        assert!(renderer.last_edit_fully_painted_pages().is_empty());
+        renderer.last_edit_full_page_valid = None;
+        assert!(renderer.last_edit_fully_painted_pages().is_empty());
     }
 
     #[test]

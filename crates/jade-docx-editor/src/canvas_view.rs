@@ -9035,6 +9035,12 @@ impl OffscreenDocumentView {
         });
         Reflect::set(result, &JsValue::from_str("editRenderedPageIndex"), &page)?;
         Reflect::set(result, &JsValue::from_str("editRenderKind"), &kind)?;
+        let painted: Array = renderer
+            .last_edit_fully_painted_pages()
+            .into_iter()
+            .map(|page| JsValue::from_f64(page as f64))
+            .collect();
+        Reflect::set(result, &JsValue::from_str("editPaintedPages"), &painted)?;
         Ok(())
     }
 
@@ -12345,6 +12351,10 @@ impl OffscreenDocumentView {
 
         {
             let mut renderer = self.renderer.borrow_mut();
+            // Enter moves every line below it, which a band would leave where
+            // it was: list items and table cells took one, and their page was
+            // then painted again. The terminal band below is still allowed.
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
             if let Some(band) = terminal_band {
                 renderer.set_incremental_dirty_from(dirty_from);
                 Self::prepare_lazy_trailing_paragraph_edit(
