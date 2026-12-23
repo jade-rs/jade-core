@@ -18,7 +18,7 @@
 
 use futures::executor::block_on;
 use jade_docx_editor::canvas_renderer::CanvasRenderer;
-use jade_docx_editor::commands::{CommandExecutor, HistoryRenderFootprint};
+use jade_docx_editor::commands::{CommandContext, CommandExecutor, HistoryRenderFootprint};
 use jade_docx_editor::headless_api::{
     apply_headless_commands_to_document, apply_headless_commands_with_executor_to_document,
 };
@@ -55,8 +55,8 @@ fn keystrokes() -> usize {
         .unwrap_or(KEYSTROKES)
 }
 
-/// The scenarios, in report order. `keystroke-band` is a diagnostic: the
-/// workflow reports it in its own step, outside the frozen per-case gate of
+/// The scenarios, in report order. `keystroke-band`, `enter` and `enter-undo`
+/// are diagnostics: the workflow reports them in their own step, outside the frozen per-case gate of
 /// `scripts/perf/check_regressions.py`.
 pub const SCENARIOS: &[&str] = &[
     "load",
@@ -65,6 +65,8 @@ pub const SCENARIOS: &[&str] = &[
     "keystroke",
     "keystroke-marks",
     "keystroke-band",
+    "enter",
+    "enter-undo",
     "export",
 ];
 
@@ -357,6 +359,50 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
             });
             result?;
         }
+        "enter" | "enter-undo" => {
+            // The edit alone, without its repaint: splitting a paragraph and
+            // putting it back, which update the paragraph list.
+            let mut model = load(&bytes, options)?;
+            let paragraph = (6..model.paragraph_count())
+                .chain(0..6)
+                .find(|&index| {
+                    model.is_top_level_body_paragraph_surface(index)
+                        && model.paragraph(index).is_some_and(|paragraph| {
+                            paragraph.runs.iter().any(|run| !run.text.is_empty())
+                        })
+                })
+                .ok_or("no body paragraph with text")?;
+            let mut executor = CommandExecutor::new();
+            let mut selection = None;
+            let paragraphs = model.paragraph_count();
+            for _ in 0..keystrokes() {
+                let mut split = Ok(());
+                let mut enter = || split = press_enter(&mut model, paragraph, &mut executor);
+                if scenario == "enter" {
+                    timed_region(&mut enter);
+                } else {
+                    enter();
+                }
+                split?;
+                if model.paragraph_count() != paragraphs + 1 {
+                    return Err("Enter did not add a paragraph".into());
+                }
+                let mut undone = Ok(false);
+                let mut undo = || {
+                    undone = executor.undo(&mut CommandContext::new(&mut model, &mut selection));
+                };
+                if scenario == "enter-undo" {
+                    timed_region(&mut undo);
+                } else {
+                    undo();
+                }
+                if !undone.map_err(|err| format!("undo: {err:?}"))?
+                    || model.paragraph_count() != paragraphs
+                {
+                    return Err("Undo did not rejoin the paragraph".into());
+                }
+            }
+        }
         "export" => {
             // An edited document, so the writer serialises the main part
             // instead of copying it through untouched.
@@ -373,6 +419,27 @@ pub fn run(scenario: &str, fixture: &Path) -> Result<(), String> {
         other => return Err(format!("unknown scenario {other:?}; known: {SCENARIOS:?}")),
     }
     Ok(())
+}
+
+fn press_enter(
+    model: &mut WordDocument,
+    paragraph: usize,
+    executor: &mut CommandExecutor,
+) -> Result<(), String> {
+    apply_headless_commands_with_executor_to_document(
+        model,
+        executor,
+        None,
+        &HeadlessEditRequest {
+            commands: vec![HeadlessCommand::InsertParagraphBreak {
+                paragraph,
+                offset: 0,
+                count: 1,
+            }],
+        },
+    )
+    .map(|_| ())
+    .map_err(|err| format!("insert paragraph break: {err:?}"))
 }
 
 fn insert_text(model: &mut WordDocument, paragraph: usize) -> Result<(), String> {
