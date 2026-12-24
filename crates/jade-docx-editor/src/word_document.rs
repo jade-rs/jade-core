@@ -4514,14 +4514,14 @@ impl WordDocument {
                                     });
                             }
                         }
-                        if let Some(text_box) = run.text_box.as_mut() {
+                        run.visit_box_blocks_mut(&mut |blocks| {
                             Self::resolve_package_value_fields_in_elements(
-                                &mut text_box.blocks,
+                                blocks,
                                 properties,
                                 variables,
                                 package_size_bytes,
                             );
-                        }
+                        });
                     }
                 }
                 BodyElement::Table(table) => {
@@ -4656,12 +4656,9 @@ impl WordDocument {
                 }
                 BodyElement::Paragraph(paragraph) => {
                     for run in &mut paragraph.runs {
-                        if let Some(text_box) = run.text_box.as_mut() {
-                            Self::apply_table_style_cell_margins_to_elements(
-                                &mut text_box.blocks,
-                                styles,
-                            );
-                        }
+                        run.visit_box_blocks_mut(&mut |blocks| {
+                            Self::apply_table_style_cell_margins_to_elements(blocks, styles);
+                        });
                     }
                 }
                 BodyElement::Math(_) => {}
@@ -4717,9 +4714,9 @@ impl WordDocument {
                 }
                 BodyElement::Paragraph(paragraph) => {
                     for run in &mut paragraph.runs {
-                        if let Some(text_box) = run.text_box.as_mut() {
-                            Self::apply_table_styles_to_elements(&mut text_box.blocks, styles);
-                        }
+                        run.visit_box_blocks_mut(&mut |blocks| {
+                            Self::apply_table_styles_to_elements(blocks, styles);
+                        });
                     }
                 }
                 BodyElement::Math(_) => {}
@@ -4982,13 +4979,13 @@ impl WordDocument {
         }
 
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
+            run.visit_box_blocks_mut(&mut |blocks| {
                 Self::apply_style_paragraph_defaults_to_elements(
-                    &mut text_box.blocks,
+                    blocks,
                     styles,
                     override_table_justification,
                 );
-            }
+            });
         }
     }
 
@@ -5073,9 +5070,9 @@ impl WordDocument {
         }
 
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_style_numbering_to_elements(&mut text_box.blocks, styles);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                Self::apply_style_numbering_to_elements(blocks, styles);
+            });
         }
     }
 
@@ -5249,10 +5246,9 @@ impl WordDocument {
 
         let mut fonts_changed = false;
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
-                fonts_changed |=
-                    Self::apply_run_font_defaults_to_elements(&mut text_box.blocks, styles);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                fonts_changed |= Self::apply_run_font_defaults_to_elements(blocks, styles);
+            });
 
             if !has_fallback {
                 continue;
@@ -5398,6 +5394,11 @@ impl WordDocument {
 
     fn apply_theme_to_shape_group(group: &mut RunShapeGroup, theme: &ThemePart, force: bool) {
         for shape in &mut group.children {
+            if force {
+                Self::force_apply_theme_to_elements(&mut shape.blocks.0, theme);
+            } else {
+                Self::apply_theme_to_elements(&mut shape.blocks.0, theme);
+            }
             if let Some(style) = shape.text_style.as_mut() {
                 if force || style.color.is_none() {
                     if let Some(slot) = style.theme_color.as_deref() {
@@ -9108,8 +9109,8 @@ impl WordDocument {
                 let paragraph = paragraph.as_mut();
                 for run in &mut paragraph.runs {
                     // A text box's pictures are related from the same part.
-                    if let Some(text_box) = run.text_box.as_mut() {
-                        for block in &mut text_box.blocks {
+                    run.visit_box_blocks_mut(&mut |blocks| {
+                        for block in blocks {
                             Self::resolve_images_in_element(
                                 block,
                                 doc_part,
@@ -9119,7 +9120,7 @@ impl WordDocument {
                                 convert_metafile,
                             );
                         }
-                    }
+                    });
                     if let Some(group) = run
                         .image
                         .as_mut()
@@ -9271,11 +9272,11 @@ impl WordDocument {
                         }
                     }
 
-                    if let Some(text_box) = run.text_box.as_mut() {
-                        for block in &mut text_box.blocks {
+                    run.visit_box_blocks_mut(&mut |blocks| {
+                        for block in blocks {
                             Self::resolve_hyperlinks_in_element(block, doc_part, rel_map);
                         }
-                    }
+                    });
                 }
             }
             BodyElement::Table(table) => {
@@ -44157,9 +44158,9 @@ impl WordDocument {
             if let Some(props) = run.properties.as_mut() {
                 Self::apply_theme_fonts_to_run_props(props, theme);
             }
-            if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_theme_fonts_to_blocks(&mut text_box.blocks, theme);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                Self::apply_theme_fonts_to_blocks(blocks, theme);
+            });
         }
     }
 

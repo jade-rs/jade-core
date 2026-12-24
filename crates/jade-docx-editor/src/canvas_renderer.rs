@@ -589,6 +589,8 @@ mod floating_table_wrap;
 #[cfg(test)]
 mod font_state_tests;
 #[cfg(test)]
+mod grouped_text_box_tests;
+#[cfg(test)]
 mod header_footer_story_cost_tests;
 #[cfg(test)]
 mod header_footer_story_package_tests;
@@ -1021,6 +1023,10 @@ struct TextBoxVerticalLayout {
     offset: f64,
     line_gap: f64,
 }
+
+/// Where the debug indices of grouped text boxes' paragraphs start: past any
+/// surface of the document.
+const GROUPED_TEXT_PARAGRAPH_BASE: usize = 1 << 24;
 
 fn text_box_vertical_layout(
     alignment: TextBoxVerticalAlignment,
@@ -1573,7 +1579,7 @@ fn source_shape_group_text_stories(
     stories: &mut Vec<SourceTextStoryDebugInfo>,
 ) {
     for (child_index, child) in group.children.iter().enumerate() {
-        if !child.text.is_empty() {
+        if child.has_text_story() {
             stories.push(SourceTextStoryDebugInfo {
                 paragraph_index,
                 model_paragraph_index,
@@ -1797,7 +1803,7 @@ fn blocks_contain_nested_text_box(blocks: &[BodyElement]) -> bool {
 }
 
 fn shape_group_contains_text(group: &RunShapeGroup) -> bool {
-    group.children.iter().any(|child| !child.text.is_empty())
+    group.children.iter().any(RunGroupShape::has_text_story)
         || group.groups.iter().any(shape_group_contains_text)
 }
 
@@ -43200,7 +43206,30 @@ where
             .filter(|(other, _)| *other < sequence)
             .map(|(_, content)| (content / line_height).floor())
             .sum();
-        // Isolated: the story's paragraphs are the first box's surfaces.
+        let mut cursor_y = content_top - lines_before * line_height;
+        let bottom = box_bottom.max(cursor_y + height);
+        let mut remaining_gaps = line_count.saturating_sub(1);
+        // The story's paragraphs are the first box's surfaces.
+        self.paint_without_surfaces(|renderer| {
+            renderer.render_text_box_blocks(
+                &story.blocks,
+                content_left,
+                content_right,
+                &mut cursor_y,
+                bottom,
+                TextBoxLineAdmission::Baseline,
+                &mut NumberingCounter::new(),
+                0.0,
+                &mut remaining_gaps,
+                &mut block_layout,
+            )
+        })
+        .map(|_| ())
+    }
+
+    /// Paints text whose paragraphs are not surfaces of the document: what
+    /// `paint` registers for the caret and hit testing is dropped again.
+    fn paint_without_surfaces<T>(&mut self, paint: impl FnOnce(&mut Self) -> T) -> T {
         let saved_counter = self.paragraph_counter;
         let saved_selection = std::mem::take(&mut self.selection);
         let saved_table_counter = self.table_counter;
@@ -43216,21 +43245,7 @@ where
         let saved_revisions = self.revision_debug_regions.borrow().len();
         let saved_numbering = self.numbering_debug_regions.borrow().len();
         let saved_overflows = self.line_overflow_debug_regions.borrow().len();
-        let mut cursor_y = content_top - lines_before * line_height;
-        let bottom = box_bottom.max(cursor_y + height);
-        let mut remaining_gaps = line_count.saturating_sub(1);
-        let result = self.render_text_box_blocks(
-            &story.blocks,
-            content_left,
-            content_right,
-            &mut cursor_y,
-            bottom,
-            TextBoxLineAdmission::Baseline,
-            &mut NumberingCounter::new(),
-            0.0,
-            &mut remaining_gaps,
-            &mut block_layout,
-        );
+        let result = paint(self);
         self.paragraph_counter = saved_counter;
         self.selection = saved_selection;
         self.table_counter = saved_table_counter;
@@ -43258,7 +43273,7 @@ where
         self.line_overflow_debug_regions
             .borrow_mut()
             .truncate(saved_overflows);
-        result.map(|_| ())
+        result
     }
 
     /// Flattens a text-box paragraph into the text the shared wrap engine sees
@@ -45387,12 +45402,24 @@ where
         child_height: f64,
         inset_scale_x: f64,
         inset_scale_y: f64,
+        mirrored: bool,
         source: ImageDrawSpec,
         group_path: &[usize],
         child_index: usize,
     ) -> Result<(), JsValue> {
-        if shape.text.is_empty() || shape.shape.is_line() {
+        if shape.shape.is_line() || !shape.has_text_story() {
             return Ok(());
+        }
+        if !shape.blocks.is_empty() {
+            return self.render_grouped_text_box(
+                shape,
+                (child_x, child_y, child_width, child_height),
+                (inset_scale_x, inset_scale_y),
+                mirrored,
+                source,
+                group_path,
+                child_index,
+            );
         }
 
         let content_left =
@@ -45404,8 +45431,7 @@ where
         let box_bottom =
             (child_y + child_height - shape.insets.bottom_px * inset_scale_y).max(content_top);
         // A DrawingML text body (SmartArt) carries one uniform run style and
-        // paragraph alignment; WordprocessingShape children keep the
-        // text-box defaults.
+        // paragraph alignment.
         let mut format = TextBoxParagraphFormat::default();
         let run_styles = shape
             .text_style
@@ -45493,6 +45519,145 @@ where
         Ok(())
     }
 
+    /// Lays the `w:txbxContent` of a grouped shape out in its box on the page
+    /// (`x`, `y`, width, height) like a stand-alone text box. `mirrored` tells
+    /// whether the flips around it leave a mirror image. The model has no
+    /// surfaces for its paragraphs, so they take no paragraph indices.
+    #[allow(clippy::too_many_arguments)]
+    fn render_grouped_text_box(
+        &mut self,
+        shape: &RunGroupShape,
+        (x, y, width, height): (f64, f64, f64, f64),
+        inset_scale: (f64, f64),
+        mirrored: bool,
+        source: ImageDrawSpec,
+        group_path: &[usize],
+        child_index: usize,
+    ) -> Result<(), JsValue> {
+        let mac_layout = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        // Word for Mac measures a grouped box like a stand-alone one: its text
+        // rectangle leaves room for the outline, and the group scales the box
+        // but not its insets. Windows Word is not measured yet.
+        let (preset, border, (inset_scale_x, inset_scale_y)) = if mac_layout {
+            (shape.shape, shape.border.as_ref(), (1.0, 1.0))
+        } else {
+            (TextBoxShape::Rectangle, None, inset_scale)
+        };
+        let bounds = jade_docx_layout::text_box_geometry::text_box_content_bounds(
+            preset,
+            width,
+            height,
+            TextBoxInsets {
+                left_px: shape.insets.left_px * inset_scale_x,
+                top_px: shape.insets.top_px * inset_scale_y,
+                right_px: shape.insets.right_px * inset_scale_x,
+                bottom_px: shape.insets.bottom_px * inset_scale_y,
+            },
+            border
+                .filter(|border| border.style != TextBoxBorderStyle::None)
+                .map_or(0.0, |border| {
+                    border
+                        .width_px
+                        .unwrap_or(DEFAULT_TEXT_BOX_BORDER_WIDTH_PX)
+                        .max(0.5)
+                }),
+        );
+        let (left, top) = (x + bounds.left, y + bounds.top);
+        let (right, bottom) = (x + bounds.right, y + bounds.bottom);
+        let mut layout = self.measure_text_box_blocks(
+            &shape.blocks.0,
+            left,
+            right,
+            &mut NumberingCounter::new(),
+        )?;
+        let vertical = text_box_vertical_layout(
+            shape.vertical_alignment,
+            (bottom - top).max(0.0),
+            if mac_layout {
+                layout.height
+            } else {
+                layout.height.max(TEXT_BOX_LINE_HEIGHT)
+            },
+            layout.line_count,
+        );
+        let context = self.host.painter();
+        context.save();
+        // Word for Mac never mirrors text: a flipped box reads as before, or
+        // upside down when the flip is vertical.
+        Self::apply_centered_transform(
+            &context,
+            x + width / 2.0,
+            y + height / 2.0,
+            0.0,
+            mac_layout && mirrored,
+            false,
+        )
+        .map_err(PainterError::into_js_value)?;
+        let text_color = self.resolve_text_fill_color("#000000");
+        context.set_fill_style_str(text_color.as_ref());
+        // Past the last group's, so that no two shapes share an index and none
+        // meets a surface's.
+        let first_paragraph = self.grouped_shape_text_regions.borrow().last().map_or(
+            GROUPED_TEXT_PARAGRAPH_BASE,
+            |region| {
+                region
+                    .content_paragraph_end
+                    .max(GROUPED_TEXT_PARAGRAPH_BASE)
+            },
+        );
+        let capture = self.auxiliary_story_capture_mode.enabled();
+        let page = self.current_page_number;
+        let (count, lines) = self.paint_without_surfaces(|renderer| -> Result<_, JsValue> {
+            renderer.paragraph_counter = 0;
+            renderer.render_text_box_blocks(
+                &shape.blocks.0,
+                left,
+                right,
+                &mut (top + vertical.offset),
+                bottom,
+                if mac_layout {
+                    TextBoxLineAdmission::LineTop
+                } else {
+                    TextBoxLineAdmission::Baseline
+                },
+                &mut NumberingCounter::new(),
+                vertical.line_gap,
+                &mut layout.line_count.saturating_sub(1),
+                &mut layout,
+            )?;
+            let count = renderer.paragraph_counter;
+            let lines = if capture {
+                renderer.layout_debug_lines_for(0..count)
+            } else {
+                Vec::new()
+            };
+            Ok((count, lines))
+        })?;
+        context.restore();
+        self.auxiliary_story_debug_lines
+            .extend(lines.into_iter().map(|mut line| {
+                line.paragraph += first_paragraph;
+                AuxiliaryStoryLineDebug {
+                    story: "text_box",
+                    page: line.page,
+                    line,
+                }
+            }));
+        self.grouped_shape_text_regions
+            .borrow_mut()
+            .push(GroupedShapeTextDebugInfo {
+                paragraph_index: source.paragraph_index,
+                run_index: source.run_index,
+                group_path: group_path.to_vec(),
+                child_index,
+                content_paragraph_start: first_paragraph,
+                content_paragraph_end: first_paragraph + count,
+                page,
+            });
+        Ok(())
+    }
+
     fn draw_shape_group(
         &mut self,
         group: &RunShapeGroup,
@@ -45523,6 +45688,7 @@ where
             draw_spec.y,
             draw_spec.width,
             draw_spec.height,
+            draw_spec.flip_horizontal ^ draw_spec.flip_vertical,
             draw_spec,
             &[],
         )?;
@@ -45539,12 +45705,14 @@ where
         group_y: f64,
         group_width: f64,
         group_height: f64,
+        mirrored: bool,
         source: ImageDrawSpec,
         group_path: &[usize],
     ) -> Result<(), JsValue> {
         if group.child_extent_width <= 0.0 || group.child_extent_height <= 0.0 {
             return Ok(());
         }
+        let mirrored = mirrored ^ group.flip_horizontal ^ group.flip_vertical;
         let scale_x = group_width / group.child_extent_width;
         let scale_y = group_height / group.child_extent_height;
         let context = self.host.painter();
@@ -45590,6 +45758,7 @@ where
                         nested_y,
                         nested_width,
                         nested_height,
+                        mirrored,
                         source,
                         &nested_path,
                     )?;
@@ -45711,6 +45880,7 @@ where
                 child_height,
                 scale_x * 9_525.0,
                 scale_y * 9_525.0,
+                mirrored ^ shape.flip_horizontal ^ shape.flip_vertical,
                 source,
                 group_path,
                 child_index,

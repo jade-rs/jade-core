@@ -6480,7 +6480,8 @@ impl DocumentParser {
         }
 
         let mut reader = Reader::from_str(inner_xml);
-        reader.config_mut().trim_text(true);
+        // A grouped text box's runs keep the spaces around their words.
+        reader.config_mut().trim_text(false);
         let mut buf = Vec::new();
         let mut group = RunShapeGroup::default();
         let mut current_shape: Option<RunGroupShape> = None;
@@ -6539,8 +6540,9 @@ impl DocumentParser {
                         b"w:txbxContent" | b"wp:txbxContent" if current_shape.is_some() => {
                             let inner =
                                 self.extract_inner_xml(&mut reader, element.name().as_ref())?;
-                            let (_, plain_text) = self.parse_text_box_content(&inner)?;
+                            let (blocks, plain_text) = self.parse_text_box_content(&inner)?;
                             if let Some(shape) = current_shape.as_mut() {
+                                shape.blocks = GroupedStory(blocks);
                                 shape.text = plain_text;
                             }
                             buf.clear();

@@ -15,7 +15,7 @@ const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
 
 /// A 12pt Times New Roman document on a Letter page with 1in margins, whose
 /// list 1 has `level` as the content of its first level.
-fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> {
+pub(super) fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     let part = |name: &str, kind: &str| {
         format!(
@@ -93,7 +93,7 @@ fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> 
 }
 
 /// Restores Windows, the thread's default, when a test ends or fails.
-struct Platform;
+pub(super) struct Platform;
 
 impl Drop for Platform {
     fn drop(&mut self) {

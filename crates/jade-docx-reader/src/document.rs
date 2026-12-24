@@ -2323,6 +2323,21 @@ pub struct Run {
 }
 
 impl Run {
+    /// Visits the blocks of the text box this run anchors, or of every text
+    /// box in the group it anchors. Boxes nested in those are left to `visit`.
+    pub fn visit_box_blocks_mut(&mut self, visit: &mut impl FnMut(&mut Vec<BodyElement>)) {
+        if let Some(text_box) = self.text_box.as_mut() {
+            visit(&mut text_box.blocks);
+        }
+        if let Some(group) = self
+            .image
+            .as_mut()
+            .and_then(|image| image.shape_group.as_mut())
+        {
+            group.visit_box_blocks_mut(visit);
+        }
+    }
+
     /// Plain-text snapshot of this run's saved or structurally resolved result.
     /// This does not evaluate fields that require live page geometry, and must
     /// not be used for editable paragraph offsets: computed fields occupy no
@@ -3244,6 +3259,10 @@ pub struct RunGroupShape {
     /// Plain text contained by this grouped WordprocessingShape.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The child's `w:txbxContent`, laid out like a stand-alone text box.
+    /// Empty for a DrawingML text body, which has only [`Self::text`].
+    #[serde(default, skip_serializing_if = "GroupedStory::is_empty")]
+    pub blocks: GroupedStory,
     /// Inner text margins authored on the child's `wps:bodyPr`.
     #[serde(default)]
     pub insets: TextBoxInsets,
@@ -3258,6 +3277,44 @@ pub struct RunGroupShape {
     /// A picture in the group (`pic:pic`), drawn in the child's box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Box<GroupPicture>>,
+}
+
+/// The blocks of a grouped text box. Document blocks have no equality of
+/// their own, so two stories are equal when they print the same.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct GroupedStory(pub Vec<BodyElement>);
+
+impl GroupedStory {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl PartialEq for GroupedStory {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && (self.is_empty() || format!("{:?}", self.0) == format!("{:?}", other.0))
+    }
+}
+
+impl RunGroupShape {
+    pub fn has_text_story(&self) -> bool {
+        !self.text.is_empty() || !self.blocks.is_empty()
+    }
+}
+
+impl RunShapeGroup {
+    fn visit_box_blocks_mut(&mut self, visit: &mut impl FnMut(&mut Vec<BodyElement>)) {
+        for shape in &mut self.children {
+            if !shape.blocks.is_empty() {
+                visit(&mut shape.blocks.0);
+            }
+        }
+        for group in &mut self.groups {
+            group.visit_box_blocks_mut(visit);
+        }
+    }
 }
 
 /// A grouped picture: its media relationship, the data URI loading
