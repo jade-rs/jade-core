@@ -41,18 +41,29 @@ fn stands_alone(ch: char) -> bool {
 }
 
 /// `text`'s extended grapheme clusters with their byte offsets, as
-/// `text.grapheme_indices(true)` yields them.
+/// `text.grapheme_indices(true)` yields them. Word for Mac 16.114 sets a
+/// half-width voicing mark (`ﾞ`, `ﾟ`) as a character of its own, half a cell
+/// wide, so there it stands apart from its kana.
 pub fn grapheme_indices(text: &str) -> Clusters<'_> {
     if text.chars().all(stands_alone) {
         Clusters::Chars(text, text.char_indices())
+    } else if crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Mac
+        && text.contains(HALF_WIDTH_VOICING_MARKS)
+    {
+        Clusters::SplitVoicing(text.grapheme_indices(true), None)
     } else {
         Clusters::Segmented(text.grapheme_indices(true))
     }
 }
 
+const HALF_WIDTH_VOICING_MARKS: [char; 2] = ['\u{ff9e}', '\u{ff9f}'];
+
 pub enum Clusters<'a> {
     Chars(&'a str, CharIndices<'a>),
     Segmented(GraphemeIndices<'a>),
+    /// Clusters, and the voicing mark split off the last one.
+    SplitVoicing(GraphemeIndices<'a>, Option<(usize, &'a str)>),
 }
 
 impl<'a> Iterator for Clusters<'a> {
@@ -64,6 +75,17 @@ impl<'a> Iterator for Clusters<'a> {
                 .next()
                 .map(|(index, ch)| (index, &text[index..index + ch.len_utf8()])),
             Clusters::Segmented(graphemes) => graphemes.next(),
+            Clusters::SplitVoicing(graphemes, mark) => mark.take().or_else(|| {
+                let (start, cluster) = graphemes.next()?;
+                let kana = cluster
+                    .strip_suffix(HALF_WIDTH_VOICING_MARKS)
+                    .filter(|kana| !kana.is_empty());
+                let Some(kana) = kana else {
+                    return Some((start, cluster));
+                };
+                *mark = Some((start + kana.len(), &cluster[kana.len()..]));
+                Some((start, kana))
+            }),
         }
     }
 
@@ -71,6 +93,7 @@ impl<'a> Iterator for Clusters<'a> {
         match self {
             Clusters::Chars(_, chars) => chars.size_hint(),
             Clusters::Segmented(graphemes) => graphemes.size_hint(),
+            Clusters::SplitVoicing(graphemes, _) => (graphemes.size_hint().0, None),
         }
     }
 }
@@ -90,6 +113,25 @@ mod tests {
             (0xFF00u32..=0xFFA0u32),
         ]
         .prop_filter_map("assigned", char::from_u32)
+    }
+
+    #[test]
+    fn mac_half_width_voicing_marks_are_characters_of_their_own() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        let split = |platform| {
+            set_word_layout_platform(platform);
+            let clusters: Vec<_> = grapheme_indices("ｶﾞあﾊﾟ").collect();
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            clusters
+        };
+        assert_eq!(
+            split(WordLayoutPlatform::Mac),
+            [(0, "ｶ"), (3, "ﾞ"), (6, "あ"), (9, "ﾊ"), (12, "ﾟ")]
+        );
+        assert_eq!(
+            split(WordLayoutPlatform::Windows),
+            [(0, "ｶﾞ"), (6, "あ"), (9, "ﾊﾟ")]
+        );
     }
 
     proptest! {

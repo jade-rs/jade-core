@@ -2704,7 +2704,13 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             || font_descriptor
                 .and_then(crate::line_metrics::word_fixed_east_asian_em_px)
                 .is_some_and(|em| measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX));
-    let full_grid_cell = script == ScriptCategory::EastAsia
+    // Half-width katakana counts as half-width text in Word for Mac 16.114.
+    let mac_half_width_kana = matches!(
+        grapheme.as_bytes(),
+        [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
+    ) && paragraph_style
+        .is_some_and(|style| style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac);
+    let full_grid_cell = script == ScriptCategory::EastAsia && !mac_half_width_kana
         || (observed_unicode_width.is_some() && grapheme == "…")
         || mac_full_width_symbol;
     let glyph_width = if measured_width_is_oracle {
@@ -28384,6 +28390,35 @@ mod tests {
         assert!(last[1].auto_space_leading > 0.0, "{last:?}");
     }
 
+
+    // Word for Mac 16.114, 10.5pt MS Mincho: half-width katakana takes the
+    // grid's character space as Western letters do, half of it under
+    // `w:balanceSingleByteDoubleByteWidth` and all of it otherwise.
+    #[test]
+    fn mac_half_width_katakana_takes_the_grid_space_of_a_letter() {
+        let descriptor = "10.50pt 'MS Mincho', serif";
+        let mut ctx = MinchoContext::new();
+        ctx.style = ResolvedRunStyle::new(
+            descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, false, None,
+        );
+        crate::line_metrics::set_word_layout_platform(crate::line_metrics::WordLayoutPlatform::Mac);
+        let widths = [true, false].map(|balanced| {
+            let mut style = ParagraphStyle {
+                doc_grid_char_space_px: Some(-1.0),
+                ..mac_punctuation_test_style()
+            };
+            style.east_asian_rules.balance_single_byte_double_byte_width = balanced;
+            let text = "カｶﾞ";
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 400.0).unwrap();
+            let clusters = &lines[0].clusters;
+            clusters.iter().map(|c| c.width).collect::<Vec<_>>()
+        });
+        crate::line_metrics::set_word_layout_platform(
+            crate::line_metrics::WordLayoutPlatform::Windows,
+        );
+        assert_eq!(widths, [[13.0, 6.5, 6.5], [13.0, 6.0, 6.0]]);
+    }
     #[test]
     fn mac_right_position_tab_leaves_closing_spaces_outside() {
         let paragraph = ParagraphStyle {
