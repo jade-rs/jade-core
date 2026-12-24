@@ -2615,12 +2615,11 @@ impl<P: Painter<Error: PainterError>> TableLineWrapContext<'_, P> {
         max_width: f64,
     ) -> Result<Rc<[WrappedLine]>, JsValue> {
         let mut cell_style;
-        let paragraph_style = if paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && text.contains([
-                jade_docx_reader::PAGE_BREAK_CHAR,
-                jade_docx_reader::COLUMN_BREAK_CHAR,
-            ]) {
+        // Neither platform's Word breaks a line at these inside a table cell.
+        let paragraph_style = if text.contains([
+            jade_docx_reader::PAGE_BREAK_CHAR,
+            jade_docx_reader::COLUMN_BREAK_CHAR,
+        ]) {
             cell_style = paragraph_style.clone();
             cell_style.ignore_page_and_column_breaks = true;
             &cell_style
@@ -4666,11 +4665,18 @@ where
                 bottom: requested_y + table_height,
                 prevents_overlap,
             };
-            let floor = if wrap_before_table || modern && floating_breaks && move_anchor {
-                requested_y
-            } else {
-                logical_y
-            };
+            // With no text above it on the page, Word for Mac 16.114 keeps the
+            // table where it is anchored, even above the body.
+            let nothing_above = self.column_index == 0
+                && at_table_frame_top(self)
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+            let floor =
+                if nothing_above || wrap_before_table || modern && floating_breaks && move_anchor {
+                    requested_y
+                } else {
+                    logical_y
+                };
             let resolved_y = resolve_floating_table_overlap_y(
                 requested_frame,
                 floor,
@@ -16781,9 +16787,11 @@ fn resolve_row_height(
             // rule is budgeted separately wherever the row starts a band.
             let windows = jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            // On Mac a row of nothing but continuations keeps its rule too.
+            let only_continuations = !windows && cells.iter().all(|cell| cell.skip_render);
             let minimum = cells
                 .iter()
-                .filter(|cell| !cell.skip_render)
+                .filter(|cell| !cell.skip_render || only_continuations)
                 .map(|cell| {
                     let padding = if cell_ink_projection_is_horizontal(cell.text_direction) {
                         cell.padding.vertical()
@@ -17346,7 +17354,9 @@ fn vertical_merge_edges(
 /// bottom border, also where the region goes on below and nothing is drawn:
 /// in yokohama_table a 1.5pt merged bottom border under continuations
 /// without `w:tcMar` makes each row it passes 1.25pt shorter, and 8pt of
-/// continuation bottom margin makes each row 4pt taller.
+/// continuation bottom margin makes each row 4pt taller. A row every cell of
+/// which goes on below still holds its declared bottom border: Word for Mac
+/// 16.114 sets such an 18pt row with 0.5pt borders 18.5pt tall.
 /// Returns the bordered row height and the bottom border drawn under it.
 fn mac_row_height_with_vertical_merges<'a>(
     cells: &[PreparedCell],
@@ -17358,11 +17368,12 @@ fn mac_row_height_with_vertical_merges<'a>(
     if !(0..cells.len()).any(|index| edge(index).is_some()) {
         return None;
     }
+    let every_cell_goes_on = (0..cells.len()).all(|index| edge(index) == Some(true));
     let drawn_bottom = cells
         .iter()
         .enumerate()
         .filter(|(index, cell)| match edge(*index) {
-            Some(continues) => !continues,
+            Some(continues) => !continues || every_cell_goes_on,
             None => !cell.skip_render,
         })
         .map(|(_, cell)| cell.bottom_border_extent())
@@ -18450,6 +18461,22 @@ fn normalize_border_style(style: Option<&String>) -> String {
         .unwrap_or_else(|| "single".to_string())
 }
 
+/// The width a visible border reserves. Word for Mac 16.114 draws a single
+/// border with `w:sz="0"` as a hairline that takes no room: 18pt rows with 5pt
+/// margins are 28pt apart.
+fn authored_border_width_px(kind: BorderKind, width_px: Option<f64>) -> f64 {
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    width_px
+        .filter(|width| {
+            width.is_finite()
+                && (*width > 0.0
+                    || (*width == 0.0
+                        && matches!(kind, BorderKind::Single)
+                        && word_layout_platform() == WordLayoutPlatform::Mac))
+        })
+        .unwrap_or(1.0)
+}
+
 /// Resolves the three `border-<side>-{style,width,color}` keys populated by
 /// the DOCX parser into a renderer-ready [`CellBorderSpec`], applying
 /// sensible defaults when any of them are absent.
@@ -18464,10 +18491,8 @@ fn resolve_border_spec(
     if matches!(kind, BorderKind::None) {
         return CellBorderSpec::hidden();
     }
-    let width_px = width
-        .and_then(|value| parse_length_to_px(value))
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(1.0);
+    let width_px =
+        authored_border_width_px(kind, width.and_then(|value| parse_length_to_px(value)));
     let color = color.cloned().unwrap_or_else(|| BORDER_COLOR.to_string());
     CellBorderSpec {
         kind,
@@ -18501,11 +18526,11 @@ pub(super) fn border_edge_to_spec(edge: &crate::document::BorderEdge) -> CellBor
     } else {
         1.0 / 8.0
     };
-    let width_px = edge
-        .size_eighths
-        .map(|size| points_to_px(size as f32 * points_per_unit))
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(1.0);
+    let width_px = authored_border_width_px(
+        kind,
+        edge.size_eighths
+            .map(|size| points_to_px(size as f32 * points_per_unit)),
+    );
     let color = edge
         .color
         .clone()
@@ -24358,6 +24383,17 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
                 // Word adds spare minimum height above a baseline-aligned line.
                 line.word_baseline_offset = Some(minimum - descent);
                 line.min_advance = minimum;
+            } else if let Some(ascent) = paragraph_style
+                .word_proportional_line_sizing
+                .filter(|sizing| {
+                    paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                        && sizing.multiple() < 1.0
+                })
+                .and_then(|sizing| Some(wrapped.font_box_px()?.0 * sizing.multiple()))
+            {
+                // A line below single spacing shrinks its text's box, as in the body.
+                line.word_baseline_offset = Some(ascent);
             } else if paragraph_style.word_east_asian_font_line_box && line.min_advance <= 0.0 {
                 line.word_baseline_offset =
                     jade_docx_layout::line_wrap::wrapped_line_grid_baseline_offset(

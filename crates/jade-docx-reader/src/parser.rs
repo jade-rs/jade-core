@@ -5335,6 +5335,8 @@ impl DocumentParser {
         let mut text_box_blur_radius_px: Option<f64> = None;
         let mut text_box_soft_edge_radius_px: Option<f64> = None;
         let mut text_box_effect_ref: Option<u8> = None;
+        // The `idx` of the shape style's `a:lnRef`; 0 and no style draw no line.
+        let mut text_box_line_ref = 0u8;
         let mut in_line_definition = false;
         let mut in_line_solid_fill = false;
         let mut in_shape_solid_fill = false;
@@ -5528,6 +5530,9 @@ impl DocumentParser {
                             }
                         }
                         b"a:effectLst" => in_effect_list = true,
+                        b"a:lnRef" => {
+                            text_box_line_ref = Self::drawingml_line_ref(e);
+                        }
                         b"a:effectRef" => {
                             text_box_effect_ref = e
                                 .attributes()
@@ -5733,6 +5738,7 @@ impl DocumentParser {
                 Ok(Event::Empty(ref e)) => {
                     extras.start(e, true);
                     match e.name().as_ref() {
+                        b"a:lnRef" => text_box_line_ref = Self::drawingml_line_ref(e),
                         b"wp:inline" => {
                             image.layout.kind = RunImageKind::Inline;
                         }
@@ -6206,7 +6212,14 @@ impl DocumentParser {
                 text: text_box_text.unwrap_or_default(),
                 layout: image.layout,
                 blocks: text_box_blocks.unwrap_or_default(),
-                border: text_box_border.unwrap_or_default(),
+                border: text_box_border.unwrap_or_else(|| TextBoxBorder {
+                    style: if text_box_line_ref > 0 {
+                        TextBoxBorderStyle::Solid
+                    } else {
+                        TextBoxBorderStyle::None
+                    },
+                    ..TextBoxBorder::default()
+                }),
                 shadow: text_box_shadow,
                 inner_shadow: text_box_inner_shadow,
                 glow: text_box_glow,
@@ -6234,6 +6247,15 @@ impl DocumentParser {
         } else {
             Ok(None)
         }
+    }
+
+    /// The `idx` of a shape style's `a:lnRef`; 0 names no line.
+    fn drawingml_line_ref(e: &BytesStart<'_>) -> u8 {
+        e.attributes()
+            .flatten()
+            .find(|attribute| attribute.key.as_ref() == b"idx")
+            .and_then(|attribute| String::from_utf8_lossy(&attribute.value).parse().ok())
+            .unwrap_or(0)
     }
 
     fn resolve_explicit_drawingml_color(
@@ -9146,17 +9168,7 @@ impl DocumentParser {
             }
 
             if let Some(line_raw) = line_value {
-                let rule = spacing.line_rule.as_deref().unwrap_or("auto");
-                let converted = match rule {
-                    "atLeast" => line_raw / 20.0,
-                    "exact" => line_raw / 20.0,
-                    "exactly" => line_raw / 20.0,
-                    _ => line_raw / 240.0,
-                };
-                spacing.line = Some(converted);
-                if spacing.line_rule.is_none() {
-                    spacing.line_rule = Some("auto".to_string());
-                }
+                spacing.set_line_units(line_raw);
                 updated = true;
             }
 
@@ -11895,6 +11907,7 @@ fn split_eq_distributed_args(args: &str) -> Option<(String, String)> {
             ',' if !in_quote => {
                 let text = clean_eq_distributed_arg(&args[..idx]);
                 let guide = clean_eq_distributed_arg(&args[idx + ch.len_utf8()..]);
+                // Without a guide the text keeps its own width.
                 if text.is_empty() {
                     return None;
                 }
@@ -18588,6 +18601,19 @@ mod tests {
                 "{vert}"
             );
         }
+        // Without `a:ln` only a style's line reference draws an outline.
+        let line_ref = |idx: u8| {
+            drawing(&format!(
+                r#"<wps:style><a:lnRef idx="{idx}"/></wps:style><wps:bodyPr/>"#
+            ))
+        };
+        for (body, outline) in [
+            (drawing("<wps:bodyPr/>"), TextBoxBorderStyle::None),
+            (line_ref(0), TextBoxBorderStyle::None),
+            (line_ref(1), TextBoxBorderStyle::Solid),
+        ] {
+            assert_eq!(first_text_box(&body).border.style, outline, "{body}");
+        }
         // A shape without a text story has no text to fit.
         let shape = drawing("<wps:bodyPr><a:spAutoFit/></wps:bodyPr>").replace(
             "<wps:txbx><w:txbxContent><w:p><w:r><w:t>Fit</w:t></w:r></w:p></w:txbxContent></wps:txbx>",
@@ -23692,6 +23718,45 @@ mod tests {
                 parse_eq_distributed_field(instruction),
                 Some(("契約".to_string(), guide.to_string()))
             );
+        }
+    }
+
+    #[test]
+    fn parses_eq_distributed_text_without_a_guide() {
+        let field = |instruction: &str| {
+            let body = format!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>{instruction}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+            );
+            parse_document_from_body(&body)
+                .body
+                .as_ref()
+                .and_then(|body| body.elements.first())
+                .and_then(BodyElement::as_paragraph)
+                .and_then(|paragraph| paragraph.runs.iter().find_map(|run| run.field.clone()))
+                .map(|field| field.kind)
+        };
+        assert_eq!(
+            field(r"eq \o\ad(あああ,)"),
+            Some(RunFieldKind::EqDistributed {
+                text: "あああ".to_string(),
+                guide: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn negative_line_spacing_is_an_exact_height() {
+        for rule in ["", r#" w:lineRule="auto""#, r#" w:lineRule="atLeast""#] {
+            let doc = parse_document_from_body(&format!(
+                r#"<w:p><w:pPr><w:spacing w:line="-362"{rule}/></w:pPr></w:p>"#
+            ));
+            let spacing = doc.body.as_ref().unwrap().elements[0]
+                .as_paragraph()
+                .and_then(|paragraph| paragraph.properties.as_ref())
+                .and_then(|properties| properties.spacing.clone())
+                .expect("spacing");
+            assert_eq!(spacing.line_rule.as_deref(), Some("exact"), "{rule}");
+            assert_eq!(spacing.line, Some(18.1), "{rule}");
         }
     }
 

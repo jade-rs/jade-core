@@ -4780,6 +4780,19 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
     // Proportional MS PGothic and Mac emoji also have known standalone advances.
     let (mut requested_face_width, monospace_cell) = if measured_width_is_oracle {
         (None, false)
+    } else if let Some(width) = paragraph_style
+        .filter(|p| {
+            p.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                && style.font_hint != Some(FontHint::EastAsia)
+        })
+        .and_then(|_| {
+            crate::line_metrics::word_mac_circled_number_advance_px(
+                grapheme,
+                &style.font_descriptor_latin_hansi,
+            )
+        })
+    {
+        (Some(width), false)
     } else if let Some(width) =
         known_cell.and_then(|cell| style.monospace_em_px(font_descriptor).map(|em| em * cell))
     {
@@ -5878,12 +5891,26 @@ impl WrappedLine {
             let (ascent, descent) = self.empty_break_font_box_px()?;
             return Some((ascent, descent, ascent + descent));
         }
-        let visible = self.clusters.iter().any(|cluster| !cluster.is_whitespace);
+        // Beside nothing but a picture, Word for Mac 16.114 counts a space (a
+        // 249pt picture on an 18pt grid takes 15 pitches, not 14) but not an
+        // ideographic one.
+        let mac = crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Mac;
+        let has = |object: bool| {
+            self.clusters
+                .iter()
+                .any(|cluster| !cluster.is_whitespace && cluster.inline_object.is_some() == object)
+        };
+        let (visible_text, object) = (has(false), has(true));
+        let skips = |cluster: &InlineCluster| {
+            cluster.is_whitespace
+                && (visible_text || object && (!mac || cluster.text == "\u{3000}"))
+        };
         let mut extent: Option<(f64, f64)> = None;
         let mut previous_box = None;
         let mut tallest_face = 0.0_f64;
         for cluster in &self.clusters {
-            if visible && cluster.is_whitespace {
+            if skips(cluster) {
                 continue;
             }
             let (a, d) = if include_objects && cluster.inline_object.is_some() {
@@ -22886,6 +22913,74 @@ mod tests {
     }
 
     #[test]
+    fn mac_blank_beside_a_picture_counts_in_its_grid_line() {
+        use crate::line_metrics::{
+            set_word_layout_platform, WordGridLineSizing, WordLayoutPlatform,
+        };
+        let grid = jade_docx_reader::DocGrid {
+            grid_type: Some("lines".into()),
+            line_pitch: Some(18.0),
+            char_space: None,
+        };
+        let run = |start, end, inline_object| RunStyle {
+            start,
+            end,
+            properties: None,
+            revision: None,
+            hyperlink: None,
+            inline_object,
+        };
+        let height = |platform, blank: &str| {
+            set_word_layout_platform(platform);
+            let text = format!("{blank}\u{fffc}");
+            let paragraph = ParagraphStyle {
+                word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
+                word_east_asian_font_line_box: true,
+                ..ParagraphStyle::default()
+            };
+            let picture = InlineObject {
+                width: points_to_px(100.0),
+                height: points_to_px(35.0),
+                descent: 0.0,
+            };
+            let mut lines = wrap_text_into_lines(
+                &TestContext::new(10.0),
+                &text,
+                &[
+                    run(0, blank.len(), None),
+                    run(blank.len(), text.len(), Some(picture)),
+                ],
+                0.0,
+                &paragraph,
+                0,
+                500.0,
+            )
+            .unwrap();
+            let space = lines[0].clusters.iter_mut().find(|c| c.is_whitespace);
+            space.expect("blank").layout = Some(InlineClusterLayout {
+                character_border_edges: 0,
+                script: ScriptCategory::Latin,
+                font_slot: ResolvedFontSlot::LatinAscii,
+                leading_advance: 0.0,
+                glyph_box_width: 10.0,
+                measured_glyph_width: 10.0,
+                adjusted_glyph_width: 10.0,
+                font_descriptor_hash: 0,
+                font_ascent: Some(points_to_px(10.5)),
+                font_descent: Some(points_to_px(3.2)),
+            });
+            lines[0].line_height_px(&paragraph, points_to_px(18.0)) * 0.75
+        };
+        // 35pt fits two pitches; the blank's descent needs a third.
+        let mac = height(WordLayoutPlatform::Mac, " ");
+        let ideographic = height(WordLayoutPlatform::Mac, "\u{3000}");
+        let windows = height(WordLayoutPlatform::Windows, " ");
+        assert!((mac - 54.0).abs() < 1e-6, "{mac}");
+        assert!((ideographic - 36.0).abs() < 1e-6, "{ideographic}");
+        assert!((windows - 36.0).abs() < 1e-6, "{windows}");
+    }
+
+    #[test]
     fn inline_object_line_occupies_whole_word_grid_steps() {
         use crate::line_metrics::{
             set_word_layout_platform, WordGridLineSizing, WordLayoutPlatform,
@@ -33045,6 +33140,54 @@ mod tests {
         // approximately 3.918pt after it in the 14pt Aptos control.
         assert!((default[1] - 3.48).abs() < 0.05, "{default:?}");
         assert!((default[3] - 3.918).abs() < 0.08, "{default:?}");
+    }
+
+    #[test]
+    fn mac_circled_number_in_century_takes_cambria_math_advance() {
+        let ctx = TestContext::new(10.0);
+        let width = |hint, family: &str, word_platform| {
+            let paragraph = ParagraphStyle {
+                word_platform,
+                ..ParagraphStyle::default()
+            };
+            let properties = RunProperties {
+                font_size: Some(12.0),
+                fonts: Some(RunFonts {
+                    h_ansi: Some(family.into()),
+                    east_asia: Some("MS Mincho".into()),
+                    hint,
+                    ..RunFonts::default()
+                }),
+                ..RunProperties::default()
+            };
+            let style = resolve_run_style_for_wrap(Some(&properties), None);
+            let mut width = 0.0;
+            walk_text_advance_steps(
+                &ctx,
+                "①",
+                &style,
+                Some(&paragraph),
+                &TextAdvanceState::default(),
+                None,
+                &mut FxHashMap::default(),
+                |step| {
+                    width += step.advance.glyph_width;
+                    Ok(())
+                },
+            )
+            .expect("walk a circled number");
+            width * 0.75
+        };
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let century = width(None, "Century", Mac);
+        assert!((century - 14.41).abs() < 0.01, "{century}");
+        for other in [
+            width(Some(FontHint::EastAsia), "Century", Mac),
+            width(None, "MS Mincho", Mac),
+            width(None, "Century", Windows),
+        ] {
+            assert!((other - 14.41).abs() > 1.0, "{other}");
+        }
     }
 
     #[test]

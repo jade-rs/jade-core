@@ -26,6 +26,9 @@ pub struct FontDeclaration {
     /// `w:family`: the authored generic design classification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    /// `w:charset`: the Windows character set in hexadecimal; `80` is Shift JIS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
     /// `w:embedRegular` / `w:embedBold` / `w:embedItalic` /
     /// `w:embedBoldItalic`: font files the author embedded for this family
     /// (see [`crate::embedded_font`]).
@@ -121,6 +124,13 @@ impl FontTablePart {
                                     .filter(|value| !value.is_empty());
                             }
                         }
+                        b"charset" => {
+                            if let Some(current) = current.as_mut() {
+                                current.charset = attr_value(e, b"w:val")
+                                    .map(|value| value.trim().to_string())
+                                    .filter(|value| !value.is_empty());
+                            }
+                        }
                         b"family" => {
                             if let Some(current) = current.as_mut() {
                                 current.family = attr_value(e, b"w:val")
@@ -170,6 +180,19 @@ impl FontTablePart {
             let alt = font.alt_name.as_deref()?;
             // A self-referential alt name adds nothing to a fallback stack.
             (!alt.eq_ignore_ascii_case(&font.name)).then_some((font.name.as_str(), alt))
+        })
+    }
+
+    /// The face Word for Mac 16.114 sets a missing face in: Yu Gothic for a
+    /// Shift JIS one, Cambria for the Latin text of another roman one.
+    pub fn mac_fallback_names(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.fonts.iter().filter_map(|font| {
+            let fallback = match (font.charset.as_deref()?, font.family.as_deref()) {
+                ("80", _) => "Yu Gothic",
+                (_, Some("roman")) => "Cambria",
+                _ => return None,
+            };
+            Some((font.name.as_str(), fallback))
         })
     }
 

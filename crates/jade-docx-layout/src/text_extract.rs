@@ -745,7 +745,7 @@ impl ParagraphSpacingAmount {
 pub fn paragraph_spacing_before(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
-    if spacing.before_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+    if spacing.before_auto && crate::line_metrics::document_ignores_auto_spacing() {
         let values = spacing.before_auto_fallback.unwrap_or_default();
         return resolve_paragraph_spacing(values.points, values.lines);
     }
@@ -756,7 +756,7 @@ pub fn paragraph_spacing_before(
 pub fn paragraph_spacing_after(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
-    if spacing.after_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+    if spacing.after_auto && crate::line_metrics::document_ignores_auto_spacing() {
         let values = spacing.after_auto_fallback.unwrap_or_default();
         return resolve_paragraph_spacing(values.points, values.lines);
     }

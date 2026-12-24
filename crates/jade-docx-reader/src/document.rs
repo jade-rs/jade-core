@@ -7135,6 +7135,20 @@ pub struct ParagraphSpacingValues {
 }
 
 impl Spacing {
+    /// Reads `w:line` under the `w:lineRule` already read. A negative value is
+    /// an exact height whatever the rule says: Word for Mac 16.114 sets
+    /// `w:line="-362" w:lineRule="auto"` in 18.1pt lines.
+    pub(crate) fn set_line_units(&mut self, raw: f32) {
+        if raw < 0.0 {
+            self.line_rule = Some("exact".to_string());
+        }
+        let rule = self.line_rule.get_or_insert_with(|| "auto".to_string());
+        self.line = Some(match rule.as_str() {
+            "atLeast" | "exact" | "exactly" => raw.abs() / 20.0,
+            _ => raw / 240.0,
+        });
+    }
+
     fn before_values(&self) -> ParagraphSpacingValues {
         if self.before_auto {
             self.before_auto_fallback.unwrap_or_default()

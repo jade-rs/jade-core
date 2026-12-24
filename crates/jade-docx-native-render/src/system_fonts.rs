@@ -550,13 +550,22 @@ fn read_xml_font_families(package: &[u8]) -> jade_opc::Result<PackageFontNames> 
 
 fn collect_xml_families(xml: &str, font_table: bool, windows: bool, names: &mut PackageFontNames) {
     names.has_equations |= font_names_in_xml(xml, font_table, &mut names.named);
-    if font_table && windows {
+    if font_table {
         if let Ok(table) = jade_docx_reader::FontTablePart::from_xml(xml) {
-            names.named.extend(
-                table
-                    .windows_fallback_names()
-                    .map(|(_, fallback)| fallback.to_string()),
-            );
+            if windows {
+                names.named.extend(
+                    table
+                        .windows_fallback_names()
+                        .map(|(_, fallback)| fallback.to_string()),
+                );
+            } else {
+                names
+                    .named
+                    .extend(table.alt_names().map(|(_, alt)| alt.to_string()));
+                names
+                    .named
+                    .extend(table.mac_fallback_names().map(|(_, face)| face.to_string()));
+            }
         }
     }
 }

@@ -258,9 +258,10 @@ fn html_auto_spacing_leaves_no_space_between_list_items() {
     // …but the list keeps it above and below, as other paragraphs do.
     assert!((html[1] - html[0] - line - auto_px).abs() < 0.5, "{html:?}");
     assert!((html[3] - html[2] - line - auto_px).abs() < 0.5, "{html:?}");
-    // doNotUseHTMLParagraphAutoSpacing keeps a fixed 14pt everywhere.
+    // doNotUseHTMLParagraphAutoSpacing keeps a fixed 14pt everywhere and adds
+    // the space after one paragraph to the space before the next.
     assert!(
-        (fixed[2] - fixed[1] - line - auto_px).abs() < 0.5,
+        (fixed[2] - fixed[1] - line - 2.0 * auto_px).abs() < 0.5,
         "{fixed:?}"
     );
 }
@@ -296,8 +297,9 @@ fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
 /// Word for Windows 16.0.19127.20936 with `doNotUseHTMLParagraphAutoSpacing`:
 /// the space after a paragraph and the space before the next one add up, and
 /// the auto flags give way to the numbers beside them, 0 when there are none.
+/// Word for Mac 16.114 adds the two spaces up as well.
 #[test]
-fn windows_paragraph_spacing_adds_up_without_html_auto_spacing() {
+fn paragraph_spacing_adds_up_without_html_auto_spacing() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
     let paragraph = |text: &str, spacing: &str| {
         format!(r#"<w:p><w:pPr><w:spacing {spacing}/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
@@ -328,7 +330,8 @@ fn windows_paragraph_spacing_adds_up_without_html_auto_spacing() {
         assert_eq!(gaps(body, false), [15.0, 14.0, 14.0]);
     }
     set_word_layout_platform(WordLayoutPlatform::Mac);
-    assert_eq!(gaps(&paragraphs, true), [15.0, 14.0, 14.0]);
+    assert_eq!(gaps(&paragraphs, false), [15.0, 14.0, 14.0]);
+    assert_eq!(gaps(&paragraphs, true), [22.5, 14.0, 28.0]);
 }
 
 /// The baselines, in points, of the glyphs drawn as `marks` when Word for
@@ -593,4 +596,331 @@ fn a_character_border_in_a_table_cell_is_drawn_in_its_line_style() {
     };
     assert_eq!(fills("single"), 4);
     assert_eq!(fills("double"), 8);
+}
+
+/// The baselines, in points, of the glyphs Word for Mac draws as `marks` when
+/// it lays `body_xml` out.
+fn mac_baselines(body_xml: &str, marks: &[&str]) -> Vec<f64> {
+    auto_spacing_baselines(body_xml, false, marks)
+        .iter()
+        .map(|y| (y * 7.5).round() / 10.0)
+        .collect()
+}
+
+fn times_12pt(text: &str, paragraph: &str) -> String {
+    format!(
+        r#"<w:p><w:pPr>{paragraph}</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+    )
+}
+
+const GRIDLESS_SECTION: &str = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
+
+/// Word for Mac 16.114 starts a document whose first paragraph has
+/// `w:beforeAutospacing` at the top of the body.
+#[test]
+fn mac_document_opens_without_auto_space_before() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let top = |spacing: &str| {
+        let body = format!("{}{GRIDLESS_SECTION}", times_12pt("A", spacing));
+        mac_baselines(&body, &["A"])[0]
+    };
+    assert_eq!(top(AUTO_SPACING), top(""));
+    assert!((top(r#"<w:spacing w:before="280"/>"#) - top("") - 14.0).abs() < 0.1);
+}
+
+/// Word for Mac 16.114 sizes a paragraph of blanks by its mark.
+#[test]
+fn mac_blank_paragraph_takes_its_marks_line() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let gap = |mark: &str, run: &str, blanks: &str| {
+        let face = |properties: &str| format!("<w:rPr>{properties}</w:rPr>");
+        let body = format!(
+            r#"{}<w:p><w:pPr>{}</w:pPr><w:r>{}<w:t xml:space="preserve">{blanks}</w:t></w:r></w:p>{}{GRIDLESS_SECTION}"#,
+            times_12pt("A", ""),
+            face(mark),
+            face(run),
+            times_12pt("B", ""),
+        );
+        let y = mac_baselines(&body, &["A", "B"]);
+        y[1] - y[0] - 13.8
+    };
+    let century =
+        r#"<w:rFonts w:ascii="Century" w:hAnsi="Century" w:eastAsia="Century"/><w:sz w:val="21"/>"#;
+    let mincho = r#"<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/><w:sz w:val="21"/>"#;
+    let gap_of = gap(century, mincho, "\u{3000}\u{3000}");
+    assert!((gap_of - 12.6).abs() < 0.15, "{gap_of}");
+    let calibri = |size: u32| {
+        format!(r#"<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="{size}"/>"#)
+    };
+    let gap_of = gap(&calibri(20), &calibri(48), " ");
+    assert!((gap_of - 12.2).abs() < 0.15, "{gap_of}");
+}
+
+/// Word for Mac 16.114 takes what a line below single spacing loses from above
+/// its text.
+#[test]
+fn mac_line_below_single_spacing_raises_its_text() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let baselines = |line: u32| {
+        let spacing = format!(r#"<w:spacing w:line="{line}" w:lineRule="auto"/>"#);
+        let body = format!(
+            "{}{}{GRIDLESS_SECTION}",
+            times_12pt("A", &spacing),
+            times_12pt("B", &spacing)
+        );
+        mac_baselines(&body, &["A", "B"])
+    };
+    let (single, shrunk) = (baselines(240), baselines(180));
+    let ascent = single[0] - 72.0;
+    assert!(
+        (shrunk[0] - 72.0 - 0.75 * ascent).abs() < 0.15,
+        "{single:?} {shrunk:?}"
+    );
+    assert!((shrunk[1] - shrunk[0] - 0.75 * (single[1] - single[0])).abs() < 0.15);
+    let in_cell = |line: u32| {
+        let spacing = format!(r#"<w:pPr><w:spacing w:line="{line}" w:lineRule="auto"/></w:pPr>"#);
+        let rows = table_row([("", "A"), ("", "")]).replace("<w:pPr></w:pPr>", &spacing);
+        mac_baselines(
+            &format!("{}{GRIDLESS_SECTION}", bordered_table(8, &rows)),
+            &["A"],
+        )[0]
+    };
+    assert!((in_cell(240) - in_cell(180) - 0.25 * ascent).abs() < 0.15);
+}
+
+/// A page break inside a table cell does not break its line.
+#[test]
+fn mac_table_cell_ignores_a_page_break() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let baseline = |control: &str| {
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:r>{control}</w:r><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>{}"#,
+            times_12pt("B", "")
+        );
+        mac_baselines(&body, &["A", "B"])
+    };
+    assert_eq!(baseline(r#"<w:br w:type="page"/>"#), baseline(""));
+}
+
+/// Word for Mac 16.114 keeps a table anchored to the page above the body when
+/// no text comes before it.
+#[test]
+fn mac_page_anchored_table_may_start_above_the_body() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let baseline = |y: u32| {
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="{y}"/><w:tblW w:w="3000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr></w:tbl>{}{GRIDLESS_SECTION}"#,
+            times_12pt("A", ""),
+            times_12pt("B", "")
+        );
+        mac_baselines(&body, &["A"])[0]
+    };
+    assert!((baseline(1440) - baseline(1240) - 10.0).abs() < 0.1);
+}
+
+fn bordered_table(border_eighths: u32, rows: &str) -> String {
+    let edge = |name: &str| {
+        format!(r#"<w:{name} w:val="single" w:sz="{border_eighths}" w:space="0" w:color="auto"/>"#)
+    };
+    let edges = ["top", "left", "bottom", "right", "insideH", "insideV"]
+        .map(edge)
+        .concat();
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblBorders>{edges}</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>{rows}</w:tbl>{}"#,
+        times_12pt("Z", "")
+    )
+}
+
+/// `cells` are each cell's `w:vMerge` element and text.
+fn table_row(cells: [(&str, &str); 2]) -> String {
+    let cells = cells
+        .map(|(merge, text)| {
+            format!(
+                r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/>{merge}</w:tcPr>{}</w:tc>"#,
+                times_12pt(text, "")
+            )
+        })
+        .concat();
+    format!(r#"<w:tr><w:trPr><w:trHeight w:val="600" w:hRule="exact"/></w:trPr>{cells}</w:tr>"#)
+}
+
+/// Word for Mac 16.114 draws a `w:sz="0"` single border without giving it room.
+#[test]
+fn mac_zero_width_border_takes_no_room() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let pitch = |border: u32| {
+        let rows = [
+            table_row([("", "A"), ("", "")]),
+            table_row([("", "B"), ("", "")]),
+        ]
+        .concat();
+        let y = mac_baselines(&bordered_table(border, &rows), &["A", "B"]);
+        y[1] - y[0]
+    };
+    assert!((pitch(0) - 30.0).abs() < 0.1, "{}", pitch(0));
+    assert!(pitch(8) > pitch(0) + 0.5);
+}
+
+/// A row Word for Mac 16.114 merges down in every cell keeps the height of its
+/// bottom border.
+#[test]
+fn mac_row_merged_down_throughout_keeps_its_bottom_border() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let restart = r#"<w:vMerge w:val="restart"/>"#;
+    let height = |merges: [&str; 2]| {
+        let rows = [
+            table_row([(merges[0], "A"), (merges[0], "")]),
+            table_row([(merges[1], ""), (merges[1], "")]),
+        ]
+        .concat();
+        let y = mac_baselines(&bordered_table(8, &rows), &["A", "Z"]);
+        y[1] - y[0]
+    };
+    let (merged, plain) = (height([restart, "<w:vMerge/>"]), height(["", ""]));
+    assert!((merged - plain).abs() < 0.1, "{merged} {plain}");
+}
+
+/// So does the row that ends such a merge, whose cells are all continuations.
+#[test]
+fn mac_row_of_continuations_adds_its_bottom_border_to_its_minimum() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let restart = r#"<w:vMerge w:val="restart"/>"#;
+    let height = |merges: [&str; 2]| {
+        let rows = [
+            table_row([(merges[0], "A"), (merges[0], "")]),
+            table_row([(merges[1], ""), (merges[1], "")]),
+        ]
+        .concat()
+        .replace("exact", "atLeast");
+        let y = mac_baselines(&bordered_table(8, &rows), &["A", "Z"]);
+        y[1] - y[0]
+    };
+    let (merged, plain) = (height([restart, "<w:vMerge/>"]), height(["", ""]));
+    assert!((merged - plain).abs() < 0.1, "{merged} {plain}");
+}
+
+/// Word for Mac 16.114 leaves a justified line without a space or an East
+/// Asian gap to widen at its natural width, even where two runs meet.
+#[test]
+fn mac_justification_leaves_the_seam_of_two_runs_alone() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let body = format!(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>H</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Q </w:t></w:r><w:r><w:t>{}</w:t></w:r></w:p>{GRIDLESS_SECTION}"#,
+        "m".repeat(50)
+    );
+    let data = super::section_tests::build_docx_with_body(&body);
+    let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
+    let ops = ops(word_doc.document.as_ref().expect("document"));
+    let seam = glyph_x(&ops, "Q") - glyph_x(&ops, "H");
+    assert!(seam < 20.0, "{seam}");
+}
+
+/// Word for Mac 16.114 gives an empty list item whose label is taller than its
+/// mark the line that text in the mark's face would have.
+#[test]
+fn mac_empty_item_with_a_tall_label_is_as_tall_as_one_with_text() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let numbering = NumberingPart::from_xml(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="48"/></w:rPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+    )
+    .expect("numbering");
+    let gap = |run: &str| {
+        let face = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="22"/></w:rPr>"#;
+        let run = if run.is_empty() {
+            String::new()
+        } else {
+            format!("<w:r>{face}<w:t>{run}</w:t></w:r>")
+        };
+        let body = format!(
+            r#"{}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{face}</w:pPr>{run}</w:p>{}{GRIDLESS_SECTION}"#,
+            times_12pt("A", ""),
+            times_12pt("B", ""),
+        );
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(&format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+            ))
+            .expect("document");
+        let mut renderer = recording_renderer();
+        renderer
+            .render_with_numbering_rc(
+                Rc::new(document),
+                &Options::default(),
+                Some(&numbering),
+                None,
+                None,
+                None,
+            )
+            .expect("render");
+        let ops = renderer.host.painter().inner().ops();
+        glyph_y(&ops, "B") - glyph_y(&ops, "A")
+    };
+    let (empty, text) = (gap(""), gap("Q"));
+    assert!((empty - text).abs() < 0.1, "{empty} {text}");
+}
+
+/// Word for Mac 16.114 gives the ideographic space beside a picture no box, and
+/// sizes the line break before it by its own face.
+#[test]
+fn mac_ideographic_space_beside_a_picture_takes_no_height() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let face = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/><w:sz w:val="24"/></w:rPr>"#;
+    let body = format!(
+        "{}<w:p><w:pPr>{face}</w:pPr><w:r>{face}<w:cr/></w:r><w:r>{face}<w:t>\u{3000}</w:t></w:r></w:p>{}{GRIDLESS_SECTION}",
+        times_12pt("A", ""),
+        times_12pt("B", ""),
+    );
+    let mut document = jade_docx_reader::DocumentParser::new()
+        .parse_document_xml(&format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        ))
+        .expect("document");
+    let Some(BodyElement::Paragraph(paragraph)) = document
+        .body
+        .as_mut()
+        .and_then(|body| body.elements.get_mut(1))
+    else {
+        panic!("paragraph")
+    };
+    let mut picture = run("", paragraph.runs[0].properties.clone());
+    let mut image = RunImage {
+        width_px: Some(48.0),
+        height_px: Some(40.0 * 96.0 / 72.0),
+        ..RunImage::default()
+    };
+    image.layout.kind = RunImageKind::Inline;
+    picture.image = Some(image);
+    paragraph.runs.insert(1, picture);
+    let ops = ops(&document);
+    let gap = (glyph_y(&ops, "B") - glyph_y(&ops, "A")) * 0.75;
+    assert!((gap - 2.0 * 13.8 - 40.0).abs() < 0.2, "{gap}");
+}
+
+/// Word for Mac 16.114 gives a last line that ends in blanks of the mark's font
+/// the height of its text alone.
+#[test]
+fn mac_trailing_blanks_do_not_bring_the_mark_into_the_last_line() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let run = |family: &str, size: u32, text: &str| {
+        format!(
+            r#"<w:r><w:rPr><w:rFonts w:ascii="{family}" w:hAnsi="{family}"/><w:sz w:val="{size}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#
+        )
+    };
+    let gap = |blanks: &str| {
+        let mark = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
+        let body = format!(
+            "{}<w:p><w:pPr>{mark}</w:pPr>{}{blanks}</w:p>{}{GRIDLESS_SECTION}",
+            times_12pt("A", ""),
+            run("Arial", 21, "M"),
+            times_12pt("B", ""),
+        );
+        let y = mac_baselines(&body, &["A", "B"]);
+        y[1] - y[0]
+    };
+    let (plain, blank) = (gap(""), gap(&run("Times New Roman", 24, "  ")));
+    assert!((plain - blank).abs() < 0.1, "{plain} {blank}");
 }

@@ -200,7 +200,6 @@ where
 }
 
 /// Synchronizes both substitution maps when a document becomes active.
-/// Mac retains its authored alt-name-only policy.
 pub fn set_document_font_table(table: Option<&jade_docx_reader::FontTablePart>) {
     let declared = table
         .map(|table| {
@@ -210,19 +209,13 @@ pub fn set_document_font_table(table: Option<&jade_docx_reader::FontTablePart>) 
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let fallbacks = if crate::line_metrics::word_layout_platform()
-        == crate::line_metrics::WordLayoutPlatform::Windows
-    {
-        table
-            .map(|table| {
-                table
-                    .windows_fallback_names()
-                    .map(|(name, fallback)| (name.to_string(), vec![fallback.to_string()]))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+    let windows = crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows;
+    let pair = |(name, face): (&str, &str)| (name.to_string(), vec![face.to_string()]);
+    let fallbacks: Vec<_> = match table {
+        Some(table) if windows => table.windows_fallback_names().map(pair).collect(),
+        Some(table) => table.mac_fallback_names().map(pair).collect(),
+        None => Vec::new(),
     };
     set_document_font_substitutions(declared, fallbacks);
 }
@@ -934,10 +927,21 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         hansi_candidate = ascii_candidate;
     }
 
-    let latin_ascii_stack =
-        normalize_font_stack_for_script(ascii_candidate, DEFAULT_LATIN_FONT_STACK, true);
-    let latin_hansi_stack =
-        normalize_font_stack_for_script(hansi_candidate, DEFAULT_LATIN_FONT_STACK, true);
+    let substitute = |name: Option<&str>, east_asia| {
+        name.and_then(|name| word_mac_substitute_family(name, east_asia))
+    };
+    let ascii_substitute = substitute(ascii_candidate, false);
+    let hansi_substitute = substitute(hansi_candidate, false);
+    let latin_ascii_stack = normalize_font_stack_for_script(
+        ascii_substitute.as_deref().or(ascii_candidate),
+        DEFAULT_LATIN_FONT_STACK,
+        true,
+    );
+    let latin_hansi_stack = normalize_font_stack_for_script(
+        hansi_substitute.as_deref().or(hansi_candidate),
+        DEFAULT_LATIN_FONT_STACK,
+        true,
+    );
 
     let hint = fonts_ref.and_then(|fonts| fonts.hint.as_ref());
 
@@ -970,6 +974,8 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
                 })
         })
     };
+    let east_substitute = substitute(east_candidate, true);
+    let east_candidate = east_substitute.as_deref().or(east_candidate);
     let platform = crate::line_metrics::word_layout_platform();
     // Arial/Calibri's Japanese fallback is independent of the direct language
     // tag in the captured Windows controls. Other scripts can use the later
@@ -1023,6 +1029,64 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         east_asia: east_stack,
         complex: complex_stack,
     }
+}
+
+/// The family Word for Mac 16.114 sets a missing face in, when it is not
+/// `requested`: the font table's `w:altName`, for a name that lists several
+/// families (`Times New Roman;Times;serif`) the slot's default, or the face of
+/// its character set. Neither platform's Word takes the first of the listed
+/// families.
+fn word_mac_substitute_family(requested: &str, east_asia: bool) -> Option<String> {
+    use crate::line_metrics::{
+        word_font_family_is_known, word_layout_platform, WordLayoutPlatform,
+    };
+    if word_layout_platform() != WordLayoutPlatform::Mac {
+        return None;
+    }
+    let requested = requested.trim();
+    // The host answers to these macOS face names; Word does not.
+    let hidden = matches!(
+        requested,
+        "ヒラギノ角ゴ Pro W3"
+            | "ヒラギノ丸ゴ ProN W4"
+            | "筑紫B丸ゴシック レギュラー"
+            | "游明朝体 ミディアム"
+    );
+    let key = normalize_font_identifier(requested);
+    // The host answers to CSS's generic names; Word does not.
+    let installed = !matches!(key.as_str(), "serif" | "sans-serif" | "monospace")
+        && HOST_FONT_FAMILIES.with(|registry| {
+            registry
+                .borrow()
+                .as_ref()
+                .is_some_and(|families| families.contains(&key))
+        });
+    if !hidden && (installed || word_font_family_is_known(requested)) {
+        return None;
+    }
+    document_font_alt_names(requested)
+        .into_iter()
+        .find(|name| word_font_family_is_known(name))
+        .or_else(|| {
+            requested.contains(';').then(|| {
+                if east_asia {
+                    "Yu Gothic".into()
+                } else {
+                    "Times New Roman".into()
+                }
+            })
+        })
+        .or_else(|| {
+            DOCUMENT_FONT_FALLBACK_NAMES
+                .with(|registry| {
+                    let registry = registry.borrow();
+                    registry
+                        .get(&requested.to_ascii_lowercase())?
+                        .first()
+                        .cloned()
+                })
+                .filter(|name| !(east_asia && name == "Cambria"))
+        })
 }
 
 /// Faces measured to have Word for Mac draw kanji in MS Mincho when named by
@@ -2474,6 +2538,80 @@ mod tests {
             "a cleared registry must invalidate cached stacks: {}",
             resolved.latin_ascii_stack()
         );
+    }
+
+    #[test]
+    fn mac_word_sets_a_missing_face_in_its_substitute() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        let props = |family: &str| RunProperties {
+            fonts: Some(RunFonts {
+                ascii: Some(family.into()),
+                h_ansi: Some(family.into()),
+                east_asia: Some(family.into()),
+                ..RunFonts::default()
+            }),
+            ..RunProperties::default()
+        };
+        let first = |stack: &str| {
+            stack
+                .split(',')
+                .next()
+                .unwrap()
+                .trim_matches('\'')
+                .to_string()
+        };
+        set_document_font_alt_names([("sans-serif".to_string(), vec!["Arial".to_string()])]);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (requested, latin, east_asia) in [
+            ("sans-serif", "Arial", "Arial"),
+            (
+                "Times New Roman;Times;serif",
+                "Times New Roman",
+                "Yu Gothic",
+            ),
+        ] {
+            let resolved = resolve_font_families(Some(&props(requested)));
+            assert_eq!(first(resolved.latin_ascii_stack()), latin, "{requested}");
+            assert_eq!(first(resolved.east_asia_stack()), east_asia, "{requested}");
+        }
+        // Otherwise the font table's character set names the substitute.
+        let table = |name: &str, charset: &str, family: &str| {
+            jade_docx_reader::FontTablePart::from_xml(&format!(
+                "<w:fonts xmlns:w='w'><w:font w:name='{name}'><w:charset w:val='{charset}'/><w:family w:val='{family}'/></w:font></w:fonts>"
+            ))
+            .unwrap()
+        };
+        for (name, charset, family, latin, east_asia) in [
+            ("Missing Face", "80", "roman", "Yu Gothic", "Yu Gothic"),
+            (
+                "ヒラギノ角ゴ Pro W3",
+                "80",
+                "swiss",
+                "Yu Gothic",
+                "Yu Gothic",
+            ),
+            ("Missing Face", "00", "roman", "Cambria", "Missing Face"),
+            (
+                "Missing Face",
+                "00",
+                "swiss",
+                "Missing Face",
+                "Missing Face",
+            ),
+            ("Century", "00", "roman", "Century", "Century"),
+        ] {
+            set_document_font_table(Some(&table(name, charset, family)));
+            let resolved = resolve_font_families(Some(&props(name)));
+            let case = format!("{name} {charset} {family}");
+            assert_eq!(first(resolved.latin_ascii_stack()), latin, "{case}");
+            assert_eq!(first(resolved.east_asia_stack()), east_asia, "{case}");
+        }
+        // A face Word has stays, whatever its alternative name is.
+        set_document_font_alt_names([("Verdana".to_string(), vec!["Arial".to_string()])]);
+        let resolved = resolve_font_families(Some(&props("Verdana")));
+        assert_eq!(first(resolved.latin_ascii_stack()), "Verdana");
+        set_document_font_alt_names(std::iter::empty());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
     fn ascii_font(name: &str) -> RunProperties {

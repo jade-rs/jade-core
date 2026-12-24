@@ -351,7 +351,7 @@ pub fn word_east_asian_fe_font_size_floor(
 /// moves it 8pt down, and after 20pt with before 30pt moves it 18pt — in both
 /// compatibility modes 12 and 15.
 ///
-/// Word for Windows adds the two in a document that sets
+/// Word adds the two in a document that sets
 /// `w:doNotUseHTMLParagraphAutoSpacing`
 /// ([`set_document_fixed_paragraph_spacing`]).
 pub fn collapsed_spacing_before(before: f64, preceding_after: f64) -> f64 {
@@ -372,12 +372,13 @@ thread_local! {
 /// the one above it, and ignores `w:beforeAutospacing`/`w:afterAutospacing`
 /// for the numeric `w:before`/`w:after`, nothing when they are absent: in the
 /// body, in table cells and in headers, in compatibility modes 14 and 15.
+/// Word for Mac 16.114 adds the two spaces up as well: 9pt after over 9pt
+/// before leave 18pt. What it does with the auto flags is not known.
 /// Returns whether it changed.
 pub fn set_document_fixed_paragraph_spacing(
     compat: &jade_docx_reader::settings::CompatOptions,
 ) -> bool {
-    let fixed = compat.do_not_use_html_paragraph_auto_spacing()
-        && word_layout_platform() == WordLayoutPlatform::Windows;
+    let fixed = compat.do_not_use_html_paragraph_auto_spacing();
     DOCUMENT_FIXED_PARAGRAPH_SPACING.with(|flag| flag.replace(fixed)) != fixed
 }
 
@@ -424,6 +425,12 @@ fn external_leading<T: Default>(units: T) -> T {
 /// See [`set_document_fixed_paragraph_spacing`].
 pub fn document_fixed_paragraph_spacing() -> bool {
     DOCUMENT_FIXED_PARAGRAPH_SPACING.with(std::cell::Cell::get)
+}
+
+/// Whether numeric spacing replaces the auto flags in this document. See
+/// [`set_document_fixed_paragraph_spacing`].
+pub(crate) fn document_ignores_auto_spacing() -> bool {
+    document_fixed_paragraph_spacing() && word_layout_platform() == WordLayoutPlatform::Windows
 }
 
 /// Windows Word keeps legacy paragraph spacing collapse across pageBreakBefore.
@@ -4202,7 +4209,6 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         | "Hiragino Kaku Gothic ProN"
         | "ヒラギノ角ゴ ProN W6"
         | "Hiragino Kaku Gothic ProN W6"
-        | "ヒラギノ角ゴ Pro W3"
         | "Hiragino Kaku Gothic Pro W3"
         | "ヒラギノ角ゴ Pro W6"
         | "Hiragino Kaku Gothic Pro W6"
@@ -4221,6 +4227,27 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
             if word_layout_platform() == WordLayoutPlatform::Mac =>
         {
             Some((880.0, 120.0, 1000.0))
+        }
+        // The hhea boxes of the faces embedded in Word for Mac 16.114 PDFs.
+        "メイリオ" | "Meiryo" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2171.0, 901.0, 2048.0))
+        }
+        "Meiryo UI" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2171.0, 430.0, 2048.0))
+        }
+        "微软雅黑" | "Microsoft YaHei" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2167.0, 536.0, 2048.0))
+        }
+        "Osaka" if word_layout_platform() == WordLayoutPlatform::Mac => Some((256.0, 64.0, 256.0)),
+        "Gungsuh" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((879.0, 145.0, 1024.0))
+        }
+        // SimSun's 36-unit line gap is left out, like Yu Mincho's.
+        "宋体" | "SimSun" | "新宋体" | "NSimSun" | "HGP明朝E" | "HGPMinchoE"
+        | "HGP創英角ｺﾞｼｯｸUB" | "HGPSoeiKakugothicUB"
+            if word_layout_platform() == WordLayoutPlatform::Mac =>
+        {
+            Some((220.0, 36.0, 256.0))
         }
         // Source-matched HG Maru subsets in the unchanged Word Mac math PDF:
         // hhea 220/-36, 256 units/em, no line gap.
@@ -4526,6 +4553,12 @@ fn word_latin_font_vertical_units(
         }
         "Tahoma" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2049.0, 423.0)),
         "Verdana" => Some((2059.0, 430.0)),
+        // Embedded in Word for Mac 16.114 PDFs; Lato has a 2000-unit em.
+        "Lato" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0))
+        }
+        "Nova Mono" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2215.0, 639.0)),
+        "Arial Black" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2254.0, 634.0)),
         // Word for Mac uses hhea; Windows Word 16.0.19127.20936 uses
         // Courier New 6.95's identical usWin box (1705/615, 2048 upem).
         // Both give an 11.895pt single-line pitch at 10.5pt, rather than
@@ -4555,6 +4588,12 @@ fn word_latin_font_vertical_units(
         }
         _ => None,
     }
+}
+
+/// Whether Word's line box for text set in `family` is known.
+pub(crate) fn word_font_family_is_known(family: &str) -> bool {
+    word_east_asian_font_vertical_units(family).is_some()
+        || word_latin_font_vertical_units(family, None).is_some()
 }
 
 /// The ascent and descent, in px, of Word's line box for a glyph drawn with
@@ -4753,6 +4792,23 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
         return None;
     }
     emoji_advance_px(font_descriptor)
+}
+
+/// The advance, in px, of a circled number in a run without the East Asian
+/// font hint whose high-ANSI face is Century. Century has no such glyph and
+/// Word for Mac 16.114 sets it in Cambria Math, 2459/2048 em wide.
+#[inline]
+pub(crate) fn word_mac_circled_number_advance_px(
+    grapheme: &str,
+    high_ansi_descriptor: &str,
+) -> Option<f64> {
+    let mut chars = grapheme.chars();
+    if !matches!(chars.next(), Some('\u{2460}'..='\u{2473}')) || chars.next().is_some() {
+        return None;
+    }
+    let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
+    (family.trim_matches(['\'', '"']) == "Century")
+        .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
 }
 
 /// Word for Mac supplies these advances independently of the substituted face.
@@ -8896,6 +8952,25 @@ mod tests {
             word_mac_emoji_vertical_metrics_px("🧭", "10.50pt 'Arial', sans-serif"),
             None
         );
+    }
+
+    #[test]
+    fn mac_line_boxes_follow_the_faces_hhea_boxes() {
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        // Word for Mac 16.114's single-line pitches: 1.3 times the face's box.
+        for (family, size, pitch) in [
+            ("Meiryo UI", 10.0, 16.51),
+            ("メイリオ", 10.0, 19.5),
+            ("Microsoft YaHei", 10.0, 17.16),
+            ("SimSun", 12.0, 15.6),
+            ("Arial Black", 16.0, 22.56),
+        ] {
+            let descriptor = format!("{size:.2}pt '{family}', serif");
+            let (ascent, descent) = word_font_vertical_metrics_px(&descriptor).expect(family);
+            let line = (ascent + descent) * 0.75;
+            assert!((line - pitch).abs() < 0.05, "{family}: {line}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
     #[test]

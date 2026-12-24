@@ -2751,6 +2751,11 @@ struct TextBoxParagraphFormat<'a> {
     marker: Option<PendingNumberingRender>,
     spacing: Option<&'a Spacing>,
     preceding_spacing_after_px: f64,
+    /// The section grid's `w:beforeLines` unit, on Mac; the paragraph's own
+    /// line pitch where `None`.
+    grid_line_unit_px: Option<f64>,
+    /// The line of an empty paragraph, on Mac.
+    empty_line_px: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -29111,8 +29116,19 @@ where
             let descriptor = &style.resolved.font_descriptor_latin_ascii;
             // The inherited Latin font can supply the final line's mark
             // metrics when the text uses a different script. A differently
-            // formatted last run establishes its own line metrics instead.
-            let mark_shares_last_run_font = run_styles.last().is_some_and(|run| {
+            // formatted last run establishes its own line metrics instead, also
+            // with blanks in the mark's font after it: Word for Mac 16.114 keeps
+            // 10.5pt Arial's 12.1pt line before 12pt Times New Roman spaces.
+            let last_run = run_styles
+                .iter()
+                .rev()
+                .find(|run| {
+                    layout_text
+                        .get(run.start..run.end)
+                        .is_some_and(text_has_visible_char)
+                })
+                .or(run_styles.last());
+            let mark_shares_last_run_font = last_run.is_some_and(|run| {
                 self.resolve_applied_run_style_cached(run.properties.as_deref())
                     .resolved
                     .font_descriptor_latin_ascii
@@ -30405,7 +30421,17 @@ where
                 .and_then(|numbering| numbering.display_props.as_ref())
                 .and_then(|props| props.border.as_ref())
                 .is_some_and(|border| border.is_visible());
-            let line_height = if framed_numbering
+            let mac_tall_label = pending_numbering
+                .as_ref()
+                .filter(|numbering| !framed_numbering && numbering.picture.is_none())
+                .and_then(|numbering| {
+                    self.mac_empty_line_box_with_tall_label(paragraph, numbering, &paragraph_style)
+                });
+            let (min_top_offset, content_height) = mac_tall_label
+                .map_or((min_top_offset, content_height), |(ascent, descent)| {
+                    (-ascent, ascent + descent)
+                });
+            let line_height = if (framed_numbering || mac_tall_label.is_some())
                 && !matches!(
                     spacing_ref.and_then(|spacing| spacing.line_rule.as_deref()),
                     Some("exact" | "exactly")
@@ -32022,10 +32048,15 @@ where
     /// run's when it holds only tabs and ASCII spaces, which Word sets in the
     /// Latin face (Word for Mac 16.113 gives a tab-only 10.5pt Century/MS
     /// Mincho paragraph Century's 12.6pt line, not MS Mincho's 13.65pt).
+    /// Word for Mac 16.114 sizes a paragraph of nothing but blanks by its mark:
+    /// ideographic spaces in 10.5pt MS Mincho over a Century mark make a 12.6pt
+    /// line, and 10.5pt spaces over a 10pt Calibri mark a 12.2pt one.
     /// `None` when a run draws a visible character or another space.
     fn paragraph_blank_line_run_properties(
         paragraph: &Paragraph,
     ) -> Option<Option<&RunProperties>> {
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         let mut first_blank_run = None;
         let mut has_object = false;
         for run in &paragraph.runs {
@@ -32039,7 +32070,7 @@ where
             if !run
                 .text
                 .chars()
-                .all(|ch| ch == '\t' || ch == ' ' || ch == '\u{a0}')
+                .all(|ch| matches!(ch, '\t' | ' ' | '\u{a0}') || (mac && ch == '\u{3000}'))
             {
                 return None;
             }
@@ -32048,7 +32079,7 @@ where
         if first_blank_run.is_some() && has_object {
             return None;
         }
-        Some(first_blank_run.unwrap_or_else(|| {
+        Some(first_blank_run.filter(|_| !mac).unwrap_or_else(|| {
             paragraph
                 .properties
                 .as_ref()
@@ -32056,14 +32087,31 @@ where
         }))
     }
 
+    /// Whether nothing but pictures and shapes shows among the blanks and line
+    /// breaks of `paragraph`, on Mac.
+    fn mac_shows_only_objects(paragraph: &Paragraph) -> bool {
+        jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && paragraph
+                .runs
+                .iter()
+                .any(|run| run.image.is_some() || run.text_box.is_some())
+            && paragraph.runs.iter().all(|run| {
+                run.note_separator.is_none()
+                    && run.math.is_none()
+                    && segment_text_is_whitespace(&run.text)
+            })
+    }
+
     /// Word's font-sized lines for `paragraph`, in one pass over its runs: the
     /// tallest East Asian face line among runs that draw East Asian text (see
     /// [`jade_docx_layout::line_metrics::word_east_asian_font_line_height_pt`]), and the paragraph's single
     /// line when every visible face has known metrics (see
     /// [`word_tallest_single_line_height_pt`]); a paragraph that draws nothing
-    /// takes its blank line's ([`Self::paragraph_blank_line_run_properties`]). Runs resolve through the style chain, as they are drawn, so
-    /// faces inherited from `w:docDefaults` or a theme count; styles are
-    /// looked up without activating them on the painter.
+    /// takes its blank line's ([`Self::paragraph_blank_line_run_properties`]).
+    /// Runs resolve through the style chain, as they are drawn, so faces
+    /// inherited from `w:docDefaults` or a theme count; styles are looked up
+    /// without activating them on the painter.
     fn paragraph_word_font_lines_pt(
         &self,
         paragraph: &Paragraph,
@@ -32165,7 +32213,19 @@ where
                 underline_depth,
             ));
         }
-        let lines = (east_asian_line, word_tallest_single_line_height_pt(runs));
+        let mut lines = (east_asian_line, word_tallest_single_line_height_pt(runs));
+        if lines.1.is_none() && Self::mac_shows_only_objects(paragraph) {
+            // The paragraph mark sizes what the pictures leave.
+            let mark = paragraph
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.mark_run_properties.as_ref());
+            let effective = self.effective_run_properties_rc(paragraph, mark);
+            let style = self.resolve_applied_run_style_cached_rc(effective.as_ref());
+            lines.1 = self
+                .word_run_faces(&style.resolved, east_asian_faces_size_lines)
+                .latin_line_height_pt();
+        }
         if let Some(context) = cache_context {
             self.paragraph_font_cache
                 .borrow_mut()
@@ -34381,8 +34441,22 @@ where
             minimum_picture_line
                 && ascent > paragraph_mark_font_box.map_or(line_height, |(ascent, _)| ascent)
         };
+        // The mark sizes it: see `paragraph_blank_line_run_properties`.
+        let mac_blank_paragraph = |wrapped: &[WrappedLine]| {
+            paragraph_style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                && !paragraph_style.exact_line_spacing
+                && pending_numbering.is_none()
+                && wrapped.len() == 1
+                && !wrapped[0].clusters.is_empty()
+                && wrapped[0]
+                    .clusters
+                    .iter()
+                    .all(|cluster| cluster.is_whitespace && cluster.inline_object.is_none())
+        };
         let measure_line_heights = |renderer: &Self, wrapped: &Rc<[WrappedLine]>| {
-            if minimum_picture_line {
+            if mac_blank_paragraph(wrapped) {
+                None
+            } else if minimum_picture_line {
                 Some(line_height_cache::LineHeights::Fresh(
                     wrapped
                         .iter()
@@ -36220,11 +36294,20 @@ where
             if !line_has_visible_text {
                 self.band_note_control_marks.set(true);
             }
+            // Beside a picture alone, an ideographic space has no box on Mac.
+            let mac_only_pictures_show = mac_line_ignores_script_shift
+                && !line_has_visible_text
+                && wrapped_line
+                    .clusters
+                    .iter()
+                    .any(|cluster| cluster.inline_object.is_some());
             // Whether visible text of the line is moved by `w:position`.
             let mut line_has_positioned_text = false;
             for prepared in &prepared_segments {
                 if !sizes_line(prepared)
                     || (line_has_visible_text && segment_text_is_whitespace(&prepared.segment.text))
+                    || (mac_only_pictures_show
+                        && prepared.segment.text.chars().all(|ch| ch == '\u{3000}'))
                 {
                     continue;
                 }
@@ -36487,7 +36570,7 @@ where
             let content_height = (max_bottom_offset - min_top_offset).max(1.0);
             let line_box_height = if let Some(bounds) = flexible_word_line {
                 bounds.height
-            } else if paragraph_style.exact_line_spacing {
+            } else if paragraph_style.exact_line_spacing || mac_blank_paragraph(&lines) {
                 line_height
             } else {
                 match object_line_extra {
@@ -36532,7 +36615,24 @@ where
                         || !has_inline_object
                 })
             };
+            // Word for Mac 16.114 shrinks the text's box with the line below
+            // single spacing: at 0.75 lines a 10pt MS PMincho baseline is
+            // 7.56pt below the line top, not 10.08pt.
+            let shrunk_line = auto_line_multiple.filter(|multiple| {
+                *multiple > 0.0
+                    && *multiple < 1.0
+                    && !has_inline_object
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && paragraph_style.word_proportional_line_sizing.is_some()
+            });
+            let line_box_height = if shrunk_line.is_some() {
+                line_height
+            } else {
+                line_box_height
+            };
             let top_leading = match (flexible_word_line, exact_line_baseline_share) {
+                _ if shrunk_line.is_some() => min_top_offset * (1.0 - shrunk_line.unwrap_or(1.0)),
                 (Some(bounds), _) => bounds.anchor + min_top_offset,
                 (_, Some(share)) => line_height * share + min_top_offset,
                 (_, None)
@@ -37978,15 +38078,16 @@ where
                     };
                 let remaining_extra =
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
-                // Word for Windows leaves a Western line without an ordinary
-                // space at its natural width, whatever runs it is made of.
-                let windows_western_line = paragraph_style.word_platform
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                    && !paragraph_style.enable_line_break_rules;
+                // Word leaves a line without a gap it may widen at its natural
+                // width, whatever runs it is made of: every line on the Mac
+                // (16.114), a Western one on Windows.
+                let keeps_natural_width = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && !!paragraph_style.enable_line_break_rules;
                 let extra_per_gap = if justify
                     && segment_count > 1
                     && justification_start == 0
-                    && !windows_western_line
+                    && !keeps_natural_width
                 {
                     remaining_extra / (segment_count - 1) as f64
                 } else {
@@ -43235,6 +43336,11 @@ where
         });
         if let Some((ascent, descent)) = wrapped_line.font_box_px() {
             let single = ascent + descent;
+            if let Some(grid) = format.style.word_grid_line_sizing {
+                let pitch = grid.line_height_px(Some(single), single);
+                let extra_above = grid.extra_above_px(Some(single));
+                return (ascent + (pitch + extra_above - single) / 2.0, pitch);
+            }
             let mut pitch = if format.style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 && format.spacing.and_then(|spacing| spacing.line).is_none()
@@ -43293,7 +43399,9 @@ where
             } else {
                 jade_docx_layout::text_extract::paragraph_spacing_after
             })
-            .map_or(0.0, |amount| amount.px_with_line_unit(line_pitch))
+            .map_or(0.0, |amount| {
+                amount.px_with_line_unit(format.grid_line_unit_px.unwrap_or(line_pitch))
+            })
     }
 
     /// Measures the text body before applying center/bottom anchoring. This is
@@ -43424,6 +43532,36 @@ where
                     format.spacing,
                 )
             });
+        // Word for Mac 16.114 snaps a text box's lines to its section's grid.
+        if format.style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac {
+            let grid = self.current_doc_grid.as_ref();
+            format.style.word_grid_line_sizing =
+                jade_docx_layout::line_metrics::WordGridLineSizing::new(
+                    format.spacing,
+                    resolve_paragraph_snap_to_grid(
+                        paragraph.properties.as_ref(),
+                        self.document_snap_to_grid_default,
+                        grid,
+                    ),
+                    grid,
+                    None,
+                );
+        }
+        if format.style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac {
+            format.grid_line_unit_px = self
+                .paragraph_spacing_grid_pitch_pt(paragraph)
+                .map(points_to_px);
+        }
+        if format.style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && paragraph
+                .runs
+                .iter()
+                .all(|run| run.text.is_empty() && run.image.is_none() && run.text_box.is_none())
+        {
+            format.empty_line_px = Some(points_to_px(
+                self.resolve_paragraph_line_height_points(paragraph)?,
+            ));
+        }
         let Some(props) = paragraph.properties.as_ref() else {
             return Ok(format);
         };
@@ -43633,7 +43771,7 @@ where
             start_offset += chunk.len();
         }
         if height <= 0.0 {
-            height = TEXT_BOX_LINE_HEIGHT;
+            height = format.empty_line_px.unwrap_or(TEXT_BOX_LINE_HEIGHT);
             line_count = 1;
         }
         let before = Self::text_box_paragraph_spacing_px(
@@ -44561,7 +44699,7 @@ where
                     self.note_mid_page_section_line(self.active_section_index);
                 }
             }
-            *cursor_y += TEXT_BOX_LINE_HEIGHT;
+            *cursor_y += format.empty_line_px.unwrap_or(TEXT_BOX_LINE_HEIGHT);
         }
 
         let after = Self::text_box_paragraph_spacing_px(format, last_pitch, false);
@@ -48894,6 +49032,34 @@ where
             }
         }
         ascent
+    }
+
+    /// The ascent and descent, in px, of an empty paragraph's line whose list
+    /// label stands taller than its mark: Word for Mac 16.114 sizes the line
+    /// like one with text in the mark's face beside the label.
+    fn mac_empty_line_box_with_tall_label(
+        &self,
+        paragraph: &Paragraph,
+        numbering: &PendingNumberingRender,
+        paragraph_style: &ParagraphStyle,
+    ) -> Option<(f64, f64)> {
+        if paragraph_style.word_platform != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            || (paragraph_style.word_grid_line_sizing.is_none()
+                && paragraph_style.word_proportional_line_sizing.is_none())
+        {
+            return None;
+        }
+        let mark = paragraph
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.mark_run_properties.as_ref());
+        let effective = self.effective_run_properties(paragraph, mark);
+        let style = self.resolve_applied_run_style_cached(effective.as_ref());
+        let mark = jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
+            &style.resolved.font_descriptor_latin_ascii,
+        )?;
+        let label = self.numbering_first_line_ascent(numbering)?;
+        (label > mark.0).then_some((label, mark.1))
     }
 
     /// The ascent of a list label that stands taller than the text, and how
@@ -55291,6 +55457,7 @@ where
         let saved_numbering = self.numbering_debug_regions.borrow().len();
         let saved_overflows = self.line_overflow_debug_regions.borrow().len();
         let saved_promises = self.pending_image_promises.borrow().len();
+        let saved_story_lines = self.auxiliary_story_debug_lines.len();
 
         // Table-cell layout expects `ensure_paragraph` to create geometry and
         // may read it again during the same render. A frozen manager would turn
@@ -55415,6 +55582,11 @@ where
         if let Some((commands, page)) = saved_deferred_draws {
             self.deferred_cached_draw_commands = commands;
             self.deferred_cached_draw_page = page;
+        }
+        // The text boxes of a story that is only measured are captured when it
+        // is placed.
+        if capture_story.is_none() {
+            self.auxiliary_story_debug_lines.truncate(saved_story_lines);
         }
         if !draw {
             self.hyperlink_regions.truncate(saved_hyperlinks);
@@ -58873,15 +59045,14 @@ fn html_auto_spacing_suppression(upper: &Paragraph, lower: &Paragraph) -> (bool,
 /// the top of the story, as it does into an HTML body: Word for Windows
 /// 16.0.19127.20936 starts a document or a header whose first paragraph has
 /// `w:beforeAutospacing` right at the top of its area, 14pt above where the
-/// same paragraph with an explicit 14pt `w:before` starts. A paragraph that
-/// follows an empty one, or that begins a later next-page section, keeps it.
+/// same paragraph with an explicit 14pt `w:before` starts, and Word for Mac
+/// 16.114 does the same in the body. A paragraph that follows an empty one, or
+/// that begins a later next-page section, keeps it.
 fn story_opens_without_auto_space_before(
     elements: &[BodyElement],
     html_auto_spacing: bool,
 ) -> bool {
     html_auto_spacing
-        && jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         && matches!(elements.first(), Some(BodyElement::Paragraph(first))
             if paragraph_spacing(first).is_some_and(|spacing| spacing.before_auto))
 }
@@ -68864,6 +69035,8 @@ mod tests {
                 marker: None,
                 spacing: Some(spacing),
                 preceding_spacing_after_px: 0.0,
+                grid_line_unit_px: None,
+                empty_line_px: None,
             };
             CanvasRenderer::<jade_painter::recording::RecordingPainter>::text_box_paragraph_spacing_px(
                 &format, 20.0, before,
@@ -72008,6 +72181,87 @@ mod tests {
             "baseline {}pt",
             line.baseline * 0.75
         );
+    }
+
+    #[test]
+    fn mac_text_box_lines_follow_the_section_grid() {
+        let _platform = RestoreWordPlatform::mac();
+        let baselines = |grid: Option<DocGrid>| {
+            let (mut renderer, _painter) = recording_renderer();
+            renderer.current_doc_grid = grid;
+            let mut text_box = page_anchored_text_box(
+                None,
+                vec![text_box_run(
+                    "Body\nBody",
+                    Some(RunProperties {
+                        font_size: Some(10.0),
+                        font_family: Some(Rc::from("Century")),
+                        ..RunProperties::default()
+                    }),
+                )],
+            );
+            text_box.width_px = Some(300.0);
+            text_box.height_px = Some(200.0);
+            renderer
+                .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+                .expect("render text box");
+            renderer.selection.paragraphs()[0]
+                .lines
+                .iter()
+                .map(|line| line.baseline * 0.75)
+                .collect::<Vec<_>>()
+        };
+        let plain = baselines(None);
+        let grid = baselines(Some(DocGrid {
+            grid_type: Some("lines".into()),
+            line_pitch: Some(18.0),
+            char_space: None,
+        }));
+        let single = plain[1] - plain[0];
+        assert!((grid[1] - grid[0] - 18.0).abs() < 0.01, "{grid:?}");
+        assert!(
+            (grid[0] - plain[0] - (18.0 - single) / 2.0).abs() < 0.01,
+            "{plain:?} {grid:?}"
+        );
+    }
+
+    /// Word for Mac 16.114 sizes an empty paragraph of a text box as in the
+    /// body and measures `w:beforeLines` in the section grid's pitches.
+    #[test]
+    fn mac_text_box_empty_lines_and_line_units_are_the_bodys() {
+        let _platform = RestoreWordPlatform::mac();
+        let (mut renderer, _painter) = recording_renderer();
+        renderer.current_doc_grid = Some(DocGrid {
+            grid_type: Some("lines".into()),
+            line_pitch: Some(18.0),
+            char_space: None,
+        });
+        let exact = |text: &str, before_lines: Option<f32>| {
+            let mut paragraph = note_test_paragraph(text, None);
+            if text.is_empty() {
+                paragraph.runs.clear();
+            }
+            paragraph.properties = Some(ParagraphProperties {
+                spacing: Some(Spacing {
+                    line: Some(30.0),
+                    line_rule: Some("exact".into()),
+                    before_lines,
+                    ..Spacing::default()
+                }),
+                ..ParagraphProperties::default()
+            });
+            BodyElement::from_paragraph(paragraph)
+        };
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.blocks = vec![exact("A", None), exact("", None), exact("B", Some(1.0))];
+        text_box.height_px = Some(300.0);
+        renderer
+            .render_floating_text_box(&text_box, 0, 0, 0.0, 14.0, false)
+            .expect("render text box");
+        let baseline =
+            |index: usize| renderer.selection.paragraphs()[index].lines[0].baseline * 0.75;
+        let gap = baseline(2) - baseline(0);
+        assert!((gap - 30.0 - 30.0 - 18.0).abs() < 0.01, "{gap}");
     }
 
     #[test]
@@ -90259,6 +90513,29 @@ mod tests {
                 .any(|op| matches!(op, jade_painter::recording::Op::FillText(..))),
             "hidden page must not paint text"
         );
+    }
+
+    #[test]
+    fn measured_footer_captures_no_text_box_lines() {
+        let (mut renderer, _painter) = recording_renderer();
+        let mut paragraph = note_test_paragraph("FF", None);
+        let mut run = build_run(None);
+        run.text_box = Some(page_anchored_text_box(
+            None,
+            vec![text_box_run("Body", None)],
+        ));
+        paragraph.runs.push(run);
+        renderer.footer_body = Some(Rc::new(Body {
+            elements: vec![BodyElement::from_paragraph(paragraph)],
+        }));
+        renderer.set_auxiliary_story_capture_enabled(true);
+        renderer.render_footer_simple().expect("footer");
+        let boxes = renderer
+            .auxiliary_story_debug_lines()
+            .iter()
+            .filter(|entry| entry.story == "text_box")
+            .count();
+        assert_eq!(boxes, 1);
     }
 
     fn framed_paragraph_document(frame: ParagraphFrame, body_text: &str) -> Document {

@@ -3168,14 +3168,7 @@ fn parse_spacing_definition(element: &BytesStart) -> Option<Spacing> {
     }
 
     if let Some(raw) = line_raw {
-        let rule = spacing.line_rule.as_deref().unwrap_or("auto");
-        spacing.line = Some(match rule {
-            "atLeast" | "exact" | "exactly" => raw / 20.0,
-            _ => raw / 240.0,
-        });
-        if spacing.line_rule.is_none() {
-            spacing.line_rule = Some("auto".to_string());
-        }
+        spacing.set_line_units(raw);
         updated = true;
     }
 
