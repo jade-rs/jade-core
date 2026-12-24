@@ -14928,8 +14928,16 @@ fn mac_squeeze_admits(
             };
             (last.width - last.auto_space_leading + auto_space) * 0.5
         });
+        // A half-width bracket before a letter or digit is part of its word.
+        let opens_latin_word = |first: &InlineCluster| {
+            candidate.1 == ScriptCategory::Latin
+                && first
+                    .layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.script == ScriptCategory::Latin)
+        };
         let fits = match bound.first() {
-            Some(first) if first.forbid_line_end => {
+            Some(first) if first.forbid_line_end && !opens_latin_word(first) => {
                 first.width - slack <= half_before + WRAP_FIT_TOLERANCE_PX
             }
             Some(first) => first.width <= slack + WRAP_FIT_TOLERANCE_PX,
@@ -29083,6 +29091,23 @@ mod tests {
             let text = format!("あいう{symbols}えお");
             assert_eq!(mac_first_line(&text, 55.0, &style), "あいう", "{symbols}");
         }
+    }
+
+    /// Word for Mac 16.118 keeps `(1` as long as its bracket fits whole, and
+    /// `(い` as long as half of the bracket does.
+    #[test]
+    fn mac_half_width_bracket_before_a_digit_has_to_fit_whole_in_old_modes() {
+        let mut style = mac_punctuation_test_style();
+        style.east_asian_rules.compatibility_mode = Some(14);
+        let before = "ああああ、ああああ、ああああ、";
+        let kept = |word: &str, overflow: f64| {
+            let text = format!("{before}{word}ああああああ");
+            let line = mac_first_line(&text, 170.0 - overflow, &style);
+            line.starts_with(&format!("{before}{word}"))
+        };
+        assert!(kept("(1", 9.0));
+        assert!(!kept("(1", 12.0));
+        assert!(kept("(あ", 12.0));
     }
 
     #[test]
