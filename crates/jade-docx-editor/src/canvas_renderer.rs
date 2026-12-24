@@ -38,7 +38,7 @@ use jade_docx_layout::line_metrics::{
     word_paragraph_between_border_extent_pt, word_paragraph_border_extent_pt,
     word_paragraphs_share_border_box, word_run_border_extent_pt,
     word_sizes_east_asian_lines_from_faces, word_tallest_single_line_height_pt,
-    WidowOrphanDecision, WordRunFaces, WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER,
+    WidowOrphanDecision, WordRunFaces,
 };
 #[cfg(test)]
 use jade_docx_layout::line_wrap::{apply_paragraph_indent, classify_script};
@@ -32236,15 +32236,15 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.spacing.as_ref());
-        // A table cell's grid keeps its characters but not its lines.
-        let characters_only = word_layout_platform() == WordLayoutPlatform::Mac
-            && !doc_grid_has_active_line_grid(current_doc_grid);
-        let snap_to_grid = resolve_paragraph_snap_to_grid(
-            paragraph.properties.as_ref(),
-            self.document_snap_to_grid_default,
-            current_doc_grid,
-        ) && !characters_only
-            && !jade_docx_layout::line_metrics::word_lines_have_no_height(spacing_ref);
+        let snap_to_grid =
+            jade_docx_layout::line_metrics::grid_sets_line_height(
+                resolve_paragraph_snap_to_grid(
+                    paragraph.properties.as_ref(),
+                    self.document_snap_to_grid_default,
+                    current_doc_grid,
+                ),
+                current_doc_grid,
+            ) && !jade_docx_layout::line_metrics::word_lines_have_no_height(spacing_ref);
         let body_px = (self.page_height - self.margin_top - self.margin_bottom).max(0.0);
         // The horizontal body-height fallback does not apply to vertical columns.
         let section_content_height_pt = (!matches!(
@@ -32292,14 +32292,10 @@ where
         )?;
         let implicit_line_box_pt = known_grid_line_box_pt.or(implicit_line_box_pt);
         let default_line_spacing_multiplier =
-            if self.document_east_asian_rules.use_east_asian_layout
-                && !doc_grid_has_active_line_grid(current_doc_grid)
-                && !doc_grid_has_active_char_grid(current_doc_grid)
-            {
-                WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER
-            } else {
-                1.15
-            };
+            jade_docx_layout::line_metrics::default_line_spacing_multiplier(
+                self.document_east_asian_rules.use_east_asian_layout,
+                current_doc_grid,
+            );
         let line_height = resolve_line_height_points_with_default_multiplier(
             base_font_size,
             spacing_ref,

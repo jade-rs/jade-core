@@ -5766,6 +5766,32 @@ pub fn word_grid_line_centres_text(snap_to_grid: bool, doc_grid: Option<&DocGrid
     snap_to_grid && doc_grid_has_active_line_grid(doc_grid)
 }
 
+/// Whether the grid a paragraph snaps to sets the height of its lines. A grid
+/// without a line pitch, which `linesAndChars` is in a table cell, does not:
+/// Word for Mac 16.118 gives such lines the height they have without a grid.
+pub fn grid_sets_line_height(snap_to_grid: bool, doc_grid: Option<&DocGrid>) -> bool {
+    snap_to_grid
+        && (word_layout_platform() == WordLayoutPlatform::Windows
+            || !doc_grid_has_active_char_grid(doc_grid)
+            || doc_grid_has_active_line_grid(doc_grid))
+}
+
+/// The line spacing of a font without a measured line box, as a share of its
+/// size.
+pub fn default_line_spacing_multiplier(
+    uses_east_asian_layout: bool,
+    doc_grid: Option<&DocGrid>,
+) -> f32 {
+    let on_grid = doc_grid_has_active_line_grid(doc_grid)
+        || word_layout_platform() == WordLayoutPlatform::Windows
+            && doc_grid_has_active_char_grid(doc_grid);
+    if uses_east_asian_layout && !on_grid {
+        WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER
+    } else {
+        1.15
+    }
+}
+
 /// Raises an auto single line height to Word's East Asian font line box when
 /// `applies` ([`word_east_asian_font_line_box_applies`]).
 pub fn apply_word_east_asian_font_line_height(

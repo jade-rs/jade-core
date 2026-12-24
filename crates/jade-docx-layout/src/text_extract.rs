@@ -1,12 +1,12 @@
 use crate::line_metrics::{
     apply_word_east_asian_font_line_height, apply_word_font_proportional_line_height,
-    doc_grid_has_active_char_grid, doc_grid_has_active_line_grid, resolve_effective_snap_to_grid,
+    default_line_spacing_multiplier, doc_grid_has_active_char_grid, doc_grid_has_active_line_grid,
+    grid_sets_line_height, resolve_effective_snap_to_grid,
     resolve_line_height_points_with_default_multiplier, resolve_paragraph_snap_to_grid,
     resolve_widow_orphan_decision, text_font_slots, word_east_asian_fe_font_size_floor,
     word_east_asian_font_line_box_applies, word_east_asian_font_line_height_pt,
     word_grid_line_centres_text, word_run_border_extent_pt, word_sizes_east_asian_lines_from_faces,
     word_tallest_single_line_height_pt, WidowOrphanDecision,
-    WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER,
 };
 use crate::line_wrap::{
     apply_paragraph_indent_with_char_unit, layout_text_vertically, merge_east_asian_rules,
@@ -912,6 +912,7 @@ fn paragraph_line_height_points<C: LineWrapContext>(
     section_content_height_pt: f32,
 ) -> Result<(f32, Option<crate::line_metrics::WordProportionalLineSizing>), C::Error> {
     let document = layout_context.document;
+    let snap_to_grid = grid_sets_line_height(snap_to_grid, doc_grid);
     let font_size = if document.east_asian_line_breaking.use_east_asian_layout
         || doc_grid_has_active_line_grid(doc_grid)
         || doc_grid_has_active_char_grid(doc_grid)
@@ -936,14 +937,10 @@ fn paragraph_line_height_points<C: LineWrapContext>(
     } else {
         implicit_line_box_pt
     };
-    let default_line_spacing_multiplier = if document.east_asian_line_breaking.use_east_asian_layout
-        && !doc_grid_has_active_line_grid(doc_grid)
-        && !doc_grid_has_active_char_grid(doc_grid)
-    {
-        WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER
-    } else {
-        1.15
-    };
+    let default_line_spacing_multiplier = default_line_spacing_multiplier(
+        document.east_asian_line_breaking.use_east_asian_layout,
+        doc_grid,
+    );
     let spacing = paragraph
         .properties
         .as_ref()
