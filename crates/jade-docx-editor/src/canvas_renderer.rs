@@ -1170,6 +1170,18 @@ fn text_alignment_top_leading_share(token: Option<&str>) -> f64 {
     }
 }
 
+/// The `w:textAlignment` that places a line's text in its spare height, or
+/// `None` for the default. Word for Mac 16.114 lines characters of different
+/// sizes up by it but keeps the spare height where it is, on a line grid and
+/// at proportional spacing, in the body and in table cells.
+fn line_leading_alignment(token: Option<&str>) -> Option<&str> {
+    token.filter(|token| {
+        matches!(*token, "top" | "center" | "bottom")
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+    })
+}
+
 /// Section-level vertical justification (`w:vAlign` inside `w:sectPr`,
 /// ECMA-376 Part 1 §17.6.22, `ST_VerticalJc`). Decides where a page's body
 /// content sits within the text region when it does not fill the page.
@@ -27064,11 +27076,13 @@ where
         // `w:textAlignment` (§17.3.1.39): where glyphs sit vertically inside the
         // line box. Resolve once for the paragraph and thread the leading share
         // through the empty-line and text-line geometry.
-        let text_alignment = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.text_alignment.as_deref());
-        let top_leading_share = if matches!(text_alignment, None | Some("auto" | "baseline"))
+        let text_alignment = line_leading_alignment(
+            paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.text_alignment.as_deref()),
+        );
+        let top_leading_share = if text_alignment.is_none()
             && word_grid_line_centres_text(
                 self.resolve_paragraph_snap_to_grid(paragraph),
                 self.current_doc_grid.as_ref(),
@@ -27080,10 +27094,9 @@ where
         // Both Word platforms set an exact-height line's baseline 0.8 of the
         // height below its top, whatever the face, size or grid. Windows Word
         // 16.0.19127.20936 also confirms the exact-grid/nogrid Mac originals.
-        let exact_line_baseline_share =
-            (matches!(text_alignment, None | Some("auto" | "baseline"))
-                && paragraph_style.exact_line_spacing)
-                .then_some(EXACT_LINE_BASELINE_SHARE);
+        let exact_line_baseline_share = (text_alignment.is_none()
+            && paragraph_style.exact_line_spacing)
+            .then_some(EXACT_LINE_BASELINE_SHARE);
         // Capture a "paragraph start" seek snapshot at the actual paragraph top (after spacing-before).
         // This is used as an anchor for starting re-layout from a dirty paragraph without scanning
         // the prefix paragraphs.
@@ -27953,7 +27966,7 @@ where
                 } else {
                     None
                 };
-                if let Some(value) = value.or_else(|| self.resolve_run_field(field)) {
+                if let Some(value) = value.or_else(|| self.resolve_run(run)) {
                     if !is_duplicate_field_value(&paragraph.runs, previous_visible_run, run_index) {
                         segment.push_str(&value);
                         if let (Some(lengths), Some(id)) =
@@ -34518,7 +34531,15 @@ where
             {
                 return None;
             }
-            let alignment = alignment_share.or_else(|| {
+            let has_object = line
+                .clusters
+                .iter()
+                .any(|cluster| cluster.inline_object.is_some());
+            let alignment = alignment_share.filter(|_| {
+                has_object
+                    || line_leading_alignment(paragraph_style.text_alignment.as_deref()).is_some()
+            });
+            let alignment = alignment.or_else(|| {
                 // A picture-only single line uses the bottom of the
                 // paragraph mark's line box as its default baseline.
                 (single_spacing
@@ -34632,19 +34653,25 @@ where
                 heights[start..end].iter().copied().fold(0.0, f64::max)
             })
         };
-        let widow_band_count =
-            if split_widow_at_authored_breaks || authored_picture_break || fixed_bordered_break {
-                lines
-                    .iter()
-                    .position(|line| {
-                        matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column)
-                    })
-                    .map_or(band_count, |line| {
-                        band_starts.partition_point(|&start| start <= line)
-                    })
-            } else {
-                band_count
-            };
+        // Word for Mac 16 sets the mark of a paragraph that is only a page
+        // break on the break's own line, so there is no second line to keep.
+        let mac_break_only_paragraph = text == jade_docx_reader::PAGE_BREAK_STR
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        let widow_band_count = if mac_break_only_paragraph {
+            1
+        } else if split_widow_at_authored_breaks || authored_picture_break || fixed_bordered_break {
+            lines
+                .iter()
+                .position(|line| {
+                    matches!(line.break_kind, LineBreakKind::Page | LineBreakKind::Column)
+                })
+                .map_or(band_count, |line| {
+                    band_starts.partition_point(|&start| start <= line)
+                })
+        } else {
+            band_count
+        };
         // Keep the bands up to the first authored boundary together.
         let kept_band_count = if mixed_picture_breaks && authored_picture_break {
             widow_band_count
@@ -35857,7 +35884,24 @@ where
                         }
                         let em = points_to_px(prepared.style.font_size_pt);
                         for (glyph_index, step) in prepared.glyph_steps.iter().enumerate() {
-                            let text = step.text(&prepared.segment.text);
+                            let mut text = step.text(&prepared.segment.text);
+                            if paragraph_style.word_platform
+                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                                && !text.is_ascii()
+                            {
+                                text = jade_docx_layout::line_wrap::mac_justification_text(
+                                    text,
+                                    prepared.style.resolved.descriptor_for_grapheme(
+                                        text,
+                                        jade_docx_layout::line_wrap::classify_script(text),
+                                    ),
+                                    prepared
+                                        .fragment
+                                        .glyphs
+                                        .get(glyph_index)
+                                        .map_or(0.0, |glyph| glyph.width),
+                                );
+                            }
                             if let Some((prev_segment, prev_glyph, prev_text, prev_em)) = previous {
                                 gap_owners.push((prev_segment, prev_glyph));
                                 let gap = if shared_spaces.contains(&gaps.len())
@@ -35871,6 +35915,28 @@ where
                             }
                             previous = Some((segment_index, glyph_index, text, em));
                         }
+                    }
+                }
+                // Word for Mac 16 lets the ideographic spaces that end a line
+                // hang: the visible text fills the line alone.
+                if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                {
+                    let trailing = prepared_segments
+                        .iter()
+                        .rev()
+                        .flat_map(|prepared| {
+                            prepared
+                                .glyph_steps
+                                .iter()
+                                .rev()
+                                .map(|step| step.text(&prepared.segment.text))
+                        })
+                        .take_while(|text| text.chars().all(char::is_whitespace))
+                        .count();
+                    let visible = gaps.len().saturating_sub(trailing);
+                    for (gap, _) in &mut gaps[visible..] {
+                        *gap = None;
                     }
                 }
                 let shares = distribute_east_asian_justification(&gaps, extra_total);
@@ -36646,10 +36712,8 @@ where
                 (_, Some(share)) => line_height * share + min_top_offset,
                 (_, None)
                     if paragraph_style.exact_line_spacing
-                        && matches!(
-                            paragraph_style.text_alignment.as_deref(),
-                            None | Some("auto" | "baseline")
-                        ) =>
+                        && line_leading_alignment(paragraph_style.text_alignment.as_deref())
+                            .is_none() =>
                 {
                     let spare = line_height - content_height;
                     if spare < 0.0 {
@@ -43221,11 +43285,7 @@ where
                 continue;
             }
             // As in the body, replace the saved result with the displayed value.
-            match run
-                .field
-                .as_ref()
-                .and_then(|field| self.resolve_run_field(field))
-            {
+            match self.resolve_run(run) {
                 Some(value) => {
                     if !is_duplicate_field_value(
                         &paragraph.runs,
@@ -43317,10 +43377,7 @@ where
         wrapped_line: &WrappedLine,
         format: &TextBoxParagraphFormat<'_>,
     ) -> (f64, f64) {
-        if matches!(
-            format.style.text_alignment.as_deref(),
-            None | Some("auto" | "baseline")
-        ) {
+        if line_leading_alignment(format.style.text_alignment.as_deref()).is_none() {
             if let Some(line_pt) = format
                 .spacing
                 .filter(|spacing| matches!(spacing.line_rule.as_deref(), Some("exact" | "exactly")))
@@ -43387,12 +43444,13 @@ where
                 pitch = pitch.max(single);
             }
             let leading = (pitch - single).max(0.0);
-            let alignment_leading = match format.style.text_alignment.as_deref() {
-                Some("top") => 0.0,
-                Some("center") => leading * 0.5,
-                Some("bottom") => leading,
-                _ => 0.0,
-            };
+            let alignment_leading =
+                match line_leading_alignment(format.style.text_alignment.as_deref()) {
+                    Some("top") => 0.0,
+                    Some("center") => leading * 0.5,
+                    Some("bottom") => leading,
+                    _ => 0.0,
+                };
             return (ascent + alignment_leading, pitch);
         }
         let scale = if font_size_pt > 0.0 {
@@ -51971,9 +52029,9 @@ where
                 // (or a renderer-resolved value). Count the same visible text
                 // used by paragraph layout, otherwise HYPERLINK field runs
                 // collapse to a zero-width interaction region.
-                if let Some(field) = run.field.as_ref() {
+                if run.field.is_some() {
                     offset = offset.saturating_add(
-                        self.resolve_run_field(field)
+                        self.resolve_run(run)
                             .map(|value| {
                                 if is_duplicate_field_value(
                                     &paragraph.runs,
@@ -56098,6 +56156,23 @@ where
         context.measure_text_width(text).unwrap_or(0.0)
     }
 
+    /// The value that replaces `run`'s saved field result, or `None` to show
+    /// the run's own text. Word for Mac 16 lays out and prints a body PAGEREF
+    /// at its saved result: a contents table whose entries all say 1 keeps
+    /// them over a 26-page document.
+    fn resolve_run(&self, run: &Run) -> Option<String> {
+        let field = run.field.as_ref()?;
+        if matches!(field.kind, RunFieldKind::PageRef { .. })
+            && !run.text.is_empty()
+            && !self.rendering_header_footer_story
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            return None;
+        }
+        self.resolve_run_field(field)
+    }
+
     fn resolve_run_field(&self, field: &RunField) -> Option<String> {
         // A body NUMPAGES or SECTIONPAGES shows its saved result until
         // fields are updated; a header's or footer's shows the final count,
@@ -56217,20 +56292,6 @@ where
                 relative_position: true,
                 ..
             } => field.cached_text.clone(),
-            // Word for Mac 16 lays out and prints a PAGEREF at its saved
-            // result: a contents table whose entries all say 1 keeps them
-            // over a 26-page document.
-            RunFieldKind::PageRef { .. }
-                if !self.rendering_header_footer_story
-                    && jade_docx_layout::line_metrics::word_layout_platform()
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                    && field
-                        .cached_text
-                        .as_deref()
-                        .is_some_and(|text| !text.is_empty()) =>
-            {
-                field.cached_text.clone()
-            }
             RunFieldKind::PageRef { name, .. } => {
                 // Resolve to the number the bookmark's first page displays:
                 // its section's `w:pgNumType` start and format applied, as a
@@ -67982,7 +68043,7 @@ mod tests {
                     &options,
                     None,
                     &NumberingCounter::default(),
-                    &HashMap::new(),
+                    &RevisionNumberingOffsets::default(),
                     0,
                     0,
                 )
@@ -74796,13 +74857,13 @@ mod tests {
         };
         let original = word_layout_platform();
         set_word_layout_platform(WordLayoutPlatform::Mac);
-        let saved = renderer.resolve_run_field(&field);
-        let unsaved = renderer.resolve_run_field(&RunField {
-            cached_text: None,
-            ..field.clone()
-        });
+        let mut run = note_test_run("9", None);
+        run.field = Some(field.clone());
+        let saved = renderer.resolve_run(&run);
+        run.text.clear();
+        let unsaved = renderer.resolve_run(&run);
         set_word_layout_platform(original);
-        assert_eq!(saved, Some("9".to_string()));
+        assert_eq!(saved, None);
         assert_eq!(unsaved, Some("5".to_string()));
 
         // An unknown bookmark still falls back to the cached result.
@@ -90154,7 +90215,7 @@ mod tests {
                 let (mut renderer, painter) = recording_renderer();
                 let document = parse(body);
                 let mut counter = NumberingCounter::new();
-                let mut offsets = HashMap::new();
+                let mut offsets = RevisionNumberingOffsets::default();
                 for (index, element) in document.body.as_ref().unwrap().elements.iter().enumerate()
                 {
                     renderer
@@ -99589,7 +99650,7 @@ mod tests {
                 &options,
                 None,
                 &NumberingCounter::default(),
-                &HashMap::new(),
+                &RevisionNumberingOffsets::default(),
                 0,
                 0,
             )
@@ -99641,7 +99702,7 @@ mod tests {
                     &options,
                     None,
                     &NumberingCounter::default(),
-                    &HashMap::new(),
+                    &RevisionNumberingOffsets::default(),
                     0,
                     0,
                 )
@@ -99747,7 +99808,7 @@ mod tests {
                 &options,
                 None,
                 &NumberingCounter::default(),
-                &HashMap::new(),
+                &RevisionNumberingOffsets::default(),
                 0,
                 0,
             )
@@ -99788,7 +99849,7 @@ mod tests {
                     &options,
                     None,
                     &NumberingCounter::default(),
-                    &HashMap::new(),
+                    &RevisionNumberingOffsets::default(),
                     0,
                     0,
                 )
@@ -100171,7 +100232,7 @@ mod tests {
         .unwrap();
         renderer.current_y = citation_baseline * 96.0 / 72.0 - ascent;
         let mut counter = NumberingCounter::new();
-        let mut offsets = HashMap::new();
+        let mut offsets = RevisionNumberingOffsets::default();
         for index in [8, 9] {
             renderer
                 .render_paragraph_with_numbering(

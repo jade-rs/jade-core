@@ -819,6 +819,55 @@ fn mac_justification_leaves_the_seam_of_two_runs_alone() {
     assert!(seam < 20.0, "{seam}");
 }
 
+/// Word for Mac 16.114 hangs the ideographic spaces at the end of a justified
+/// line: the text before them fills the line, however many there are.
+#[test]
+fn mac_justification_hangs_trailing_ideographic_spaces() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let gap = |spaces: usize| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>山川{}{}</w:t></w:r></w:p>{GRIDLESS_SECTION}"#,
+            "\u{3000}".repeat(spaces),
+            "m".repeat(50)
+        );
+        let data = super::section_tests::build_docx_with_body(&body);
+        let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+            &data,
+            &Options::default(),
+        ))
+        .expect("load");
+        let ops = ops(word_doc.document.as_ref().expect("document"));
+        glyph_x(&ops, "川") - glyph_x(&ops, "山")
+    };
+    let (few, many) = (gap(2), gap(9));
+    assert!(few > 100.0, "{few}");
+    assert!((few - many).abs() < 0.1, "{few} {many}");
+}
+
+/// Word for Mac 16.114 keeps a line's spare height where it is whatever its
+/// `w:textAlignment`.
+#[test]
+fn mac_text_alignment_leaves_uniform_text_in_place() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let baseline = |alignment: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:line="480" w:lineRule="auto"/>{alignment}</w:pPr><w:r><w:t>Q</w:t></w:r></w:p>{GRIDLESS_SECTION}"#
+        );
+        let data = super::section_tests::build_docx_with_body(&body);
+        let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+            &data,
+            &Options::default(),
+        ))
+        .expect("load");
+        let ops = ops(word_doc.document.as_ref().expect("document"));
+        glyph_y(&ops, "Q")
+    };
+    for value in ["top", "center", "baseline", "bottom"] {
+        let aligned = baseline(&format!(r#"<w:textAlignment w:val="{value}"/>"#));
+        assert!((aligned - baseline("")).abs() < 0.1, "{value} {aligned}");
+    }
+}
+
 /// Word for Mac 16.114 gives an empty list item whose label is taller than its
 /// mark the line that text in the mark's face would have.
 #[test]

@@ -1571,8 +1571,9 @@ pub fn manual_page_break_preserves_spacing_collapse(
 /// Whether a final manual break adds no page of its own. On Windows a break on
 /// the section mark shares the incoming section's page advance, and the section
 /// still decides whether to insert an odd/even filler. On Mac a break that ends
-/// the document keeps the last paragraph mark on its own page. Neither holds
-/// when `w:splitPgBreakAndParaMark` sends the mark to the next page.
+/// the document, or a section followed by one on a new page, keeps the paragraph
+/// mark on its own page. Neither holds when `w:splitPgBreakAndParaMark` sends
+/// the mark to the next page.
 pub fn consumes_final_manual_page_break(
     document: &Document,
     element_index: usize,
@@ -1582,10 +1583,22 @@ pub fn consumes_final_manual_page_break(
         return false;
     };
     if crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac {
-        return document
+        let ends_document = document
             .body
             .as_ref()
-            .is_some_and(|body| body.elements.len() == next_index)
+            .is_some_and(|body| body.elements.len() == next_index);
+        let ends_section = document
+            .sections
+            .get(section_index + 1)
+            .is_some_and(|next| {
+                next.start == next_index
+                    && next
+                        .properties
+                        .as_ref()
+                        .and_then(|section| section.section_type.as_deref())
+                        != Some("continuous")
+            });
+        return (ends_document || ends_section)
             && !(document
                 .east_asian_line_breaking
                 .compatibility_mode

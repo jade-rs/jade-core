@@ -347,7 +347,8 @@ pub struct ParagraphStyle {
     /// other: Word does so unless the document sets `doNotExpandShiftReturn`.
     pub expand_lines_ending_in_breaks: bool,
     /// The paragraph stands in a table cell, where Word for Windows aligns
-    /// every line on a lone decimal tab stop (`cell_decimal_stop_px`).
+    /// every line on a lone decimal tab stop (`cell_decimal_stop_px`) and Word
+    /// for Mac hangs no punctuation.
     pub in_table_cell: bool,
     pub east_asian_rules: EastAsianLineBreakingRules,
     pub enable_line_break_rules: bool,
@@ -1437,7 +1438,13 @@ impl ParagraphStyle {
     pub fn allows_hanging_punctuation(&self) -> bool {
         // ECMA-376 §17.3.1.21: omitting `w:overflowPunct` is equivalent to
         // enabling it. Only an explicit false disables hanging punctuation.
-        self.kinsoku_enabled() && self.east_asian_rules.overflow_punctuation != Some(false)
+        self.kinsoku_enabled()
+            && self.east_asian_rules.overflow_punctuation != Some(false)
+            // Word for Mac 16 hangs nothing in a table cell: `と、` goes down
+            // together in layouts 12, 14 and 15, justified or not, whatever
+            // the cell margins, where body text hangs the comma.
+            && !(self.in_table_cell
+                && self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac)
     }
 
     /// Whether Word for Windows may hang a line's last mark past the right
@@ -3563,10 +3570,35 @@ pub fn justification_gap(
         Some(EastAsianJustificationGap::AutoSpace { .. }) if auto_space == Some(false) => {
             Some(EastAsianJustificationGap::InterCharacter)
         }
-        None if is_ideographic_space_gap(prev, next) => {
+        None if is_ideographic_space_gap(prev, next) || is_mark_beside_ascii(prev, next) => {
             Some(EastAsianJustificationGap::InterCharacter)
         }
         gap => gap,
+    }
+}
+
+/// Whether an East Asian mark stands beside a Latin letter or digit. They take
+/// no auto space, but Word for Mac 16 widens `、1` and `1、` like the gaps
+/// between ideographs.
+fn is_mark_beside_ascii(prev: &str, next: &str) -> bool {
+    let ascii = |text: &str| text.starts_with(|ch: char| ch.is_ascii_graphic());
+    (is_non_whitespace_east_asian_grapheme(prev) && ascii(next))
+        || (ascii(prev) && is_non_whitespace_east_asian_grapheme(next))
+}
+
+/// The text [`justification_gap`] judges a glyph by. Word for Mac 16 spreads a
+/// justified line around any symbol an East Asian face draws a full em wide
+/// (`→`, `※`, `℃`, `…`) as it does around `、`.
+pub fn mac_justification_text<'a>(text: &'a str, font_descriptor: &str, width_px: f64) -> &'a str {
+    let symbol = !text.is_ascii()
+        && !text.chars().all(char::is_whitespace)
+        && classify_script(text) == ScriptCategory::Latin
+        && crate::line_metrics::word_fixed_east_asian_em_px(font_descriptor)
+            .is_some_and(|em| width_px >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX);
+    if symbol {
+        "、"
+    } else {
+        text
     }
 }
 
@@ -3575,12 +3607,14 @@ pub fn justification_gap(
 /// either side of it and over those between the characters, and does not
 /// widen it as a word space.
 pub fn is_space_between_east_asian(text: &[&str], index: usize) -> bool {
+    let east_asian = |text: &str| {
+        text.starts_with(|ch| matches!(ch, '\u{3000}' | '\u{2460}'..='\u{2473}'))
+            || is_auto_space_east_asian_text(text)
+    };
     text[index] == " "
         && index > 0
-        && is_auto_space_east_asian_text(text[index - 1])
-        && text
-            .get(index + 1)
-            .is_some_and(|next| is_auto_space_east_asian_text(next))
+        && east_asian(text[index - 1])
+        && text.get(index + 1).is_some_and(|next| east_asian(next))
 }
 
 /// Whether an ideographic space stands beside another one or beside East Asian
@@ -5951,9 +5985,11 @@ impl WrappedLine {
         let mac = crate::line_metrics::word_layout_platform()
             == crate::line_metrics::WordLayoutPlatform::Mac;
         let has = |object: bool| {
-            self.clusters
-                .iter()
-                .any(|cluster| !cluster.is_whitespace && cluster.inline_object.is_some() == object)
+            self.clusters.iter().any(|cluster| {
+                !cluster.is_whitespace
+                    && !(mac && cluster.kind == InlineClusterKind::Tab)
+                    && cluster.inline_object.is_some() == object
+            })
         };
         let (visible_text, object) = (has(false), has(true));
         let skips = |cluster: &InlineCluster| {
@@ -5965,7 +6001,8 @@ impl WrappedLine {
         let mut tallest_face = 0.0_f64;
         let positioned = self.has_mac_positioned_text();
         for cluster in &self.clusters {
-            if skips(cluster) {
+            // A tab beside text does not hide the text's box on Mac.
+            if skips(cluster) || mac && visible_text && cluster.kind == InlineClusterKind::Tab {
                 continue;
             }
             let (a, d) = if include_objects && cluster.inline_object.is_some() {
@@ -6500,6 +6537,7 @@ impl WrappedLine {
                             &metrics.properties,
                             leader,
                             tab.start_x..tab.end_x,
+                            base_x + paragraph.tab_origin_offset,
                             None,
                         )? {
                             leaders.push(segment);
@@ -8712,12 +8750,12 @@ pub struct TabLeaderSegment {
 pub enum LeaderGrid {
     /// From the start of the gap, off the page grid.
     Gap,
-    Mac,
+    /// Word for Mac measures the gap from its column edge on whole 300 dpi
+    /// dots, `origin_shift` away from the authored one.
+    Mac { origin_shift: f64 },
     /// Word for Windows lays out in printer dots and starts the field at
     /// `field_start_x`.
-    Windows {
-        field_start_x: f64,
-    },
+    Windows { field_start_x: f64 },
 }
 
 impl TabLeaderSegment {
@@ -8747,7 +8785,11 @@ impl TabLeaderSegment {
                     field_start_x,
                     self.glyph_advance,
                 ),
-                LeaderGrid::Mac => mac_leader_positions(start_x, end_x, self.glyph_advance),
+                LeaderGrid::Mac { origin_shift } => mac_leader_positions(
+                    start_x + origin_shift,
+                    end_x + origin_shift,
+                    self.glyph_advance,
+                ),
                 LeaderGrid::Gap => self.glyph_positions.iter().map(|x| x + offset).collect(),
             },
             grid,
@@ -8770,6 +8812,14 @@ fn page_grid_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64
         true,
         1e-3,
     )
+}
+
+/// The column edge `x` (px) where Word for Mac 16 sets text: on the nearest
+/// dot of 300 dpi, the even one for a half. A 1701-twip margin puts text at
+/// 84.96pt, a 1620-twip one at 81.12pt.
+fn mac_column_origin_px(x: f64) -> f64 {
+    let dot = 96.0 / 300.0;
+    (x / dot).round_ties_even() * dot
 }
 
 fn mac_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
@@ -11096,6 +11146,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let right_limit = column_right_edge - paragraph_style.right_indent;
     let base_available = right_limit - base_x;
     let mut frame_base_x = base_x;
+    let mut dropped_auto_space = Vec::new();
     let mut frame_right_edge = column_right_edge;
     let mut frame_available = base_available;
     let float_text_end = |start: usize| {
@@ -12304,6 +12355,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     &run_style.properties,
                     leader_kind,
                     gap_start..gap_end,
+                    frame_base_x + paragraph_style.tab_origin_offset,
                     windows_tab,
                 )? {
                     current_line_leaders.push(leader);
@@ -13042,6 +13094,9 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     }
                     buffer_is_whitespace = None;
                     pending_leading_width = 0.0;
+                    if candidate_auto_space_leading > 0.0 {
+                        dropped_auto_space.push((grapheme_start_abs, candidate_auto_space_leading));
+                    }
                     lines.push(WrappedLine {
                         segments: std::mem::take(&mut current_line),
                         break_kind: LineBreakKind::Soft,
@@ -13315,7 +13370,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     if prefer_explicit_arabic_breaks {
         prefer_arabic_separator_breaks(&mut lines);
     }
-    let mut dropped_auto_space = Vec::new();
     drop_line_start_auto_space(paragraph_style, &mut lines, &mut dropped_auto_space);
     if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
         && paragraph_style.expand_lines_ending_in_breaks
@@ -15424,6 +15478,7 @@ fn measure_tab_leader<C: LineWrapContext>(
     properties: &Option<Rc<RunProperties>>,
     leader_kind: TabLeader,
     range: Range<f64>,
+    margin_x: f64,
     windows_tab: Option<WindowsTabLeaderStop>,
 ) -> Result<Option<TabLeaderSegment>, C::Error> {
     let gap_start = range.start;
@@ -15481,7 +15536,9 @@ fn measure_tab_leader<C: LineWrapContext>(
             field_start_x: windows_tab.map_or(gap_end, |stop| stop.printer_field_start(gap_end)),
         }
     } else if mac {
-        LeaderGrid::Mac
+        LeaderGrid::Mac {
+            origin_shift: mac_column_origin_px(margin_x) - margin_x,
+        }
     } else {
         LeaderGrid::Gap
     };
@@ -15504,7 +15561,11 @@ fn measure_tab_leader<C: LineWrapContext>(
             LeaderGrid::Windows { field_start_x } => {
                 page_grid_leader_positions(gap_start, field_start_x, glyph_advance)
             }
-            LeaderGrid::Mac => mac_leader_positions(gap_start, gap_end, glyph_advance),
+            LeaderGrid::Mac { origin_shift } => mac_leader_positions(
+                gap_start + origin_shift,
+                gap_end + origin_shift,
+                glyph_advance,
+            ),
             LeaderGrid::Gap => tab_leader_positions(gap_start, gap_end, glyph_advance),
         },
         grid,
@@ -17102,6 +17163,46 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
     Ok(())
 }
 
+/// Moves the spaces that end `current` to `next` when the character before them
+/// may not end a line or the one after them may not start one: Word for Mac
+/// 16.114 sets `（` and the blank after it on the line of the `）`.
+fn carry_spaces_between_kinsoku_marks(current: &mut WrappedLine, next: &mut WrappedLine) -> bool {
+    let Some(last) = current
+        .clusters
+        .iter()
+        .rposition(|cluster| !cluster.is_whitespace)
+        .filter(|last| last + 1 < current.clusters.len())
+    else {
+        return false;
+    };
+    let opens = current.clusters[last].forbid_line_end;
+    let closes = next
+        .clusters
+        .first()
+        .is_some_and(|cluster| cluster.forbid_line_start);
+    let blank = &current.clusters[last + 1..];
+    if last == 0
+        || !(opens || closes)
+        || blank
+            .iter()
+            .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
+    {
+        return false;
+    }
+    for _ in 0..blank.len() {
+        let Some((cluster, segment)) = detach_trailing_cluster(current) else {
+            break;
+        };
+        prepend_cluster_to_line_preserving_rules(next, cluster, segment);
+    }
+    if closes && !opens {
+        if let Some((cluster, segment)) = detach_trailing_cluster(current) {
+            prepend_cluster_to_line_preserving_rules(next, cluster, segment);
+        }
+    }
+    true
+}
+
 /// Adjusts wrapped lines to respect East-Asian line-start/end prohibitions.
 ///
 /// This runs after candidate wrapping and again after final-width repair. The
@@ -17138,6 +17239,12 @@ fn enforce_line_start_rules_from(
         let (head, tail) = lines.split_at_mut(idx);
         let prev_line = &mut head[idx - 1];
         let next_line = &mut tail[0];
+
+        if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && carry_spaces_between_kinsoku_marks(prev_line, next_line)
+        {
+            first_changed.get_or_insert(idx - 1);
+        }
 
         let prev_forbids_end = prev_line
             .clusters
@@ -17251,11 +17358,13 @@ fn drop_line_start_auto_space(
             }) else {
                 return true;
             };
-            if let Some(layout) = cluster.layout.as_mut() {
-                layout.leading_advance += gap;
+            if cluster.auto_space_leading <= 0.0 {
+                if let Some(layout) = cluster.layout.as_mut() {
+                    layout.leading_advance += gap;
+                }
+                cluster.width += gap;
+                cluster.auto_space_leading = gap;
             }
-            cluster.width += gap;
-            cluster.auto_space_leading += gap;
             false
         });
     }
@@ -27074,6 +27183,21 @@ mod tests {
             assert_eq!(justification_gap(&style, prev, next), Some(InterCharacter));
         }
         assert_eq!(justification_gap(&style, "\u{3000}", "a"), None);
+        for (prev, next) in [("、", "1"), ("a", "。")] {
+            assert_eq!(justification_gap(&style, prev, next), Some(InterCharacter));
+        }
+        for (text, face, width, judged) in [
+            ("→", "7.50pt ＭＳ 明朝", 10.0, "、"),
+            ("→", "7.50pt ＭＳ 明朝", 7.5, "→"),
+            ("→", "7.50pt Times New Roman", 10.0, "→"),
+            ("漢", "7.50pt ＭＳ 明朝", 10.0, "漢"),
+        ] {
+            assert_eq!(
+                mac_justification_text(text, face, width),
+                judged,
+                "{face} {width}"
+            );
+        }
         for (prev, next) in [("あ", "1"), ("a", "あ")] {
             let gap = justification_gap(&style, prev, next);
             assert!(matches!(gap, Some(AutoSpace { .. })), "{prev}{next}");
@@ -27093,9 +27217,26 @@ mod tests {
     #[test]
     fn mac_spreads_a_lone_space_between_east_asian_characters_like_them() {
         assert!(is_space_between_east_asian(&["あ", " ", "い"], 1));
+        assert!(is_space_between_east_asian(&["\u{3000}", " ", "い"], 1));
+        assert!(is_space_between_east_asian(&["①", " ", "い"], 1));
         assert!(!is_space_between_east_asian(&["あ", " ", "a"], 1));
         assert!(!is_space_between_east_asian(&["あ", " ", " ", "い"], 1));
         assert!(!is_space_between_east_asian(&[" ", "い"], 0));
+    }
+
+    #[test]
+    fn mac_blank_between_brackets_goes_down_with_them() {
+        let mut style = mac_punctuation_test_style();
+        style.alignment = "left".into();
+        style.east_asian_rules.compatibility_mode = Some(15);
+        for (text, expected) in [
+            ("あいうえお（　　　　　）", "あいうえお"),
+            ("あいうえお（　　い）", "あいうえお"),
+            ("あいうえお（い　　）", "あいうえお"),
+            ("あいうえおかきく　さし", "あいうえおかきく　"),
+        ] {
+            assert_eq!(mac_first_line(text, 80.0, &style), expected, "{text}");
+        }
     }
 
     #[test]
@@ -27117,6 +27258,37 @@ mod tests {
     }
 
     /// `そ` goes down before a number that had started its line.
+    /// Word for Mac 16: a comma past the edge hangs in the body and takes the
+    /// character before it down in a table cell.
+    #[test]
+    fn mac_table_cell_hangs_no_punctuation() {
+        for (in_table_cell, second_line) in [(false, "な"), (true, "と")] {
+            for mode in [12, 14, 15] {
+                let mut style = mac_punctuation_test_style();
+                style.alignment = "both".into();
+                style.in_table_cell = in_table_cell;
+                style.east_asian_rules.compatibility_mode = Some(mode);
+                let text = "あいうえおかきくけこさしすせそたちつてと、なにぬねの";
+                let mut run = make_run(text);
+                run.properties = Some(Rc::new(RunProperties {
+                    east_asia_language: Some("ja-JP".into()),
+                    ..RunProperties::default()
+                }));
+                let lines = wrap_text_into_lines(
+                    &TestContext::new(10.0),
+                    text,
+                    &[run],
+                    0.0,
+                    &style,
+                    0,
+                    203.0,
+                )
+                .unwrap();
+                assert_eq!(lines[1].clusters[0].text, second_line, "{mode}");
+            }
+        }
+    }
+
     #[test]
     fn mac_repair_gives_a_number_back_the_auto_space_before_it() {
         let mut style = mac_punctuation_test_style();
@@ -30839,6 +31011,25 @@ mod tests {
         let last = *leader.glyph_positions.last().unwrap();
         assert!(last + advance <= leader.end_x + 0.5);
         assert!(last + 2.0 * advance > leader.end_x - 0.5);
+    }
+
+    /// Word for Mac 16: five 10pt characters at a 1701-twip margin end at
+    /// 134.96pt, and the first dot stands at 135pt; one twip of indent moves
+    /// it to 140pt.
+    #[test]
+    fn mac_leader_measures_the_gap_from_a_300_dpi_column_edge() {
+        for (margin, edge) in [(1701.0, 84.96), (1620.0, 81.12), (1304.0, 65.28)] {
+            let snapped = mac_column_origin_px(margin / 15.0) * 0.75;
+            assert!((snapped - edge).abs() < 1e-6, "{margin}: {snapped}");
+        }
+        let margin = 1701.0 / 15.0;
+        let shift = mac_column_origin_px(margin) - margin;
+        let first = |indent: f64| {
+            let start = margin + shift + indent / 15.0 + 50.0 / 0.75;
+            mac_leader_positions(start, 700.0, 5.0 / 0.75)[0] * 0.75
+        };
+        assert!((first(0.0) - 135.0).abs() < 1e-6);
+        assert!((first(1.0) - 140.0).abs() < 1e-6);
     }
 
     #[test]

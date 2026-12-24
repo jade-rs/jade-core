@@ -2598,7 +2598,7 @@ mod tests {
                 "Missing Face",
                 "Missing Face",
             ),
-            ("Century", "00", "roman", "Century", "Century"),
+            ("Century", "00", "roman", "Century", "MS Mincho"),
         ] {
             set_document_font_table(Some(&table(name, charset, family)));
             let resolved = resolve_font_families(Some(&props(name)));

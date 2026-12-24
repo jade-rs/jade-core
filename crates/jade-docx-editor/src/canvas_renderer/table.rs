@@ -5202,24 +5202,27 @@ where
                     // A merge owner can itself exceed a page. Its page
                     // fragments retain restart/span metadata; continuation
                     // cells remain non-rendering and must not block content.
-                    let disallow_split = row_height_blocks_content_split(row, &pending_cells)
-                        || self.cant_split_row_moves_first(
-                            row.cant_split,
-                            row_start,
-                            fresh_page_segment.is_some(),
-                            use_column_frame,
-                            pending_height,
-                            if should_repeat_header_before_row(header_row_count, row_index, true) {
-                                header_height
-                            } else {
-                                0.0
-                            },
-                        )?
-                        || cant_split_blocks_row_split(
-                            row.cant_split,
-                            pending_height,
-                            full_page_content_height,
-                        );
+                    let disallow_split = row_height_blocks_content_split(
+                        row,
+                        &pending_cells,
+                        available_height,
+                        full_page_content_height,
+                    ) || self.cant_split_row_moves_first(
+                        row.cant_split,
+                        row_start,
+                        fresh_page_segment.is_some(),
+                        use_column_frame,
+                        pending_height,
+                        if should_repeat_header_before_row(header_row_count, row_index, true) {
+                            header_height
+                        } else {
+                            0.0
+                        },
+                    )? || cant_split_blocks_row_split(
+                        row.cant_split,
+                        pending_height,
+                        full_page_content_height,
+                    );
 
                     // Merged text runs over the page in a row that itself fits.
                     let merged_text_splits =
@@ -6183,7 +6186,7 @@ where
                     full_height -= header_height;
                 }
                 let split = if available > MIN_ROW_HEIGHT_PX
-                    && !row_height_blocks_content_split(row, &cells)
+                    && !row_height_blocks_content_split(row, &cells, available, full_height)
                     && !cant_split_blocks_row_split(row.cant_split, height, full_height)
                 {
                     split_prepared_row_for_available_height(
@@ -16249,8 +16252,12 @@ impl BalanceTable {
                     .filter(|cell| !cell.skip_render)
                     .map(|cell| (cell.top_border_extent() - cell.page_top_inset).max(0.0))
                     .fold(0.0, f64::max),
-                splits: !row_height_blocks_content_split(row, &cells)
-                    && !cant_split_blocks_row_split(row.cant_split, height, full_page_height),
+                splits: !row_height_blocks_content_split(
+                    row,
+                    &cells,
+                    f64::INFINITY,
+                    full_page_height,
+                ) && !cant_split_blocks_row_split(row.cant_split, height, full_page_height),
                 keeps_with_next: table_row_keeps_with_next(row),
                 cells,
             })
@@ -16588,7 +16595,7 @@ fn row_starts_in_space(
     full_page_height: f64,
 ) -> bool {
     available > MIN_ROW_HEIGHT_PX
-        && !row_height_blocks_content_split(row, cells)
+        && !row_height_blocks_content_split(row, cells, available, full_page_height)
         && !cant_split_blocks_row_split(row.cant_split, height, full_page_height)
         && split_prepared_row_for_available_height(
             cells,
@@ -16718,7 +16725,14 @@ fn cant_split_blocks_row_split(
     cant_split && row_height <= full_page_content_height
 }
 
-fn row_height_blocks_content_split(row: &TableRow, cells: &[PreparedCell]) -> bool {
+/// Whether `row` cannot be split where `available` px are left of a page that
+/// takes `full_page` px.
+fn row_height_blocks_content_split(
+    row: &TableRow,
+    cells: &[PreparedCell],
+    available: f64,
+    full_page: f64,
+) -> bool {
     let Some(height) = row.height else {
         return false;
     };
@@ -16729,7 +16743,15 @@ fn row_height_blocks_content_split(row: &TableRow, cells: &[PreparedCell]) -> bo
         // splitter only distributes actual blocks, not declared empty space.
         TableRowHeightRule::AtLeast => {
             let content_height = cells.iter().map(|cell| cell.height).fold(0.0, f64::max);
-            points_to_px(height) > content_height + ROW_SPLIT_EPSILON
+            let minimum = points_to_px(height);
+            // Word for Mac 16 also moves a row whose minimum does not fit: a
+            // 202.5pt minimum with 184pt left starts the next page, a 150pt
+            // one splits, both around 216pt of text.
+            minimum > content_height + ROW_SPLIT_EPSILON
+                || (jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && minimum > available + ROW_SPLIT_EPSILON
+                    && minimum <= full_page)
         }
         TableRowHeightRule::Auto => false,
     }
@@ -18120,7 +18142,12 @@ fn split_nested_table_for_available_height(
         let source = layout.table.rows.get(row.source_index)?;
         let can_split =
             !cant_split_blocks_row_split(source.cant_split, row.height, body_page_height)
-                && !row_height_blocks_content_split(source, &row.cells);
+                && !row_height_blocks_content_split(
+                    source,
+                    &row.cells,
+                    available_height - consumed,
+                    body_page_height,
+                );
         if can_split {
             if let Some(split) = split_prepared_row_for_available_height(
                 &row.cells,
@@ -24312,14 +24339,8 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
                 Some("bottom") => Some(1.0),
                 _ => None,
             };
-            if let Some((share, (ascent, descent))) =
-                leading_share.zip(wrapped.content_box_px_with_paragraph_mark(None))
-            {
-                // Inline pictures already contribute to this shared baseline.
-                // Keep their minimum advance while positioning spare leading.
-                let advance = line.advance(line_height, paragraph_style.exact_line_spacing);
-                line.word_baseline_offset =
-                    Some(ascent + (advance - ascent - descent).max(0.0) * share);
+            let aligned = leading_share.zip(wrapped.content_box_px_with_paragraph_mark(None));
+            if let Some((share, (ascent, descent))) = aligned {
                 let mut shifts = wrapped
                     .clusters
                     .iter()
@@ -24350,6 +24371,17 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
                     }
                     line.text_alignment_shifts.push((start, end, shift));
                 }
+            }
+            if let Some((share, (ascent, descent))) = aligned.filter(|_| {
+                line.min_advance > 0.0
+                    || super::line_leading_alignment(paragraph_style.text_alignment.as_deref())
+                        .is_some()
+            }) {
+                // Inline pictures already contribute to this shared baseline.
+                // Keep their minimum advance while positioning spare leading.
+                let advance = line.advance(line_height, paragraph_style.exact_line_spacing);
+                line.word_baseline_offset =
+                    Some(ascent + (advance - ascent - descent).max(0.0) * share);
             } else if paragraph_style.exact_line_spacing {
                 line.word_baseline_offset = if paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -28887,7 +28919,8 @@ mod tests {
             false,
         )
         .unwrap();
-        for (alignment, expected) in [("top", 12.0), ("center", 16.0), ("bottom", 20.0)] {
+        // Word for Mac 16 leaves the text where it is whatever its alignment.
+        for (alignment, expected) in [("top", 16.0), ("center", 16.0), ("bottom", 16.0)] {
             style.text_alignment = Some(alignment.into());
             let paragraph = horizontal_cell_paragraph_from_wrapped_lines(
                 "A",
@@ -36669,8 +36702,26 @@ mod tests {
                 height_rule: Some(rule),
                 ..TableRow::default()
             };
-            assert_eq!(row_height_blocks_content_split(&row, &cells), blocked);
+            assert_eq!(
+                row_height_blocks_content_split(&row, &cells, 40.0, 800.0),
+                blocked
+            );
         }
+
+        // The 60px minimum moves on Mac where only 40px are left.
+        let previous = jade_docx_layout::line_metrics::word_layout_platform();
+        jade_docx_layout::line_metrics::set_word_layout_platform(
+            jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
+        );
+        let row = TableRow {
+            height: Some(45.0),
+            height_rule: Some(TableRowHeightRule::AtLeast),
+            ..TableRow::default()
+        };
+        let blocked = [40.0, 60.0]
+            .map(|available| row_height_blocks_content_split(&row, &cells, available, 800.0));
+        jade_docx_layout::line_metrics::set_word_layout_platform(previous);
+        assert_eq!(blocked, [true, false]);
     }
 
     #[test]
