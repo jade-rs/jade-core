@@ -6684,6 +6684,8 @@ where
     /// Whether the mark of a paragraph ending in a page break takes a line of
     /// its own after the break.
     document_splits_page_break_and_mark: bool,
+    /// See [`jade_docx_layout::text_extract::mac_space_before_follows_break`].
+    mac_space_before_follows_break: bool,
     /// `ulTrailSpace`: spaces at a line's end are underlined.
     document_underlines_trailing_spaces: bool,
     /// Auto paragraph spacing follows HTML's margins (no
@@ -13236,6 +13238,7 @@ where
             document_numbering_tab_ignores_indent: false,
             document_swaps_facing_paragraph_borders: false,
             document_splits_page_break_and_mark: false,
+            mac_space_before_follows_break: false,
             document_underlines_trailing_spaces: false,
             document_html_auto_spacing: true,
             document_aligns_tables_row_by_row: false,
@@ -21230,7 +21233,9 @@ where
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
         let word_platform = word_layout_platform();
         self.document_splits_page_break_and_mark =
-            jade_docx_layout::text_extract::windows_splits_page_break_and_mark(document);
+            jade_docx_layout::text_extract::splits_page_break_and_mark(document);
+        self.mac_space_before_follows_break =
+            jade_docx_layout::text_extract::mac_space_before_follows_break(document);
         self.document_swaps_facing_paragraph_borders = word_platform == WordLayoutPlatform::Windows
             && document.compat.option("swapBordersFacingPages");
         self.document_aligns_tables_row_by_row = match word_platform {
@@ -34685,7 +34690,12 @@ where
                     && self.current_paragraph_keep_next
                     && !mixed_picture_breaks
                     && !text.starts_with(jade_docx_reader::COLUMN_BREAK_CHAR));
+        // Word for Mac takes a break that opens a paragraph with text where the
+        // previous paragraph ends, whatever room the page has left.
+        let mac_break_before_text = paragraph_style.break_lines_before_first > 0
+            && !text.trim_matches(PAGE_BREAK_CHAR).is_empty();
         let keep_next_stopped_by_break = fixed_bordered_break
+            || mac_break_before_text
             || mixed_picture_breaks && (authored_picture_break || after_leading_picture_break);
         let keep_next_enabled = keep_next_enabled
             && !before_content
@@ -36359,7 +36369,8 @@ where
         // `(page, column, top, bottom)` of the previous line's band, for lines
         // that continue it on the far side of a `bothSides` float.
         let mut float_band: Option<(usize, usize, f64, f64)> = None;
-        let mut spacing_after_leading_breaks = if opens_with_page_break {
+        let mac_space_after_breaks = mac_break_before_text && self.mac_space_before_follows_break;
+        let mut spacing_after_leading_breaks = if opens_with_page_break || mac_space_after_breaks {
             spacing_before
         } else {
             0.0
@@ -36407,7 +36418,10 @@ where
                     )
                 }) {
                     if offset > base_offset && offset <= base_offset + text.len() {
-                        if line_index == leading_page_breaks {
+                        if line_index == leading_page_breaks
+                            || mac_space_after_breaks
+                                && line_index == paragraph_style.break_lines_before_first
+                        {
                             self.current_y += spacing_after_leading_breaks;
                         }
                         self.band_redraw_in_edited_paragraph = saved_band_in_edited;
@@ -36436,11 +36450,16 @@ where
                     }));
                 }
             }
-            if leading_page_breaks != 0 && line_index == 0 && spacing_advanced_page {
+            if (leading_page_breaks != 0 || mac_break_before_text)
+                && line_index == 0
+                && spacing_advanced_page
+            {
                 // Spacing already took the first break to the next page.
                 // Keep that advance and transfer the space to the text.
                 self.current_y -= spacing_before;
-                spacing_after_leading_breaks = spacing_before;
+                if opens_with_page_break {
+                    spacing_after_leading_breaks = spacing_before;
+                }
                 continue;
             }
             let line_height = line_heights
@@ -36466,7 +36485,9 @@ where
                 // down by one line.
                 continue;
             }
-            if leading_page_breaks != 0 && line_index == leading_page_breaks {
+            if leading_page_breaks != 0 && line_index == leading_page_breaks
+                || mac_space_after_breaks && line_index == paragraph_style.break_lines_before_first
+            {
                 self.current_y += spacing_after_leading_breaks;
             }
             let resume_offset = || {
@@ -37430,7 +37451,9 @@ where
             {
                 // A leading break's line box can fail to fit at the foot of
                 // the page. The natural advance also satisfies the break.
-                spacing_after_leading_breaks = spacing_before;
+                if line_index < leading_page_breaks {
+                    spacing_after_leading_breaks = spacing_before;
+                }
                 continue;
             }
             if line_index >= leading_page_breaks && facing_indent_changed(self) {

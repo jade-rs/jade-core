@@ -369,30 +369,51 @@ fn legacy_option_baselines(body_xml: &str, option: &str, mode: u32, marks: &[&st
         .collect()
 }
 
-/// Word for Windows 16.0.19127.20936 with `splitPgBreakAndParaMark`: the mark
-/// after a paragraph's last page break is an empty line of the new page.
+/// Word for Mac 16.118 gives the text behind a leading page break its space
+/// before in mode 14 and not in mode 15.
 #[test]
-fn windows_split_page_break_leaves_the_paragraph_mark_on_the_new_page() {
-    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
-    let spacing = r#"<w:pPr><w:spacing w:before="0" w:after="200"/></w:pPr>"#;
-    let body = format!(
-        r#"<w:p>{spacing}<w:r><w:t>P</w:t></w:r></w:p><w:p>{spacing}<w:r><w:t>Q</w:t><w:br w:type="page"/></w:r></w:p><w:p>{spacing}<w:r><w:t>R</w:t></w:r></w:p><w:p>{spacing}<w:r><w:br w:type="page"/><w:t>S</w:t></w:r></w:p>"#
-    );
-    let marks = ["P", "Q", "R", "S"];
-    let plain = legacy_option_baselines(&body, "otherOption", 14, &marks);
-    let split = legacy_option_baselines(&body, "splitPgBreakAndParaMark", 14, &marks);
-    let pitch = plain[1] - plain[0];
-    assert_eq!(split[..2], plain[..2]);
-    assert!(
-        (split[2] - plain[2] - pitch).abs() < 0.2,
-        "{plain:?} {split:?}"
-    );
-    // Text after the break is not a lone mark.
-    assert_eq!(split[3], plain[3]);
-    assert_eq!(
-        legacy_option_baselines(&body, "splitPgBreakAndParaMark", 15, &marks),
-        plain
-    );
+fn mac_text_behind_a_leading_page_break_has_its_space_before_in_old_modes() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let broken = |before: u32| {
+        format!(
+            r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="{before}"/></w:pPr><w:r><w:br w:type="page"/><w:t>Q</w:t></w:r></w:p>"#
+        )
+    };
+    let moved = |mode| {
+        let top = |before| legacy_option_baselines(&broken(before), "otherOption", mode, &["Q"])[0];
+        top(360) - top(0)
+    };
+    assert!((moved(14) - 18.0).abs() < 0.1, "{}", moved(14));
+    assert!(moved(15).abs() < 0.1, "{}", moved(15));
+}
+
+/// Word for Windows 16.0.19127.20936 and Word for Mac 16.118 with
+/// `splitPgBreakAndParaMark`: the mark after a paragraph's last page break is
+/// an empty line of the new page.
+#[test]
+fn split_page_break_leaves_the_paragraph_mark_on_the_new_page() {
+    for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+        let _platform = RestorePlatform::after_setting(platform);
+        let spacing = r#"<w:pPr><w:spacing w:before="0" w:after="200"/></w:pPr>"#;
+        let body = format!(
+            r#"<w:p>{spacing}<w:r><w:t>P</w:t></w:r></w:p><w:p>{spacing}<w:r><w:t>Q</w:t><w:br w:type="page"/></w:r></w:p><w:p>{spacing}<w:r><w:t>R</w:t></w:r></w:p><w:p>{spacing}<w:r><w:br w:type="page"/><w:t>S</w:t></w:r></w:p>"#
+        );
+        let marks = ["P", "Q", "R", "S"];
+        let plain = legacy_option_baselines(&body, "otherOption", 14, &marks);
+        let split = legacy_option_baselines(&body, "splitPgBreakAndParaMark", 14, &marks);
+        let pitch = plain[1] - plain[0];
+        assert_eq!(split[..2], plain[..2]);
+        assert!(
+            (split[2] - plain[2] - pitch).abs() < 0.2,
+            "{plain:?} {split:?}"
+        );
+        // Text after the break is not a lone mark.
+        assert_eq!(split[3], plain[3]);
+        assert_eq!(
+            legacy_option_baselines(&body, "splitPgBreakAndParaMark", 15, &marks),
+            plain
+        );
+    }
 }
 
 /// Word for Windows 16.0.19127.20936 with `allowSpaceOfSameStyleInTable`:

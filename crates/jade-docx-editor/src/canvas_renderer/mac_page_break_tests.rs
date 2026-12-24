@@ -90,3 +90,25 @@ fn mac_page_break_before_text_breaks_once_at_the_page_foot() {
         assert_eq!(mac_pages(&body, false), 2, "{count} lines before");
     }
 }
+
+/// Neither the space before nor `w:keepNext` takes the break to another page.
+#[test]
+fn mac_page_break_before_text_needs_no_room() {
+    for properties in [
+        r#"<w:spacing w:before="360" w:line="360" w:lineRule="exact"/>"#,
+        r#"<w:keepNext/><w:spacing w:before="0" w:line="360" w:lineRule="exact"/>"#,
+        r#"<w:keepNext/><w:spacing w:before="360" w:line="360" w:lineRule="exact"/>"#,
+    ] {
+        let broken = format!(
+            r#"<w:p w:rsidR="00000001"><w:pPr>{properties}</w:pPr><w:r><w:br w:type="page"/><w:t>B</w:t></w:r></w:p>"#
+        );
+        for count in 33..=36 {
+            let body = format!("{}{broken}{}{GRID}", "<w:p/>".repeat(count), text("C"));
+            assert_eq!(
+                mac_pages(&body, false),
+                2,
+                "{count} lines before {properties}"
+            );
+        }
+    }
+}

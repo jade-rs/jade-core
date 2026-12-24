@@ -1590,30 +1590,37 @@ pub fn consumes_final_manual_page_break(
                         .and_then(|section| section.section_type.as_deref())
                         != Some("continuous")
             });
-        return (ends_document || ends_section)
-            && !(document
-                .east_asian_line_breaking
-                .compatibility_mode
-                .is_none_or(|mode| mode < 15)
-                && document.compat.option("splitPgBreakAndParaMark"));
+        return (ends_document || ends_section) && !splits_page_break_and_mark(document);
     }
     document
         .sections
         .get(section_index + 1)
         .is_some_and(|next| next.start == next_index)
-        && !windows_splits_page_break_and_mark(document)
+        && !splits_page_break_and_mark(document)
 }
 
 /// Whether the mark of a paragraph ending in a page break follows the break:
 /// `w:splitPgBreakAndParaMark` before compatibility mode 15. Word for Windows
-/// 16.0.19127.20936 then sets it as an empty line, with the paragraph's
-/// spacing after below, at the top of the new page.
-pub fn windows_splits_page_break_and_mark(document: &Document) -> bool {
-    crate::line_metrics::windows_legacy_compat_option(
-        &document.compat,
-        document.east_asian_line_breaking.compatibility_mode,
-        "splitPgBreakAndParaMark",
-    )
+/// 16.0.19127.20936 and Word for Mac 16.118 then set it as an empty line,
+/// with the paragraph's spacing after below, at the top of the new page.
+pub fn splits_page_break_and_mark(document: &Document) -> bool {
+    let mode = document.east_asian_line_breaking.compatibility_mode;
+    let option = "splitPgBreakAndParaMark";
+    if crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac {
+        return mode.is_none_or(|mode| mode < 15) && document.compat.option(option);
+    }
+    crate::line_metrics::windows_legacy_compat_option(&document.compat, mode, option)
+}
+
+/// Whether the text behind a page break that opens its paragraph has the
+/// paragraph's space before on the new page, as in Word for Mac 16.118 before
+/// compatibility mode 15.
+pub fn mac_space_before_follows_break(document: &Document) -> bool {
+    crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac
+        && document
+            .east_asian_line_breaking
+            .compatibility_mode
+            .is_none_or(|mode| mode < 15)
 }
 
 #[allow(clippy::too_many_arguments)]
