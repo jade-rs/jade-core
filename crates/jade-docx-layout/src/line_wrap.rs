@@ -14855,8 +14855,8 @@ fn mac_squeeze_admits(
             None => overflow <= half_before + WRAP_FIT_TOLERANCE_PX,
         };
         return fits
-            || trailing_whitespace == 0 && kept.last().is_some_and(is_shrinkable_word_space)
-            || trailing_whitespace > 0 && clusters.last().is_some_and(is_shrinkable_word_space);
+            || trailing_whitespace > 0
+            || kept.last().is_some_and(|last| last.is_whitespace);
     }
     // The marks that must follow the candidate on this line share the squeeze.
     let overflow = overflow + following.width;
@@ -16353,7 +16353,7 @@ fn compress_justified_word_spaces_to_available_width<
         return Ok(());
     }
 
-    let compress_punctuation = mac_squeeze_enabled(paragraph_style);
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let squeeze_punctuation = mac_punctuation_compression_enabled(paragraph_style);
     let squeeze_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
     let windows_western = paragraph_style.word_platform
@@ -16421,7 +16421,7 @@ fn compress_justified_word_spaces_to_available_width<
         if overflow <= f64::EPSILON && !squeeze_punctuation {
             continue;
         }
-        let (capacity, natural) = if compress_punctuation {
+        let (capacity, natural) = if mac {
             match natural_cache {
                 Some(natural) => (
                     justified_word_space_shrink_capacity(&line.clusters, paragraph_style),
@@ -16506,7 +16506,7 @@ fn compress_justified_word_spaces_to_available_width<
         if hanging_mark > 0.0 {
             close_last_tab_by(line, hanging_mark);
         }
-        if compress_punctuation {
+        if mac {
             // Recompute only when the preceding space pass changed advances;
             // otherwise reuse its exact ordered cluster-width accumulation.
             let natural = if shrink_spaces {
@@ -16515,7 +16515,14 @@ fn compress_justified_word_spaces_to_available_width<
                 natural
             };
             shrink_tab_for_final_mark(line, paragraph_style, available, natural);
-            compress_mac_punctuation_on_completed_line(line, paragraph_style, available, natural);
+            if mac_squeeze_enabled(paragraph_style) {
+                compress_mac_punctuation_on_completed_line(
+                    line,
+                    paragraph_style,
+                    available,
+                    natural,
+                );
+            }
         } else if overflow > f64::EPSILON && squeeze_windows_punctuation {
             let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
             compress_windows_punctuation_on_completed_line(
@@ -29504,6 +29511,8 @@ mod tests {
             // Half of the digit and its auto space, half of the kana.
             ("あ1うええ", "う", 7.0),
             ("あ1うええ", "1", 5.0),
+            // All the blank of the commas and the space.
+            ("あ　うええ", "う", 17.5),
             // All of a word but its first digit.
             ("あ12うええ", "12", 10.0),
             // An opening bracket goes down with what follows it.
@@ -29513,6 +29522,23 @@ mod tests {
         ] {
             assert!(kept(text, end, most - 0.1, &style), "{text} {end}");
             assert!(!kept(text, end, most + 0.4, &style), "{text} {end}");
+        }
+    }
+
+    // Word for Mac 16.118, 40 twips to 800: `、` starts one em before the edge.
+    #[test]
+    fn mac_uncompressed_justified_line_closes_its_tab_for_the_final_mark() {
+        for mode in [12, 14] {
+            let mut style = mac_style(mode, "both", false);
+            style.tab_stops = vec![ParagraphTabStop {
+                position_pt: 30.0,
+                alignment: TabAlignment::Left,
+                leader: TabLeader::None,
+            }];
+            let text = format!("あ\t{}、{}", "あ".repeat(8), "い".repeat(9));
+            let line = wrapped_mac_line(&text, 123.0, &style);
+            assert_eq!(line.clusters.len(), 11, "{mode}");
+            assert_eq!(line.tab_stops[0].closed_for_final_mark, 10.0, "{mode}");
         }
     }
 
