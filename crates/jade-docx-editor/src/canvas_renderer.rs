@@ -4214,9 +4214,9 @@ impl StableEditMetadata {
         restore_unchanged_paragraph_regions(images, self.images, edited, |region| {
             (region.page, region.paragraph_index)
         });
-        restore_unchanged_paragraph_regions(objects, self.objects, edited, |region| {
-            (region.page, region.paragraph_index)
-        });
+        // The edited paragraph anchors no object, so the previous list is
+        // complete. Its order is the paint order that hit testing relies on.
+        *objects = self.objects;
     }
 }
 
@@ -9336,11 +9336,13 @@ where
             // selection change can invalidate pages beyond the edited one.
             || self.inline_selection_paint_dirty
             || self.pageless_mode
-            // Inline pictures belong to a single paragraph. Floating objects
-            // and shape groups can affect other paragraphs' paint or layout.
-            || self.object_debug_regions.borrow().iter().any(|region| {
-                !region.inline_picture || region.paragraph_index == paragraph_index
-            })
+            // An object belongs to its anchor paragraph. While the edited
+            // paragraph keeps its geometry, no other anchor moves.
+            || self
+                .object_debug_regions
+                .borrow()
+                .iter()
+                .any(|region| region.paragraph_index == paragraph_index)
             // A cell's text height alone does not prove that its table kept
             // the same column widths and positions of the other cells.
             || self.selection.cell_id_for_paragraph(paragraph_index).is_some()
@@ -58695,6 +58697,7 @@ mod tests {
     }
 
     mod cell_highlight_tests;
+    mod completed_pagination_objects;
     mod decoration_histories;
     mod enter_window_seek;
     mod float_seek_tests;
@@ -87906,7 +87909,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_pagination_edit_does_not_skip_object_hit_registration() {
+    fn completed_pagination_edit_is_refused_only_in_an_object_anchor() {
         let mut renderer = test_renderer();
         renderer
             .object_debug_regions
@@ -87927,9 +87930,11 @@ mod tests {
                 },
             });
 
-        assert!(!renderer.prepare_completed_pagination_edit(0, 20.0));
+        assert!(!renderer.prepare_completed_pagination_edit(5, 20.0));
         assert!(!renderer.preserve_completed_pagination_on_stable_edit);
         assert!(renderer.fast_replay_trigger.is_none());
+
+        assert!(renderer.prepare_completed_pagination_edit(0, 20.0));
     }
 
     #[test]
