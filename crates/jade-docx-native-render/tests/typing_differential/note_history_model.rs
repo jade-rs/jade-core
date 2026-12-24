@@ -120,9 +120,13 @@ impl State {
         ] {
             assert_eq!(infos.len(), 1, "{context}: one note of each kind");
             assert_eq!(infos[0].reference_count, 1, "{context}: reference retained");
+            // One space after the number separates it from the text. Word also
+            // saves that space at the start of the text's own run.
+            let text = &self.0[first];
+            let text = text.strip_prefix(' ').unwrap_or(text);
             assert_eq!(
                 infos[0].text,
-                format!("{}\n{}", self.0[first], self.0[first + 1]),
+                format!("{text}\n{}", self.0[first + 1]),
                 "{context}: note summary"
             );
         }
