@@ -738,21 +738,24 @@ fn table_row(cells: [(&str, &str); 2]) -> String {
     format!(r#"<w:tr><w:trPr><w:trHeight w:val="600" w:hRule="exact"/></w:trPr>{cells}</w:tr>"#)
 }
 
-/// Word for Mac 16.114 draws a `w:sz="0"` single border without giving it room.
+/// Word for Mac 16.114 draws a `w:sz="0"` single border without giving it room:
+/// a 1pt border starts the text 1pt lower. The rows stay 30pt apart either way.
 #[test]
 fn mac_zero_width_border_takes_no_room() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
-    let pitch = |border: u32| {
+    let baselines = |border: u32| {
         let rows = [
             table_row([("", "A"), ("", "")]),
             table_row([("", "B"), ("", "")]),
         ]
         .concat();
-        let y = mac_baselines(&bordered_table(border, &rows), &["A", "B"]);
-        y[1] - y[0]
+        mac_baselines(&bordered_table(border, &rows), &["A", "B"])
     };
-    assert!((pitch(0) - 30.0).abs() < 0.1, "{}", pitch(0));
-    assert!(pitch(8) > pitch(0) + 0.5);
+    let (hairline, one_point) = (baselines(0), baselines(8));
+    assert!((one_point[0] - hairline[0] - 1.0).abs() < 0.1);
+    for y in [&hairline, &one_point] {
+        assert!((y[1] - y[0] - 30.0).abs() < 0.1, "{y:?}");
+    }
 }
 
 /// A row Word for Mac 16.114 merges down in every cell keeps the height of its

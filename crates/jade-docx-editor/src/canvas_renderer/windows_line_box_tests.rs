@@ -177,10 +177,10 @@ fn windows_positioned_text_grows_the_line_outside_the_multiple() {
     );
 }
 
-/// Word for Mac keeps its own line box: the raised text adds its whole
-/// shift to the line.
+/// The raised text adds its shift to the line, less the descent its own box
+/// frees: Word for Mac 16.114 sets the next line 23pt lower.
 #[test]
-fn mac_lines_do_not_take_the_windows_positioned_box() {
+fn raised_text_takes_the_same_room_on_both_platforms() {
     let raised = r#"<w:position w:val="24"/>"#;
     let body = format!(
         "{}{}{}",
@@ -188,13 +188,13 @@ fn mac_lines_do_not_take_the_windows_positioned_box() {
         paragraph(240, &run("Plain", "")),
         paragraph(240, &run("Plain", ""))
     );
-    let mac = paragraph_tops(&body, WordLayoutPlatform::Mac);
-    let windows = paragraph_tops(&body, WordLayoutPlatform::Windows);
-    assert!((mac[1] - mac[0] - (13.8 + 12.0)).abs() < 0.1, "{mac:?}");
-    assert!(
-        (windows[1] - windows[0] - (13.8 + 12.0 - 2.6)).abs() < 0.15,
-        "{windows:?}"
-    );
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        let tops = paragraph_tops(&body, platform);
+        assert!(
+            (tops[1] - tops[0] - (13.8 + 12.0 - 2.6)).abs() < 0.15,
+            "{tops:?}"
+        );
+    }
 }
 
 #[test]

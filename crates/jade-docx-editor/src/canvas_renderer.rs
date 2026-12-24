@@ -93256,7 +93256,7 @@ mod tests {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         assert!(compute_contextual_spacing_suppression(&auto_first, true)
             .0
-            .is_empty());
+            .contains(&0));
         set_word_layout_platform(saved);
     }
 
@@ -100131,6 +100131,8 @@ mod tests {
             model.styles_part.clone().map(Rc::new),
             model.loaded_theme_part().map(Rc::new),
         );
+        // The tab stops at 467.5pt, within the document's 468pt column.
+        renderer.column_layout = ColumnLayout::single(points_to_px(468.0), renderer.margin_left);
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let mut actual = Vec::new();
         for index in [2, 3, 4] {
