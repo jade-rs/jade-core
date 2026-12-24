@@ -580,7 +580,8 @@ fn a_space_widens_beside_a_hinted_symbol() {
 }
 
 /// `w:charSpace` widens each character in a cell; only `snapToChars` gives it
-/// cells of its own.
+/// cells of its own. The run's tracking counts once, as in the body: Word for
+/// Mac 16.118 sets 10pt text with 2pt and -0.5pt 11.5pt apart in both.
 #[test]
 fn a_character_grid_widens_text_in_table_cells() {
     let cell = r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:rPr><w:spacing w:val="-10"/></w:rPr><w:t>あああ</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#;
@@ -590,7 +591,7 @@ fn a_character_grid_widens_text_in_table_cells() {
         ..Parts::default()
     });
     let pitch = lines[0][1].1 - lines[0][0].1;
-    assert!((pitch - 11.0).abs() < 0.2, "{pitch}");
+    assert!((pitch - 11.5).abs() < 0.2, "{pitch}");
 }
 
 /// The characters keep their size and spread over the guide's width; the
