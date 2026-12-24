@@ -702,6 +702,23 @@ fn unstyled_table(paragraphs: &str) -> String {
     )
 }
 
+/// Word for Mac 16.118 fills a `w:tcFitText` cell to a point short of its text
+/// width, 80pt here, by gaps in place of the character spacing. Its gaps are
+/// whole twips, 6.6pt here; the 6.625pt that are left are close enough.
+#[test]
+fn a_fitted_cell_ends_a_point_short_of_its_text_width() {
+    let cell = r#"<w:tbl><w:tblPr><w:tblW w:w="1800" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1800"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="1800" w:type="dxa"/><w:noWrap/><w:tcFitText/></w:tcPr><w:p><w:r><w:rPr><w:spacing w:val="200"/><w:sz w:val="21"/></w:rPr><w:t>あいうえ</w:t></w:r><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>お</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#;
+    let lines = lines(Parts {
+        body: cell,
+        ..Parts::default()
+    });
+    let first = lines[0][0].1;
+    let offsets: Vec<f64> = lines[0].iter().map(|(_, x)| x - first).collect();
+    for (offset, expected) in offsets.iter().zip([0.0, 17.1, 34.2, 51.3, 68.4]) {
+        assert!((offset - expected).abs() < 0.11, "{offsets:?}");
+    }
+}
+
 #[test]
 fn latin_pairs_are_kerned_in_table_cells_as_in_the_body() {
     let text = r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Noto Sans JP" w:hAnsi="Noto Sans JP"/></w:rPr><w:t>AVAVAV</w:t></w:r></w:p>"#;

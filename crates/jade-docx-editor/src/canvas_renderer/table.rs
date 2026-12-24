@@ -21327,6 +21327,17 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             // feed the resulting common ratio back as the existing run
                             // text-scale property. This keeps one source of truth for
                             // glyph advances and preserves mixed run formatting.
+                            // Word for Mac replaces the spacing of the characters.
+                            let mut natural_runs = std::borrow::Cow::Borrowed(&styled_runs[..]);
+                            if paragraph_style.word_platform
+                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                            {
+                                for run in natural_runs.to_mut() {
+                                    if let Some(properties) = run.properties.as_mut() {
+                                        properties.char_spacing = None;
+                                    }
+                                }
+                            }
                             let natural = layout_paragraph_with_table_context(
                                 wrap_context,
                                 &text,
@@ -21334,7 +21345,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 paragraph_line_height,
                                 cell.text_direction,
                                 text_direction_available_height,
-                                &styled_runs,
+                                &natural_runs,
                                 &paragraph_style,
                                 left_inset,
                             )?;
@@ -21344,17 +21355,11 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             styled_runs = if paragraph_style.word_platform
                                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                             {
-                                let border_width = if separated {
-                                    0.0
-                                } else {
-                                    visible_border_width(&border_left)
-                                        + visible_border_width(&border_right)
-                                };
                                 mac_cell_fit_text_run_ranges(
                                     &text,
                                     &styled_runs,
                                     natural.max_line_width,
-                                    (target_width - border_width).max(1.0),
+                                    (target_width - MAC_CELL_FIT_TEXT_MARGIN_PX).max(1.0),
                                 )
                             } else {
                                 let trailing_overhang =
@@ -23418,7 +23423,7 @@ fn windows_distribute_cell_fit_width(
 }
 
 /// Word for Mac fits a `w:tcFitText` cell as one run-level `w:fitText` group
-/// over the cell's text width less its side borders: a wider cell spreads
+/// over the cell's text width less one point: a wider cell spreads
 /// the characters (the final one keeps its advance), a narrower one condenses
 /// by a whole percentage, rounded down. `table-cell-fit-text` prints `WIDE`
 /// with 26.9pt gaps in a 120pt cell with 0.5pt borders, and its 179.2pt mixed
@@ -23471,6 +23476,9 @@ fn mac_cell_fit_text_run_ranges(
         })
         .collect()
 }
+
+/// What Word for Mac 16.118 leaves of the text width, whatever the borders.
+const MAC_CELL_FIT_TEXT_MARGIN_PX: f64 = 4.0 / 3.0;
 
 /// Group id shared by every run of a Mac `w:tcFitText` paragraph so the layout
 /// fits them as one group whatever their own formatting.
@@ -30502,7 +30510,7 @@ mod tests {
     /// Splitting an exact-height vertical cell across merged rows keeps the
     /// same line length in both body tables and nested tables.
     #[test]
-    fn upright_vertical_merge_wraps_at_the_combined_exact_height() {
+    fn upright_vertical_merge_wraps_at_the_combined_authored_height() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
