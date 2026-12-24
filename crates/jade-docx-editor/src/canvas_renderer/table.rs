@@ -17190,9 +17190,9 @@ fn nested_border_frame_insets(
     }
 }
 
-/// In a collapsed Windows cell the text starts inside the leading half-rule
+/// In a collapsed cell the text starts inside the leading half-rule
 /// and the width reserves the larger of the two complete horizontal insets.
-fn windows_collapsed_cell_padding(mut padding: CellPadding, left: f64, right: f64) -> CellPadding {
+fn collapsed_cell_padding(mut padding: CellPadding, left: f64, right: f64) -> CellPadding {
     let horizontal = padding.horizontal().max((left + right) * 0.5);
     padding.left = padding.left.max(left * 0.5);
     padding.right = horizontal - padding.left;
@@ -21075,12 +21075,12 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 left + right
             }
         } else {
+            padding = collapsed_cell_padding(
+                padding,
+                visible_border_width(&border_left),
+                visible_border_width(&border_right),
+            );
             if windows {
-                padding = windows_collapsed_cell_padding(
-                    padding,
-                    visible_border_width(&border_left),
-                    visible_border_width(&border_right),
-                );
                 if table.bidi_visual && config.word_modern_border_insets && edges[3] {
                     let outer = spacing_frame_width(row, table, TableBorderSide::Right);
                     let shift = (visible_border_width(&border_right) - outer).max(0.0) * 0.5;
@@ -21988,7 +21988,7 @@ pub(crate) fn windows_nested_resize_grid(
             padding.left += left * factor;
             padding.right += right * factor;
         } else {
-            padding = windows_collapsed_cell_padding(padding, left, right);
+            padding = collapsed_cell_padding(padding, left, right);
         }
         let slot_scale = table_row_slot_scale(table, row, row_index, table.rows.len(), &widths);
         available = (cell_width * slot_scale - 2.0 * spacing - padding.horizontal()).max(1.0);

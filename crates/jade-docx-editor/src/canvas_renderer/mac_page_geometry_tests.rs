@@ -76,3 +76,21 @@ fn mac_two_landscape_pages_on_a_sheet_face_each_other() {
 
 /// The text of a cell clears the half of its border that lies inside: a 6pt
 /// rule moves it past a 1pt margin, not past a 5pt one.
+#[test]
+fn mac_cell_text_starts_past_half_its_border() {
+    let cell = |border: u32, margin: u32| {
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:left w:val="single" w:sz="{border}"/><w:right w:val="single" w:sz="{border}"/><w:insideV w:val="single" w:sz="{border}"/></w:tblBorders><w:tblCellMar><w:left w:w="{margin}" w:type="dxa"/><w:right w:w="{margin}" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let starts = text_starts(WordLayoutPlatform::Mac, &body, |_| {});
+        start(&starts, "B")
+    };
+    let past_margin = |border, margin| cell(border, margin) - cell(4, 0);
+    // Against the quarter point inset of a half-point rule.
+    let inset = |pt: f64| (pt - 0.25) * 96.0 / 72.0;
+    assert!((past_margin(48, 20) - inset(3.0)).abs() < 1e-3);
+    assert!((past_margin(48, 100) - inset(5.0)).abs() < 1e-3);
+}
+
+/// `w:numId w:val="0"` on a paragraph takes away the left and first-line
+/// indent of its style, and not the paragraph's own.
