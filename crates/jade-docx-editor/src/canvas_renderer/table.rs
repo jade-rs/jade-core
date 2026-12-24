@@ -15693,6 +15693,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
             let math_config = config.filter(|_| context.math_enabled());
             let mut natural_content_width = 0.0_f64;
             let mut unbreakable_content_width = 0.0_f64;
+            let mut east_asian_unit = 0.0_f64;
             let mut nested_padding = 0.0;
             let mut demand = (0.0_f64, 0.0_f64);
             for block in &cell.blocks {
@@ -15802,6 +15803,11 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     &styled_runs,
                     !shaped_minimum,
                 )?;
+                if let Some(config) = config.filter(|_| cell_has_absolute_preferred_width(cell)) {
+                    east_asian_unit = east_asian_unit.max(mac_widest_east_asian_unit(
+                        config, paragraph, &natural, &text,
+                    ));
+                }
                 if minimum > unbreakable_content_width {
                     unbreakable_content_width = minimum;
                     nested_padding = 0.0;
@@ -15889,6 +15895,11 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     unbreakable_widths[index].max(unbreakable_width * span_share);
                 if no_wrap {
                     minimums[index] = minimums[index].max(share);
+                }
+                if east_asian_unit > 0.0 {
+                    // The table grows with the column, by whole twips.
+                    let unit = ((east_asian_unit + chrome) * 15.0 - 1e-8).ceil() / 15.0;
+                    minimums[index] = minimums[index].max(unit * span_share);
                 }
                 if let Some(column) = frame_columns.get_mut(index) {
                     if unbreakable_widths[index].max(minimums[index]) > previous_floor {
@@ -16016,6 +16027,53 @@ fn windows_paragraph_demand(
         (widest_piece + indents).max(0.0),
         (widest_line + indents).clamp(0.0, WINDOWS_AUTOFIT_PARAGRAPH_LIMIT_PX),
     )
+}
+
+/// The widest East Asian text of a paragraph that may not break, such as `（あ）`,
+/// with the paragraph's indents, or 0.0 where Word for Mac does not ask for it.
+///
+/// Word for Mac 16.118 widens an autofit column whose `w:tcW` is narrower than
+/// this, the grid's character spacing included, plus the cell margins. The
+/// table grows by as much.
+fn mac_widest_east_asian_unit(
+    config: &LayoutConfig,
+    paragraph: &Paragraph,
+    natural: &CellParagraph,
+    text: &str,
+) -> f64 {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        || text.is_ascii()
+    {
+        return 0.0;
+    }
+    let (left, style) = config.paragraph_style(paragraph);
+    let grid_spacing = style.doc_grid_char_space_px.unwrap_or(0.0);
+    let mut widest = 0.0_f64;
+    for line in natural.lines.iter() {
+        let mut unit = 0.0;
+        let mut previous = None;
+        for glyph in &line.glyphs {
+            let grapheme = text.get(glyph.start..glyph.end).unwrap_or("");
+            if grapheme.trim().is_empty() || classify_script(grapheme) != ScriptCategory::EastAsia {
+                previous = None;
+                continue;
+            }
+            let joins = previous.is_some_and(|previous: &str| {
+                style.forbids_line_end(previous)
+                    || style.forbids_line_start(grapheme)
+                    || style.forbids_break_between(previous, Some(grapheme))
+            });
+            unit = if joins { unit } else { 0.0 } + glyph.width + grid_spacing;
+            widest = widest.max(unit);
+            previous = Some(grapheme);
+        }
+    }
+    if widest > 0.0 {
+        widest + left.max(0.0) + style.right_indent.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// What a collapsed cell needs beside its content: on each side the larger

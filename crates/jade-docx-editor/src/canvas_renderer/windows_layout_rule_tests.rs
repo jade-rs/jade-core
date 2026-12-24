@@ -527,6 +527,29 @@ fn mac_cell_alignment_counts_the_last_characters_spacing() {
     );
 }
 
+/// Word for Mac 16.118 widens a column whose `w:tcW` is too narrow for text
+/// that may not break, and for the indent before it.
+#[test]
+fn mac_autofit_column_holds_bracketed_text_and_its_indent() {
+    let next_cell = |text: &str, indent: u32| {
+        let text = paragraph(
+            &format!(r#"<w:ind w:left="{indent}" w:hanging="{indent}"/>"#),
+            text,
+        );
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="300"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl>"#,
+            cell(300, "", &text),
+            cell(1000, "", &paragraph("", "Z"))
+        );
+        origins(MAC, &[body, paragraph("", "z")].concat(), "", "Z")[0].0
+    };
+    // Two characters may not break in `（ああ）` and three in `（あ）`, 7.5pt each.
+    let two = next_cell("（ああ）", 0);
+    let three = next_cell("（あ）", 0);
+    let indented = next_cell("（あ）", 200);
+    assert_near(&[three - two, indented - three], &[7.5, 10.0]);
+}
+
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
 /// `count` lines of 20pt; 32 of them fill a page to its last 8pt.
