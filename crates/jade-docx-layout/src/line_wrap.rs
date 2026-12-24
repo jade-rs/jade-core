@@ -14682,7 +14682,7 @@ fn cell_hanging_half(mark: PunctuationSide<'_>, style: &ParagraphStyle) -> f64 {
     if mark.1 == ScriptCategory::EastAsia
         && punctuation_blank_after(mark.0)
         && mac_hangs_blank_half(mark.0, style)
-        && (style.in_table_cell || !style.east_asian_rules.wraps_like_word_6)
+        && !style.east_asian_rules.wraps_like_word_6
     {
         mark.2 * 0.5
     } else {
@@ -29786,6 +29786,10 @@ mod tests {
         };
         assert!(stays(&style, 14.5));
         style.east_asian_rules.wraps_like_word_6 = true;
+        assert!(stays(&style, 9.9));
+        assert!(!stays(&style, 10.5));
+        // Word for Mac 16.118 does the same in a table cell.
+        style.in_table_cell = true;
         assert!(stays(&style, 9.9));
         assert!(!stays(&style, 10.5));
     }
