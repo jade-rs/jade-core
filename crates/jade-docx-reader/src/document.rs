@@ -4478,7 +4478,9 @@ mod tests {
         // annotations; their offset vectors are not stored inline in every run.
         // 8 more: the layout-only flag of the reduced letters of Windows small
         // capitals (`RunProperties::small_caps_reduced`).
-        assert_eq!(std::mem::size_of::<Run>(), 3208);
+        // 16 more: the guide an `EQ \o\ad` field is spread over on Word for
+        // Mac (`RunProperties::fit_guide`).
+        assert_eq!(std::mem::size_of::<Run>(), 3224);
         let kind = RunFieldKind::NumPages.with_lock(true);
         let clone = kind.clone();
         match (&kind, &clone) {
