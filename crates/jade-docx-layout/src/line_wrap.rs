@@ -38569,10 +38569,10 @@ mod tests {
         };
         let first = |text: &str, width| {
             let mut run = make_run(text);
-            run.properties = Some(RunProperties {
+            run.properties = Some(Rc::new(RunProperties {
                 east_asia_language: Some("ja-JP".into()),
                 ..RunProperties::default()
-            });
+            }));
             let ctx = TestContext::new(10.0);
             let lines = wrap_text_into_lines(&ctx, text, &[run], 0.0, &style, 0, width).unwrap();
             collect_line_infos(&lines)[0].text.trim_end().to_string()
