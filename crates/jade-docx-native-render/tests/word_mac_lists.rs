@@ -165,7 +165,7 @@ fn package(parts: &Parts) -> Vec<u8> {
 }
 
 /// The lines Word for Mac layout paints for `parts`, from top to bottom.
-fn lines(parts: Parts) -> Vec<Line> {
+fn placed_lines(parts: Parts) -> Vec<(f64, Line)> {
     set_word_layout_platform(WordLayoutPlatform::Mac);
     let path = repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
     let faces = ["MS Mincho", "Noto Sans JP"].map(|family| FaceSpec {
@@ -204,10 +204,17 @@ fn lines(parts: Parts) -> Vec<Line> {
     }
     lines
         .into_iter()
-        .map(|(_, mut line)| {
+        .map(|(baseline, mut line)| {
             line.sort_by(|a, b| a.1.total_cmp(&b.1));
-            line
+            (baseline, line)
         })
+        .collect()
+}
+
+fn lines(parts: Parts) -> Vec<Line> {
+    placed_lines(parts)
+        .into_iter()
+        .map(|(_, line)| line)
         .collect()
 }
 
@@ -716,6 +723,34 @@ fn a_fitted_cell_ends_a_point_short_of_its_text_width() {
     let offsets: Vec<f64> = lines[0].iter().map(|(_, x)| x - first).collect();
     for (offset, expected) in offsets.iter().zip([0.0, 17.1, 34.2, 51.3, 68.4]) {
         assert!((offset - expected).abs() < 0.11, "{offsets:?}");
+    }
+}
+
+/// Vertical cell text of Word for Mac 16.118 keeps its character spacing and is
+/// aligned along the height of the cell.
+#[test]
+fn vertical_cell_text_is_spaced_and_aligned_down_its_cell() {
+    let baselines = |spacing: u32, alignment: &str| {
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="600" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="600"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="1200" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="600" w:type="dxa"/><w:textDirection w:val="tbRlV"/></w:tcPr><w:p><w:pPr><w:spacing w:line="200" w:lineRule="exact"/><w:jc w:val="{alignment}"/></w:pPr><w:r><w:rPr><w:spacing w:val="{spacing}"/><w:sz w:val="20"/></w:rPr><w:t>あい</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let lines = placed_lines(Parts {
+            body: &body,
+            ..Parts::default()
+        });
+        [lines[0].0, lines[1].0]
+    };
+    let [first, second] = baselines(0, "left");
+    let [spaced, below] = baselines(40, "left");
+    assert!((first - spaced).abs() < 0.01);
+    assert!((below - second - 2.0).abs() < 0.01, "{second} {below}");
+    // 60pt less two characters of 12pt leave 36pt.
+    for (alignment, offset) in [("center", 18.0), ("right", 36.0)] {
+        let [moved, _] = baselines(40, alignment);
+        assert!(
+            (moved - spaced - offset).abs() < 0.01,
+            "{alignment} {moved} {spaced}"
+        );
     }
 }
 

@@ -9136,6 +9136,7 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
     // Prefer font vertical advances, keeping horizontal ink separate for paint.
     // Without vertical metrics, use an em for Latin and existing CJK advances.
     // Explicit tate-chu-yoko groups retain their combined cell geometry.
+    let mac = style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let mut resolved_index = None;
     let mut resolved = None;
     let mut run_index = 0;
@@ -9193,7 +9194,9 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
                 font_ascent: None,
                 font_descent: None,
             });
-            cluster.width = (advance * style.text_scale_x.max(0.01)).max(1.0);
+            // Word for Mac 16.118 spaces the characters down the column too.
+            let spacing = if mac { style.letter_spacing_px } else { 0.0 };
+            cluster.width = (advance * style.text_scale_x.max(0.01) + spacing).max(1.0);
         }
     }
     let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
@@ -9271,6 +9274,22 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
                     line.clusters[0].width += gap;
                 }
             }
+        }
+    }
+    // `w:jc` places the columns of Word for Mac along the cell's height.
+    let share = match style.alignment.as_str() {
+        "center" => 0.5,
+        "right" | "end" => 1.0,
+        _ => 0.0,
+    };
+    if let Some(height) = available_height.filter(|_| mac && share > 0.0) {
+        for (offset, range) in offsets.iter_mut().zip(&ranges) {
+            let used: f64 = layout.lines[range.clone()]
+                .iter()
+                .flat_map(|line| &line.clusters)
+                .map(|cluster| cluster.width)
+                .sum();
+            *offset += (height - *offset - end_indent - used).max(0.0) * share;
         }
     }
     layout.column_ranges = ranges;
