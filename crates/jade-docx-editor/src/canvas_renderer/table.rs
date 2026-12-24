@@ -5073,9 +5073,7 @@ where
         let flows_merged_cells = has_merge_owners
             && !self.pageless_mode
             && !self.rendering_header_footer_story
-            && !is_floating_table
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            && !is_floating_table;
         let mut merged_tails: Option<MergedCellTails> = None;
         for row_index in 0..prepared_rows.len() {
             let row = &table.rows[row_index];
@@ -16509,7 +16507,7 @@ fn flowing_row_base(row_heights: &[f64], growth: &[f64], row: usize) -> f64 {
 }
 
 /// Lets the text of merged cells run down beside their rows and over a page
-/// break, as Word for Windows does: the first row keeps its own height, the
+/// break, as Word does: the first row keeps its own height, the
 /// text fills the rows standing on this page, and the rest starts beside the
 /// row that opens the next page. `row_height` is what is left of `row_index`
 /// and `available` the room for it and the rows below.

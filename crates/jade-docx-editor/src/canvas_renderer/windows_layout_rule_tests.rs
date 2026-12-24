@@ -555,6 +555,10 @@ fn a_merged_cell_continues_on_the_next_page_with_its_rows() {
         .collect();
     let body = [filled(30), table("", 4, &rows), paragraph("", "z")].concat();
     let found = origins(WINDOWS, &body, "", "ACDF1345z");
+    // Word for Mac 16.118 lets the text run beside the rows as well.
+    let mac = origins(MAC, &body, "", "ACDF1345z");
+    assert!(mac[1].1 > 690.0 && mac[2].1 < 100.0, "{mac:?}");
+    assert_near(&[mac[0].1 - mac[4].1, mac[2].1 - mac[6].1], &[0.0, 0.0]);
     let y = |index: usize| found[index].1;
     assert!(y(1) > 690.0 && y(5) > 690.0, "three rows stay: {found:?}");
     assert_near(&[y(0) - y(4), y(2) - y(6)], &[0.0, 0.0]);
