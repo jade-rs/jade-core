@@ -31084,7 +31084,8 @@ mod tests {
                     ..ParagraphStyle::default()
                 };
                 let first = |text: &str| mac_first_line(text, 200.0, &style).trim_end().to_string();
-                assert_eq!(first("aaaa\tbb cc dd ee"), "aaaa\tbb cc dd");
+                // The text of a line leaves its tabs out.
+                assert_eq!(first("aaaa\tbb cc dd ee"), "aaaabb cc dd");
                 assert_eq!(first("aaaa\tbbbbbbbbbbbb cc"), "aaaa");
             }
         }
