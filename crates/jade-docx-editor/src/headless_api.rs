@@ -15918,40 +15918,51 @@ mod tests {
         // declares its own indent. Taking the numbering off writes
         // `w:numId w:val="0"`; the load read that as a list and dropped the
         // style's indent, so the paragraph moved left when the file was
-        // reopened.
+        // reopened. Word for Mac drops the style's indent.
         let bytes = std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../public/fixtures/numbering-by-style.docx"),
         )
         .expect("read fixture");
-        let mut word_doc =
-            executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
-        apply_headless_commands_to_document(
-            &mut word_doc,
-            &HeadlessEditRequest {
-                commands: vec![HeadlessCommand::SetNumbering {
-                    start_paragraph: 1,
-                    end_paragraph: 1,
-                    num_id: None,
-                    level: None,
-                }],
-            },
-        )
-        .expect("numbering comes off");
-        let indent = |word_doc: &WordDocument| {
-            word_doc
-                .paragraph(1)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .and_then(|properties| properties.indent.as_ref())
-                .map(|indent| (indent.left, indent.hanging))
-        };
-        assert_eq!(indent(&word_doc), Some((Some(26.25), Some(15.75))));
-        let reloaded = executor::block_on(WordDocument::load(
-            &word_doc.export_docx().expect("export"),
-            &Options::default(),
-        ))
-        .expect("reload");
-        assert_eq!(indent(&reloaded), indent(&word_doc));
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, expected) in [
+            (
+                WordLayoutPlatform::Windows,
+                Some((Some(26.25), Some(15.75))),
+            ),
+            (WordLayoutPlatform::Mac, Some((None, None))),
+        ] {
+            set_word_layout_platform(platform);
+            let mut word_doc =
+                executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
+            apply_headless_commands_to_document(
+                &mut word_doc,
+                &HeadlessEditRequest {
+                    commands: vec![HeadlessCommand::SetNumbering {
+                        start_paragraph: 1,
+                        end_paragraph: 1,
+                        num_id: None,
+                        level: None,
+                    }],
+                },
+            )
+            .expect("numbering comes off");
+            let indent = |word_doc: &WordDocument| {
+                word_doc
+                    .paragraph(1)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.indent.as_ref())
+                    .map(|indent| (indent.left, indent.hanging))
+            };
+            assert_eq!(indent(&word_doc), expected);
+            let reloaded = executor::block_on(WordDocument::load(
+                &word_doc.export_docx().expect("export"),
+                &Options::default(),
+            ))
+            .expect("reload");
+            assert_eq!(indent(&reloaded), indent(&word_doc));
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
     #[test]

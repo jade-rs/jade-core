@@ -94,3 +94,49 @@ fn mac_cell_text_starts_past_half_its_border() {
 
 /// `w:numId w:val="0"` on a paragraph takes away the left and first-line
 /// indent of its style, and not the paragraph's own.
+#[test]
+fn mac_numbering_taken_off_drops_the_indent_of_the_style() {
+    let styles = StylesPart::from_xml(
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Indented"><w:pPr><w:ind w:left="1620" w:hanging="1260" w:right="200"/></w:pPr></w:style></w:styles>"#,
+    )
+    .expect("styles");
+    let indent = |platform, own: Option<Indent>| {
+        let mut paragraph = Paragraph::default();
+        paragraph.properties = Some(ParagraphProperties {
+            style: Some("Indented".into()),
+            numbering: Some(crate::document::Numbering {
+                id: Some("0".into()),
+                level: Some(0),
+            }),
+            indent: own,
+            ..ParagraphProperties::default()
+        });
+        let previous = word_layout_platform();
+        set_word_layout_platform(platform);
+        crate::word_document::WordDocument::apply_style_paragraph_defaults_to_paragraph(
+            &mut paragraph,
+            &styles,
+            None,
+            false,
+        );
+        set_word_layout_platform(previous);
+        let indent = paragraph.properties.unwrap().indent.unwrap();
+        (indent.left, indent.hanging, indent.right)
+    };
+    assert_eq!(
+        indent(WordLayoutPlatform::Mac, None),
+        (None, None, Some(10.0))
+    );
+    let own = Indent {
+        left: Some(18.0),
+        ..Indent::default()
+    };
+    assert_eq!(
+        indent(WordLayoutPlatform::Mac, Some(own)),
+        (Some(18.0), None, Some(10.0))
+    );
+    assert_eq!(
+        indent(WordLayoutPlatform::Windows, None),
+        (Some(81.0), Some(63.0), Some(10.0))
+    );
+}

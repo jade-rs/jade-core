@@ -4952,7 +4952,7 @@ impl WordDocument {
         }
     }
 
-    fn apply_style_paragraph_defaults_to_paragraph(
+    pub(crate) fn apply_style_paragraph_defaults_to_paragraph(
         paragraph: &mut Paragraph,
         styles: &StylesPart,
         table_style: Option<&ParagraphProperties>,
@@ -4975,7 +4975,12 @@ impl WordDocument {
                     .properties
                     .as_ref()
                     .and_then(|props| props.numbering.as_ref());
-                if let Some(numbering) = numbering {
+                if numbering.is_some_and(|numbering| numbering.id.as_deref() == Some("0")) {
+                    // Taking the numbering off a paragraph takes away the
+                    // style's left and first-line indent too, whether or not
+                    // the style numbers its paragraphs.
+                    style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
+                } else if let Some(numbering) = numbering {
                     keeps_style_indent =
                         numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
                 } else if let Some((own, indent)) =
