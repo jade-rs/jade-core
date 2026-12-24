@@ -3012,6 +3012,12 @@ pub(crate) fn parse_half_points(value: &str) -> Option<f32> {
     value.parse::<f32>().ok().map(|size| size.trunc() / 2.0)
 }
 
+/// A length in twips. Word for Mac 16.114 drops the fraction some producers
+/// write, as it does in a font size.
+pub(crate) fn parse_twips(value: &str) -> Option<f32> {
+    value.parse::<f32>().ok().map(f32::trunc)
+}
+
 fn parse_indent_definition(element: &BytesStart) -> Option<Indent> {
     let mut indent = Indent::default();
     let mut updated = false;
@@ -3019,37 +3025,37 @@ fn parse_indent_definition(element: &BytesStart) -> Option<Indent> {
     for attr in element.attributes().flatten() {
         match attr.key.as_ref() {
             b"w:left" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.left = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:right" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.right = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:start" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.start = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:end" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.end = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:firstLine" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.first_line = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:hanging" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.hanging = Some(value / 20.0);
                     updated = true;
                 }
@@ -3106,13 +3112,13 @@ fn parse_spacing_definition(element: &BytesStart) -> Option<Spacing> {
     for attr in element.attributes().flatten() {
         match attr.key.as_ref() {
             b"w:before" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     spacing.before = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:after" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     spacing.after = Some(value / 20.0);
                     updated = true;
                 }
@@ -3130,7 +3136,7 @@ fn parse_spacing_definition(element: &BytesStart) -> Option<Spacing> {
                 }
             }
             b"w:line" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     line_raw = Some(value);
                 }
             }
@@ -6747,6 +6753,19 @@ mod tests {
         let part = StylesPart::from_xml(xml).expect("parse styles");
         assert_eq!(part.default_table_style_id(), None);
         assert!(part.default_table_style().is_none());
+    }
+
+    #[test]
+    fn paragraph_lengths_drop_the_fraction_of_a_twip() {
+        let element = |xml: &'static str| BytesStart::from_content(xml, xml.find(' ').unwrap());
+        let spacing =
+            parse_spacing_definition(&element("w:spacing w:before=\"100.9\" w:after=\"60.9\""))
+                .unwrap();
+        assert_eq!((spacing.before, spacing.after), (Some(5.0), Some(3.0)));
+        let indent =
+            parse_indent_definition(&element("w:ind w:left=\"220.9\" w:hanging=\"-40.9\""))
+                .unwrap();
+        assert_eq!((indent.left, indent.hanging), (Some(11.0), Some(-2.0)));
     }
 
     #[test]

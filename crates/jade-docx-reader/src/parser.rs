@@ -1097,12 +1097,14 @@ impl DocumentParser {
                                             String::from_utf8_lossy(&attr.value).to_string();
                                         match key {
                                             b"w:w" => {
-                                                if let Ok(v) = value.parse::<f32>() {
+                                                if let Some(v) = crate::styles::parse_twips(&value)
+                                                {
                                                     page_settings.width = Some(v / 20.0);
                                                 }
                                             }
                                             b"w:h" => {
-                                                if let Ok(v) = value.parse::<f32>() {
+                                                if let Some(v) = crate::styles::parse_twips(&value)
+                                                {
                                                     page_settings.height = Some(v / 20.0);
                                                 }
                                             }
@@ -1127,7 +1129,7 @@ impl DocumentParser {
                                         let key = attr.key.as_ref();
                                         let value =
                                             String::from_utf8_lossy(&attr.value).to_string();
-                                        if let Ok(v) = value.parse::<f32>() {
+                                        if let Some(v) = crate::styles::parse_twips(&value) {
                                             match key {
                                                 b"w:left" => {
                                                     page_settings.margin_left = Some(v / 20.0)
@@ -9038,37 +9040,49 @@ impl DocumentParser {
             for attr in attributes.flatten() {
                 match attr.key.as_ref() {
                     b"w:left" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.left = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:right" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.right = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:start" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.start = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:end" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.end = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:firstLine" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.first_line = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:hanging" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.hanging = Some(val / 20.0);
                             updated = true;
                         }
@@ -9133,13 +9147,17 @@ impl DocumentParser {
             for attr in attributes.flatten() {
                 match attr.key.as_ref() {
                     b"w:before" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             spacing.before = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:after" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             spacing.after = Some(val / 20.0);
                             updated = true;
                         }
@@ -9157,7 +9175,9 @@ impl DocumentParser {
                         }
                     }
                     b"w:line" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             line_value = Some(val);
                         }
                     }
@@ -14633,6 +14653,23 @@ mod tests {
         assert_eq!(mirror_of(0), Some(true));
         assert_eq!(mirror_of(1), Some(false));
         assert_eq!(mirror_of(2), None);
+    }
+
+    // Word for Mac 16.114: 100.9 twips before a paragraph set it as 100 do.
+    #[test]
+    fn direct_paragraph_lengths_drop_the_fraction_of_a_twip() {
+        let document = parse_document_from_body(
+            r#"<w:p><w:pPr><w:spacing w:before="100.9" w:after="60.9"/><w:ind w:left="220.9" w:firstLine="40.9"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>"#,
+        );
+        let body = document.body.expect("body");
+        let BodyElement::Paragraph(paragraph) = &body.elements[0] else {
+            panic!("expected paragraph");
+        };
+        let props = paragraph.properties.as_ref().unwrap();
+        let spacing = props.spacing.as_ref().unwrap();
+        assert_eq!((spacing.before, spacing.after), (Some(5.0), Some(3.0)));
+        let indent = props.indent.as_ref().unwrap();
+        assert_eq!((indent.left, indent.first_line), (Some(11.0), Some(2.0)));
     }
 
     #[test]

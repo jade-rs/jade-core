@@ -556,7 +556,8 @@ impl NumberingPart {
                             (hanging, &mut indent.hanging),
                             (first_line, &mut indent.first_line),
                         ] {
-                            if let Some(parsed) = value.and_then(|value| value.parse::<f32>().ok())
+                            if let Some(parsed) =
+                                value.and_then(|value| crate::styles::parse_twips(&value))
                             {
                                 *side = Some(parsed / 20.0);
                             }
