@@ -14896,6 +14896,25 @@ fn is_auto_space_boundary(style: &ParagraphStyle, left: &str, right: Option<&str
     })
 }
 
+/// The character pitch, with the grid's character spacing in it.
+fn east_asian_pitch(clusters: &[InlineCluster]) -> f64 {
+    clusters
+        .iter()
+        .filter(|cluster| is_non_whitespace_east_asian_grapheme(&cluster.text))
+        .map(|cluster| cluster.width - cluster.auto_space_leading - cluster.auto_space_trailing)
+        .fold(0.0, f64::max)
+}
+
+/// The auto space after a character that ends the line takes no room, but
+/// Word for Mac counts what it could give up from Word 2013 layout on.
+fn mac_final_auto_space_shrink(before_auto_space: bool, pitch: f64, style: &ParagraphStyle) -> f64 {
+    if before_auto_space && !is_before_word_2013_layout(style) {
+        pitch * 0.125
+    } else {
+        0.0
+    }
+}
+
 /// Whether squeezing `clusters` (see [`MacSqueezeBudget`]) keeps a candidate
 /// that overflows by `overflow`, where `slack` is the room left without it.
 #[allow(clippy::too_many_arguments)]
@@ -14965,9 +14984,12 @@ fn mac_squeeze_admits(
     } else {
         0.0
     };
+    let pitch = east_asian_pitch(kept);
+    let after_candidate = mac_final_auto_space_shrink(before_auto_space, pitch, style);
     let shrink = budget.shrink() - leading_blank
         + final_centred_blank(candidate, style)
-        + cell_hanging_half(candidate, style);
+        + cell_hanging_half(candidate, style)
+        + after_candidate;
     if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
         return false;
     }
@@ -15015,23 +15037,9 @@ fn mac_squeeze_admits(
     let even_gaps = (0..kept.len().saturating_sub(1))
         .filter(|&index| mac_gap_widens_evenly(kept, index, style))
         .count();
-    // The character pitch, with the grid's character spacing in it.
-    let pitch = kept
-        .iter()
-        .filter(|cluster| is_non_whitespace_east_asian_grapheme(&cluster.text))
-        .map(|cluster| cluster.width - cluster.auto_space_leading - cluster.auto_space_trailing)
-        .fold(0.0, f64::max);
     let stretch = even_gaps as f64 * pitch * MAC_INTER_CHARACTER_STRETCH_EM
         + mac_squeeze_budget(kept, false).auto_space_shrink * 2.0
         + mac_spaces_room(kept, None, style).stretch;
-    // The auto space after a candidate that ends the line takes no room, but
-    // Word for Mac counts what it could give up.
-    let shrink = shrink
-        + if before_auto_space {
-            pitch * 0.125
-        } else {
-            0.0
-        };
     overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
 }
 
@@ -15619,9 +15627,17 @@ fn compress_mac_punctuation_on_completed_line(
     } else {
         (0.0, overflow)
     };
-    if capacity + WRAP_FIT_TOLERANCE_PX < remaining {
+    // What the auto space after the last character paid for stays past the edge.
+    let final_auto_space = mac_final_auto_space_shrink(
+        line.break_kind == LineBreakKind::Soft
+            && last.is_some_and(|last| last.text.chars().all(char::is_alphanumeric)),
+        east_asian_pitch(&line.clusters[start..content]),
+        style,
+    );
+    if capacity + final_auto_space + WRAP_FIT_TOLERANCE_PX < remaining {
         return;
     }
+    let remaining = remaining.min(capacity);
     // The mark of a ragged line hangs where it is painted, and spreads it
     // ([`WrappedLine::hanging_punctuation_width_px`]).
     if closed_tab > 0.0 {
@@ -18177,17 +18193,27 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         .iter()
                         .rposition(|cluster| !cluster.is_whitespace)
                         .map_or(0, |last| last + 1);
-                    let last = line
-                        .clusters
-                        .iter()
-                        .rfind(|cluster| !cluster.is_whitespace)
-                        .and_then(punctuation_side);
+                    let last = line.clusters.iter().rfind(|cluster| !cluster.is_whitespace);
+                    let next = detached
+                        .last()
+                        .map(|(cluster, _)| cluster)
+                        .or_else(|| lines.get(line_index + 1)?.clusters.first())
+                        .map(|next| next.text.as_str());
+                    let before_auto_space = last.is_some_and(|last| {
+                        is_auto_space_boundary(paragraph_style, &last.text, next)
+                    });
+                    let last = last.and_then(punctuation_side);
                     let squeeze = mac_squeeze_budget(
                         &text[..content],
                         mac_punctuation_compression_enabled(paragraph_style),
                     )
                     .shrink()
                         + mac_spaces_room(&text[..content], None, paragraph_style).shrink
+                        + mac_final_auto_space_shrink(
+                            before_auto_space,
+                            east_asian_pitch(&text[..content]),
+                            paragraph_style,
+                        )
                         + last.map_or(0.0, |last| {
                             final_centred_blank(last, paragraph_style)
                                 + cell_hanging_half(last, paragraph_style)
@@ -18196,11 +18222,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         <= effective_available + WRAP_FIT_TOLERANCE_PX
                         && mac_squeeze_keeps_last_character(
                             &line.clusters,
-                            detached
-                                .last()
-                                .map(|(cluster, _)| cluster)
-                                .or_else(|| lines.get(line_index + 1)?.clusters.first())
-                                .map(|next| next.text.as_str()),
+                            next,
                             fit_width
                                 - trailing_whitespace_width(&line.clusters)
                                 - effective_available,
@@ -29233,6 +29255,34 @@ mod tests {
         style.east_asian_rules.compatibility_mode = Some(15);
         assert_eq!(mac_first_line("あいうえ。", 40.0, &style), "あいうえ。");
         assert_eq!(mac_first_line("あいうえ、お", 40.0, &style), "あいう");
+    }
+
+    /// The auto space after `9` covers half of the overflow in Word 2013
+    /// layout, and the one before it gives up the rest.
+    #[test]
+    fn mac_auto_space_after_a_final_number_keeps_it_on_the_line() {
+        let mut style = mac_punctuation_test_style();
+        style.east_asian_rules.compatibility_mode = Some(15);
+        let text = "あいうえ9かきくけこ";
+        let first = |right_edge: f64| {
+            let line = wrap_text_into_lines(
+                &TestContext::new(10.0),
+                text,
+                &[make_run(text)],
+                0.0,
+                &style,
+                0,
+                right_edge,
+            )
+            .unwrap()
+            .remove(0);
+            let widths: Vec<f64> = line.clusters.iter().map(|c| c.width).collect();
+            (line.clusters.len(), widths)
+        };
+        assert_eq!(first(54.0).1[4], 14.0);
+        // 51.0 has room for the character and half of its auto space less 1.0.
+        assert_eq!(first(51.0), (5, vec![10.0, 10.0, 10.0, 10.0, 12.0]));
+        assert_eq!(first(50.0).0, 4);
     }
 
     /// `）（` closes to an em and a half; the mark that opens the pair can
