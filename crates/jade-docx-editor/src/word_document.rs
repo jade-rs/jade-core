@@ -39437,6 +39437,23 @@ impl WordDocument {
         )
     }
 
+    /// [`Self::model_to_rendered_text_position`], on the side of the inline
+    /// objects at that model offset that `rendered_offset` is on.
+    pub(crate) fn model_to_rendered_text_position_beside_objects(
+        &self,
+        position: TextPosition,
+        rendered_offset: usize,
+    ) -> TextPosition {
+        let before = self.model_to_rendered_text_position(position);
+        let objects = self
+            .rendered_object_spans(position.paragraph)
+            .into_iter()
+            .filter(|&(offset, len)| offset == position.offset && len == 0)
+            .count();
+        let passed = (rendered_offset.saturating_sub(before.offset) / OBJECT_CHAR_LEN).min(objects);
+        TextPosition::new(position.paragraph, before.offset + passed * OBJECT_CHAR_LEN)
+    }
+
     /// [`Self::model_to_rendered_text_position`] with fields at their run
     /// text.
     fn model_to_rendered_base(&self, position: TextPosition) -> TextPosition {
