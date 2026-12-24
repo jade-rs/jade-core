@@ -14559,6 +14559,10 @@ where
         if paragraph_style.leading_page_breaks != 0 {
             paragraph_style.leading_page_breaks.hash(&mut hasher);
         }
+        if paragraph_style.break_lines_before_first != 0 {
+            0x4252_4b4c_494e_4553_u64.hash(&mut hasher);
+            paragraph_style.break_lines_before_first.hash(&mut hasher);
+        }
         if paragraph_style.repeated_first_lines.lines != 0 {
             0x4649_5253_544c_4e53_u64.hash(&mut hasher);
             paragraph_style.repeated_first_lines.lines.hash(&mut hasher);
@@ -30097,6 +30101,7 @@ where
                         && resume_from == leading_break_bytes;
                 if resuming {
                     paragraph_style.leading_page_breaks = 0;
+                    paragraph_style.break_lines_before_first = 0;
                 }
                 paragraph_style.first_line_indent =
                     if first_line_consumed || (resuming && !after_leading_breaks) {

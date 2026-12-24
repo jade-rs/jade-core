@@ -315,6 +315,9 @@ pub struct ParagraphStyle {
     /// Physical break-only lines before the first content line of a Windows
     /// body paragraph. They advance pages without using its first-line indent.
     pub leading_page_breaks: usize,
+    /// Lines of the manual page breaks that open a Word for Mac paragraph:
+    /// its first-line indent is set on the line after them.
+    pub break_lines_before_first: usize,
     /// Windows Word keeps page and column controls in the editable cell text
     /// without letting them end a line.
     pub ignore_page_and_column_breaks: bool,
@@ -556,6 +559,7 @@ impl Default for ParagraphStyle {
             first_line_indent: 0.0,
             repeated_first_lines: RepeatedFirstLines::default(),
             leading_page_breaks: 0,
+            break_lines_before_first: 0,
             ignore_page_and_column_breaks: false,
             manual_break_columns: Vec::new(),
             automatic_column_widths: None,
@@ -669,15 +673,19 @@ impl ParagraphStyle {
     /// Windows treats an initial manual page break as a page advance before
     /// the paragraph's first line. Spaces, tabs and line breaks consume it.
     pub fn set_leading_page_breaks(&mut self, text: &str) {
-        self.leading_page_breaks =
-            if self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
-                text.len()
-                    - text
-                        .trim_start_matches(jade_docx_reader::PAGE_BREAK_CHAR)
-                        .len()
-            } else {
-                0
-            };
+        let breaks = text
+            .chars()
+            .take_while(|&character| character == jade_docx_reader::PAGE_BREAK_CHAR)
+            .count();
+        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+            self.leading_page_breaks = breaks;
+        } else {
+            self.break_lines_before_first = breaks;
+        }
+    }
+
+    fn first_content_line(&self) -> usize {
+        self.leading_page_breaks.max(self.break_lines_before_first)
     }
 
     /// Generated numbering retains grid and boundary spacing, but Word does
@@ -991,6 +999,7 @@ impl ParagraphStyle {
     pub fn continuation_after_break(&self, consumed: &str) -> Self {
         let mut style = self.clone();
         style.leading_page_breaks = 0;
+        style.break_lines_before_first = 0;
         style.first_line_indent = 0.0;
         style.resumes_after_automatic_wrap = !consumed.is_empty()
             && !consumed.ends_with([
@@ -1398,7 +1407,7 @@ impl ParagraphStyle {
     /// A dropped cap reserves its width on the first `lines` body lines; a
     /// margin cap shifts only its enlarged first glyph into the start margin.
     pub fn line_indent(&self, line_index: usize) -> f64 {
-        let Some(line_index) = line_index.checked_sub(self.leading_page_breaks) else {
+        let Some(line_index) = line_index.checked_sub(self.first_content_line()) else {
             return 0.0;
         };
         let mut indent = if line_index <= self.repeated_first_lines.lines as usize {
@@ -1427,7 +1436,7 @@ impl ParagraphStyle {
                 .as_ref()
                 .map_or(0.0, |plan| plan.width_change(line_index));
         let base_available = self.line_base_width(base_available, line_index);
-        let first_content_line = line_index == self.leading_page_breaks;
+        let first_content_line = line_index == self.first_content_line();
         let adjustment = if first_content_line {
             -self.first_line_available_adjustment
         } else {
@@ -28429,6 +28438,23 @@ mod tests {
         assert!(last[1].auto_space_leading > 0.0, "{last:?}");
     }
 
+
+    // Word for Mac 16.114, modes 12, 14 and 15: a paragraph that opens with a
+    // manual page break indents the line after it.
+    #[test]
+    fn mac_first_line_indent_follows_an_opening_page_break() {
+        for (text, indents) in [
+            ("\u{c}あ", [0.0, 20.0, 0.0]),
+            ("\u{c}\u{c}あ", [0.0, 0.0, 20.0]),
+            ("あ\u{c}い", [20.0, 0.0, 0.0]),
+        ] {
+            let mut style = mac_punctuation_test_style();
+            style.first_line_indent = 20.0;
+            style.set_leading_page_breaks(text);
+            assert_eq!([0, 1, 2].map(|line| style.line_indent(line)), indents);
+            assert_eq!(style.leading_page_breaks, 0);
+        }
+    }
 
     // Word for Mac 16.114, 10.5pt MS Mincho: half-width katakana takes the
     // grid's character space as Western letters do, half of it under
