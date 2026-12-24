@@ -16515,15 +16515,22 @@ fn compress_justified_word_spaces_to_available_width<
             }
             natural_cache = Some(natural);
         }
+        let bordered = character_borders && line_has_character_border(line);
         let width = measure_wrapped_line_width::<C, SHAPE_ARABIC>(
             ctx,
             line,
             paragraph_style,
-            character_borders && line_has_character_border(line),
+            bordered,
             None,
             snap_to_chars_cell_width_cache,
         )?;
-        let overflow = (width - trailing_whitespace_width(&line.clusters) - available).max(0.0);
+        // Measured by its segments, the line lacks the hyphen that ends it.
+        let hyphen = line
+            .hyphen
+            .filter(|_| mac && !bordered)
+            .map_or(0.0, |hyphen| hyphen.width);
+        let overflow =
+            (width + hyphen - trailing_whitespace_width(&line.clusters) - available).max(0.0);
         // Only punctuation compression revisits a line that fits as measured;
         // auto spacing narrows only on an overflowing one.
         if overflow <= f64::EPSILON && !squeeze_punctuation {
