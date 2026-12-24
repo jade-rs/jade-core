@@ -167,6 +167,8 @@ pub struct ResizeTableColumnCommand {
     preserve_rendered_widths: bool,
     previous_columns: Option<Vec<TableColumn>>,
     previous_layout: Option<Option<TableLayoutMode>>,
+    /// The table's `w:tblW`, when the resize replaced it.
+    previous_table_width: Option<String>,
     previous_rendered_width: Option<f32>,
     nested_geometry: Option<Rc<NestedColumnResizeGeometry>>,
     nested_backup: Option<TableStructureBackup>,
@@ -189,6 +191,7 @@ impl ResizeTableColumnCommand {
             preserve_rendered_widths: false,
             previous_columns: None,
             previous_layout: None,
+            previous_table_width: None,
             previous_rendered_width: None,
             nested_geometry: None,
             nested_backup: None,
@@ -206,6 +209,7 @@ impl ResizeTableColumnCommand {
             preserve_rendered_widths: false,
             previous_columns: None,
             previous_layout: None,
+            previous_table_width: None,
             previous_rendered_width: None,
             nested_geometry: None,
             nested_backup: None,
@@ -224,6 +228,7 @@ impl ResizeTableColumnCommand {
             preserve_rendered_widths: false,
             previous_columns: None,
             previous_layout: None,
+            previous_table_width: None,
             previous_rendered_width: None,
             nested_geometry: None,
             nested_backup: None,
@@ -258,6 +263,38 @@ impl ResizeTableColumnCommand {
         Ok(whole_twips(width.max(MIN_TABLE_COLUMN_WIDTH_PT)))
     }
 }
+
+/// The `w:tblW` a table needs after its grid changed, with the one it has.
+/// Word fits the grid of a fixed table to that width, so the old value would
+/// undo the resize, or stretch a table that AutoFit had shrunk to the page.
+fn resized_table_width(
+    document: &WordDocument,
+    order: usize,
+    previous_rendered_width: Option<f32>,
+) -> Option<(String, String)> {
+    let table = document.table_by_order(order)?;
+    let current = table.style.get("width")?;
+    let total: f32 = table.columns.iter().filter_map(|column| column.width).sum();
+    let resized = if let Some(percent) = current.strip_suffix('%') {
+        let percent: f32 = percent.trim().parse().ok()?;
+        let previous = previous_rendered_width.filter(|width| *width > 0.0)?;
+        // A moved inner border keeps the total.
+        if (total - previous).abs() < WIDTH_TOLERANCE_PT {
+            return None;
+        }
+        format!("{:.2}%", percent * total / previous)
+    } else {
+        let points: f32 = current.trim_end_matches("pt").trim().parse().ok()?;
+        if (total - points).abs() < WIDTH_TOLERANCE_PT {
+            return None;
+        }
+        format!("{total:.2}pt")
+    };
+    Some((current.clone(), resized))
+}
+
+/// Whole-twip columns of a kept total can miss it by a fraction of a point.
+const WIDTH_TOLERANCE_PT: f32 = 1.0;
 
 impl Command for ResizeTableColumnCommand {
     fn name(&self) -> &'static str {
@@ -449,6 +486,15 @@ impl Command for ResizeTableColumnCommand {
                     ctx.document
                         .sync_table_layout(table_id, Some(TableLayoutMode::Fixed))
                         .map_err(|err| CommandError::Custom(err.to_string()))?;
+                    self.previous_table_width =
+                        resized_table_width(ctx.document, order, self.previous_rendered_width)
+                            .map(|(previous, width)| {
+                                ctx.document
+                                    .set_table_width(order, &width)
+                                    .map(|()| previous)
+                            })
+                            .transpose()
+                            .map_err(CommandError::Custom)?;
                 }
             }
             Ok(())
@@ -496,9 +542,124 @@ impl Command for ResizeTableColumnCommand {
             .sync_table_layout(table_id, restored_layout)
             .map_err(|err| CommandError::Custom(err.to_string()))?;
 
+        if let Some(width) = self.previous_table_width.take() {
+            ctx.document
+                .set_table_width(self.table_order_index, &width)
+                .map_err(CommandError::Custom)?;
+        }
+
         self.previous_columns = Some(restored_columns);
         self.previous_layout = Some(restored_layout);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::CommandExecutor;
+
+    fn document(table_width: &str) -> WordDocument {
+        let cell = r#"<w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr><w:p/></w:tc>"#;
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr>{table_width}</w:tblPr><w:tblGrid><w:gridCol w:w="7200"/><w:gridCol w:w="7200"/></w:tblGrid><w:tr>{cell}{cell}</w:tr></w:tbl><w:p/><w:sectPr/></w:body></w:document>"#
+        );
+        let mut document = WordDocument::from_document(
+            jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap(),
+        );
+        document.raw_document =
+            Some(jade_docx_reader::docx_xml::DocxXmlDocument::parse(&xml).unwrap());
+        document
+    }
+
+    fn xml(document: &WordDocument) -> String {
+        document.raw_document.as_ref().unwrap().to_string().unwrap()
+    }
+
+    #[test]
+    fn a_resized_table_takes_its_new_total_as_its_width() {
+        // AutoFit had shrunk the 720pt table to 450pt.
+        for (width, columns, expected) in [
+            (
+                r#"<w:tblW w:w="14400" w:type="dxa"/>"#,
+                [200.0, 250.0],
+                "450.00pt",
+            ),
+            (
+                r#"<w:tblW w:w="9000" w:type="dxa"/>"#,
+                [200.0, 250.0],
+                "450.00pt",
+            ),
+            (
+                r#"<w:tblW w:w="9000" w:type="dxa"/>"#,
+                [200.0, 280.0],
+                "480.00pt",
+            ),
+            (
+                r#"<w:tblW w:w="5000" w:type="pct"/>"#,
+                [200.0, 250.0],
+                "100.00%",
+            ),
+            (
+                r#"<w:tblW w:w="5000" w:type="pct"/>"#,
+                [180.0, 225.0],
+                "90.00%",
+            ),
+        ] {
+            let mut document = document(width);
+            let before = document
+                .table_by_order(0)
+                .unwrap()
+                .style
+                .get("width")
+                .cloned();
+            let mut executor = CommandExecutor::new();
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            executor
+                .execute(
+                    Box::new(
+                        ResizeTableColumnCommand::rendered_columns(0, columns.to_vec())
+                            .with_previous_rendered_width(450.0),
+                    ),
+                    &mut ctx,
+                )
+                .unwrap();
+            let style = |document: &WordDocument| {
+                document
+                    .table_by_order(0)
+                    .unwrap()
+                    .style
+                    .get("width")
+                    .cloned()
+            };
+            assert_eq!(style(ctx.document).as_deref(), Some(expected), "{width}");
+            let applied = xml(ctx.document);
+
+            executor.undo(&mut ctx).unwrap();
+            assert_eq!(style(ctx.document), before, "{width}");
+            assert!(xml(ctx.document).contains(width), "{width}");
+
+            executor.redo(&mut ctx).unwrap();
+            assert_eq!(xml(ctx.document), applied, "{width}");
+        }
+    }
+
+    #[test]
+    fn a_table_without_a_width_gets_none() {
+        let mut document = document("");
+        ResizeTableColumnCommand::rendered_columns(0, vec![200.0, 250.0])
+            .with_previous_rendered_width(450.0)
+            .apply(&mut CommandContext::new(&mut document, &mut None))
+            .unwrap();
+        assert!(!document
+            .table_by_order(0)
+            .unwrap()
+            .style
+            .contains_key("width"));
+        assert!(!xml(&document).contains("w:tblW"));
     }
 }
