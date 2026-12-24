@@ -6100,7 +6100,17 @@ impl WrappedLine {
             let height = if let Some(grid) = style.word_grid_line_sizing {
                 grid.line_height_px(natural, fallback_px)
             } else if let Some(sizing) = style.word_proportional_line_sizing {
-                sizing.line_height_px(natural, fallback_px)
+                if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                    && border_box.is_none()
+                    && sizing.multiple() >= 1.0
+                {
+                    // Word for Mac 16.118 multiplies the text's own line
+                    // and then adds what the label rises above it.
+                    let body = body.0 + body.1;
+                    sizing.line_height_px(Some(body), fallback_px) + ascent + descent - body
+                } else {
+                    sizing.line_height_px(natural, fallback_px)
+                }
             } else {
                 fallback_px.max(ascent + descent)
             };
@@ -24544,6 +24554,57 @@ mod tests {
             .is_none(),
             "a tall label must retain the paragraph's resolved constant height"
         );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+    }
+
+    /// Word for Mac 16.118 sets a 12pt Calibri label beside 10.5pt MS Gothic at
+    /// `w:line="288"` 17.2pt tall and at double spacing 28.1pt: the multiple
+    /// applies to the text alone.
+    #[test]
+    fn mac_multiple_line_spacing_leaves_out_what_a_label_rises_above_the_text() {
+        use crate::line_metrics::{
+            set_word_layout_platform, WordLayoutPlatform, WordProportionalLineSizing,
+        };
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (multiple, expected) in [(1.25, 23.0), (1.5, 27.0), (2.0, 35.0)] {
+            let spacing = jade_docx_reader::Spacing {
+                line: Some(multiple),
+                line_rule: Some("auto".into()),
+                ..Default::default()
+            };
+            let style = ParagraphStyle {
+                word_proportional_line_sizing: WordProportionalLineSizing::new(
+                    Some(&spacing),
+                    false,
+                    true,
+                ),
+                word_platform: WordLayoutPlatform::Mac,
+                ..Default::default()
+            };
+            let context = TestContext::new(10.0);
+            let run = RunStyle {
+                start: 0,
+                end: "あ".len(),
+                properties: Some(Rc::new(RunProperties {
+                    font_family: Some("MS Mincho".into()),
+                    font_size: Some(10.5),
+                    ..Default::default()
+                })),
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            let mut lines =
+                wrap_text_into_lines(&context, "あ", &[run], 0.0, &style, 0, 100.0).unwrap();
+            for cluster in lines.iter_mut().flat_map(|line| &mut line.clusters) {
+                let metrics = cluster.layout.as_mut().unwrap();
+                metrics.font_ascent = Some(12.0);
+                metrics.font_descent = Some(4.0);
+            }
+            let height =
+                WrappedLine::physical_height_px(&lines, &style, 16.0, None, None, Some(15.0));
+            assert!((height - expected).abs() < 1e-6, "{multiple}: {height}");
+        }
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
