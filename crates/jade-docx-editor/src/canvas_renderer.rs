@@ -29299,8 +29299,15 @@ where
         {
             // Whether a line is a first line depends on where it starts,
             // and where it starts on the first lines before it.
+            let repeated_before = if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                applied_spacing_before
+            } else {
+                0.0
+            };
             paragraph_style.repeated_first_lines.advance_before =
-                (applied_spacing_before + earlier_line_advance) as f32;
+                (repeated_before + earlier_line_advance) as f32;
             for _ in 0..8 {
                 let lines = self.wrap_text_into_lines_cached(
                     &layout_text,

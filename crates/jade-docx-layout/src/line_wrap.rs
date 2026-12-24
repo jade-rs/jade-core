@@ -1431,7 +1431,9 @@ impl ParagraphStyle {
         let Some(line_index) = line_index.checked_sub(self.first_content_line()) else {
             return 0.0;
         };
-        let mut indent = if line_index <= self.repeated_first_lines.lines as usize {
+        let repeats_indent = self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && line_index <= self.repeated_first_lines.lines as usize;
+        let mut indent = if line_index == 0 || repeats_indent {
             self.first_line_indent
         } else {
             0.0
@@ -7514,7 +7516,8 @@ pub struct FloatExclusion {
 /// the hanging or first-line position of the last paragraph's indent. A line
 /// has the line spacing of the paragraph it ends in: a first paragraph at 1.5
 /// lines joined to a single-spaced one has its second line 20.7pt below its
-/// first and the third 13.8pt below the second.
+/// first and the third 13.8pt below the second. Word for Mac 16.118 follows
+/// only the line spacing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RepeatedFirstLines {
     /// Lines after the first that are first lines.
