@@ -36098,18 +36098,22 @@ where
                 if extra_total <= 0.0 {
                     return 0.0;
                 }
-                // Ragged lines that hang a full mark use the measured line
-                // plan. Justified/tabbed lines retain their squeeze allocation.
+                // Ragged lines that hang a full mark and justified lines
+                // with word spaces use the measured line plan. Other
+                // justified lines retain their squeeze allocation.
                 let plan = if paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                     && !is_justified_alignment(&paragraph_style.alignment)
-                    && wrapped_line.tab_stops.is_empty()
                 {
                     Some(wrapped_line.mac_hung_line_advances_px(paragraph_style, extra_total))
                 } else {
                     wrapped_line
                         .mac_justification(paragraph_style)
                         .map(|mixed| mixed.advances_px(extra_total))
+                        .or_else(|| {
+                            wrapped_line
+                                .mac_justified_line_advances_px(paragraph_style, extra_total)
+                        })
                 };
                 if let Some(plan) = plan {
                     let mut distributed = 0.0;
@@ -38204,8 +38208,6 @@ where
             };
             // A ragged line whose mark hangs starts at the left edge at most.
             let hanging_mark = line_width > available_for_line
-                && paragraph_style.word_platform
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 && paragraph_style.allows_hanging_punctuation_at(break_kind)
                 && wrapped_line
                     .clusters
@@ -38380,8 +38382,11 @@ where
                     && wrapped_line.clusters.last().is_some_and(|cluster| {
                         cluster.can_hang_line_end
                             && cluster.layout.as_ref().is_some_and(|layout| {
-                                let hung = layout.adjusted_glyph_width - cluster.width;
-                                hung > 0.01 && line_width + hung > available_for_line + 0.01
+                                let glyph = layout.adjusted_glyph_width;
+                                // The kern before another mark is in the
+                                // leading advance.
+                                cluster.width < glyph * 0.75 + layout.leading_advance
+                                    && line_width + glyph * 0.5 > available_for_line + 0.01
                             })
                     });
                 // So does a mark for which a tab before it closed.
@@ -38417,16 +38422,15 @@ where
                 } else {
                     0.0
                 };
-                // Windows Word spreads only the words after the line's last
-                // tab; the text before it keeps its natural widths.
-                let justification_start = if paragraph_style.word_platform
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                // Word spreads only the words after the line's last tab; the
+                // text before it keeps its natural widths.
+                let justification_start = wrapped_line.justification_start();
+                let distributed_space_extra = if justify
+                    && extra_total > 0.0
+                    && wrapped_line
+                        .mac_justified_line_advances_px(paragraph_style, extra_total)
+                        .is_none()
                 {
-                    wrapped_line.windows_justification_start()
-                } else {
-                    0
-                };
-                let distributed_space_extra = if justify && extra_total > 0.0 {
                     // Word COM TRACE evidence: `tests/word-oracle/2col/word-trace.json`
                     // expands the spaces inside a single Latin run for two-column
                     // justified text. The previous renderer distributed extra
@@ -95165,6 +95169,8 @@ mod tests {
             compatibility_mode: None,
             space_for_underline: false,
             word97_line_breaks: false,
+            alternative_kinsoku: false,
+            wraps_like_word_6: false,
         };
         let overrides = EastAsianLineBreakingSettings {
             use_east_asian_layout: true,
@@ -95226,6 +95232,8 @@ mod tests {
             compatibility_mode: None,
             space_for_underline: false,
             word97_line_breaks: false,
+            alternative_kinsoku: false,
+            wraps_like_word_6: false,
         };
         let merged = merge_east_asian_rules(&base, None);
         assert!(merged.use_east_asian_layout);
@@ -95374,6 +95382,7 @@ mod tests {
                 InlineClusterLayout {
                     character_border_edges: 0,
                     proportional_mark: false,
+                    space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
                     leading_advance: 0.0,
@@ -95396,6 +95405,7 @@ mod tests {
                 InlineClusterLayout {
                     character_border_edges: 0,
                     proportional_mark: false,
+                    space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
                     leading_advance: 0.0,
@@ -95474,6 +95484,7 @@ mod tests {
             InlineClusterLayout {
                 character_border_edges: 0,
                 proportional_mark: false,
+                space_average_width: 0.0,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
                 leading_advance: 0.0,
@@ -95603,6 +95614,7 @@ mod tests {
         let latin_layout = InlineClusterLayout {
             character_border_edges: 0,
             proportional_mark: false,
+            space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
             leading_advance: 0.0,
@@ -95616,6 +95628,7 @@ mod tests {
         let east_asia_layout = InlineClusterLayout {
             character_border_edges: 0,
             proportional_mark: false,
+            space_average_width: 0.0,
             script: ScriptCategory::EastAsia,
             font_slot: ResolvedFontSlot::EastAsia,
             font_descriptor_hash: resolved.font_descriptor_east_asia_hash,

@@ -28866,6 +28866,7 @@ mod tests {
                 cluster.layout = Some(InlineClusterLayout {
                     character_border_edges: 0,
                     proportional_mark: false,
+                    space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
                     leading_advance: 0.0,
@@ -29091,6 +29092,7 @@ mod tests {
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
             proportional_mark: false,
+            space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
             leading_advance: 0.0,
