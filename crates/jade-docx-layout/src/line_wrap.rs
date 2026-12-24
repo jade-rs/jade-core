@@ -14394,8 +14394,15 @@ impl MacSqueezeBudget {
     }
 
     fn add_auto_space(&mut self, auto_space: f64) {
-        self.auto_space_shrink += auto_space.max(0.0) * 0.5;
+        self.auto_space_shrink += mac_auto_space_shrink(auto_space);
     }
+}
+
+/// What an auto space gives up. Word for Mac counts in twips and keeps the
+/// smaller half: 24 of 47 go.
+fn mac_auto_space_shrink(auto_space: f64) -> f64 {
+    let twips = (auto_space.max(0.0) * 15.0 + 1e-6).floor();
+    (auto_space * 0.5).max((twips * 0.5).ceil() / 15.0)
 }
 
 /// [`MacSqueezeBudget`] of the gaps between the characters of `clusters`;
@@ -15582,7 +15589,8 @@ fn compress_mac_punctuation_on_completed_line(
             Some((inner, _)) => inner,
             None => punctuation_fraction,
         };
-        let reduction = blank * punctuation_fraction + auto_space * 0.5 * auto_space_fraction;
+        let reduction =
+            blank * punctuation_fraction + mac_auto_space_shrink(auto_space) * auto_space_fraction;
         if reduction <= 0.0 {
             continue;
         }
@@ -29585,6 +29593,17 @@ mod tests {
                 assert_eq!(line.clusters.len(), 11, "{mode} {overflow}");
             }
         }
+    }
+
+    // Word for Mac 16.118 keeps `19` where the line is 24 twips too long and
+    // its one auto space of 47 twips gives up the larger half.
+    #[test]
+    fn mac_auto_space_gives_up_the_larger_half_of_its_twips() {
+        let mut budget = MacSqueezeBudget::default();
+        budget.add_auto_space(47.25 / 15.0);
+        assert!((budget.shrink() - 24.0 / 15.0).abs() < 1e-9);
+        budget.add_auto_space(50.0 / 15.0);
+        assert!((budget.shrink() - 49.0 / 15.0).abs() < 1e-9);
     }
 
     /// `そ` goes down before a number that had started its line.
