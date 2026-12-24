@@ -25,9 +25,14 @@ struct Parts<'a> {
     numbering: &'a str,
     divs: &'a str,
     grid: &'a str,
+    /// Before `w:compat`.
+    settings: &'a str,
     /// Of `w:compat`, besides `w:useFELayout`.
     compat: &'a str,
 }
+
+/// Runs in Japanese, whose marks hang.
+const JAPANESE: &str = r#"<w:rPr><w:sz w:val="20"/><w:lang w:eastAsia="ja-JP"/></w:rPr>"#;
 
 const BALANCED: &str = "<w:balanceSingleByteDoubleByteWidth/>";
 
@@ -60,12 +65,18 @@ fn package(parts: &Parts) -> Vec<u8> {
         numbering,
         divs,
         grid,
+        settings,
         compat,
     } = parts;
     let size = if normal.contains("w:rPr") {
         String::new()
     } else {
         r#"<w:rPr><w:sz w:val="20"/></w:rPr>"#.to_string()
+    };
+    let default_tab_stop = if settings.contains("w:defaultTabStop") {
+        ""
+    } else {
+        r#"<w:defaultTabStop w:val="720"/>"#
     };
     let files = [
         (
@@ -96,7 +107,7 @@ fn package(parts: &Parts) -> Vec<u8> {
             "settings",
             "settings",
             format!(
-                r#"<w:settings xmlns:w="{W}"><w:defaultTabStop w:val="720"/><w:compat>{compat}<w:useFELayout/></w:compat></w:settings>"#
+                r#"<w:settings xmlns:w="{W}">{default_tab_stop}{settings}<w:compat>{compat}<w:useFELayout/></w:compat></w:settings>"#
             ),
         ),
     ];
@@ -593,3 +604,39 @@ fn an_eq_distributed_label_spreads_over_its_guide() {
         }
     }
 }
+
+fn unstyled_table(paragraphs: &str) -> String {
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{paragraphs}</w:tc></w:tr></w:tbl>"#
+    )
+}
+
+#[test]
+fn latin_pairs_are_kerned_in_table_cells_as_in_the_body() {
+    let text = r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Noto Sans JP" w:hAnsi="Noto Sans JP"/></w:rPr><w:t>AVAVAV</w:t></w:r></w:p>"#;
+    let lines = lines(Parts {
+        body: &(text.to_string() + &unstyled_table(text) + "<w:p/>"),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["AVAVAV"; 2]);
+    let width = |line: &Line| line[5].1 - line[0].1;
+    let (body, cell) = (width(&lines[0]), width(&lines[1]));
+    assert!((body - cell).abs() < 0.05, "{body} {cell}");
+}
+
+const COMPRESSED: &str = r#"<w:characterSpacingControl w:val="compressPunctuation"/>"#;
+
+fn mode(mode: u32) -> String {
+    format!(
+        r#"<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/>"#
+    )
+}
+
+/// Properties that leave `width` points for the text.
+fn width(width: f64) -> String {
+    format!(
+        r#"<w:ind w:right="{}"/>"#,
+        ((TEXT_WIDTH - width) * 20.0).round()
+    )
+}
+

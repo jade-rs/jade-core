@@ -38,6 +38,8 @@ pub type BoxedRenderHost<P = Canvas2dPainter<CanvasRenderingContext2d>> =
     Box<dyn CanvasRenderHost<Painter = P>>;
 
 pub type ArabicClusterMeasurer = Rc<dyn Fn(&str, &str) -> Option<Vec<(usize, f64)>>>;
+/// Width of a text in a font descriptor.
+pub type TextWidthMeasurer = Rc<dyn Fn(&str, &str) -> Option<f64>>;
 
 /// Normalized source and destination rectangles for a cropped image.
 ///
@@ -255,6 +257,11 @@ pub trait CanvasRenderHost {
 
     /// An owned measurement handle that can also be used during table layout.
     fn arabic_cluster_measurer(&self) -> Option<ArabicClusterMeasurer> {
+        None
+    }
+
+    /// The host's own text measurement, when it does not ask its painter.
+    fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
         None
     }
 
