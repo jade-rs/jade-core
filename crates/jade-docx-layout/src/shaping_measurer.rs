@@ -252,6 +252,8 @@ impl ShapePlanCache {
 #[derive(Debug)]
 struct ResolvedStack {
     platform: crate::line_metrics::WordLayoutPlatform,
+    /// The face registered for the family the descriptor names first.
+    requested: Option<usize>,
     /// Face indices for the descriptor's families, in stack order. Family names
     /// with no registered face are skipped, matching Chromium.
     faces: Vec<usize>,
@@ -455,6 +457,33 @@ impl ShapingMeasurer {
         self.font_bounding_box(font_descriptor)
     }
 
+    /// Ascent and descent of Word's line box in the face that draws `grapheme`
+    /// when the registered face `font_descriptor` names first has no glyph for
+    /// it. `None` when that face draws it or is not registered: a stand-in
+    /// drawing the whole text leaves the line box to the face asked for.
+    ///
+    /// Word for Mac 16.118 (26121439) draws the circled Hangul MS Mincho lacks
+    /// in Noto Sans JP where that is installed, and spaces 10.5pt lines of it
+    /// 19.77pt apart, Noto's East Asian box, not MS Mincho's 13.65pt. Which
+    /// face Word picks for other characters is not measured; faces without
+    /// known Word metrics give `None`.
+    pub fn substitute_line_box(&self, grapheme: &str, font_descriptor: &str) -> Option<(f64, f64)> {
+        let ch = grapheme.chars().next()?;
+        let stack = self.resolve_stack(font_descriptor)?;
+        let requested = stack.requested?;
+        if self.covers(requested, ch) {
+            return None;
+        }
+        let drawing = self.face_for_char(&stack, ch);
+        if !self.covers(drawing, ch) {
+            return None;
+        }
+        crate::line_metrics::word_font_vertical_metrics_px(&format!(
+            "{}pt '{}'",
+            stack.size_pt, self.faces[drawing].family
+        ))
+    }
+
     /// Advance of the vertically substituted glyph in the per-character fallback face.
     /// A grapheme must shape to one glyph; multiple-glyph clusters use the fallback.
     pub fn measure_upright_vertical_advance(
@@ -571,8 +600,13 @@ impl ShapingMeasurer {
                 );
             }
         }
+        let requested = spec
+            .families
+            .first()
+            .and_then(|family| self.best_face_for_family(family, &spec));
         let stack = Rc::new(ResolvedStack {
             platform,
+            requested,
             faces,
             fallback: self.pick_index(&spec).unwrap_or(0),
             size_pt: spec.size_pt,
@@ -1385,6 +1419,34 @@ mod tests {
         // A character no registered face has is still reported.
         measurer.measure_text("한", japanese).expect("measure");
         assert_eq!(measurer.uncovered_characters(), ['한']);
+    }
+
+    #[test]
+    fn a_character_the_requested_face_lacks_takes_the_line_box_of_the_face_drawing_it() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_font_vertical_metrics_px, WordLayoutPlatform,
+        };
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        // This face has no glyph but `x`.
+        let mut with_requested = measurer(ShapingOptions::CHROMIUM_PARITY);
+        with_requested
+            .register_font_path(
+                "MS Mincho",
+                400,
+                RegisteredFontStyle::Normal,
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/math-font.ttf"),
+            )
+            .expect("register the requested face");
+        let requested = "10.50pt 'MS Mincho', serif";
+        let boxes = ["\u{326e}", "x", "\u{10ffff}"]
+            .map(|text| with_requested.substitute_line_box(text, requested));
+        let unregistered =
+            measurer(ShapingOptions::CHROMIUM_PARITY).substitute_line_box("\u{326e}", requested);
+        let drawing = word_font_vertical_metrics_px("10.50pt 'Noto Sans JP'");
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert!(drawing.is_some());
+        assert_eq!(boxes, [drawing, None, None]);
+        assert_eq!(unregistered, None, "a stand-in for the whole text");
     }
 
     #[test]

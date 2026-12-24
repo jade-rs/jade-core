@@ -2588,6 +2588,7 @@ impl LayoutConfig {
 struct TableLineWrapContext<'a, P: Painter> {
     context: &'a P,
     arabic_cluster_measurer: Option<crate::render_host::ArabicClusterMeasurer>,
+    substitute_line_box_measurer: Option<crate::render_host::SubstituteLineBoxMeasurer>,
     /// Measures as body text is measured. The painter's own widths leave out
     /// pair kerning.
     text_width_measurer: Option<crate::render_host::TextWidthMeasurer>,
@@ -2627,6 +2628,7 @@ impl<'a, P: Painter> TableLineWrapContext<'a, P> {
         let mut result = Self {
             context,
             arabic_cluster_measurer: None,
+            substitute_line_box_measurer: None,
             text_width_measurer: None,
             style: default_table_run_style(),
             cache,
@@ -2862,6 +2864,10 @@ where
 
     fn measure_arabic_clusters(&self, text: &str, font: &str) -> Option<Vec<(usize, f64)>> {
         self.arabic_cluster_measurer.as_ref()?(text, font)
+    }
+
+    fn measure_substitute_line_box(&self, grapheme: &str, font: &str) -> Option<(f64, f64)> {
+        self.substitute_line_box_measurer.as_ref()?(grapheme, font)
     }
 
     fn resolve_run_style(
@@ -3393,6 +3399,7 @@ where
             context.wrap_cache = Some(Rc::clone(&self.paragraph_wrap_cache));
         }
         context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
+        context.substitute_line_box_measurer = self.host.substitute_line_box_measurer();
         context.text_width_measurer = self.table_text_width_measurer();
         context.math = Some(TableMathContext {
             family: Rc::clone(&self.math_family),
@@ -3564,6 +3571,7 @@ where
             ));
         }
         table_wrap_context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
+        table_wrap_context.substitute_line_box_measurer = self.host.substitute_line_box_measurer();
         table_wrap_context.text_width_measurer = self.table_text_width_measurer();
         if self.table_autofit_cache_enabled {
             table_wrap_context.wrap_cache = Some(Rc::clone(&self.paragraph_wrap_cache));

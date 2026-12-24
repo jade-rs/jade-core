@@ -58169,6 +58169,10 @@ where
         self.host.arabic_cluster_measurer()?(text, font)
     }
 
+    fn measure_substitute_line_box(&self, grapheme: &str, font: &str) -> Option<(f64, f64)> {
+        self.host.substitute_line_box_measurer()?(grapheme, font)
+    }
+
     fn resolve_run_style(
         &self,
         properties: Option<&RunProperties>,

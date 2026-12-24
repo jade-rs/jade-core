@@ -10463,6 +10463,15 @@ pub trait LineWrapContext {
     ) -> Result<f64, Self::Error> {
         self.measure_text_for_vertical_stack_with_hash(text, font_descriptor, font_descriptor_hash)
     }
+    /// Ascent and descent of Word's line box in the face that draws `grapheme`,
+    /// when the face `font_descriptor` asks for has no glyph for it.
+    fn measure_substitute_line_box(
+        &self,
+        _grapheme: &str,
+        _font_descriptor: &str,
+    ) -> Option<(f64, f64)> {
+        None
+    }
     /// Returns the positive trailing ink overhang beyond advance width for a grapheme.
     fn measure_trailing_overhang(
         &self,
@@ -13767,6 +13776,15 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 );
                 let font_vertical_metrics = if let Some(metrics) =
                     crate::line_metrics::word_mac_emoji_vertical_metrics_px(grapheme, font_desc)
+                {
+                    Some(metrics)
+                } else if let Some(metrics) = (paragraph_style.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Mac
+                    && paragraph_style.word_east_asian_font_line_box
+                    && script == ScriptCategory::EastAsia
+                    && script_line_size.is_none())
+                .then(|| ctx.measure_substitute_line_box(grapheme, font_desc))
+                .flatten()
                 {
                     Some(metrics)
                 } else if let Some(cached) = font_vertical_metrics_cache

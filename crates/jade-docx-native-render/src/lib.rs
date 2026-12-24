@@ -41,7 +41,8 @@ pub use document::{
 pub use jade_skia_painter::{RasterBuffer, RasterUpdate};
 
 use jade_docx_editor::render_host::{
-    ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping, TextWidthMeasurer,
+    ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping, SubstituteLineBoxMeasurer,
+    TextWidthMeasurer,
 };
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
@@ -693,6 +694,13 @@ impl CanvasRenderHost for SkiaRenderHost {
         let measurer = Rc::clone(&self.measurer);
         Some(Rc::new(move |text, font| {
             measurer.measure_arabic_clusters(text, font)
+        }))
+    }
+
+    fn substitute_line_box_measurer(&self) -> Option<SubstituteLineBoxMeasurer> {
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |grapheme, font| {
+            measurer.substitute_line_box(grapheme, font)
         }))
     }
 

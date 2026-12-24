@@ -37,6 +37,9 @@ pub const PAGE_GAP_PX: f64 = 16.0;
 pub type BoxedRenderHost<P = Canvas2dPainter<CanvasRenderingContext2d>> =
     Box<dyn CanvasRenderHost<Painter = P>>;
 
+/// See [`CanvasRenderHost::substitute_line_box_measurer`].
+pub type SubstituteLineBoxMeasurer = Rc<dyn Fn(&str, &str) -> Option<(f64, f64)>>;
+
 pub type ArabicClusterMeasurer = Rc<dyn Fn(&str, &str) -> Option<Vec<(usize, f64)>>>;
 /// Width of a text in a font descriptor.
 pub type TextWidthMeasurer = Rc<dyn Fn(&str, &str) -> Option<f64>>;
@@ -257,6 +260,13 @@ pub trait CanvasRenderHost {
 
     /// An owned measurement handle that can also be used during table layout.
     fn arabic_cluster_measurer(&self) -> Option<ArabicClusterMeasurer> {
+        None
+    }
+
+    /// Word's line box for a grapheme the face asked for has no glyph for
+    /// (`LineWrapContext::measure_substitute_line_box`), when the host knows
+    /// which face draws it.
+    fn substitute_line_box_measurer(&self) -> Option<SubstituteLineBoxMeasurer> {
         None
     }
 
