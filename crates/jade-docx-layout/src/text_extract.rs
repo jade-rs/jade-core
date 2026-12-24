@@ -1278,13 +1278,8 @@ fn build_paragraph_input<C: LineWrapContext>(
         .or(inherited_bidi)
         .unwrap_or(false);
     if let Some(props) = paragraph.properties.as_ref() {
-        paragraph_style.exact_line_spacing = matches!(
-            props
-                .spacing
-                .as_ref()
-                .and_then(|spacing| spacing.line_rule.as_deref()),
-            Some("exact" | "exactly")
-        );
+        paragraph_style.exact_line_spacing =
+            crate::line_metrics::word_line_spacing_is_exact(props.spacing.as_ref());
         paragraph_style.text_alignment = props.text_alignment.clone();
         if let Some(alignment) = &props.alignment {
             paragraph_style.alignment = alignment.to_string();

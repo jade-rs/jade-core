@@ -244,6 +244,24 @@ fn a_level_first_line_indent_moves_the_label() {
     assert_at(&lines[0], 2, 72.0);
 }
 
+/// An item whose lines have no height is not drawn, but counts.
+#[test]
+fn a_list_item_without_height_counts() {
+    let zero = format!(r#"{}<w:spacing w:line="0" w:lineRule="auto"/>"#, item(1));
+    let items = [
+        paragraph(&item(1), "あ"),
+        paragraph(&zero, "い"),
+        paragraph(&item(1), "う"),
+    ]
+    .concat();
+    let lines = lines(Parts {
+        body: &(items.clone() + &unstyled_table(&items) + "<w:p/>"),
+        numbering: &(list(1, "") + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["1.あ", "3.う", "4.あ", "6.う"]);
+}
+
 #[test]
 fn a_level_without_an_indent_keeps_the_one_of_the_style() {
     let styles = r#"<w:style w:type="paragraph" w:styleId="Indented"><w:name w:val="Indented"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="840"/></w:pPr></w:style>"#;

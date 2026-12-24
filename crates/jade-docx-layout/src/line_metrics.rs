@@ -157,7 +157,7 @@ impl WordGridLineSizing {
             section_content_height_pt,
         )?);
         let at_least_pt = spacing
-            .filter(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))
+            .filter(|spacing| word_line_rule(spacing) == Some("atLeast"))
             .and_then(|spacing| spacing.line)
             .map(f64::from)
             .filter(|line| line.is_finite() && *line > 0.0);
@@ -227,7 +227,7 @@ impl WordProportionalLineSizing {
     }
 
     pub fn new(spacing: Option<&Spacing>, snap: bool, all_faces_known: bool) -> Option<Self> {
-        if snap
+        if (snap && !word_lines_have_no_height(spacing))
             || !all_faces_known
             || (word_layout_platform() != WordLayoutPlatform::Mac
                 && word_minimum_line_height_pt(spacing).is_none())
@@ -253,17 +253,22 @@ impl WordProportionalLineSizing {
         } else {
             f64::from(proportional_line_multiple(spacing)?)
         };
-        (multiple.is_finite() && multiple > 0.0).then_some(Self {
-            multiple,
-            minimum_pt,
-        })
+        (multiple.is_finite() && (multiple > 0.0 || word_lines_have_no_height(spacing))).then_some(
+            Self {
+                multiple,
+                minimum_pt,
+            },
+        )
     }
 
     pub fn line_height_px(self, single_px: Option<f64>, fallback_px: f64) -> f64 {
         single_px
             .filter(|px| px.is_finite() && *px > 0.0)
             .map_or(fallback_px, |single| {
-                (single * self.multiple).max(self.minimum_pt.unwrap_or(1.0) * 96.0 / 72.0)
+                let least = self
+                    .minimum_pt
+                    .unwrap_or_else(|| f64::from(least_auto_line_pt()));
+                (single * self.multiple).max(least * 96.0 / 72.0)
             })
     }
 
@@ -5479,7 +5484,41 @@ pub fn apply_word_font_proportional_line_height(
     let Some(multiple) = proportional_line_multiple(spacing) else {
         return line_height_pt;
     };
-    (single * multiple).max(1.0)
+    (single * multiple).max(least_auto_line_pt())
+}
+
+/// `w:lineRule` as it is laid out. Word for Mac 16.114 takes an exact height of
+/// 0 for a minimum of 0: single spacing, off the line grid.
+pub fn word_line_rule(spacing: &Spacing) -> Option<&str> {
+    match spacing.line_rule.as_deref() {
+        Some("exact" | "exactly")
+            if spacing.line == Some(0.0) && word_layout_platform() == WordLayoutPlatform::Mac =>
+        {
+            Some("atLeast")
+        }
+        rule => rule,
+    }
+}
+
+/// Whether the paragraph's lines have an exact height.
+pub fn word_line_spacing_is_exact(spacing: Option<&Spacing>) -> bool {
+    matches!(spacing.and_then(word_line_rule), Some("exact" | "exactly"))
+}
+
+/// Whether lines take no height: an auto `w:line` of 0 in Word for Mac 16.114,
+/// on a line grid or off it, in compatibility modes 12, 14 and 15.
+pub fn word_lines_have_no_height(spacing: Option<&Spacing>) -> bool {
+    word_auto_line_multiple(spacing) == Some(0.0)
+        && word_layout_platform() == WordLayoutPlatform::Mac
+}
+
+/// The least height of an auto-spaced line. Word for Mac 16.114 has no floor
+/// (a 240th of a line is 0.05pt tall); a line's height stays positive here.
+fn least_auto_line_pt() -> f32 {
+    match word_layout_platform() {
+        WordLayoutPlatform::Mac => 0.001,
+        WordLayoutPlatform::Windows => 1.0,
+    }
 }
 
 /// The auto line multiple `spacing` asks for (1.0 when it sets none), or
@@ -5497,7 +5536,7 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
     let Some(line) = spacing.line else {
         return Some(1.0);
     };
-    match spacing.line_rule.as_deref() {
+    match word_line_rule(spacing) {
         Some("auto") | None => Some(line.max(0.0)),
         _ => None,
     }
@@ -5510,7 +5549,7 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
 /// are 14.3pt apart.
 pub fn word_minimum_line_height_pt(spacing: Option<&Spacing>) -> Option<f32> {
     spacing
-        .filter(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))
+        .filter(|spacing| word_line_rule(spacing) == Some("atLeast"))
         .and_then(|spacing| spacing.line)
         .filter(|line| {
             line.is_finite()
@@ -5713,7 +5752,7 @@ pub fn word_east_asian_font_metrics_apply_on_grid(
         && (proportional_line_multiple(spacing).is_some()
             || word_minimum_line_height_pt(spacing).is_some()
             || (grid_centres_text
-                && spacing.is_some_and(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))))
+                && spacing.is_some_and(|spacing| word_line_rule(spacing) == Some("atLeast"))))
 }
 
 /// Whether Word centres a line's font line box in its grid pitch: lines
@@ -5751,7 +5790,7 @@ fn spacing_sets_line_height(spacing: Option<&Spacing>) -> bool {
         return false;
     };
     let single_auto =
-        matches!(spacing.line_rule.as_deref(), Some("auto") | None) && (line - 1.0).abs() < 0.0001;
+        matches!(word_line_rule(spacing), Some("auto") | None) && (line - 1.0).abs() < 0.0001;
     !single_auto
 }
 
@@ -5890,7 +5929,8 @@ pub fn resolve_paragraph_snap_to_grid(
         && properties
             .and_then(|properties| properties.spacing.as_ref())
             .is_some_and(|spacing| {
-                spacing.line_rule.as_deref() == Some("atLeast") && spacing.line == Some(0.0)
+                word_line_rule(spacing) == Some("atLeast") && spacing.line == Some(0.0)
+                    || word_lines_have_no_height(Some(spacing))
             });
     !leaves_line_grid
         && resolve_effective_snap_to_grid(
@@ -5933,6 +5973,9 @@ pub fn resolve_line_height_points_with_default_multiplier(
     implicit_line_box_pt: Option<f32>,
     default_line_spacing_multiplier: f32,
 ) -> f32 {
+    if word_lines_have_no_height(spacing) {
+        return least_auto_line_pt();
+    }
     // Word for Mac 16.114: under an active line grid an atLeast line is its
     // value or the auto grid line, whichever is taller, not rounded up to
     // whole grid steps.
@@ -5941,7 +5984,7 @@ pub fn resolve_line_height_points_with_default_multiplier(
         && doc_grid_has_active_line_grid(doc_grid)
     {
         if let Some(at_least) = spacing
-            .filter(|value| value.line_rule.as_deref() == Some("atLeast"))
+            .filter(|value| word_line_rule(value) == Some("atLeast"))
             .and_then(|value| value.line)
         {
             let auto = resolve_line_height_points_with_default_multiplier(
@@ -5959,12 +6002,12 @@ pub fn resolve_line_height_points_with_default_multiplier(
     let mut line_height = base_font_size;
     let mut spacing_explicit = false;
     let single_auto_spacing = spacing.is_some_and(|value| {
-        value.line_rule.as_deref() == Some("auto")
+        word_line_rule(value) == Some("auto")
             && value.line.is_some_and(|line| (line - 1.0).abs() < 0.0001)
     });
 
     if let Some(spacing) = spacing {
-        if let Some(rule) = spacing.line_rule.as_deref() {
+        if let Some(rule) = word_line_rule(spacing) {
             match rule {
                 "atLeast" => {
                     if let Some(line) = spacing.line {
@@ -6017,7 +6060,7 @@ pub fn resolve_line_height_points_with_default_multiplier(
     }
 
     let exact_spacing = spacing
-        .and_then(|value| value.line_rule.as_deref())
+        .and_then(|value| word_line_rule(value))
         .is_some_and(|rule| matches!(rule, "exact" | "exactly"));
     if snap_to_grid && !exact_spacing {
         if let Some(pitch) = effective_doc_grid_line_pitch_pt(doc_grid, section_content_height_pt) {
@@ -7738,6 +7781,27 @@ mod tests {
             let mac = sizing(line).line_height_px(Some(px(single_pt)), 40.0);
             assert!((mac - px(expected_pt)).abs() < 1e-4, "{line}: {mac}");
         }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn zero_line_spacing_is_special_on_mac_alone() {
+        use super::*;
+        let previous = word_layout_platform();
+        let spacing = |line: f32, rule: &str| Spacing {
+            line: Some(line),
+            line_rule: Some(rule.into()),
+            ..Spacing::default()
+        };
+        let (auto, exact) = (spacing(0.0, "auto"), spacing(0.0, "exact"));
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert!(!word_lines_have_no_height(Some(&auto)));
+        assert!(word_line_spacing_is_exact(Some(&exact)));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert!(word_lines_have_no_height(Some(&auto)));
+        assert!(!word_lines_have_no_height(Some(&spacing(0.05, "auto"))));
+        assert!(!word_line_spacing_is_exact(Some(&exact)));
+        assert!(word_line_spacing_is_exact(Some(&spacing(5.0, "exact"))));
         set_word_layout_platform(previous);
     }
 

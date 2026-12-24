@@ -2400,13 +2400,11 @@ impl LayoutConfig {
             self.doc_grid.as_ref(),
         );
         let mut style = ParagraphStyle {
-            exact_line_spacing: matches!(
+            exact_line_spacing: jade_docx_layout::line_metrics::word_line_spacing_is_exact(
                 paragraph
                     .properties
                     .as_ref()
-                    .and_then(|properties| properties.spacing.as_ref())
-                    .and_then(|spacing| spacing.line_rule.as_deref()),
-                Some("exact" | "exactly")
+                    .and_then(|properties| properties.spacing.as_ref()),
             ),
             text_alignment: paragraph
                 .properties
@@ -2482,6 +2480,17 @@ impl LayoutConfig {
                     true,
                 )
                 .filter(|sizing| sizing.multiple() > 0.0 && sizing.multiple() < 1.0);
+        }
+        let spacing = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.spacing.as_ref());
+        if jade_docx_layout::line_metrics::word_lines_have_no_height(spacing) {
+            // Their baseline is at the top of the line, as in the body.
+            style.word_proportional_line_sizing =
+                jade_docx_layout::line_metrics::WordProportionalLineSizing::new(
+                    spacing, false, true,
+                );
         }
         // Explicit placement needs ascent/descent for Latin-only cells too.
         // This flag also keys the wrap cache's font-metric policy.
@@ -16972,6 +16981,20 @@ fn resolve_row_height(
             })
             .fold(0.0_f64, f64::max);
     }
+    // `word_lines_have_no_height`: a cell of such lines alone takes no room.
+    let only_lines_without_height = visible_cells.clone().next().is_some()
+        && visible_cells.clone().all(|cell| {
+            !cell.blocks.is_empty()
+                && cell.blocks.iter().all(|block| match &block.kind {
+                    CellBlockKind::Paragraph(paragraph) => {
+                        paragraph.line_height.max(paragraph.height) < 0.1
+                    }
+                    _ => false,
+                })
+        });
+    if row.height.is_none() && only_lines_without_height {
+        return row_height;
+    }
     row_height.max(MIN_ROW_HEIGHT_PX)
 }
 
@@ -21134,7 +21157,14 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         paragraph_style.fit_on_glyph_advances = natural_paragraph_layouts
                             .fit_resolved_grid_on_glyph_advances
                             || (fit_on_glyph_advances && cell_has_absolute_preferred_width(cell));
-                        let numbering = config.paragraph_numbering(paragraph);
+                        let takes_no_height = super::paragraph_takes_no_height(
+                            paragraph,
+                            suppress_before.contains(&block_index),
+                            suppress_after.contains(&block_index),
+                        );
+                        let numbering = config
+                            .paragraph_numbering(paragraph)
+                            .filter(|_| !takes_no_height);
                         let math_context = wrap_context.math.as_ref().filter(|_| {
                             !cell
                                 .text_direction
@@ -21150,6 +21180,10 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 math_context.is_some(),
                                 true,
                             );
+                        if takes_no_height {
+                            text.clear();
+                            styled_runs.clear();
+                        }
                         resolve_cell_join_control_sizing(
                             &mut paragraph_style,
                             paragraph,

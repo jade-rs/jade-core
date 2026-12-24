@@ -1407,3 +1407,75 @@ fn mac_table_takes_the_mirrored_margins_of_its_next_page() {
     assert!((x("A") - x("B") - 72.0).abs() < 0.1);
     assert!((x("C") - x("A")).abs() < 0.1);
 }
+
+/// Word for Mac 16.114 gives an auto `w:line` of 0 no height. Text with space
+/// around it stands with its baseline at the top of that line. A height of
+/// `exact` 0 is single spacing.
+#[test]
+fn mac_lines_of_zero_height() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let zero = r#"<w:spacing w:line="0" w:lineRule="auto"/>"#;
+    let cell = |paragraphs: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{paragraphs}</w:tc></w:tr></w:tbl>"#
+        )
+    };
+    let grid = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
+    for (section, line) in [(GRIDLESS_SECTION, 13.8), (grid, 18.0)] {
+        let body = [
+            times_12pt("A", ""),
+            times_12pt("X", zero),
+            times_12pt("X", zero),
+            times_12pt("B", ""),
+            section.to_string(),
+        ]
+        .concat();
+        let y = mac_baselines(&body, &["A", "B"]);
+        assert!((y[1] - y[0] - line).abs() < 0.2, "{y:?}");
+    }
+    let table = [
+        cell(&(times_12pt("X", zero) + &times_12pt("A", ""))),
+        times_12pt("B", ""),
+        GRIDLESS_SECTION.to_string(),
+    ]
+    .concat();
+    let y = mac_baselines(&table, &["A", "B"]);
+    assert!((y[1] - y[0] - 13.8).abs() < 0.8, "{y:?}");
+
+    // A row of nothing else takes no room.
+    let row = |paragraphs: &str| {
+        let body = [paragraphs, &times_12pt("B", ""), GRIDLESS_SECTION].concat();
+        mac_baselines(&body, &["B"])[0]
+    };
+    assert!((row(&cell(&times_12pt("X", zero))) - row("")).abs() < 0.8);
+
+    let between = |section: &str, spacing: &str| {
+        let body = [
+            times_12pt("A", ""),
+            times_12pt("X", spacing),
+            times_12pt("B", ""),
+            section.to_string(),
+        ]
+        .concat();
+        let y = mac_baselines(&body, &["A", "X", "B"]);
+        [y[1] - y[0], y[2] - y[1]]
+    };
+    let around = r#"<w:spacing w:before="200" w:after="100" w:line="0"/>"#;
+    let spaced = between(GRIDLESS_SECTION, around);
+    let single = between(GRIDLESS_SECTION, "");
+    // The first line of the page starts at its 72pt margin.
+    let ascent = mac_baselines(&(times_12pt("A", "") + GRIDLESS_SECTION), &["A"])[0] - 72.0;
+    for (gap, expected) in spaced
+        .into_iter()
+        .zip([single[0] - ascent + 10.0, 5.0 + ascent])
+    {
+        assert!((gap - expected).abs() < 0.2, "{spaced:?}");
+    }
+    let characters = grid.replace("lines", "linesAndChars");
+    assert_eq!(between(&characters, around), between(grid, around));
+    let exact = between(
+        GRIDLESS_SECTION,
+        r#"<w:spacing w:line="0" w:lineRule="exact"/>"#,
+    );
+    assert_eq!(exact, single);
+}

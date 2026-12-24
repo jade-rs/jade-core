@@ -5640,6 +5640,39 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
     }
 }
 
+/// Whether nothing gives `paragraph` a height: its lines have none
+/// ([`jade_docx_layout::line_metrics::word_lines_have_no_height`]) and it keeps
+/// no space before or after, no border and no object. Word for Mac 16.114 draws
+/// neither its text nor its list label, however many lines it has.
+fn paragraph_takes_no_height(
+    paragraph: &Paragraph,
+    drops_space_before: bool,
+    drops_space_after: bool,
+) -> bool {
+    let Some(properties) = paragraph.properties.as_ref() else {
+        return false;
+    };
+    let no_space = |amount: Option<jade_docx_layout::text_extract::ParagraphSpacingAmount>| {
+        amount.is_none_or(|amount| amount.px_with_line_unit(1.0) == 0.0)
+    };
+    jade_docx_layout::line_metrics::word_lines_have_no_height(properties.spacing.as_ref())
+        && properties.borders.is_none()
+        && properties.spacing.as_ref().is_some_and(|spacing| {
+            (drops_space_before
+                || no_space(jade_docx_layout::text_extract::paragraph_spacing_before(
+                    spacing,
+                )))
+                && (drops_space_after
+                    || no_space(jade_docx_layout::text_extract::paragraph_spacing_after(
+                        spacing,
+                    )))
+        })
+        && paragraph
+            .runs
+            .iter()
+            .all(|run| run.image.is_none() && run.text_box.is_none() && run.math.is_none())
+}
+
 /// The first family of a CSS font stack, unquoted.
 fn first_family(stack: &str) -> String {
     stack
@@ -26945,10 +26978,8 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.spacing.as_ref());
-        paragraph_style.exact_line_spacing = matches!(
-            spacing_ref.and_then(|spacing| spacing.line_rule.as_deref()),
-            Some("exact" | "exactly")
-        );
+        paragraph_style.exact_line_spacing =
+            jade_docx_layout::line_metrics::word_line_spacing_is_exact(spacing_ref);
         // An exact line clips its ink to its box, so its formatting marks,
         // drawn past that clip, can reach past its ink. (So can an empty
         // paragraph's mark, which its paint notes.)
@@ -27637,16 +27668,21 @@ where
             }
         }
 
-        if pending_numbering.is_some() && self.paragraph_is_wholly_hidden(paragraph) {
+        // The item still counts in its list.
+        let takes_no_height = paragraph_takes_no_height(
+            paragraph,
+            suppress_spacing_before,
+            self.contextual_suppresses_spacing_after(body_element_index),
+        );
+        if pending_numbering.is_some()
+            && (takes_no_height || self.paragraph_is_wholly_hidden(paragraph))
+        {
             pending_numbering = None;
         }
 
         // Resolve framed labels once, before float lookahead and pagination.
         // Exact line spacing owns its authored height, including any overflow.
-        if !matches!(
-            spacing_ref.and_then(|spacing| spacing.line_rule.as_deref()),
-            Some("exact" | "exactly")
-        ) {
+        if !paragraph_style.exact_line_spacing {
             if let Some(numbering) = pending_numbering.as_ref().filter(|numbering| {
                 numbering.picture.is_none()
                     && (!numbering.display_text.is_empty()
@@ -27787,6 +27823,9 @@ where
                     advance_raise_pt += advance.raise();
                     continue;
                 }
+            }
+            if takes_no_height {
+                continue;
             }
             let resolved_run_properties =
                 self.effective_run_properties_rc(paragraph, run.properties.as_ref());
@@ -30627,10 +30666,8 @@ where
                     (-ascent, ascent + descent)
                 });
             let line_height = if (framed_numbering || mac_tall_label.is_some())
-                && !matches!(
-                    spacing_ref.and_then(|spacing| spacing.line_rule.as_deref()),
-                    Some("exact" | "exactly")
-                ) {
+                && !paragraph_style.exact_line_spacing
+            {
                 paragraph_style
                     .word_grid_line_sizing
                     .map(|sizing| sizing.line_height_px(Some(content_height), line_height))
@@ -36910,8 +36947,7 @@ where
             // single spacing: at 0.75 lines a 10pt MS PMincho baseline is
             // 7.56pt below the line top, not 10.08pt.
             let shrunk_line = auto_line_multiple.filter(|multiple| {
-                *multiple > 0.0
-                    && *multiple < 1.0
+                *multiple < 1.0
                     && !has_inline_object
                     && paragraph_style.word_platform
                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -43608,10 +43644,7 @@ where
                 (ascent.max(-top), descent.max(bottom))
             });
         let enlarged_ascent = ascent.max(object_ascent);
-        let exact = format
-            .spacing
-            .and_then(|spacing| spacing.line_rule.as_deref())
-            .is_some_and(|rule| matches!(rule, "exact" | "exactly"));
+        let exact = jade_docx_layout::line_metrics::word_line_spacing_is_exact(format.spacing);
         let enlarged_pitch = if exact {
             pitch
         } else {
@@ -43684,10 +43717,7 @@ where
             };
             // Ruby needs the full guide/base box, unless the author fixes the
             // line pitch explicitly (which may intentionally overlap).
-            let exact = format
-                .spacing
-                .and_then(|s| s.line_rule.as_deref())
-                .is_some_and(|rule| matches!(rule, "exact" | "exactly"));
+            let exact = jade_docx_layout::line_metrics::word_line_spacing_is_exact(format.spacing);
             if has_ruby && !exact {
                 pitch = pitch.max(single);
             }
