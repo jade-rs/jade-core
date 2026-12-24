@@ -32965,15 +32965,23 @@ where
         primary: Option<RunProperties>,
         fallback: Option<&RunProperties>,
     ) -> Option<RunProperties> {
-        match (primary, fallback) {
+        // Word for Mac 16.118 does not kern automatic numbers under the
+        // `w:kern` of the paragraph.
+        let level_kerning = primary.as_ref().and_then(|props| props.kerning);
+        let mut merged = match (primary, fallback) {
             (Some(mut primary_props), Some(fallback_props)) => {
                 Self::fill_missing_run_props(&mut primary_props, fallback_props);
-                Some(primary_props)
+                primary_props
             }
-            (None, Some(fallback_props)) => Some(fallback_props.clone()),
-            (Some(primary_props), None) => Some(primary_props),
-            (None, None) => None,
+            (Some(props), None) => props,
+            (None, fallback) => fallback?.clone(),
+        };
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            merged.kerning = level_kerning;
         }
+        Some(merged)
     }
 
     fn fill_missing_run_props(target: &mut RunProperties, fallback: &RunProperties) {

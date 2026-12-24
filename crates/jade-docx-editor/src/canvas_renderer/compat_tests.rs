@@ -1605,3 +1605,22 @@ fn mac_lines_of_zero_height() {
     );
     assert_eq!(exact, single);
 }
+
+/// Word for Mac 16.118 kerns text under `w:kern`, but not automatic numbers.
+#[test]
+fn mac_automatic_numbers_do_not_take_the_kerning_of_the_mark() {
+    let mark = RunProperties {
+        kerning: Some(1.0),
+        ..RunProperties::default()
+    };
+    for (platform, kerning) in [
+        (WordLayoutPlatform::Mac, None),
+        (WordLayoutPlatform::Windows, Some(1.0)),
+    ] {
+        let _platform = RestorePlatform::after_setting(platform);
+        for level in [None, Some(RunProperties::default())] {
+            let label = <CanvasRenderer>::merge_numbering_run_props(level, Some(&mark));
+            assert_eq!(label.unwrap().kerning, kerning, "{platform:?}");
+        }
+    }
+}
