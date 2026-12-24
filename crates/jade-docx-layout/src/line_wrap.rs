@@ -2620,6 +2620,11 @@ fn requested_space_width_px(
             return Some(width);
         }
     }
+    if let Some(face) = style.requested_latin_east_asia_face() {
+        if let Some(width) = mac_latin_east_asia_space(paragraph, face, state, next, descriptor) {
+            return width;
+        }
+    }
     balanced_space_width_px(
         " ",
         paragraph,
@@ -2632,6 +2637,42 @@ fn requested_space_width_px(
     .map(|half_em| {
         windows_balanced_latin_space_advance(paragraph, descriptor, style).unwrap_or(half_em)
     })
+}
+
+/// The balanced advance of an ASCII space whose run names a Latin face for its
+/// East Asian text, or `None` where that face changes nothing.
+///
+/// Word for Mac 16.118 makes each of two or more spaces in a row as wide as the
+/// average character of the run's own face: 8.8pt in 20pt Arial, 8pt in Times
+/// New Roman. With Times New Roman a space beside East Asian text keeps its own
+/// advance.
+fn mac_latin_east_asia_space(
+    paragraph: Option<&ParagraphStyle>,
+    face: crate::font_resolver::LatinEastAsiaFace,
+    state: &TextAdvanceState,
+    next: Option<&str>,
+    descriptor: &str,
+) -> Option<Option<f64>> {
+    let paragraph = paragraph?;
+    if paragraph.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
+        || !paragraph
+            .east_asian_rules
+            .balance_single_byte_double_byte_width
+        || state.follows_inline_object
+    {
+        return None;
+    }
+    let average = crate::line_metrics::word_windows_average_character_width_px(descriptor)?;
+    let previous = state.prev_grapheme.as_deref();
+    if previous == Some(" ") || previous.is_some() && next == Some(" ") {
+        return Some(Some(average));
+    }
+    let east_asian = |text: &str| {
+        text != INLINE_OBJECT_TEXT && classify_script(text) == ScriptCategory::EastAsia
+    };
+    (face == crate::font_resolver::LatinEastAsiaFace::TimesNewRoman
+        && previous.into_iter().chain(next).any(east_asian))
+    .then_some(None)
 }
 
 // A balanced half-em cell is not the face's ordinary U+0020 glyph. Applying
@@ -24287,6 +24328,49 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(spaces, widened, "{text}");
         }
+    }
+
+    /// Word for Mac 16.118, 20pt Arial with `w:eastAsia` naming a Latin face.
+    #[test]
+    fn mac_balanced_spaces_with_a_latin_east_asian_face() {
+        let widths = |east_asia: &str, text: &str| {
+            let mut paragraph = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                ..ParagraphStyle::default()
+            };
+            paragraph
+                .east_asian_rules
+                .balance_single_byte_double_byte_width = true;
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    fonts: Some(jade_docx_reader::document::RunFonts {
+                        ascii: Some("Arial".into()),
+                        h_ansi: Some("Arial".into()),
+                        east_asia: Some(east_asia.into()),
+                        ..Default::default()
+                    }),
+                    font_size: Some(20.0),
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            let context = ResolvingFixedWidthContext {
+                width_per_grapheme: 5.0,
+            };
+            let lines =
+                wrap_text_into_lines(&context, text, &[run], 0.0, &paragraph, 0, 900.0).unwrap();
+            lines[0]
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.text.as_str() == " ")
+                .map(|cluster| (cluster.width * 75.0).round() / 100.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(widths("Times New Roman", "a  b"), [8.83, 8.83]);
+        assert_eq!(widths("Calibri", "a  b"), [8.83, 8.83]);
+        assert_eq!(widths("MS Mincho", "a  b"), [10.0, 10.0]);
+        assert_eq!(widths("MS Mincho", "a あ"), [10.0]);
+        assert!(widths("Times New Roman", "a あ")[0] < 7.0);
     }
 
     #[test]

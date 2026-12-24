@@ -1471,6 +1471,7 @@ pub struct ResolvedRunStyle {
     pub font_hint: Option<FontHint>,
     // Preserve requested script-slot identity before CJK font fallback replaces
     // a Latin East Asian face with MS Mincho.
+    requested_latin_east_asia_face: Option<LatinEastAsiaFace>,
     requested_east_asia_font_is_distinct: bool,
     requested_east_asia_uses_latin_fallback: bool,
     requested_same_times_east_asia: bool,
@@ -1497,6 +1498,14 @@ pub struct ResolvedRunStyle {
 struct ScriptFallbackFont {
     descriptor: Rc<str>,
     hash: u64,
+}
+
+/// A Latin face requested for East Asian text that changes how Word for Mac
+/// balances the ASCII spaces of the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatinEastAsiaFace {
+    Calibri,
+    TimesNewRoman,
 }
 
 impl ResolvedRunStyle {
@@ -1538,6 +1547,14 @@ impl ResolvedRunStyle {
                         .is_some_and(is_times)
             })
         });
+        self.requested_latin_east_asia_face = properties
+            .and_then(|props| props.fonts.as_ref())
+            .and_then(|fonts| fonts.preferred_east_asia())
+            .and_then(|name| match name.trim() {
+                "Calibri" => Some(LatinEastAsiaFace::Calibri),
+                "Times New Roman" => Some(LatinEastAsiaFace::TimesNewRoman),
+                _ => None,
+            });
         self.windows_hangul_font = None;
         if self.requested_east_asia_uses_latin_fallback
             && crate::line_metrics::word_layout_platform()
@@ -1556,6 +1573,10 @@ impl ResolvedRunStyle {
 
     pub fn has_same_requested_times_east_asia(&self) -> bool {
         self.requested_same_times_east_asia
+    }
+
+    pub fn requested_latin_east_asia_face(&self) -> Option<LatinEastAsiaFace> {
+        self.requested_latin_east_asia_face
     }
 
     pub fn uses_requested_latin_east_asia_fallback(&self) -> bool {
@@ -1654,6 +1675,7 @@ impl ResolvedRunStyle {
             text_scale_x,
             enable_pair_kerning,
             font_hint,
+            requested_latin_east_asia_face: None,
             requested_east_asia_font_is_distinct: false,
             requested_east_asia_uses_latin_fallback: false,
             requested_same_times_east_asia: false,
