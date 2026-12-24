@@ -502,6 +502,31 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
     );
 }
 
+/// Word for Mac 16.118 counts the character spacing after the last character
+/// when it aligns a line of a cell: 6pt condensed ends 6pt past the edge.
+#[test]
+fn mac_cell_alignment_counts_the_last_characters_spacing() {
+    let x = |alignment: &str, spacing: i32| {
+        let text = format!(
+            r#"<w:p><w:pPr><w:jc w:val="{alignment}"/></w:pPr><w:r><w:rPr><w:spacing w:val="{spacing}"/></w:rPr><w:t>A</w:t></w:r></w:p>"#
+        );
+        let body = [
+            table("", 0, &[vec![cell(2000, "", &text)]]),
+            paragraph("", "z"),
+        ]
+        .concat();
+        origins(MAC, &body, "", "A")[0].0
+    };
+    assert_near(
+        &[
+            x("right", -120) - x("right", 0),
+            x("center", -120) - x("center", 0),
+            x("left", -120) - x("left", 0),
+        ],
+        &[6.0, 3.0, 0.0],
+    );
+}
+
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
 /// `count` lines of 20pt; 32 of them fill a page to its last 8pt.

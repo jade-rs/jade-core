@@ -303,6 +303,9 @@ struct LineLayout {
     shorter_line_advance: f64,
     /// Height of the text's font box in Word for Mac, 0.0 when unknown.
     mac_font_box_height: f64,
+    /// The character spacing after the last character, which Word for Mac
+    /// counts when it centres or right-aligns the line.
+    final_character_spacing: f64,
     /// How far the line starts below the end of the one before it: past a
     /// drawing that leaves no room beside it, or back up (negative) when both
     /// are parts of one line that a drawing interrupts.
@@ -410,7 +413,7 @@ impl LineLayout {
             )
         } else {
             self.visual_width
-        };
+        } + self.final_character_spacing;
         self.start_x_for_width(
             cell_start,
             content_width,
@@ -10540,6 +10543,7 @@ where
                 min_advance: 0.0,
                 shorter_line_advance: 0.0,
                 mac_font_box_height: 0.0,
+                final_character_spacing: 0.0,
                 offset_before: 0.0,
                 left_inset: 0.0,
                 right_inset: 0.0,
@@ -23833,6 +23837,7 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
         min_advance,
         shorter_line_advance: 0.0,
         mac_font_box_height: 0.0,
+        final_character_spacing: 0.0,
         offset_before: 0.0,
     }
 }
@@ -24638,6 +24643,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
                 line.mac_font_box_height = wrapped
                     .font_box_px()
                     .map_or(0.0, |(ascent, descent)| ascent + descent);
+                line.final_character_spacing = wrapped.last_character_spacing_px(paragraph_style);
             }
             let has_ruby = wrapped.segments.iter().any(|segment| {
                 segment
@@ -24838,6 +24844,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             mac_font_box_height: 0.0,
+            final_character_spacing: 0.0,
             offset_before: 0.0,
             left_inset: paragraph_style.line_indent(0),
             right_inset: paragraph_style.right_indent,
@@ -24910,6 +24917,7 @@ fn empty_cell_paragraph(line_height: f64) -> CellParagraph {
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             mac_font_box_height: 0.0,
+            final_character_spacing: 0.0,
             offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
@@ -29916,6 +29924,7 @@ mod tests {
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             mac_font_box_height: 0.0,
+            final_character_spacing: 0.0,
             offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
@@ -29960,6 +29969,7 @@ mod tests {
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             mac_font_box_height: 0.0,
+            final_character_spacing: 0.0,
             offset_before: 0.0,
             text: "AB ".into(),
             visual_width: 23.0,
@@ -30037,6 +30047,7 @@ mod tests {
             min_advance: 0.0,
             shorter_line_advance: 0.0,
             mac_font_box_height: 0.0,
+            final_character_spacing: 0.0,
             offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
