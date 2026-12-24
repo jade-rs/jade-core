@@ -48903,6 +48903,30 @@ impl WordDocument {
                 }
             }
         }
+        // A range left without text is wanted at one offset. Its end went
+        // after the text before that offset and its start in front of the
+        // text after it, which can put the end first.
+        for range in ranges.iter_mut() {
+            let position = |children: &[XmlNode], start: bool| {
+                children.iter().position(|child| {
+                    marker_id(child)
+                        .is_some_and(|(is_start, id)| is_start == start && id == range.id)
+                })
+            };
+            let (Some(start), Some(end)) = (position(children, true), position(children, false))
+            else {
+                continue;
+            };
+            if end < start {
+                let node = children.remove(start);
+                children.insert(end, node);
+                range.start = children[..end]
+                    .iter()
+                    .map(|child| text_length(child, &run_lengths))
+                    .sum();
+                range.end = range.start;
+            }
+        }
     }
 
     fn build_paragraph_children(
