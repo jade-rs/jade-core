@@ -1078,6 +1078,53 @@ fn record_balanced_field_spaces(
     }
 }
 
+/// How many of the items a numbering level has counted the other version of a
+/// document under review does not have: `deleted` ones are not in the current
+/// list, `inserted` ones not in the original.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RevisionNumberingOffsets {
+    deleted: HashMap<String, Vec<u32>>,
+    inserted: HashMap<String, Vec<u32>>,
+}
+
+/// The list items a paragraph is before and after its tracked changes.
+#[derive(Clone, Debug, PartialEq)]
+struct TrackedListItem {
+    original: Option<Numbering>,
+    current: Option<Numbering>,
+}
+
+impl TrackedListItem {
+    /// Word for Mac 16.114 numbers the original and the current list apart: a
+    /// paragraph is an item of the original unless its mark is inserted, with
+    /// the numbering `w:pPrChange` records, and of the current list unless its
+    /// mark is deleted.
+    fn of(properties: &ParagraphProperties) -> Self {
+        let item = |numbering: Option<&Numbering>| {
+            numbering
+                .filter(|numbering| numbering.list_id().is_some())
+                .map(|numbering| Numbering {
+                    level: Some(numbering.level.unwrap_or(0)),
+                    ..numbering.clone()
+                })
+        };
+        let mark = properties.mark_revision.as_deref();
+        let inserted = mark.is_some_and(|mark| {
+            mark.insertion.is_some()
+                || matches!(mark.kind, RevisionKind::Inserted | RevisionKind::MovedTo)
+        });
+        let deleted = mark.is_some_and(RevisionMark::is_deletion);
+        let before = properties
+            .list_before_change
+            .as_ref()
+            .or(properties.numbering.as_ref());
+        Self {
+            original: item(before.filter(|_| !inserted)),
+            current: item(properties.numbering.as_ref().filter(|_| !deleted)),
+        }
+    }
+}
+
 /// Distance from a number superseded by a tracked deletion to the new one.
 fn superseded_numbering_gap_px(
     platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
@@ -10721,7 +10768,7 @@ where
             options,
             numbering_part,
             numbering_counter,
-            &mut HashMap::new(),
+            &mut RevisionNumberingOffsets::default(),
             paragraph_index,
             usize::MAX,
         );
@@ -10801,7 +10848,7 @@ where
                         options,
                         numbering_part,
                         numbering_counter,
-                        &mut HashMap::new(),
+                        &mut RevisionNumberingOffsets::default(),
                         paragraph_index,
                         usize::MAX,
                     )?;
@@ -11875,7 +11922,7 @@ where
                     options,
                     numbering_part,
                     &mut NumberingCounter::default(),
-                    &mut HashMap::new(),
+                    &mut RevisionNumberingOffsets::default(),
                     usize::MAX,
                     usize::MAX,
                 );
@@ -11990,7 +12037,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
     ) -> Result<(), JsValue> {
@@ -12310,7 +12357,16 @@ where
     }
 
     fn paragraph_contains_deleted_runs(paragraph: &Paragraph) -> bool {
-        paragraph.runs.iter().any(|run| {
+        paragraph.properties.as_ref().is_some_and(|properties| {
+            // The two lists of a document under review drift apart here, too.
+            jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                && (properties.mark_revision.is_some() || properties.list_before_change.is_some())
+                && {
+                    let item = TrackedListItem::of(properties);
+                    item.original != item.current
+                }
+        }) || paragraph.runs.iter().any(|run| {
             run.revision.as_ref().is_some_and(|mark| {
                 matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
             }) || run
@@ -21365,7 +21421,7 @@ where
             .as_ref()
             .map(|s| s.numbering_counter.clone())
             .unwrap_or_default();
-        let mut deleted_numbering_offsets: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut deleted_numbering_offsets = RevisionNumberingOffsets::default();
 
         let mut rendered_endnotes = HashSet::new();
         if let Some(seek) = seek_snapshot.as_ref() {
@@ -22709,7 +22765,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
-        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
         body_element_index: usize,
         section_index: usize,
     ) -> Result<(), JsValue> {
@@ -22748,7 +22804,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
-        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
         body_element_index: usize,
         section_index: usize,
     ) -> Result<(), JsValue> {
@@ -24952,7 +25008,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
-        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
         paragraph_index: usize,
         body_element_index: usize,
         section_index: usize,
@@ -24996,7 +25052,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
-        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
         paragraph_index: usize,
         body_element_index: usize,
         section_index: usize,
@@ -25004,7 +25060,44 @@ where
         // Keep historical numbering out of the current model. A fully deleted
         // list item still paints its old marker in Markup; pass that projection
         // through the existing shared indent/layout and numbering paths.
-        let reviewed_paragraph = if options.render_changes {
+        let tracked_item = (options.render_changes
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
+            .then(|| paragraph.properties.as_ref().map(TrackedListItem::of))
+            .flatten();
+        let mut loses_its_list = false;
+        let reviewed_paragraph = if let Some(item) = tracked_item.as_ref() {
+            item.original
+                .as_ref()
+                // The label an inserted paragraph had on the list it was taken
+                // off is empty, but Word for Mac 16.114 still sets its tab.
+                .or_else(|| {
+                    paragraph
+                        .properties
+                        .as_ref()
+                        .filter(|_| item.current.is_none())
+                        .and_then(|properties| properties.list_before_change.as_ref())
+                        .filter(|before| before.list_id().is_some())
+                })
+                .filter(|_| {
+                    paragraph.properties.as_ref().is_some_and(|properties| {
+                        properties
+                            .numbering
+                            .as_ref()
+                            .and_then(Numbering::list_id)
+                            .is_none()
+                    })
+                })
+                .and_then(|original| {
+                    loses_its_list = true;
+                    let mut reviewed = paragraph.clone();
+                    reviewed.properties.as_mut()?.numbering = Some(Numbering {
+                        level: Some(original.level.unwrap_or(0)),
+                        ..original.clone()
+                    });
+                    Some(reviewed)
+                })
+        } else if options.render_changes {
             paragraph.properties.as_ref().and_then(|properties| {
                 if properties
                     .numbering
@@ -26565,7 +26658,9 @@ where
                     .unwrap_or(false),
             );
         paragraph_style.expand_lines_ending_in_breaks = self.document_expands_shift_return;
-        let mut indent_char_unit_pt = jade_docx_layout::line_wrap::DEFAULT_INDENT_CHAR_UNIT_PT;
+        let mut indent_char_unit = jade_docx_layout::line_wrap::IndentCharUnit::from(
+            jade_docx_layout::line_wrap::DEFAULT_INDENT_CHAR_UNIT_PT,
+        );
         let mut facing_indent = None;
         if let Some(props) = &paragraph.properties {
             paragraph_style.bidi = props.bidi.unwrap_or(false);
@@ -26573,6 +26668,9 @@ where
                 paragraph_style.alignment =
                     word_bidi_alignment(alignment, paragraph_style.bidi, true).to_owned();
             }
+            let div_margin = points_to_px(props.div_left_margin);
+            x += div_margin;
+            paragraph_style.tab_origin_offset -= div_margin;
             if let Some(indent) = &props.indent {
                 // Windows Word also treats legacy left and right as logical
                 // indents for an RTL body paragraph. Resolve them before mirroring.
@@ -26622,14 +26720,16 @@ where
                         self.document_snap_to_grid_default,
                         self.current_doc_grid.as_ref(),
                     );
-                let char_unit_pt =
-                    jade_docx_layout::text_extract::paragraph_indent_char_unit_pt_with_grid(
-                        paragraph,
-                        self.styles_part.as_deref(),
-                        self.current_doc_grid.as_ref(),
-                        indent_snap_to_grid,
-                    );
-                indent_char_unit_pt = char_unit_pt;
+                let char_unit = jade_docx_layout::text_extract::paragraph_indent_char_unit(
+                    paragraph,
+                    self.styles_part.as_deref(),
+                    self.current_doc_grid.as_ref(),
+                    indent_snap_to_grid,
+                    paragraph_style
+                        .east_asian_rules
+                        .balance_single_byte_double_byte_width,
+                );
+                indent_char_unit = char_unit;
                 let x_before_indent = x;
                 let unindented_style = facing_pages.then(|| paragraph_style.clone());
                 apply_paragraph_indent_with_char_unit(
@@ -26637,7 +26737,7 @@ where
                     &mut paragraph_style,
                     &effective_indent,
                     has_numbering,
-                    char_unit_pt,
+                    char_unit,
                 );
                 if let Some(mut style) = unindented_style {
                     let alternate =
@@ -26648,7 +26748,7 @@ where
                         &mut style,
                         &alternate,
                         has_numbering,
-                        char_unit_pt,
+                        char_unit,
                     );
                     let x_shift = alternate_x - x;
                     let right_indent_shift = style.right_indent - paragraph_style.right_indent;
@@ -27015,8 +27115,15 @@ where
         }
         let render_changes = options.render_changes;
         let render_original = options.render_original;
-        let paragraph_deleted = Self::paragraph_loses_its_number(paragraph, options);
-        let render_deleted_number = render_changes && paragraph_deleted;
+        let paragraph_deleted = match tracked_item.as_ref() {
+            Some(item) => item.current.is_none(),
+            None => Self::paragraph_loses_its_number(paragraph, options),
+        };
+        let render_deleted_number = render_changes
+            && paragraph_deleted
+            && tracked_item
+                .as_ref()
+                .is_none_or(|item| item.original.is_some() || loses_its_list);
         let mut numbering_first_line_offset = 0.0_f64;
         let mut pending_numbering: Option<PendingNumberingRender> = None;
         let mut windows_tall_label = false;
@@ -27026,13 +27133,29 @@ where
                 if let (Some(num_id), Some(level)) = (&numbering.id, numbering.level) {
                     if let Some(numbering_part) = numbering_part {
                         let level_info = numbering_part.get_level_info(num_id, level);
+                        // A paragraph taken off its list keeps its own indent.
+                        let level_indent = level_info
+                            .filter(|_| !loses_its_list)
+                            .and_then(|info| info.indent.as_ref());
+                        // The number shown for a deleted item is the original's.
+                        let level_info = match tracked_item.as_ref() {
+                            Some(TrackedListItem {
+                                original:
+                                    Some(Numbering {
+                                        id: Some(id),
+                                        level: Some(level),
+                                    }),
+                                current: None,
+                            }) => numbering_part.get_level_info(id, *level),
+                            _ => level_info,
+                        };
                         let abstract_num_id =
                             numbering_part.abstract_num_id(num_id).unwrap_or_default();
                         let start_override = numbering_part.start_value(num_id, level);
                         let has_start_override = numbering_part.has_start_override(num_id, level);
                         let should_render_numbering = !paragraph_deleted || render_deleted_number;
                         Self::ensure_deleted_offset_capacity(
-                            deleted_numbering_offsets,
+                            &mut deleted_numbering_offsets.deleted,
                             num_id,
                             level,
                         );
@@ -27043,7 +27166,21 @@ where
                             .as_ref()
                             .and_then(|props| props.language.as_deref());
 
-                        let old_number_text = if should_render_numbering {
+                        let tracked_labels = tracked_item.as_ref().map(|item| {
+                            Self::tracked_numbering_labels(
+                                item,
+                                numbering_part,
+                                numbering_counter,
+                                deleted_numbering_offsets,
+                                paragraph_language,
+                            )
+                        });
+                        let old_number_text = if let Some((original, current)) = &tracked_labels {
+                            original
+                                .clone()
+                                .or_else(|| current.clone())
+                                .or_else(|| loses_its_list.then(String::new))
+                        } else if should_render_numbering {
                             numbering_counter.initialize_ancestor_levels(
                                 Some(numbering_part),
                                 num_id,
@@ -27101,11 +27238,8 @@ where
                             .runs
                             .iter()
                             .find_map(|run| Self::first_grapheme(&run.text));
-                        let level_indent =
-                            level_info.as_ref().and_then(|info| info.indent.as_ref());
                         if let Some(first_line) =
                             jade_docx_layout::line_wrap::numbering_level_first_line_px(
-                                &paragraph_style,
                                 props.indent.as_ref(),
                                 level_indent.and_then(|indent| indent.first_line),
                                 level_indent.and_then(|indent| indent.hanging),
@@ -27136,7 +27270,7 @@ where
                             level_indent.and_then(|indent| indent.left),
                             level_indent.and_then(|indent| indent.hanging),
                             paragraph_style.bidi,
-                            indent_char_unit_pt,
+                            indent_char_unit,
                         );
                         x = origin.x;
                         let level_alignment =
@@ -27161,9 +27295,13 @@ where
                                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                                 {
                                     // Word for Mac 16.114 sets a deleted
-                                    // paragraph's label and suffix as any other.
-                                    let suffix =
-                                        level_info.as_ref().and_then(|info| info.suffix.as_deref());
+                                    // paragraph's label and suffix as any
+                                    // other, and a tab after the label of a
+                                    // paragraph taken off its list.
+                                    let suffix = level_info
+                                        .as_ref()
+                                        .filter(|_| !loses_its_list)
+                                        .and_then(|info| info.suffix.as_deref());
                                     let marker_width = self.measure_numbering_text_plan(
                                         Self::numbering_text_for_tab_measurement(
                                             number_text,
@@ -27176,7 +27314,15 @@ where
                                     numbering_first_line_offset =
                                         jade_docx_layout::line_wrap::numbering_first_line_offset(
                                             body_start,
-                                            number_x + marker_width,
+                                            // The tab of an empty label moves
+                                            // a first line that starts past
+                                            // the paragraph's indent.
+                                            number_x
+                                                + if loses_its_list && number_x > x {
+                                                    marker_width.max(1e-6)
+                                                } else {
+                                                    marker_width
+                                                },
                                             numbering_first_line_offset,
                                             suffix,
                                             &paragraph_style,
@@ -27207,20 +27353,22 @@ where
                                     picture: None,
                                 });
                             }
-                            if render_changes {
+                            if render_changes && tracked_item.is_none() {
                                 Self::increment_deleted_offset(
-                                    deleted_numbering_offsets,
+                                    &mut deleted_numbering_offsets.deleted,
                                     num_id,
                                     level,
                                 );
                             }
                         } else if should_render_numbering {
-                            let new_number_text = if render_changes {
+                            let new_number_text = if let Some((_, current)) = tracked_labels {
+                                current.unwrap_or_default()
+                            } else if render_changes {
                                 numbering_part.format_paragraph_number(
                                     num_id,
                                     level,
                                     numbering_counter,
-                                    Some(deleted_numbering_offsets),
+                                    Some(&deleted_numbering_offsets.deleted),
                                     paragraph_language,
                                 )
                             } else {
@@ -27342,6 +27490,10 @@ where
                     }
                 }
             }
+        }
+
+        if pending_numbering.is_some() && self.paragraph_is_wholly_hidden(paragraph) {
+            pending_numbering = None;
         }
 
         // Resolve framed labels once, before float lookahead and pagination.
@@ -27944,15 +28096,23 @@ where
                         }
                     }
                 }
-                if let Some(RunFieldKind::EqDistributed { guide, .. }) =
+                if let Some(kind @ RunFieldKind::EqDistributed { guide, .. }) =
                     run.field.as_ref().map(|field| &field.kind)
                 {
-                    self.apply_eq_distributed_text_scale(
-                        &mut effective_props,
-                        &segment,
-                        guide,
-                        Some(&paragraph_style),
-                    )?;
+                    if paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    {
+                        kind.fit_mac_eq_distributed(Rc::make_mut(
+                            effective_props.get_or_insert_with(Rc::default),
+                        ));
+                    } else {
+                        self.apply_eq_distributed_text_scale(
+                            &mut effective_props,
+                            &segment,
+                            guide,
+                            Some(&paragraph_style),
+                        )?;
+                    }
                 }
                 // 囲い文字: the enclosure is drawn round the character.
                 if let Some(RunFieldKind::EqEnclosed { enclosure, .. }) =
@@ -31190,6 +31350,52 @@ where
         has_deleted_content
     }
 
+    /// The number of a paragraph in the original list and in the current one,
+    /// counting it in both.
+    fn tracked_numbering_labels(
+        item: &TrackedListItem,
+        part: &NumberingPart,
+        counter: &mut NumberingCounter,
+        offsets: &mut RevisionNumberingOffsets,
+        language: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        fn place(numbering: &Option<Numbering>) -> Option<(&str, u32)> {
+            let numbering = numbering.as_ref()?;
+            Some((numbering.list_id()?, numbering.level?))
+        }
+        let (original, current) = (place(&item.original), place(&item.current));
+        let unchanged = original == current;
+        for (num_id, level) in original.into_iter().chain(current.filter(|_| !unchanged)) {
+            Self::ensure_deleted_offset_capacity(&mut offsets.deleted, num_id, level);
+            Self::ensure_deleted_offset_capacity(&mut offsets.inserted, num_id, level);
+            counter.initialize_ancestor_levels(Some(part), num_id, level);
+            counter.increment_with(
+                Some(part),
+                num_id,
+                part.abstract_num_id(num_id).unwrap_or_default(),
+                level,
+                part.start_value(num_id, level),
+                part.has_start_override(num_id, level),
+            );
+        }
+        let label = |(num_id, level): (&str, u32), offsets| {
+            part.format_paragraph_number(num_id, level, counter, Some(offsets), language)
+        };
+        let labels = (
+            original.map(|place| label(place, &offsets.inserted)),
+            current.map(|place| label(place, &offsets.deleted)),
+        );
+        if !unchanged {
+            if let Some((num_id, level)) = original {
+                Self::increment_deleted_offset(&mut offsets.deleted, num_id, level);
+            }
+            if let Some((num_id, level)) = current {
+                Self::increment_deleted_offset(&mut offsets.inserted, num_id, level);
+            }
+        }
+        labels
+    }
+
     fn ensure_deleted_offset_capacity(
         offsets: &mut HashMap<String, Vec<u32>>,
         num_id: &str,
@@ -31424,7 +31630,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
-        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
         paragraph_index: usize,
         body_element_index: usize,
         section_index: usize,
@@ -31643,7 +31849,7 @@ where
         options: &Options,
     ) -> Result<(), JsValue> {
         let mut counter = NumberingCounter::new();
-        let mut deleted_offsets: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut deleted_offsets = RevisionNumberingOffsets::default();
         self.render_paragraph_with_numbering(
             paragraph,
             options,
@@ -36854,6 +37060,7 @@ where
                     }
                 }
             }
+            let mut aligned_label = None;
             if line_index == leading_page_breaks {
                 if let Some(numbering) = pending_numbering {
                     // Its number goes along when the paragraph started in a
@@ -36869,13 +37076,27 @@ where
                     } else {
                         numbering
                     };
-                    self.draw_pending_numbering_marker(
-                        numbering,
-                        baseline,
-                        line_height,
-                        Some(paragraph_style),
-                        &mut commands_out,
-                    )?;
+                    // Word for Mac 16.114 centres the label with its text.
+                    if paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                        && matches!(
+                            resolve_physical_paragraph_alignment(
+                                paragraph_style.alignment.as_str(),
+                                paragraph_style.bidi,
+                            ),
+                            PhysicalParagraphAlignment::Center | PhysicalParagraphAlignment::Right
+                        )
+                    {
+                        aligned_label = Some(numbering.clone());
+                    } else {
+                        self.draw_pending_numbering_marker(
+                            numbering,
+                            baseline,
+                            line_height,
+                            Some(paragraph_style),
+                            &mut commands_out,
+                        )?;
+                    }
                 }
             }
 
@@ -37233,6 +37454,16 @@ where
                     placeholder_width,
                     justify,
                 );
+                if let Some(mut label) = aligned_label.take() {
+                    label.number_x += line_start_x - (base_x + first_line_offset);
+                    self.draw_pending_numbering_marker(
+                        &label,
+                        baseline,
+                        line_height,
+                        Some(paragraph_style),
+                        &mut commands_out,
+                    )?;
+                }
                 let mut line_layout = SelectionLineLayout {
                     top,
                     absolute_top,
@@ -37458,6 +37689,16 @@ where
                 justify,
             );
             line_layout.start_x = line_start_x;
+            if let Some(mut label) = aligned_label.take() {
+                label.number_x += line_start_x - (base_x + first_line_offset);
+                self.draw_pending_numbering_marker(
+                    &label,
+                    baseline,
+                    line_height,
+                    Some(paragraph_style),
+                    &mut commands_out,
+                )?;
+            }
             // A centred or right-aligned line moves its tabs with it.
             let shifted_leaders = (pending_leaders.peek().is_some()
                 && paragraph_style.word_platform
@@ -43201,7 +43442,6 @@ where
         };
         let tab_base_x = x;
         if let Some(first_line) = jade_docx_layout::line_wrap::numbering_level_first_line_px(
-            paragraph_style,
             props.indent.as_ref(),
             level_info
                 .indent
@@ -43951,6 +44191,11 @@ where
                     if let Some(marker) = format.marker.as_ref() {
                         let mut pending = marker.clone();
                         pending.paragraph_index = paragraph_index;
+                        if paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                        {
+                            pending.number_x += alignment_shift;
+                        }
                         self.draw_pending_numbering_marker(
                             &pending,
                             baseline,
@@ -55028,7 +55273,7 @@ where
         let options = self.last_options.clone().unwrap_or_default();
         let numbering_part = self.last_numbering_part.clone();
         let mut numbering_counter = NumberingCounter::default();
-        let mut deleted_numbering_offsets = HashMap::new();
+        let mut deleted_numbering_offsets = RevisionNumberingOffsets::default();
         let result = body
             .elements
             .iter()
@@ -88500,7 +88745,7 @@ mod tests {
                     &options,
                     None,
                     &mut NumberingCounter::default(),
-                    &mut HashMap::new(),
+                    &mut RevisionNumberingOffsets::default(),
                     0,
                     0,
                     0,
@@ -88526,7 +88771,7 @@ mod tests {
                     &options,
                     None,
                     &mut NumberingCounter::default(),
-                    &mut HashMap::new(),
+                    &mut RevisionNumberingOffsets::default(),
                     0,
                     0,
                     0,
@@ -89685,7 +89930,7 @@ mod tests {
                     &options,
                     Some(&numbering),
                     &mut NumberingCounter::new(),
-                    &mut HashMap::new(),
+                    &mut RevisionNumberingOffsets::default(),
                     0,
                     0,
                     0,

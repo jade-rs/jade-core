@@ -484,10 +484,10 @@ impl NumberingPart {
                             first_line: None,
                         });
 
-                        let [left, hanging, first_line] =
-                            attr_values(e, [b"w:left", b"w:hanging", b"w:firstLine"]);
+                        let [left, start, hanging, first_line] =
+                            attr_values(e, [b"w:left", b"w:start", b"w:hanging", b"w:firstLine"]);
                         for (value, side) in [
-                            (left, &mut indent.left),
+                            (left.or(start), &mut indent.left),
                             (hanging, &mut indent.hanging),
                             (first_line, &mut indent.first_line),
                         ] {
@@ -3181,6 +3181,18 @@ mod tests {
         assert_eq!(fonts.ascii.as_deref(), Some("A&B"));
         assert_eq!(fonts.east_asia.as_deref(), Some("&unknown;"));
         assert_eq!(part.numbering_instances["1"].overrides[&0].start, Some(0));
+    }
+
+    #[test]
+    fn reads_the_start_indent_of_a_level() {
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0"><w:pPr><w:ind w:start="720" w:hanging="360"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let level = part.get_level_info("1", 0).unwrap();
+        assert_eq!(level.indent.as_ref().unwrap().left, Some(36.0));
     }
 
     #[test]

@@ -481,6 +481,20 @@ where
         {
             return false;
         }
+        self.mark_run_is_hidden(paragraph)
+    }
+
+    /// Whether neither the text nor the mark of `paragraph` is shown. Word for
+    /// Mac 16.114 paints no label for such a list item.
+    pub(super) fn paragraph_is_wholly_hidden(&self, paragraph: &Paragraph) -> bool {
+        mark_may_be_hidden_text(paragraph)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && self.mark_run_is_hidden(paragraph)
+            && !self.shows_unhidden_text(paragraph)
+    }
+
+    fn mark_run_is_hidden(&self, paragraph: &Paragraph) -> bool {
         let mark = paragraph
             .properties
             .as_ref()
@@ -513,7 +527,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
-        deleted_numbering_offsets: &mut HashMap<String, Vec<u32>>,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
         paragraph_index: usize,
         body_element_index: usize,
         section_index: usize,

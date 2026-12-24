@@ -11,8 +11,8 @@ use crate::line_metrics::{
 use crate::line_wrap::{
     apply_paragraph_indent_with_char_unit, layout_text_vertically, merge_east_asian_rules,
     prepare_drop_cap_layout, resolve_indent_first_line_pt, resolve_indent_left_pt,
-    resolve_tab_stops, wrap_text_into_lines, EastAsianLineBreakingRules, LineWrapContext,
-    ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
+    resolve_tab_stops, wrap_text_into_lines, EastAsianLineBreakingRules, IndentCharUnit,
+    LineWrapContext, ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use crate::section_transition::{
     parity_page_advances, resolve_page_margins, resolve_section_transition, section_start_number,
@@ -442,6 +442,71 @@ pub fn paragraph_indent_char_unit_pt_with_grid(
         }
     }
     base
+}
+
+/// The units of a paragraph's character indents. Word for Mac 16.114 counts
+/// the left and right indents in characters of the default paragraph style and
+/// the first line's in those of the paragraph's first text: with a 9pt Normal
+/// style and 10pt text, 100 units are 9pt and 10pt. The first line's character
+/// carries its tracking, twice under `w:balanceSingleByteDoubleByteWidth`,
+/// and either one the character grid's spacing.
+pub fn paragraph_indent_char_unit(
+    paragraph: &jade_docx_reader::Paragraph,
+    styles: Option<&StylesPart>,
+    doc_grid: Option<&jade_docx_reader::DocGrid>,
+    snap_to_grid: bool,
+    balance_single_byte_double_byte_width: bool,
+) -> IndentCharUnit {
+    let whole = paragraph_indent_char_unit_pt_with_grid(paragraph, styles, doc_grid, snap_to_grid);
+    if crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac {
+        return whole.into();
+    }
+    let grid_pt = doc_grid
+        .filter(|_| snap_to_grid && doc_grid_has_active_char_grid(doc_grid))
+        .and_then(|grid| grid.char_space)
+        .filter(|space| space.is_finite())
+        .map_or(0.0, f64::from);
+    let edges_pt = styles.map_or(whole, |styles| {
+        let size = styles
+            .default_paragraph_style_id()
+            .and_then(|id| styles.resolve_font_size(id))
+            .or_else(|| styles.doc_default_font_size())
+            .unwrap_or(10.0);
+        (f64::from(size) + grid_pt).max(1.0)
+    });
+    let first = paragraph
+        .runs
+        .iter()
+        .find(|run| !run.text.is_empty() && !run_is_hidden_text(run))
+        .and_then(|run| run.properties.as_ref());
+    let first_line_pt = first.map_or(whole, |first| {
+        let style = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.style.as_deref())
+            .or_else(|| styles.and_then(StylesPart::default_paragraph_style_id))
+            .and_then(|id| styles?.resolve_run_properties(id));
+        let style = style.as_ref();
+        let size = first
+            .font_size
+            .or_else(|| style.and_then(|style| style.font_size));
+        let tracking = first
+            .char_spacing
+            .or_else(|| style.and_then(|style| style.char_spacing))
+            .unwrap_or(0.0);
+        let intervals = if balance_single_byte_double_byte_width {
+            2.0
+        } else {
+            1.0
+        };
+        size.map_or(whole, |size| {
+            (f64::from(size) + grid_pt + intervals * f64::from(tracking)).max(1.0)
+        })
+    });
+    IndentCharUnit {
+        edges_pt,
+        first_line_pt,
+    }
 }
 
 /// Character ruler spacing uses the same font/style/grid unit as paragraph indents.
@@ -1224,6 +1289,9 @@ fn build_paragraph_input<C: LineWrapContext>(
         if let Some(alignment) = &props.alignment {
             paragraph_style.alignment = alignment.to_string();
         }
+        let div_margin = points_to_px(props.div_left_margin);
+        base_x += div_margin;
+        paragraph_style.tab_origin_offset -= div_margin;
         if let Some(indent) = &props.indent {
             // Character-unit indents ("1字") scale with the paragraph font
             // size in Word (plus the grid cell's extra spacing when the
@@ -1233,11 +1301,14 @@ fn build_paragraph_input<C: LineWrapContext>(
                 document.snap_to_grid_default,
                 doc_grid,
             );
-            let char_unit_pt = paragraph_indent_char_unit_pt_with_grid(
+            let char_unit = paragraph_indent_char_unit(
                 paragraph,
                 layout_context.styles,
                 doc_grid,
                 indent_snap_to_grid,
+                paragraph_style
+                    .east_asian_rules
+                    .balance_single_byte_double_byte_width,
             );
             apply_paragraph_indent_with_char_unit(
                 &mut base_x,
@@ -1247,7 +1318,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                     .numbering
                     .as_ref()
                     .is_some_and(crate::line_wrap::numbering_sets_first_line),
-                char_unit_pt,
+                char_unit,
             );
             let offsets = word_oracle_non_numbered_left_indent_report_offsets(document, paragraph);
             if nonzero_word_oracle_offsets(offsets) {

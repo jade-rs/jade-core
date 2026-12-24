@@ -1,0 +1,595 @@
+//! Where Word for Mac 16.114 puts list labels, their text and indents.
+mod common;
+
+use common::repo_path;
+use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+use jade_docx_native_render::{FaceSpec, NativeDocument};
+use std::io::Write;
+
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const WORDPROCESSINGML: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+/// Left margin of the page, and the width of its text.
+const MARGIN: f64 = 72.0;
+const TEXT_WIDTH: f64 = 468.0;
+
+/// One line as it is painted: each character and its left edge in points.
+type Line = Vec<(String, f64)>;
+
+#[derive(Default)]
+struct Parts<'a> {
+    body: &'a str,
+    /// Styles besides `Normal`, which is 10pt.
+    styles: &'a str,
+    normal: &'a str,
+    numbering: &'a str,
+    divs: &'a str,
+    grid: &'a str,
+    /// Of `w:compat`, besides `w:useFELayout`.
+    compat: &'a str,
+}
+
+const BALANCED: &str = "<w:balanceSingleByteDoubleByteWidth/>";
+
+/// A numbering instance whose first level is `%1.` with these properties.
+fn list(id: u32, level: &str) -> String {
+    format!(
+        r#"<w:abstractNum w:abstractNumId="{id}"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>{level}</w:lvl></w:abstractNum>"#
+    )
+}
+
+fn instances(ids: &[u32]) -> String {
+    ids.iter()
+        .map(|id| format!(r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#))
+        .collect()
+}
+
+fn paragraph(properties: &str, text: &str) -> String {
+    format!("<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+fn item(id: u32) -> String {
+    format!(r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{id}"/></w:numPr>"#)
+}
+
+fn package(parts: &Parts) -> Vec<u8> {
+    let Parts {
+        body,
+        styles,
+        normal,
+        numbering,
+        divs,
+        grid,
+        compat,
+    } = parts;
+    let size = if normal.contains("w:rPr") {
+        String::new()
+    } else {
+        r#"<w:rPr><w:sz w:val="20"/></w:rPr>"#.to_string()
+    };
+    let files = [
+        (
+            "document",
+            "document.main",
+            format!(
+                r#"<w:document xmlns:w="{W}"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>{grid}</w:sectPr></w:body></w:document>"#
+            ),
+        ),
+        (
+            "styles",
+            "styles",
+            format!(
+                r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="MS Mincho" w:eastAsia="MS Mincho" w:hAnsi="MS Mincho"/><w:sz w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>{normal}{size}</w:style>{styles}</w:styles>"#
+            ),
+        ),
+        (
+            "numbering",
+            "numbering",
+            format!(r#"<w:numbering xmlns:w="{W}">{numbering}</w:numbering>"#),
+        ),
+        (
+            "webSettings",
+            "webSettings",
+            format!(r#"<w:webSettings xmlns:w="{W}"><w:divs>{divs}</w:divs></w:webSettings>"#),
+        ),
+        (
+            "settings",
+            "settings",
+            format!(
+                r#"<w:settings xmlns:w="{W}"><w:defaultTabStop w:val="720"/><w:compat>{compat}<w:useFELayout/></w:compat></w:settings>"#
+            ),
+        ),
+    ];
+    let overrides: String = files
+        .iter()
+        .map(|(name, kind, _)| {
+            format!(r#"<Override PartName="/word/{name}.xml" ContentType="{WORDPROCESSINGML}.{kind}+xml"/>"#)
+        })
+        .collect();
+    let related: String = files[1..]
+        .iter()
+        .map(|(name, _, _)| {
+            format!(
+                r#"<Relationship Id="{name}" Type="{RELATIONSHIPS}/{name}" Target="{name}.xml"/>"#
+            )
+        })
+        .collect();
+    let relationships = |content: &str| {
+        format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{content}</Relationships>"#
+        )
+    };
+    let mut entries = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>{overrides}</Types>"#
+            ),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            relationships(&format!(
+                r#"<Relationship Id="document" Type="{RELATIONSHIPS}/officeDocument" Target="word/document.xml"/>"#
+            )),
+        ),
+        (
+            "word/_rels/document.xml.rels".to_string(),
+            relationships(&related),
+        ),
+    ];
+    entries.extend(
+        files
+            .into_iter()
+            .map(|(name, _, content)| (format!("word/{name}.xml"), content)),
+    );
+    let mut bytes = Vec::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+    for (name, content) in entries {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    bytes
+}
+
+/// The lines Word for Mac layout paints for `parts`, from top to bottom.
+fn lines(parts: Parts) -> Vec<Line> {
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let path = repo_path("fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+    let faces = ["MS Mincho", "Noto Sans JP"].map(|family| FaceSpec {
+        family,
+        weight: 400,
+        path: &path,
+    });
+    let mut document = NativeDocument::open(&package(&parts), 816.0, 1056.0, &faces).unwrap();
+    document.set_formatting_marks(false).unwrap();
+    let snapshot = document.capture_full_layout_debug().unwrap();
+    let mut glyphs: Vec<(f64, f64, String)> = Vec::new();
+    for line in snapshot
+        .body_lines
+        .into_iter()
+        .chain(snapshot.auxiliary_lines.into_iter().map(|entry| entry.line))
+    {
+        for fragment in line.fragments {
+            for glyph in fragment.glyphs {
+                if !glyph.text.trim().is_empty() {
+                    glyphs.push((
+                        fragment.baseline * 0.75,
+                        (fragment.x + glyph.x - 2.0 * line.report_x_offset) * 0.75,
+                        glyph.text.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    glyphs.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
+    let mut lines: Vec<(f64, Line)> = Vec::new();
+    for (baseline, x, text) in glyphs {
+        match lines.last_mut() {
+            Some((last, line)) if (*last - baseline).abs() < 2.0 => line.push((text, x)),
+            _ => lines.push((baseline, vec![(text, x)])),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(_, mut line)| {
+            line.sort_by(|a, b| a.1.total_cmp(&b.1));
+            line
+        })
+        .collect()
+}
+
+fn texts(lines: &[Line]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.iter().map(|(text, _)| text.as_str()).collect())
+        .collect()
+}
+
+#[track_caller]
+fn assert_at(line: &Line, character: usize, offset: f64) {
+    let (text, x) = &line[character];
+    assert!(
+        (x - MARGIN - offset).abs() < 0.3,
+        "{text} is {:.2}pt from the margin, not {offset}pt",
+        x - MARGIN
+    );
+}
+
+#[test]
+fn a_level_first_line_indent_moves_the_label() {
+    let numbering = list(
+        1,
+        r#"<w:pPr><w:ind w:left="360" w:firstLine="720"/></w:pPr>"#,
+    );
+    let lines = lines(Parts {
+        body: &paragraph(&item(1), "あ"),
+        numbering: &(numbering + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["1.あ"]);
+    assert_at(&lines[0], 0, 54.0);
+    assert_at(&lines[0], 2, 72.0);
+}
+
+#[test]
+fn a_level_without_an_indent_keeps_the_one_of_the_style() {
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Indented"><w:name w:val="Indented"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="840"/></w:pPr></w:style>"#;
+    let style = r#"<w:pStyle w:val="Indented"/>"#;
+    let body = [
+        paragraph(&format!("{style}{}", item(1)), "あ"),
+        paragraph(
+            &format!(r#"{style}{}<w:ind w:leftChars="0"/>"#, item(1)),
+            "あ",
+        ),
+        paragraph(&format!("{style}{}", item(2)), "あ"),
+    ]
+    .concat();
+    let numbering = [
+        list(1, ""),
+        list(2, r#"<w:pPr><w:ind w:left="0"/></w:pPr>"#),
+        instances(&[1, 2]),
+    ]
+    .concat();
+    let lines = lines(Parts {
+        body: &body,
+        styles,
+        numbering: &numbering,
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["1.あ", "2.あ", "1.あ"]);
+    assert_at(&lines[0], 0, 42.0);
+    assert_at(&lines[1], 0, 42.0);
+    assert_at(&lines[2], 0, 0.0);
+}
+
+#[test]
+fn the_level_of_a_numbered_style_replaces_the_indent_it_inherits() {
+    let styles = format!(
+        r#"<w:style w:type="paragraph" w:styleId="Base"><w:name w:val="Base"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="1000"/></w:pPr></w:style>
+        <w:style w:type="paragraph" w:styleId="Listed"><w:name w:val="Listed"/><w:basedOn w:val="Base"/><w:pPr>{number}</w:pPr></w:style>
+        <w:style w:type="paragraph" w:styleId="Own"><w:name w:val="Own"/><w:basedOn w:val="Base"/><w:pPr>{number}<w:ind w:left="1400"/></w:pPr></w:style>"#,
+        number = item(1)
+    );
+    let body = [
+        paragraph(r#"<w:pStyle w:val="Listed"/>"#, "あ"),
+        paragraph(r#"<w:pStyle w:val="Own"/>"#, "あ"),
+    ]
+    .concat();
+    let numbering = list(1, r#"<w:pPr><w:ind w:left="400" w:hanging="400"/></w:pPr>"#);
+    let lines = lines(Parts {
+        body: &body,
+        styles: &styles,
+        numbering: &(numbering + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_at(&lines[0], 0, 0.0);
+    assert_at(&lines[0], 2, 20.0);
+    assert_at(&lines[1], 2, 70.0);
+}
+
+#[test]
+fn tracked_changes_number_the_original_and_the_current_list_apart() {
+    let mark = |change: &str| {
+        format!(
+            r#"<w:rPr><w:{change} w:id="1" w:author="Author" w:date="2026-01-01T00:00:00Z"/></w:rPr>"#
+        )
+    };
+    let before = |properties: &str| {
+        format!(
+            r#"<w:pPrChange w:id="1" w:author="Author" w:date="2026-01-01T00:00:00Z"><w:pPr>{properties}</w:pPr></w:pPrChange>"#
+        )
+    };
+    let indent = r#"<w:pPr><w:ind w:left="800" w:hanging="400"/></w:pPr>"#;
+    let numbering = [list(1, indent), list(2, indent), instances(&[1, 2])].concat();
+    let item = item(1);
+    for (case, properties, expected) in [
+        (
+            "deleted",
+            format!("{item}{}", mark("del")),
+            ["1.あ", "2.い", "3.2.う"],
+        ),
+        (
+            "inserted",
+            format!("{item}{}", mark("ins")),
+            ["1.あ", "2.い", "2.3.う"],
+        ),
+        ("left the list", before(&item), ["1.あ", "2.い", "3.2.う"]),
+        (
+            "joined the list",
+            format!("{item}{}", before("")),
+            ["1.あ", "2.い", "2.3.う"],
+        ),
+        (
+            "kept its number",
+            format!("{item}{}", before(&item)),
+            ["1.あ", "2.い", "3.う"],
+        ),
+        (
+            "changed lists",
+            format!("{item}{}", before(&self::item(2))),
+            ["1.あ", "1.2.い", "2.3.う"],
+        ),
+        (
+            "inserted and deleted",
+            format!(
+                r#"{item}<w:rPr><w:ins w:id="1" w:author="Author" w:date="2026-01-01T00:00:00Z"/><w:del w:id="2" w:author="Author" w:date="2026-01-01T00:00:00Z"/></w:rPr>"#
+            ),
+            ["1.あ", "い", "2.う"],
+        ),
+    ] {
+        let body = [
+            paragraph(&item, "あ"),
+            paragraph(&properties, "い"),
+            paragraph(&item, "う"),
+        ]
+        .concat();
+        let lines = lines(Parts {
+            body: &body,
+            numbering: &numbering,
+            ..Parts::default()
+        });
+        assert_eq!(texts(&lines), expected, "{case}");
+        if case == "inserted and deleted" {
+            assert_at(&lines[1], 0, 40.0);
+        }
+    }
+}
+
+/// The label of a paragraph taken off its list ends in a tab whatever the
+/// level's suffix, and the empty one of an inserted paragraph keeps the tab.
+#[test]
+fn the_label_of_a_list_left_ends_in_a_tab() {
+    let level = r#"<w:suff w:val="space"/><w:pPr><w:ind w:left="800" w:hanging="400"/></w:pPr>"#;
+    let left = |mark: &str, indent: &str| {
+        let review = r#"w:id="1" w:author="Author" w:date="2026-01-01T00:00:00Z""#;
+        let mark = if mark.is_empty() {
+            String::new()
+        } else {
+            format!("<w:rPr><w:{mark} {review}/></w:rPr>")
+        };
+        paragraph(
+            &format!(
+                "<w:ind {indent}/>{mark}<w:pPrChange {review}><w:pPr>{}</w:pPr></w:pPrChange>",
+                item(1)
+            ),
+            "あ",
+        )
+    };
+    let body = [
+        left("", r#"w:left="400""#),
+        left("ins", r#"w:left="400" w:firstLine="200""#),
+        left("ins", r#"w:left="400""#),
+    ]
+    .concat();
+    let lines = lines(Parts {
+        body: &body,
+        numbering: &(list(1, level) + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["1.あ", "あ", "あ"]);
+    assert_at(&lines[0], 0, 20.0);
+    assert_at(&lines[0], 2, 36.0);
+    assert_at(&lines[1], 0, 36.0);
+    assert_at(&lines[2], 0, 20.0);
+}
+
+#[test]
+fn a_div_margin_adds_to_the_paragraph_indent() {
+    let body = [
+        paragraph(r#"<w:divId w:val="7"/>"#, "あ"),
+        paragraph(r#"<w:ind w:left="200"/><w:divId w:val="7"/>"#, "あ"),
+        paragraph(r#"<w:ind w:left="200"/>"#, "あ"),
+    ]
+    .concat();
+    let lines = lines(Parts {
+        body: &body,
+        divs: r#"<w:div w:id="7"><w:marLeft w:val="480"/></w:div>"#,
+        ..Parts::default()
+    });
+    for (line, offset) in lines.iter().zip([24.0, 34.0, 10.0]) {
+        assert_at(line, 0, offset);
+    }
+}
+
+#[test]
+fn a_centred_label_moves_with_its_text() {
+    let numbering = list(
+        1,
+        r#"<w:suff w:val="space"/><w:pPr><w:ind w:left="0"/></w:pPr>"#,
+    );
+    let lines = lines(Parts {
+        body: &paragraph(&format!(r#"{}<w:jc w:val="center"/>"#, item(1)), "あああ"),
+        numbering: &(numbering + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["1.あああ"]);
+    let start = lines[0][0].1 - MARGIN;
+    let end = lines[0][4].1 + 10.0 - MARGIN;
+    assert!((start - (TEXT_WIDTH - end)).abs() < 0.5, "{start} {end}");
+    assert!(lines[0][2].1 - lines[0][0].1 < 20.0);
+}
+
+#[test]
+fn a_hidden_list_item_shows_no_label() {
+    let hidden = "<w:rPr><w:vanish/></w:rPr>";
+    let body = format!(
+        "<w:p><w:pPr>{}{hidden}</w:pPr><w:r>{hidden}<w:t>あ</w:t></w:r></w:p>{}",
+        item(1),
+        paragraph("", "い")
+    );
+    let lines = lines(Parts {
+        body: &body,
+        numbering: &(list(1, "") + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["い"]);
+}
+
+/// The left indent counts characters of the default style and the first line's
+/// characters of the text itself, tracked as they are.
+#[test]
+fn character_indents_count_the_default_style_and_the_text() {
+    let normal = r#"<w:rPr><w:sz w:val="18"/></w:rPr>"#;
+    let indented = |run: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:ind w:leftChars="100" w:firstLineChars="200"/></w:pPr><w:r><w:rPr>{run}</w:rPr><w:t>ああ</w:t></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>い</w:t></w:r></w:p>"#
+        )
+    };
+    let run = r#"<w:sz w:val="20"/>"#;
+    let tracked = r#"<w:spacing w:val="-10"/><w:sz w:val="20"/>"#;
+    let grid = r#"<w:docGrid w:type="linesAndChars" w:linePitch="360" w:charSpace="8192"/>"#;
+    let body = indented(run) + &indented(tracked);
+    for (grid, compat, expected) in [
+        ("", "", [9.0 + 20.0, 9.0 + 19.0]),
+        ("", BALANCED, [9.0 + 20.0, 9.0 + 18.0]),
+        (grid, "", [11.0 + 24.0, 11.0 + 23.0]),
+        (grid, BALANCED, [11.0 + 24.0, 11.0 + 22.0]),
+    ] {
+        let lines = lines(Parts {
+            body: &body,
+            normal,
+            grid,
+            compat,
+            ..Parts::default()
+        });
+        for (line, offset) in lines.iter().zip(expected) {
+            assert_at(line, 0, offset);
+        }
+    }
+}
+
+#[test]
+fn a_first_line_in_characters_drops_the_inherited_hanging() {
+    let normal = r#"<w:pPr><w:ind w:left="200" w:hangingChars="100" w:hanging="200"/></w:pPr>"#;
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:firstLineChars="100" w:firstLine="200"/></w:pPr></w:style>"#;
+    let lines = lines(Parts {
+        body: &paragraph(r#"<w:pStyle w:val="Body"/>"#, "あ"),
+        styles,
+        normal,
+        ..Parts::default()
+    });
+    assert_at(&lines[0], 0, 20.0);
+}
+
+/// A character hanging indent hangs from the margin whatever `w:left` says,
+/// the list level's included.
+#[test]
+fn a_character_hanging_replaces_the_left_indent() {
+    let text = "あ".repeat(60);
+    let hanging = r#"<w:ind w:left="600" w:hangingChars="200" w:hanging="300"/>"#;
+    let body = [
+        paragraph(hanging, &text),
+        paragraph(&format!("{}{hanging}", item(1)), &text),
+        paragraph(
+            r#"<w:ind w:left="600" w:hangingChars="0" w:hanging="300"/>"#,
+            &text,
+        ),
+    ]
+    .concat();
+    let level = r#"<w:pPr><w:ind w:left="800" w:hanging="400"/></w:pPr>"#;
+    let lines = lines(Parts {
+        body: &body,
+        numbering: &(list(1, level) + &instances(&[1])),
+        ..Parts::default()
+    });
+    assert_at(&lines[0], 0, 0.0);
+    assert_at(&lines[1], 0, 20.0);
+    assert_eq!(texts(&lines[2..3])[0][..2], *"1.");
+    assert_at(&lines[2], 0, 0.0);
+    assert_at(&lines[2], 2, 20.0);
+    assert_at(&lines[3], 0, 20.0);
+    assert_at(&lines[4], 0, 15.0);
+    assert_at(&lines[5], 0, 30.0);
+}
+
+/// A balanced space is half an em wide beside a symbol its hint sets in the
+/// East Asian face, and takes the tracking of an East Asian character.
+#[test]
+fn a_space_widens_beside_a_hinted_symbol() {
+    let space = |fonts: &str, symbol: &str, spacing: i32| {
+        let run = |text: &str| {
+            format!(
+                r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Century" w:hAnsi="Century" {fonts}/><w:spacing w:val="{spacing}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let body = run(&format!("{symbol}{symbol}")) + &run(&format!("{symbol} {symbol}"));
+        let lines = lines(Parts {
+            body: &body,
+            compat: BALANCED,
+            ..Parts::default()
+        });
+        lines[1][1].1 - lines[0][1].1
+    };
+    let hinted = space(r#"w:hint="eastAsia""#, "◯", 0);
+    assert!((hinted - 5.0).abs() < 0.05, "{hinted}");
+    let unhinted = space("", "◯", 0);
+    assert!((unhinted - 5.0).abs() > 1.0, "{unhinted}");
+    let tracked = space("", "国", -20);
+    assert!((tracked - 3.0).abs() < 0.05, "{tracked}");
+}
+
+/// `w:charSpace` widens each character in a cell; only `snapToChars` gives it
+/// cells of its own.
+#[test]
+fn a_character_grid_widens_text_in_table_cells() {
+    let cell = r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:rPr><w:spacing w:val="-10"/></w:rPr><w:t>あああ</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#;
+    let lines = lines(Parts {
+        body: cell,
+        grid: r#"<w:docGrid w:type="linesAndChars" w:linePitch="360" w:charSpace="8192"/>"#,
+        ..Parts::default()
+    });
+    let pitch = lines[0][1].1 - lines[0][0].1;
+    assert!((pitch - 11.0).abs() < 0.2, "{pitch}");
+}
+
+/// The characters keep their size and spread over the guide's width; the
+/// text after the field starts at its end.
+#[test]
+fn an_eq_distributed_label_spreads_over_its_guide() {
+    let field = |guide: &str| {
+        format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">eq \o\ad(あいう,{guide})</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>え</w:t></w:r></w:p>"#
+        )
+    };
+    let fields = field("　　　　") + &field(" ");
+    let cell = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{fields}</w:tc></w:tr></w:tbl>"#
+    );
+    let lines = lines(Parts {
+        body: &(fields + &cell + "<w:p/>"),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["あいうえ"; 4]);
+    for (index, line) in lines.iter().enumerate() {
+        let expected = [[0.0, 15.0, 30.0, 40.0], [0.0, 10.0, 20.0, 30.0]][index % 2];
+        for (character, offset) in line.iter().zip(expected) {
+            let moved = character.1 - line[0].1;
+            assert!(
+                (moved - offset).abs() < 0.3,
+                "line {index}: {moved} {offset}"
+            );
+        }
+    }
+}

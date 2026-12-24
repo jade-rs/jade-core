@@ -2476,7 +2476,15 @@ impl LayoutConfig {
         if enabled
             && jade_docx_layout::line_metrics::doc_grid_has_active_char_grid(self.doc_grid.as_ref())
         {
-            style.doc_grid_snap_to_chars = true;
+            // Word for Mac 16.114 only adds `w:charSpace` to each character on
+            // a `linesAndChars` grid here, as it does outside a table.
+            style.doc_grid_snap_to_chars = style.word_platform
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                || self
+                    .doc_grid
+                    .as_ref()
+                    .and_then(|grid| grid.grid_type.as_deref())
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("snapToChars"));
             style.doc_grid_char_space_px = self
                 .doc_grid
                 .as_ref()
@@ -2487,14 +2495,17 @@ impl LayoutConfig {
         if let Some(properties) = &paragraph.properties {
             style.bidi = properties.bidi.unwrap_or(false);
             style.tab_stops = resolve_tab_stops(&properties.tabs);
+            let div_margin = points_to_px(properties.div_left_margin);
+            left_inset += div_margin;
+            style.tab_origin_offset -= div_margin;
             if let Some(indent) = &properties.indent {
-                let char_unit =
-                    jade_docx_layout::text_extract::paragraph_indent_char_unit_pt_with_grid(
-                        paragraph,
-                        self.styles_part.as_deref(),
-                        self.doc_grid.as_ref(),
-                        enabled,
-                    );
+                let char_unit = jade_docx_layout::text_extract::paragraph_indent_char_unit(
+                    paragraph,
+                    self.styles_part.as_deref(),
+                    self.doc_grid.as_ref(),
+                    enabled,
+                    style.east_asian_rules.balance_single_byte_double_byte_width,
+                );
                 let has_numbering = style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                     && properties
@@ -11009,7 +11020,7 @@ where
             options,
             numbering_part,
             numbering_counter,
-            &HashMap::new(),
+            &RevisionNumberingOffsets::default(),
             below_index,
             self.active_section_index,
         );
@@ -22680,11 +22691,21 @@ fn collect_paragraph_text_and_floats(
                 None => text.push_str(&run.text),
             }
             let end = text.len();
+            let mut properties = run.properties.clone();
+            if let Some(kind @ crate::document::RunFieldKind::EqDistributed { .. }) =
+                run.field.as_ref().map(|field| &field.kind)
+            {
+                if jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                {
+                    kind.fit_mac_eq_distributed(properties.get_or_insert_with(Default::default));
+                }
+            }
             styled_runs.push(StyledRunRange {
                 inline_object: None,
                 start,
                 end,
-                properties: run.properties.clone(),
+                properties,
                 revision: run.revision.clone(),
             });
         }

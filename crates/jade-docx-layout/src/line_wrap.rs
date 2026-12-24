@@ -2179,6 +2179,7 @@ fn balanced_space_width_px(
     paragraph_style: Option<&ParagraphStyle>,
     prev_grapheme: Option<&str>,
     follows_inline_object: bool,
+    beside_east_asian_face: bool,
     next_grapheme: Option<&str>,
     font_descriptor: &str,
 ) -> Option<f64> {
@@ -2194,6 +2195,7 @@ fn balanced_space_width_px(
     // (laid out on its own at 0.278 em, `word_numbering_suffix_space_descriptor`)
     // or a paragraph's first character, keeps its advance.
     if !follows_inline_object
+        && !beside_east_asian_face
         && (prev_grapheme.is_none()
             || (!prev_grapheme.is_some_and(widens) && !next_grapheme.is_some_and(widens)))
     {
@@ -2362,6 +2364,36 @@ fn windows_times_space_kerning_adjustment(
     }
 }
 
+/// Whether a neighbour of a space is a symbol the run's `w:hint="eastAsia"`
+/// sets in the East Asian face. Word for Mac 16.114 widens the space of
+/// `◯ a` with that hint and leaves it alone without.
+fn beside_hinted_symbol(
+    paragraph: Option<&ParagraphStyle>,
+    style: &ResolvedRunStyle,
+    state: &TextAdvanceState,
+    next: Option<&str>,
+) -> bool {
+    let mac = paragraph.is_some_and(|paragraph| {
+        paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+    });
+    if !mac || state.prev_grapheme.is_none() {
+        return false;
+    }
+    let east_asian = style.font_descriptor_east_asia_hash;
+    let follows = east_asian != style.font_descriptor_latin_hansi_hash
+        && state.prev_font_descriptor_hash == Some(east_asian)
+        && state
+            .prev_grapheme
+            .as_deref()
+            .is_some_and(|previous| !previous.is_ascii());
+    follows
+        || next.is_some_and(|next| {
+            !next.is_ascii()
+                && style.font_slot_for_grapheme(next, classify_script(next))
+                    == crate::font_resolver::ResolvedFontSlot::EastAsia
+        })
+}
+
 // Both policies affect U+0020 only. Classify it once before resolving the
 // ordinary Times exception and the existing balanced-space fallback.
 #[inline]
@@ -2411,6 +2443,7 @@ fn requested_space_width_px(
         paragraph,
         state.prev_grapheme.as_deref(),
         state.follows_inline_object,
+        beside_hinted_symbol(paragraph, style, state, next),
         next,
         descriptor,
     )
@@ -2437,12 +2470,14 @@ fn windows_balanced_space_pair(
         return false;
     };
     current == " "
-        && balanced_space_width_px(" ", Some(style), previous, false, next, descriptor).is_some()
+        && balanced_space_width_px(" ", Some(style), previous, false, false, next, descriptor)
+            .is_some()
         || previous == Some(" ")
             && balanced_space_width_px(
                 " ",
                 Some(style),
                 previous_previous,
+                false,
                 false,
                 Some(current),
                 descriptor,
@@ -4936,6 +4971,24 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
     } else {
         0.0
     };
+    let space_width = requested_space_width_px(
+        grapheme,
+        paragraph_style,
+        style,
+        state,
+        next_grapheme,
+        font_descriptor,
+    );
+    // Word for Mac 16.114 tracks a widened space twice, like the East Asian
+    // character it stands beside: 11pt text tracked by -1pt sets it 3.5pt wide.
+    let extra_spacing = if space_width.is_some()
+        && paragraph_style.is_some_and(|paragraph| {
+            paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+        }) {
+        extra_spacing * 2.0
+    } else {
+        extra_spacing
+    };
     let mut advance = compute_resolved_grapheme_advance(
         GraphemeAdvanceContext {
             snap_to_grid: style.snap_to_grid,
@@ -4965,16 +5018,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             font_descriptor,
             style,
         )
-        .or_else(|| {
-            requested_space_width_px(
-                grapheme,
-                paragraph_style,
-                style,
-                state,
-                next_grapheme,
-                font_descriptor,
-            )
-        })
+        .or(space_width)
         .or(requested_ascii_measure),
     );
     if advance.implicit_latin_gap + advance.implicit_numeric_gap > 0.0 {
@@ -9638,6 +9682,24 @@ fn normalize_tab_stops<'a>(tabs: impl IntoIterator<Item = &'a TabStop>) -> Vec<P
 /// when the paragraph font size is unknown: the Japanese Word body default.
 pub const DEFAULT_INDENT_CHAR_UNIT_PT: f64 = 10.5;
 
+/// Widths in points of one character of a paragraph's character-unit indents.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndentCharUnit {
+    /// Of `w:leftChars` and `w:rightChars`.
+    pub edges_pt: f64,
+    /// Of `w:firstLineChars` and `w:hangingChars`.
+    pub first_line_pt: f64,
+}
+
+impl From<f64> for IndentCharUnit {
+    fn from(pt: f64) -> Self {
+        Self {
+            edges_pt: pt,
+            first_line_pt: pt,
+        }
+    }
+}
+
 fn char_unit_indent_pt(chars: i32, char_unit_pt: f64) -> f64 {
     // 100 units = 1 character (ECMA-376 §17.3.1.12).
     chars as f64 / 100.0 * char_unit_pt
@@ -9678,10 +9740,27 @@ pub fn mirror_indent_for_page(
 /// value re-enables the twips value, which is how Japanese Word neutralizes an
 /// inherited character indent when the user sets a point-based one.
 pub fn resolve_indent_left_pt(indent: &Indent, bidi: bool, char_unit_pt: f64) -> Option<f64> {
-    match indent.physical_left_chars(bidi) {
-        Some(chars) if chars != 0 => Some(char_unit_indent_pt(chars, char_unit_pt)),
-        _ => indent.physical_left(bidi).map(f64::from),
+    match character_left_indent(indent, bidi) {
+        Some(chars) => Some(char_unit_indent_pt(chars, char_unit_pt)),
+        None => indent.physical_left(bidi).map(f64::from),
     }
+}
+
+/// The physical left indent in hundredths of a character, when it is one. A
+/// character hanging makes it one in Word for Mac 16.114, zero without
+/// `w:leftChars`: with 12pt text `w:left="600" w:hangingChars="100"` starts at
+/// the margin and hangs 12pt.
+fn character_left_indent(indent: &Indent, bidi: bool) -> Option<i32> {
+    let nonzero = |chars: &i32| *chars != 0;
+    indent
+        .physical_left_chars(bidi)
+        .filter(nonzero)
+        .or_else(|| {
+            (crate::line_metrics::word_layout_platform()
+                == crate::line_metrics::WordLayoutPlatform::Mac
+                && indent.hanging_chars.as_ref().is_some_and(nonzero))
+            .then_some(0)
+        })
 }
 
 /// Whether the physical left indent is set in character units. Word for Mac
@@ -9689,9 +9768,7 @@ pub fn resolve_indent_left_pt(indent: &Indent, bidi: bool, char_unit_pt: f64) ->
 /// the continuation lines past it, rather than subtracting the hanging from
 /// the first line as it does for a point indent (`w:left` with `w:hanging`).
 pub fn left_indent_is_character_unit(indent: &Indent, bidi: bool) -> bool {
-    indent
-        .physical_left_chars(bidi)
-        .is_some_and(|chars| chars != 0)
+    character_left_indent(indent, bidi).is_some()
 }
 
 /// Resolved physical right indent in points; same precedence rules.
@@ -9775,11 +9852,12 @@ pub fn numbered_paragraph_origin(
     level_left: Option<f32>,
     level_hanging: Option<f32>,
     bidi: bool,
-    char_unit_pt: f64,
+    char_unit: impl Into<IndentCharUnit>,
 ) -> NumberedParagraphOrigin {
+    let char_unit = char_unit.into();
     let mut x = x;
     let paragraph_left =
-        paragraph.and_then(|indent| resolve_indent_left_pt(indent, bidi, char_unit_pt));
+        paragraph.and_then(|indent| resolve_indent_left_pt(indent, bidi, char_unit.edges_pt));
     if paragraph_left.is_none() {
         if let Some(left) = level_left {
             x += points_to_px(left);
@@ -9788,7 +9866,7 @@ pub fn numbered_paragraph_origin(
     let paragraph_hanging =
         paragraph.and_then(
             |indent| match indent.hanging_chars.filter(|chars| *chars != 0) {
-                Some(chars) => Some(char_unit_indent_pt(chars, char_unit_pt)),
+                Some(chars) => Some(char_unit_indent_pt(chars, char_unit.first_line_pt)),
                 None => indent.hanging.map(f64::from),
             },
         );
@@ -9814,19 +9892,17 @@ pub fn numbered_paragraph_origin(
 }
 
 /// The first-line indent a numbering level's `w:ind w:firstLine` gives a
-/// paragraph in Word for Windows: the label starts at the level's left plus
-/// this indent and the text follows its suffix from there. A hanging indent
+/// paragraph: the label starts at the level's left plus this indent and the
+/// text follows its suffix from there. A hanging indent
 /// on the level, or a first-line or hanging indent on the paragraph itself,
 /// supersedes it.
 pub fn numbering_level_first_line_px(
-    paragraph_style: &ParagraphStyle,
     paragraph: Option<&Indent>,
     level_first_line: Option<f32>,
     level_hanging: Option<f32>,
 ) -> Option<f64> {
     let first_line = level_first_line.filter(|first_line| *first_line != 0.0)?;
-    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
-        || level_hanging.is_some_and(|hanging| hanging != 0.0)
+    if level_hanging.is_some_and(|hanging| hanging != 0.0)
         || paragraph.is_some_and(|indent| {
             indent.first_line.is_some()
                 || indent.hanging.is_some()
@@ -9936,8 +10012,9 @@ pub fn apply_paragraph_indent_with_char_unit(
     paragraph_style: &mut ParagraphStyle,
     indent: &Indent,
     has_numbering: bool,
-    char_unit_pt: f64,
+    char_unit: impl Into<IndentCharUnit>,
 ) {
+    let char_unit = char_unit.into();
     let bidi = paragraph_style.bidi;
     // Word for Mac uses the legacy left and right values as the leading
     // and trailing indents in a right-to-left paragraph.
@@ -9956,12 +10033,13 @@ pub fn apply_paragraph_indent_with_char_unit(
             indent
         };
     let mut applied_left_indent = 0.0;
-    if let Some(left_pt) = resolve_indent_left_pt(indent, bidi, char_unit_pt) {
+    if let Some(left_pt) = resolve_indent_left_pt(indent, bidi, char_unit.edges_pt) {
         let left_px = points_to_px(left_pt as f32);
         *x += left_px;
         applied_left_indent += left_px;
     }
-    if let Some(first_line_pt) = resolve_indent_first_line_pt(indent, char_unit_pt, !has_numbering)
+    if let Some(first_line_pt) =
+        resolve_indent_first_line_pt(indent, char_unit.first_line_pt, !has_numbering)
     {
         paragraph_style.first_line_indent = points_to_px(first_line_pt as f32);
         if first_line_pt < 0.0 && left_indent_is_character_unit(indent, bidi) {
@@ -9971,7 +10049,7 @@ pub fn apply_paragraph_indent_with_char_unit(
         }
     }
     paragraph_style.tab_origin_offset -= applied_left_indent;
-    if let Some(right_pt) = resolve_indent_right_pt(indent, bidi, char_unit_pt) {
+    if let Some(right_pt) = resolve_indent_right_pt(indent, bidi, char_unit.edges_pt) {
         paragraph_style.right_indent = points_to_px(right_pt as f32);
     }
 }
@@ -9987,6 +10065,42 @@ impl FitTextAdjustment {
             _ => 0.0,
         }
     }
+
+    /// The adjustment of one run of the group.
+    fn for_run(self, run: &RunStyle, paragraph: &ParagraphStyle) -> Self {
+        match self {
+            Self::Mac {
+                scale,
+                own_gaps: true,
+                ..
+            } => Self::Mac {
+                scale,
+                gap_px: fitted_own_gap_px(run, paragraph),
+                last_visible_end: usize::MAX,
+                own_gaps: true,
+            },
+            _ => self,
+        }
+    }
+}
+
+/// `w:spacing` widens a character of `w:fitText` as it does others: twice its
+/// value under `w:balanceSingleByteDoubleByteWidth`.
+fn fitted_own_gap_px(run: &RunStyle, paragraph: &ParagraphStyle) -> f64 {
+    let spacing = run
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.char_spacing)
+        .unwrap_or(0.0);
+    let intervals = if paragraph
+        .east_asian_rules
+        .balance_single_byte_double_byte_width
+    {
+        2.0
+    } else {
+        1.0
+    };
+    intervals * points_to_px(spacing)
 }
 
 #[derive(Clone, Copy)]
@@ -9996,6 +10110,9 @@ enum FitTextAdjustment {
         scale: f64,
         gap_px: f64,
         last_visible_end: usize,
+        /// The characters' own `w:spacing` fills the target width. Word for
+        /// Mac 16.114 then keeps each one's own gap, even or not.
+        own_gaps: bool,
     },
 }
 
@@ -10073,11 +10190,10 @@ fn fit_text_group_adjustment<C: LineWrapContext>(
                     && !contains_fit_text_control(value)
                     && (!mac || !value.contains('\r'))
             })
-            && run
-                .properties
-                .as_ref()
-                .and_then(|properties| properties.fit_text.as_ref())
-                .is_some_and(|fit| fit.val > 0)
+            && run.properties.as_ref().is_some_and(|properties| {
+                properties.fit_text.as_ref().is_some_and(|fit| fit.val > 0)
+                    || properties.fit_guide.is_some()
+            })
     };
     let first = &runs[start];
     if !eligible(first) {
@@ -10111,6 +10227,7 @@ fn fit_text_group_adjustment<C: LineWrapContext>(
     let mut cache = FxHashMap::default();
     let mut measured_width = 0.0;
     let mut visible_count = 0_usize;
+    let mut own_gaps_width = 0.0;
     let mut last_visible_end = 0;
     let mut state = TextAdvanceState::default();
     let group_end = runs[end - 1].end;
@@ -10132,6 +10249,7 @@ fn fit_text_group_adjustment<C: LineWrapContext>(
                 measured_width += step.advance.total_advance;
                 if step.advance.adjusted_glyph_width > f64::EPSILON {
                     visible_count += 1;
+                    own_gaps_width += fitted_own_gap_px(run, paragraph_style);
                     last_visible_end = run.start + step.rel_offset + step.grapheme.len();
                 }
                 Ok(())
@@ -10139,7 +10257,37 @@ fn fit_text_group_adjustment<C: LineWrapContext>(
         )?;
     }
 
-    let target_width = points_to_px(fit.val as f32 / 20.0);
+    let guide = first
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.fit_guide.as_deref());
+    let target_width = match guide {
+        Some(guide) => {
+            let mut style = ctx.resolve_run_style_rc(first.properties.as_ref())?;
+            if style.letter_spacing_px != 0.0 {
+                Rc::make_mut(&mut style).letter_spacing_px = 0.0;
+            }
+            let mut width = 0.0;
+            walk_text_advance_steps(
+                ctx,
+                guide,
+                &style,
+                Some(paragraph_style),
+                &TextAdvanceState::default(),
+                None,
+                &mut cache,
+                |step| {
+                    width += step.advance.total_advance;
+                    Ok(())
+                },
+            )?;
+            if width <= measured_width {
+                return Ok((end, None));
+            }
+            width
+        }
+        None => points_to_px(fit.val as f32 / 20.0),
+    };
     let ratio = (measured_width.is_finite()
         && measured_width > f64::EPSILON
         && target_width.is_finite()
@@ -10150,7 +10298,12 @@ fn fit_text_group_adjustment<C: LineWrapContext>(
                 // Original Mac fit groups expand their inter-character gaps,
                 // retaining natural glyph sizes. Condensation scales glyphs.
                 let expands = target_width > measured_width && visible_count > 1;
+                let slack = target_width - measured_width - own_gaps_width;
+                let twip = points_to_px(1.0 / 20.0);
                 FitTextAdjustment::Mac {
+                    own_gaps: expands
+                        && own_gaps_width > 0.0
+                        && slack.abs() <= 2.0 * twip * visible_count as f64,
                     scale: if expands { 1.0 } else { scale },
                     gap_px: if expands {
                         (target_width - measured_width) / (visible_count - 1) as f64
@@ -10820,10 +10973,11 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             if let Some(FitTextAdjustment::Mac {
                 gap_px,
                 last_visible_end,
+                own_gaps,
                 ..
             }) = fit_group_adjustment
             {
-                if gap_px > f64::EPSILON {
+                if gap_px > f64::EPSILON && !own_gaps {
                     fitted_visual_gaps.push(FittedVisualGaps {
                         range: base_offset + run_style.start..base_offset + last_visible_end,
                         gap_px,
@@ -11986,7 +12140,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     0.0
                 };
                 let fitted_gap = fit_group_adjustment.map_or(0.0, |fit| {
-                    fit.gap_after(
+                    fit.for_run(run_style, paragraph_style).gap_after(
                         grapheme_end_abs - base_offset,
                         computed.advance.adjusted_glyph_width,
                     )
@@ -15605,7 +15759,7 @@ fn measure_tab_segment<C: LineWrapContext>(
                 }
             }
             let fitted_gap = fit_group_adjustment.map_or(0.0, |fit| {
-                fit.gap_after(
+                fit.for_run(run, paragraph_style).gap_after(
                     grapheme_end_abs - base_offset,
                     computed.advance.adjusted_glyph_width,
                 )
@@ -18720,32 +18874,19 @@ mod tests {
     /// w:firstLine="360"`: the label starts 36pt from the margin and the
     /// continuation lines 18pt from it.
     #[test]
-    fn numbering_level_first_line_moves_the_windows_label() {
-        use crate::line_metrics::WordLayoutPlatform;
-        let mut style = ParagraphStyle {
-            word_platform: WordLayoutPlatform::Windows,
-            ..ParagraphStyle::default()
-        };
-        let first_line = numbering_level_first_line_px(&style, None, Some(18.0), None)
-            .expect("level first line");
+    fn numbering_level_first_line_moves_the_label() {
+        let first_line =
+            numbering_level_first_line_px(None, Some(18.0), None).expect("level first line");
         assert!((first_line - points_to_px(18.0)).abs() < 1e-9);
-        style.first_line_indent = first_line;
-        let origin = numbered_paragraph_origin(
-            0.0,
-            style.first_line_indent,
-            None,
-            Some(18.0),
-            None,
-            false,
-            12.0,
-        );
+        let origin =
+            numbered_paragraph_origin(0.0, first_line, None, Some(18.0), None, false, 12.0);
         assert!((origin.x - points_to_px(18.0)).abs() < 1e-9);
         assert!((origin.number_x - points_to_px(36.0)).abs() < 1e-9);
 
         // A hanging indent on the level, or the paragraph's own first-line
         // or hanging indent, wins.
         assert_eq!(
-            numbering_level_first_line_px(&style, None, Some(18.0), Some(18.0)),
+            numbering_level_first_line_px(None, Some(18.0), Some(18.0)),
             None
         );
         for paragraph in [
@@ -18759,7 +18900,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                numbering_level_first_line_px(&style, Some(&paragraph), Some(18.0), None),
+                numbering_level_first_line_px(Some(&paragraph), Some(18.0), None),
                 None
             );
         }
@@ -18767,14 +18908,7 @@ mod tests {
             left: Some(30.0),
             ..Indent::default()
         };
-        assert!(
-            numbering_level_first_line_px(&style, Some(&left_only), Some(18.0), None).is_some()
-        );
-        style.word_platform = WordLayoutPlatform::Mac;
-        assert_eq!(
-            numbering_level_first_line_px(&style, None, Some(18.0), None),
-            None
-        );
+        assert!(numbering_level_first_line_px(Some(&left_only), Some(18.0), None).is_some());
     }
 
     /// Word for Mac 16.114 indent probe over a numbering level with
@@ -27022,6 +27156,51 @@ mod tests {
             runs[0].properties.as_ref().unwrap().char_spacing,
             Some(5.25)
         );
+    }
+
+    #[test]
+    fn mac_fitted_characters_keep_their_own_spacing_when_it_fills_the_width() {
+        let ctx = ResolvingFixedWidthContext {
+            width_per_grapheme: 14.0,
+        };
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+            ..ParagraphStyle::default()
+        };
+        for (balance, spacing, expected) in [
+            (true, [2.25, 2.25, 0.75], [20.0, 20.0, 16.0]),
+            (false, [2.25, 2.25, 0.75], [21.0, 21.0, 14.0]),
+            (false, [9.0, 1.5, 0.0], [26.0, 16.0, 14.0]),
+        ] {
+            let mut paragraph = paragraph.clone();
+            paragraph
+                .east_asian_rules
+                .balance_single_byte_double_byte_width = balance;
+            let runs: Vec<_> = spacing
+                .into_iter()
+                .enumerate()
+                .map(|(index, spacing)| RunStyle {
+                    start: index * 3,
+                    end: index * 3 + 3,
+                    properties: Some(Rc::new(RunProperties {
+                        fit_text: Some(RunFitText {
+                            val: 840,
+                            id: Some(1),
+                        }),
+                        char_spacing: Some(spacing),
+                        font_size: Some(10.5),
+                        ..RunProperties::default()
+                    })),
+                    ..make_run("あ")
+                })
+                .collect();
+            let lines =
+                wrap_text_into_lines(&ctx, "あああ", &runs, 0.0, &paragraph, 0, 100.0).unwrap();
+            let widths: Vec<_> = lines[0].clusters.iter().map(|c| c.width).collect();
+            for (width, expected) in widths.iter().zip(expected) {
+                assert!((width - expected).abs() < 1e-5, "{widths:?}");
+            }
+        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub(super) struct BandPlacement {
 struct BandMeasurement {
     placement: BandPlacement,
     counter: NumberingCounter,
-    deleted: HashMap<String, Vec<u32>>,
+    deleted: RevisionNumberingOffsets,
     height: f64,
 }
 
@@ -51,7 +51,7 @@ impl BandMeasurements {
         &mut self,
         placement: BandPlacement,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         height: f64,
     ) {
         self.0.push_back(BandMeasurement {
@@ -96,7 +96,7 @@ impl BandMeasurements {
         &mut self,
         placement: &BandPlacement,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
     ) -> Option<f64> {
         while self.0.front()?.placement.first < placement.first {
             self.0.pop_front();
@@ -241,7 +241,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
     ) -> Result<f64, JsValue> {
@@ -268,7 +268,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
         measure: Measure,

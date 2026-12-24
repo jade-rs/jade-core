@@ -3491,6 +3491,15 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            {
+                let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
+                if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
+                    let margins = jade_docx_reader::web_settings::div_left_margins(web_settings);
+                    Self::apply_web_div_margins(&mut body.elements, &margins);
+                }
+            }
 
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
@@ -3642,20 +3651,15 @@ impl WordDocument {
         self.loaded_document_settings().document_variables
     }
 
-    fn loaded_document_settings(&self) -> DocumentSettings {
-        let Some(document_part) = self.document_part.as_ref() else {
-            return DocumentSettings::default();
-        };
-        let Some(settings_rel) = document_part
+    /// The document part's related part of a type, as text.
+    fn loaded_related_part(&self, relationship: RelationshipTypes) -> Option<&str> {
+        let document_part = self.document_part.as_ref()?;
+        let related = document_part
             .relationships
             .iter()
-            .find(|rel| rel.r#type == RelationshipTypes::Settings.as_str())
-        else {
-            return DocumentSettings::default();
-        };
-        let path = Self::resolve_target_path(&document_part.path, &settings_rel.target);
-        let content = self
-            .parts
+            .find(|rel| rel.r#type == relationship.as_str())?;
+        let path = Self::resolve_target_path(&document_part.path, &related.target);
+        self.parts
             .get(&path)
             .map(|part| part.content.as_str())
             .or_else(|| {
@@ -3663,8 +3667,33 @@ impl WordDocument {
                     .as_ref()
                     .and_then(|package| package.get(&path))
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            });
-        content
+            })
+    }
+
+    /// Word for Mac 16.114 moves a paragraph with a `w:divId` right by its
+    /// `div`'s left margin, on top of the paragraph's own indent.
+    fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
+        for element in elements {
+            match element {
+                BodyElement::Paragraph(paragraph) => {
+                    if let Some(props) = paragraph.properties.as_mut() {
+                        if let Some(left) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
+                            props.div_left_margin = *left;
+                        }
+                    }
+                }
+                BodyElement::Table(table) => {
+                    for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                        Self::apply_web_div_margins(&mut cell.blocks, margins);
+                    }
+                }
+                BodyElement::Math(_) => {}
+            }
+        }
+    }
+
+    fn loaded_document_settings(&self) -> DocumentSettings {
+        self.loaded_related_part(RelationshipTypes::Settings)
             .and_then(|xml| DocumentSettings::from_xml(xml).ok())
             .unwrap_or_default()
     }
@@ -4886,6 +4915,23 @@ impl WordDocument {
         if let Some(mut style_props) =
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
+            let mut keeps_style_indent = false;
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            {
+                let numbering = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.numbering.as_ref());
+                if let Some(numbering) = numbering {
+                    keeps_style_indent =
+                        numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
+                } else if let Some((own, indent)) =
+                    paragraph_style_id.zip(style_props.indent.as_mut())
+                {
+                    styles.drop_indent_the_style_numbering_replaces(own, indent);
+                }
+            }
             Self::apply_table_justification_exception(
                 &mut style_props,
                 paragraph_style_id,
@@ -4893,6 +4939,9 @@ impl WordDocument {
                 table_style,
                 override_table_justification,
             );
+            if keeps_style_indent {
+                Self::inherit_style_indent_under_numbering(paragraph, &style_props);
+            }
             match paragraph.properties.as_mut() {
                 Some(props) => Self::fill_missing_paragraph_props(props, &style_props),
                 None => paragraph.properties = Some(style_props),
@@ -4977,6 +5026,22 @@ impl WordDocument {
         }
 
         if let Some(props) = paragraph.properties.as_mut() {
+            if let Some(before) = props
+                .list_before_change
+                .as_mut()
+                .filter(|before| before.id.is_none() || before.level.is_none())
+            {
+                let style = props
+                    .properties_before_change
+                    .as_ref()
+                    .and_then(|previous| previous.style.as_deref())
+                    .or_else(|| styles.default_paragraph_style_id())
+                    .and_then(|id| styles.resolve_numbering(id));
+                if let Some(style) = style {
+                    before.id = before.id.take().or(style.id);
+                    before.level = before.level.or(style.level);
+                }
+            }
             if props.tabs.is_empty() {
                 if let Some(style_id) = props.style.as_deref() {
                     if let Some(style) = styles.get_style(style_id) {
@@ -5574,6 +5639,28 @@ impl WordDocument {
             }
             _ => false,
         }
+    }
+
+    /// Under a list level without a `w:ind` Word for Mac 16.114 keeps the
+    /// style's left and first-line indent. A direct `w:leftChars="0"` only takes the character
+    /// indent away, not the one in twips.
+    fn inherit_style_indent_under_numbering(
+        paragraph: &mut Paragraph,
+        style_props: &ParagraphProperties,
+    ) {
+        let Some(style) = style_props.indent.as_ref() else {
+            return;
+        };
+        let indent = paragraph
+            .properties
+            .get_or_insert_with(Default::default)
+            .indent
+            .get_or_insert_with(Default::default);
+        if indent.left_chars == Some(0) && indent.left.is_none() && indent.start.is_none() {
+            indent.left = style.left;
+            indent.start = style.start;
+        }
+        Self::fill_missing_indent_groups(indent, style);
     }
 
     /// Fills style-derived indent values into a paragraph's direct indent,

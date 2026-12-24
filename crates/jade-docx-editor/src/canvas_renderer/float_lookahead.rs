@@ -1123,7 +1123,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         section: usize,
     ) -> Result<Option<Vec<FloatExclusion>>, JsValue> {
         let natural_end = self.current_y + natural_height + bottom_border;
@@ -1241,7 +1241,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         section: usize,
     ) -> Result<Option<usize>, JsValue> {
         if !(lookahead.modern
@@ -1336,7 +1336,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         section: usize,
     ) -> Result<bool, JsValue> {
         let Some(document) = self.last_document.clone() else {

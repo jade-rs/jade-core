@@ -723,6 +723,15 @@ impl DocumentParser {
                             props.numbering_before_change = previous
                                 .as_ref()
                                 .and_then(|previous| previous.numbering.clone());
+                            props.list_before_change = previous.as_ref().map(|previous| {
+                                previous
+                                    .numbering
+                                    .clone()
+                                    .unwrap_or(crate::document::Numbering {
+                                        id: None,
+                                        level: None,
+                                    })
+                            });
                             props.properties_before_change = previous.map(Box::new);
                         }
                         // A tracked change to a run's formatting: what the
@@ -958,6 +967,14 @@ impl DocumentParser {
                         b"w:suppressAutoHyphens" => {
                             if parsing_paragraph_props {
                                 Self::apply_paragraph_suppress_auto_hyphens(
+                                    e.attributes(),
+                                    &mut current_paragraph_props,
+                                );
+                            }
+                        }
+                        b"w:divId" => {
+                            if parsing_paragraph_props {
+                                Self::apply_paragraph_div_id(
                                     e.attributes(),
                                     &mut current_paragraph_props,
                                 );
@@ -3713,6 +3730,14 @@ impl DocumentParser {
                     b"w:suppressAutoHyphens" => {
                         if parsing_paragraph_props {
                             Self::apply_paragraph_suppress_auto_hyphens(
+                                e.attributes(),
+                                &mut current_paragraph_props,
+                            );
+                        }
+                    }
+                    b"w:divId" => {
+                        if parsing_paragraph_props {
+                            Self::apply_paragraph_div_id(
                                 e.attributes(),
                                 &mut current_paragraph_props,
                             );
@@ -9406,6 +9431,16 @@ impl DocumentParser {
         paragraph_props.suppress_auto_hyphens = Some(value);
     }
 
+    fn apply_paragraph_div_id(attributes: Attributes<'_>, props: &mut Option<ParagraphProperties>) {
+        for attribute in attributes.flatten() {
+            if attribute.key.as_ref() == b"w:val" {
+                props
+                    .get_or_insert_with(ParagraphProperties::default)
+                    .div_id = Some(String::from_utf8_lossy(&attribute.value).into());
+            }
+        }
+    }
+
     /// Applies `w:contextualSpacing` (ECMA-376 Part 1 §17.3.1.9). The toggle
     /// defaults to `true` when the element is present without a `w:val`.
     fn apply_paragraph_contextual_spacing(
@@ -11864,7 +11899,7 @@ fn split_eq_distributed_args(args: &str) -> Option<(String, String)> {
             ',' if !in_quote => {
                 let text = clean_eq_distributed_arg(&args[..idx]);
                 let guide = clean_eq_distributed_arg(&args[idx + ch.len_utf8()..]);
-                if text.is_empty() || guide.is_empty() {
+                if text.is_empty() {
                     return None;
                 }
                 return Some((text, guide));
@@ -11876,7 +11911,8 @@ fn split_eq_distributed_args(args: &str) -> Option<(String, String)> {
 }
 
 fn clean_eq_distributed_arg(arg: &str) -> String {
-    let trimmed = arg.trim();
+    // The guide is usually a row of ideographic spaces.
+    let trimmed = arg.trim_ascii();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         trimmed[1..trimmed.len() - 1].to_string()
     } else {
@@ -23648,6 +23684,19 @@ mod tests {
             }
         );
         assert_eq!(field.cached_text.as_deref(), Some("契約"));
+    }
+
+    #[test]
+    fn eq_distributed_guide_keeps_ideographic_spaces_and_may_be_blank() {
+        for (instruction, guide) in [
+            (r"eq \o\ad(契約,　　　)", "　　　"),
+            (r"eq \o\ad(契約,  )", ""),
+        ] {
+            assert_eq!(
+                parse_eq_distributed_field(instruction),
+                Some(("契約".to_string(), guide.to_string()))
+            );
+        }
     }
 
     #[test]

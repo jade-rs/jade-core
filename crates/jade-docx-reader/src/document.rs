@@ -2904,6 +2904,18 @@ pub enum RunFieldKind {
 }
 
 impl RunFieldKind {
+    /// Marks `properties` to spread an `EQ \o\ad` field's text over its guide.
+    /// Word for Mac 16.114 keeps the characters at their own size, as
+    /// `w:fitText` does, and leaves text wider than its guide alone.
+    pub fn fit_mac_eq_distributed(&self, properties: &mut RunProperties) {
+        if let Self::EqDistributed { guide, .. } = self {
+            if !guide.is_empty() {
+                properties.fit_text = Some(RunFitText { val: 0, id: None });
+                properties.fit_guide = Some(guide.as_str().into());
+            }
+        }
+    }
+
     /// The ruby an `EQ` overstrike field draws, as a `w:ruby` annotation.
     pub fn eq_ruby_annotation(&self) -> Option<RubyAnnotation> {
         let RunFieldKind::EqRuby {
@@ -5419,6 +5431,13 @@ pub struct ParagraphProperties {
     /// formatting before it stays in the XML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_change_author: Option<Rc<str>>,
+    /// The web settings `w:div` the paragraph came from (`w:divId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div_id: Option<Rc<str>>,
+    /// Left margin of that `div` in points, which the paragraph's own indent
+    /// adds to. Set when the document is loaded.
+    #[serde(skip)]
+    pub div_left_margin: f32,
     /// Whether the paragraph's formatting carries a tracked change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_format_change: bool,
@@ -5435,6 +5454,11 @@ pub struct ParagraphProperties {
     /// list marker in review without applying historical paragraph properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbering_before_change: Option<Numbering>,
+    /// The list item the paragraph was before the tracked change on its
+    /// formatting, by its own numbering or its style's; without an id when it
+    /// was none. `None` when no change is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_before_change: Option<Numbering>,
     /// The direct formatting before the tracked change (`w:pPrChange`), for
     /// the view of the original document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6553,6 +6577,11 @@ pub struct RunProperties {
     /// Fit-text width metadata (`w:fitText`, ECMA-376 Part 1 §17.3.2.14).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fit_text: Option<RunFitText>,
+    /// Text whose width takes the place of `fit_text`'s when it is wider than
+    /// the run: the guide of an `EQ \o\ad` field on Word for Mac. Set while
+    /// laying out.
+    #[serde(skip)]
+    pub fit_guide: Option<Rc<str>>,
     pub font_size: Option<f32>,
     pub font_family: Option<Rc<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]

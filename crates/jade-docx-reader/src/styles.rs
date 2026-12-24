@@ -66,6 +66,9 @@ pub struct StylesPart {
     /// (indent / spacing / alignment). Applied below every named style.
     #[serde(skip_serializing_if = "Option::is_none")]
     doc_default_paragraph_properties: Option<ParagraphProperties>,
+    /// Numbering instances' levels that have no `w:ind`.
+    #[serde(skip)]
+    levels_without_indent: HashSet<(String, u32)>,
     /// Ids of the paragraph styles named `Normal`, in document order.
     #[serde(skip)]
     normal_named_paragraph_styles: Vec<String>,
@@ -139,6 +142,7 @@ impl PartialEq for StylesPart {
             table_style_order,
             doc_default_run_properties,
             doc_default_paragraph_properties,
+            levels_without_indent,
             normal_named_paragraph_styles,
         } = self;
         *paragraph_styles == other.paragraph_styles
@@ -150,6 +154,7 @@ impl PartialEq for StylesPart {
             && *table_style_order == other.table_style_order
             && *doc_default_run_properties == other.doc_default_run_properties
             && *doc_default_paragraph_properties == other.doc_default_paragraph_properties
+            && *levels_without_indent == other.levels_without_indent
             && *normal_named_paragraph_styles == other.normal_named_paragraph_styles
     }
 }
@@ -569,6 +574,69 @@ impl StylesPart {
         }
 
         None
+    }
+
+    /// Whether the list level `numbering` names sets an indent.
+    pub fn numbering_sets_indent(&self, numbering: &Numbering) -> bool {
+        numbering.id.as_ref().is_none_or(|id| {
+            !self
+                .levels_without_indent
+                .contains(&(id.clone(), numbering.level.unwrap_or(0)))
+        })
+    }
+
+    /// The indent of the list level a style numbers its paragraphs with
+    /// replaces the one the style inherits: Word for Mac 16.114 sets a style
+    /// with `w:numPr`, based on one with a `w:left`, at the level's
+    /// `w:left`. An indent the style or one based on it sets stays.
+    pub fn drop_indent_the_style_numbering_replaces(&self, style_id: &str, indent: &mut Indent) {
+        if self
+            .resolve_numbering(style_id)
+            .is_none_or(|numbering| !self.numbering_sets_indent(&numbering))
+        {
+            return;
+        }
+        let (mut left, mut first_line) = (false, false);
+        let mut current = Some(self.paragraph_style_or_default(style_id));
+        for _ in 0..self.paragraph_styles.len() {
+            let Some(style) = current.and_then(|id| self.paragraph_styles.get(id)) else {
+                return;
+            };
+            if let Some(own) = style
+                .paragraph_properties
+                .as_ref()
+                .and_then(|props| props.indent.as_ref())
+            {
+                left |= own.left.is_some()
+                    || own.start.is_some()
+                    || own.left_chars.is_some()
+                    || own.start_chars.is_some();
+                first_line |= own.first_line.is_some()
+                    || own.hanging.is_some()
+                    || own.first_line_chars.is_some()
+                    || own.hanging_chars.is_some();
+            }
+            if style
+                .numbering
+                .as_ref()
+                .is_some_and(|numbering| numbering.id.is_some() || numbering.level.is_some())
+            {
+                break;
+            }
+            current = style.based_on.as_deref();
+        }
+        if !left {
+            indent.left = None;
+            indent.start = None;
+            indent.left_chars = None;
+            indent.start_chars = None;
+        }
+        if !first_line {
+            indent.first_line = None;
+            indent.hanging = None;
+            indent.first_line_chars = None;
+            indent.hanging_chars = None;
+        }
     }
 
     /// `style_id` when the document defines it as a paragraph style, else
@@ -1067,6 +1135,10 @@ impl StylesPart {
                                 .find(|level| level.ilvl == index)
                         })
                 }) {
+                    if level.indent.is_none() {
+                        self.levels_without_indent
+                            .insert((instance.id.clone(), level.ilvl));
+                    }
                     if let Some(style_id) = &level.paragraph_style {
                         let style_entry = self
                             .paragraph_styles
@@ -3523,11 +3595,21 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end_chars.is_some() {
         target.end_chars = source.end_chars;
     }
+    // Word for Mac 16.114 takes the character units as one property as well: a
+    // style with `w:firstLineChars` drops the `w:hangingChars` it inherits.
+    let one_property = crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Mac;
     if source.first_line_chars.is_some() {
         target.first_line_chars = source.first_line_chars;
+        if one_property {
+            target.hanging_chars = None;
+        }
     }
     if source.hanging_chars.is_some() {
         target.hanging_chars = source.hanging_chars;
+        if one_property {
+            target.first_line_chars = source.first_line_chars;
+        }
     }
 }
 
