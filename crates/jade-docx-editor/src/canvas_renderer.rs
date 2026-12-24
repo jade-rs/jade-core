@@ -44,14 +44,14 @@ use jade_docx_layout::line_metrics::{
 use jade_docx_layout::line_wrap::{apply_paragraph_indent, classify_script};
 use jade_docx_layout::line_wrap::{
     apply_paragraph_indent_with_char_unit, distribute_east_asian_justification,
-    east_asian_justification_gap, is_justified_alignment, merge_east_asian_rules,
-    mirror_indent_for_page, prepare_drop_cap_layout, resolve_indent_first_line_pt,
-    resolve_indent_left_pt, resolve_physical_paragraph_alignment, resolve_tab_stops,
-    walk_text_advance_steps, EastAsianLineBreakingRules, FloatExclusion, FloatPoint,
-    FloatWrapPolygon, InlineCluster, InlineClusterKind, InlineObject, LineBreakKind,
-    LineWrapContext, ParagraphStyle, PhysicalParagraphAlignment, RunStyle, ScriptCategory,
-    TabAlignment, TabLeader, TabLeaderSegment, TextAdvanceState, TextSegment, WrappedLine,
-    DEFAULT_INDENT_CHAR_UNIT_PT,
+    east_asian_justification_gap, is_justified_alignment, justification_gap,
+    merge_east_asian_rules, mirror_indent_for_page, prepare_drop_cap_layout,
+    resolve_indent_first_line_pt, resolve_indent_left_pt, resolve_physical_paragraph_alignment,
+    resolve_tab_stops, walk_text_advance_steps, EastAsianJustificationGap,
+    EastAsianLineBreakingRules, FloatExclusion, FloatPoint, FloatWrapPolygon, InlineCluster,
+    InlineClusterKind, InlineObject, LineBreakKind, LineWrapContext, ParagraphStyle,
+    PhysicalParagraphAlignment, RunStyle, ScriptCategory, TabAlignment, TabLeader,
+    TabLeaderSegment, TextAdvanceState, TextSegment, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use jade_docx_layout::note_area::{
     fitting_note_prefix_height, fitting_note_prefix_height_strict, note_area_top,
@@ -35225,6 +35225,43 @@ where
             text_alignment_shift: f64,
         }
 
+        // On Word for Mac, the line's first and last text glyphs when every
+        // space between them stands between East Asian characters and so is
+        // spread like them.
+        let spaces_share_east_asian_gaps = |prepared_segments: &[PreparedSegment<'_, '_>]| {
+            if paragraph_style.word_platform
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                || !paragraph_style.enable_line_break_rules
+            {
+                return None;
+            }
+            let texts: Vec<&str> = prepared_segments
+                .iter()
+                .flat_map(|prepared| {
+                    prepared
+                        .glyph_steps
+                        .iter()
+                        .map(|step| step.text(&prepared.segment.text))
+                })
+                .collect();
+            let blank = |text: &&str| text.chars().all(char::is_whitespace);
+            let first = texts.iter().position(|text| !blank(text))?;
+            let last = texts.iter().rposition(|text| !blank(text))?;
+            let mut spaces = (first..last)
+                .filter(|&index| {
+                    jade_docx_layout::line_wrap::is_justification_space(
+                        texts[index],
+                        paragraph_style.word_platform,
+                    )
+                })
+                .peekable();
+            (spaces.peek().is_some()
+                && spaces.all(|index| {
+                    jade_docx_layout::line_wrap::is_space_between_east_asian(&texts, index)
+                }))
+            .then_some(first..last)
+        };
+
         let distribute_justification_to_whitespace =
             |prepared_segments: &mut [PreparedSegment<'_, '_>],
              extra_total: f64,
@@ -35232,6 +35269,10 @@ where
              from_offset: usize|
              -> f64 {
                 if extra_total <= 0.0 {
+                    return 0.0;
+                }
+
+                if spaces_share_east_asian_gaps(prepared_segments).is_some() {
                     return 0.0;
                 }
 
@@ -35686,7 +35727,7 @@ where
                     && !is_justified_alignment(&paragraph_style.alignment)
                     && wrapped_line.tab_stops.is_empty()
                 {
-                    let plan = wrapped_line.mac_east_asian_justification_advances_px(extra_total);
+                    let plan = wrapped_line.mac_hung_line_advances_px(paragraph_style, extra_total);
                     let mut distributed = 0.0;
                     for prepared in prepared_segments.iter_mut() {
                         let mut accumulated = 0.0;
@@ -35715,6 +35756,8 @@ where
                 }
                 let mut gap_owners = Vec::new();
                 let mut gaps = Vec::new();
+                let shared_spaces =
+                    spaces_share_east_asian_gaps(prepared_segments).unwrap_or_default();
                 {
                     let mut previous: Option<(usize, usize, &str, f64)> = None;
                     for (segment_index, prepared) in prepared_segments.iter().enumerate() {
@@ -35735,10 +35778,14 @@ where
                             let text = step.text(&prepared.segment.text);
                             if let Some((prev_segment, prev_glyph, prev_text, prev_em)) = previous {
                                 gap_owners.push((prev_segment, prev_glyph));
-                                gaps.push((
-                                    east_asian_justification_gap(prev_text, text),
-                                    prev_em.max(em),
-                                ));
+                                let gap = if shared_spaces.contains(&gaps.len())
+                                    && (prev_text == " " || text == " ")
+                                {
+                                    Some(EastAsianJustificationGap::InterCharacter)
+                                } else {
+                                    justification_gap(paragraph_style, prev_text, text)
+                                };
+                                gaps.push((gap, prev_em.max(em)));
                             }
                             previous = Some((segment_index, glyph_index, text, em));
                         }

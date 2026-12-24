@@ -3014,14 +3014,13 @@ fn parse_on_off_attr(element: &BytesStart, key: &[u8]) -> bool {
 }
 
 fn parse_font_size(element: &BytesStart) -> Option<f32> {
-    for attr in element.attributes().flatten() {
-        if attr.key.as_ref() == b"w:val" {
-            if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
-                return Some(value / 2.0);
-            }
-        }
-    }
-    None
+    parse_half_points(&attr_value(element, b"w:val")?)
+}
+
+/// `w:sz` and `w:szCs` in points. Some producers write a fraction of a half
+/// point, which Word drops: it sets `21.12` at 10.5pt and `37.92` at 18.5pt.
+pub(crate) fn parse_half_points(value: &str) -> Option<f32> {
+    value.parse::<f32>().ok().map(|size| size.trunc() / 2.0)
 }
 
 fn parse_indent_definition(element: &BytesStart) -> Option<Indent> {
@@ -6776,5 +6775,13 @@ mod tests {
         let part = StylesPart::from_xml(xml).expect("parse styles");
         assert_eq!(part.default_table_style_id(), None);
         assert!(part.default_table_style().is_none());
+    }
+
+    #[test]
+    fn a_font_size_drops_the_fraction_of_a_half_point() {
+        assert_eq!(super::parse_half_points("21.12"), Some(10.5));
+        assert_eq!(super::parse_half_points("37.92"), Some(18.5));
+        assert_eq!(super::parse_half_points("21"), Some(10.5));
+        assert_eq!(super::parse_half_points("x"), None);
     }
 }

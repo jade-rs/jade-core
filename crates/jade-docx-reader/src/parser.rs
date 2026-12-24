@@ -1913,10 +1913,9 @@ impl DocumentParser {
                             if parsing_run_props {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:val" {
-                                        if let Ok(val) =
-                                            String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                        {
-                                            let size = val / 2.0;
+                                        if let Some(size) = crate::styles::parse_half_points(
+                                            &String::from_utf8_lossy(&attr.value),
+                                        ) {
                                             Self::apply_to_active_run_props(
                                                 parsing_paragraph_run_props,
                                                 &mut current_paragraph_run_props,
@@ -1934,10 +1933,9 @@ impl DocumentParser {
                             if parsing_run_props {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:val" {
-                                        if let Ok(val) =
-                                            String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                        {
-                                            let size = val / 2.0;
+                                        if let Some(size) = crate::styles::parse_half_points(
+                                            &String::from_utf8_lossy(&attr.value),
+                                        ) {
                                             Self::apply_to_active_run_props(
                                                 parsing_paragraph_run_props,
                                                 &mut current_paragraph_run_props,
@@ -3459,10 +3457,9 @@ impl DocumentParser {
                         if parsing_run_props {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:val" {
-                                    if let Ok(val) =
-                                        String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                    {
-                                        let size = val / 2.0;
+                                    if let Some(size) = crate::styles::parse_half_points(
+                                        &String::from_utf8_lossy(&attr.value),
+                                    ) {
                                         Self::apply_to_active_run_props(
                                             parsing_paragraph_run_props,
                                             &mut current_paragraph_run_props,
@@ -3480,10 +3477,9 @@ impl DocumentParser {
                         if parsing_run_props {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:val" {
-                                    if let Ok(val) =
-                                        String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                    {
-                                        let size = val / 2.0;
+                                    if let Some(size) = crate::styles::parse_half_points(
+                                        &String::from_utf8_lossy(&attr.value),
+                                    ) {
                                         Self::apply_to_active_run_props(
                                             parsing_paragraph_run_props,
                                             &mut current_paragraph_run_props,

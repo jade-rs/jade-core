@@ -629,12 +629,12 @@ impl NumberingPart {
                 if *in_level_run_props {
                     if let Some(level) = current_level.as_mut() {
                         if let Some(val) = attr_value(e, b"w:val") {
-                            if let Ok(parsed) = val.parse::<f32>() {
+                            if let Some(size) = crate::styles::parse_half_points(&val) {
                                 let props = ensure_run_props(level);
                                 if e.name().as_ref() == b"w:szCs" {
-                                    props.font_size_complex = Some(parsed / 2.0);
+                                    props.font_size_complex = Some(size);
                                 } else {
-                                    props.font_size = Some(parsed / 2.0);
+                                    props.font_size = Some(size);
                                 }
                             }
                         }
