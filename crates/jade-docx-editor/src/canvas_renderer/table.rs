@@ -2192,6 +2192,8 @@ struct LayoutConfig {
     override_table_style_font_size: bool,
     /// The document's automatic hyphenation, which cell text takes too.
     hyphenation: jade_docx_reader::HyphenationSettings,
+    /// The document's `w:defaultTabStop`.
+    default_tab_width: Option<f64>,
 }
 
 /// The cell paragraphs whose space before or after Word for Windows drops for
@@ -2404,6 +2406,9 @@ impl LayoutConfig {
             .and_then(|props| props.alignment.as_ref())
         {
             style.alignment = alignment.to_string();
+        }
+        if let Some(width) = self.default_tab_width {
+            style.default_tab_width = width;
         }
         style.hyphenation = jade_docx_layout::line_wrap::ParagraphHyphenation::for_paragraph(
             &self.hyphenation,
@@ -3316,6 +3321,7 @@ where
             },
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
+            default_tab_width: self.document_default_tab_width,
         };
         if let Some(numbering) = self.last_numbering_part.clone() {
             self.collect_cell_numbering(table, &numbering, numbering_counter, &mut config)?;
@@ -3602,6 +3608,7 @@ where
             cell_contextual_spacing,
             override_table_style_font_size: self.document_override_table_style_font_size,
             hyphenation: self.document_hyphenation,
+            default_tab_width: self.document_default_tab_width,
         };
 
         if let Some(numbering_part) = numbering_part {
@@ -26551,6 +26558,7 @@ mod tests {
                 cell_contextual_spacing: CellContextualSpacing::default(),
                 override_table_style_font_size: false,
                 hyphenation: Default::default(),
+                default_tab_width: None,
                 styles_part: None,
                 theme_part: None,
             };
@@ -26668,6 +26676,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -29047,6 +29056,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -30724,6 +30734,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -32339,6 +32350,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -33935,6 +33947,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -34075,6 +34088,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -34216,6 +34230,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: Some(Rc::new(ThemePart {
                 major: jade_docx_reader::theme::ThemeFonts {
@@ -34475,6 +34490,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -34625,6 +34641,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -34812,6 +34829,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             styles_part: None,
             theme_part: None,
         };
@@ -36157,6 +36175,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             available_width: 453.5,
             render_changes: false,
             render_original: false,
@@ -36250,6 +36269,7 @@ mod tests {
             cell_contextual_spacing: CellContextualSpacing::default(),
             override_table_style_font_size: false,
             hyphenation: Default::default(),
+            default_tab_width: None,
             available_width: 120.0,
             render_changes: false,
             render_original: false,

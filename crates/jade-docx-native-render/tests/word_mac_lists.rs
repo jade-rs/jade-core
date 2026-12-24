@@ -659,6 +659,21 @@ fn text_box(content: &str) -> String {
     )
 }
 
+#[test]
+fn the_default_tab_stops_of_the_document_reach_table_cells() {
+    let tabbed = "<w:p><w:r><w:t>あ</w:t><w:tab/><w:t>い</w:t></w:r></w:p>";
+    let lines = lines(Parts {
+        body: &(tabbed.to_string() + &unstyled_table(tabbed) + "<w:p/>"),
+        settings: r#"<w:defaultTabStop w:val="1000"/>"#,
+        ..Parts::default()
+    });
+    assert_eq!(lines.len(), 2);
+    for line in &lines {
+        let second = line.iter().find(|(text, _)| text == "い").unwrap().1;
+        assert!((second - line[0].1 - 50.0).abs() < 0.3, "{line:?}");
+    }
+}
+
 /// The space Word for Mac leaves between Japanese and Latin text is there in a
 /// text box too.
 #[test]
