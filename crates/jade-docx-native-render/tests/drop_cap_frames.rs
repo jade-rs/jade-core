@@ -236,11 +236,14 @@ fn a_cap_the_editor_sets_wraps_exactly_its_lines() {
     use jade_docx_editor::Options;
 
     let plain = plain_lines();
-    let words = "alpha theta omicron chi epsilon mu tau beta iota pi psi zeta nu upsilon gamma ";
+    // Every word starts with the same letter. The position where a line wraps
+    // belongs to the line before, so a line is first met after its first
+    // letter, whose width is taken off again.
+    let words = "alpha aorta amber actor adapt arena ankle abbey ";
     for size in [21, 24, 28] {
         let lead = format!(
             r#"<w:p><w:r><w:rPr><w:sz w:val="{size}"/></w:rPr><w:t>A{}</w:t></w:r></w:p>"#,
-            words.repeat(14)
+            words.repeat(20)
         );
         for lines in 1..=6 {
             let mut word = block_on(WordDocument::load(&docx(&lead), &Options::default())).unwrap();
@@ -252,14 +255,13 @@ fn a_cap_the_editor_sets_wraps_exactly_its_lines() {
             apply_headless_commands_to_document(&mut word, &request).unwrap();
             let mut document = open_bytes(&word.export_docx().unwrap());
             let length = document.paragraph_text(1).unwrap().len();
-            let mut starts: Vec<(f64, f64)> = Vec::new();
-            for offset in 0..length {
+            let first = document.position_rect(1, 0).unwrap();
+            let first_letter = document.position_rect(1, 1).unwrap().x - first.x;
+            let mut starts = vec![(first.x, first.document_y)];
+            for offset in 1..length {
                 let rect = document.position_rect(1, offset).unwrap();
-                if starts
-                    .last()
-                    .is_none_or(|last| rect.document_y > last.1 + 1.0)
-                {
-                    starts.push((rect.x, rect.document_y));
+                if rect.document_y > starts[starts.len() - 1].1 + 1.0 {
+                    starts.push((rect.x - first_letter, rect.document_y));
                 }
             }
             assert!(starts.len() > lines + 1, "{} lines of text", starts.len());
