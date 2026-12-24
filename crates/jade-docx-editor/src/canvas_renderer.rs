@@ -43654,17 +43654,24 @@ where
                     format.spacing,
                 )
             });
-        // Word for Mac 16.114 snaps a text box's lines to its section's grid.
+        // Word for Mac 16.114 spaces and breaks a text box's lines like the
+        // body's, and sets them and their characters on its section's grid.
         if format.style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac {
+            format.style.east_asian_rules =
+                self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
+            format.style.enable_line_break_rules =
+                format.style.east_asian_rules.use_east_asian_layout;
             let grid = self.current_doc_grid.as_ref();
+            let snaps = resolve_paragraph_snap_to_grid(
+                paragraph.properties.as_ref(),
+                self.document_snap_to_grid_default,
+                grid,
+            );
+            Self::apply_doc_grid_style_to_paragraph(&mut format.style, grid, snaps);
             format.style.word_grid_line_sizing =
                 jade_docx_layout::line_metrics::WordGridLineSizing::new(
                     format.spacing,
-                    resolve_paragraph_snap_to_grid(
-                        paragraph.properties.as_ref(),
-                        self.document_snap_to_grid_default,
-                        grid,
-                    ),
+                    snaps,
                     grid,
                     None,
                 );

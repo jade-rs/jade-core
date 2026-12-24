@@ -652,3 +652,35 @@ fn width(width: f64) -> String {
     )
 }
 
+/// A 200pt wide text box without insets.
+fn text_box(content: &str) -> String {
+    format!(
+        r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:200pt;height:50pt" stroked="f"><v:textbox inset="0,0,0,0"><w:txbxContent>{content}</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#
+    )
+}
+
+/// The space Word for Mac leaves between Japanese and Latin text is there in a
+/// text box too.
+#[test]
+fn text_box_text_is_spaced_as_the_body() {
+    let boxed = text_box(&paragraph("", "201あ"));
+    let lines = lines(Parts {
+        body: &boxed,
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["201あ"]);
+    let gap = lines[0][3].1 - lines[0][2].1;
+    assert!((gap - 7.5).abs() < 0.3, "{gap}");
+}
+
+#[test]
+fn text_box_characters_take_the_pitch_of_the_section_grid() {
+    let lines = lines(Parts {
+        body: &text_box(&paragraph("", "ああああ")),
+        grid: r#"<w:docGrid w:type="linesAndChars" w:linePitch="360" w:charSpace="-2048"/>"#,
+        ..Parts::default()
+    });
+    let advance = lines[0][3].1 - lines[0][0].1;
+    assert!((advance - 28.5).abs() < 0.1, "{advance}");
+}
+
