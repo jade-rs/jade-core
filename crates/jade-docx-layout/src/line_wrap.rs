@@ -14916,12 +14916,18 @@ pub fn windows_first_space_growth_px(space_px: f64, em_px: f64) -> f64 {
     (space_px * 0.5 - em_px * 0.018).max(0.0)
 }
 
-/// First cluster Word for Windows adjusts when it justifies a line. Text up
-/// to the line's last tab keeps its natural widths; only the words after that
-/// tab are spread or drawn together.
+/// First cluster Word adjusts when it justifies a line. On Windows text up to
+/// the line's last tab keeps its natural widths; only the words after that tab
+/// are spread or drawn together. Word for Mac leaves the ASCII spaces that start
+/// the line as they are.
 fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &ParagraphStyle) -> usize {
     if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
-        return 0;
+        return clusters
+            .iter()
+            .take_while(|cluster| {
+                is_justification_space(&cluster.text, paragraph_style.word_platform)
+            })
+            .count();
     }
     windows_justified_text_start(clusters)
 }
@@ -15086,11 +15092,12 @@ fn completed_space_capacity_and_width(
         .iter()
         .rposition(|cluster| !cluster.is_whitespace)
         .map_or(0, |index| index + 1);
+    let interior = justified_space_start(clusters, style)..interior_end;
     clusters
         .iter()
         .enumerate()
         .fold((0.0, 0.0), |(capacity, width), (index, cluster)| {
-            let space = if index < interior_end && is_shrinkable_word_space(cluster) {
+            let space = if interior.contains(&index) && shrinks_in_justified_line(cluster, style) {
                 cluster.width * shrink_ratio
             } else {
                 0.0
@@ -26968,6 +26975,30 @@ mod tests {
         )
         .unwrap();
         collect_line_infos(&lines)[0].text.clone()
+    }
+
+    /// The spaces that start a justified line keep their width when it narrows.
+    #[test]
+    fn mac_leading_spaces_of_a_justified_line_do_not_narrow() {
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+            ..ParagraphStyle::default()
+        };
+        let text = "  ab cd ef gh ij";
+        let lines = wrap_text_into_lines(
+            &TestContext::new(10.0),
+            text,
+            &[make_run(text)],
+            0.0,
+            &style,
+            0,
+            155.0,
+        )
+        .unwrap();
+        let clusters = &lines[0].clusters;
+        assert_eq!((clusters[0].width, clusters[1].width), (10.0, 10.0));
+        assert!(clusters[4].width < 10.0, "{clusters:?}");
     }
 
     #[test]
