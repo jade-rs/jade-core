@@ -15533,6 +15533,53 @@ fn contract_windows_manual_line(
     }
 }
 
+/// Narrows a ragged Word for Mac 16.114 line whose final mark hangs as a
+/// justified one's: the tab before the mark, or the punctuation when the mark
+/// overflows by more than the blank half that may hang.
+/// [`WrappedLine::mac_hung_line_advances_px`] spreads the others.
+fn compress_mac_ragged_hung_lines(
+    lines: &mut [WrappedLine],
+    style: &ParagraphStyle,
+    base_available: f64,
+) {
+    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac {
+        return;
+    }
+    let mut justified = None;
+    for (index, line) in lines.iter_mut().enumerate() {
+        let tabbed = !line.tab_stops.is_empty();
+        let Some(last) = line.clusters.last() else {
+            continue;
+        };
+        if line.break_kind != LineBreakKind::Soft
+            || !(line.spreads_with_a_half_hung_mark(style) || tabbed && last.can_hang_line_end)
+        {
+            continue;
+        }
+        let blank = last
+            .layout
+            .as_ref()
+            .filter(|_| !tabbed)
+            .map_or(0.0, |layout| layout.adjusted_glyph_width * 0.5);
+        let available = style
+            .available_width_for_wrapped_line(base_available, index, line)
+            .max(1.0);
+        let natural: f64 = line.clusters.iter().map(|cluster| cluster.width).sum();
+        let overflow = natural - available - blank;
+        if overflow <= WRAP_FIT_TOLERANCE_PX
+            || !tabbed && overflow > mac_squeeze_budget(&line.clusters, true).punctuation_shrink
+        {
+            continue;
+        }
+        let style = justified.get_or_insert_with(|| ParagraphStyle {
+            alignment: "both".into(),
+            ..style.clone()
+        });
+        shrink_tab_for_final_mark(line, style, available, natural);
+        compress_mac_punctuation_on_completed_line(line, style, available, natural);
+    }
+}
+
 fn compress_justified_word_spaces_to_available_width<
     C: LineWrapContext,
     const SHAPE_ARABIC: bool,
@@ -15546,6 +15593,11 @@ fn compress_justified_word_spaces_to_available_width<
     snap_to_chars_cell_width_cache: &mut FxHashMap<SnapToCharsCacheKey, f64>,
 ) -> Result<(), C::Error> {
     if !is_justified_alignment(&paragraph_style.alignment) {
+        compress_mac_ragged_hung_lines(
+            lines,
+            paragraph_style,
+            column_right_edge - paragraph_style.right_indent - base_x,
+        );
         return Ok(());
     }
 

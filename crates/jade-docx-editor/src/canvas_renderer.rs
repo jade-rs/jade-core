@@ -38115,8 +38115,13 @@ where
                                 hung > 0.01 && line_width + hung > available_for_line + 0.01
                             })
                     });
+                // So does a mark for which a tab before it closed.
+                let closed_tab = wrapped_line
+                    .tab_stops
+                    .iter()
+                    .any(|stop| stop.closed_for_final_mark > f64::EPSILON);
                 let justify_line =
-                    justify || hanging_punctuation_width > 0.0 || hung_terminal_blank;
+                    justify || hanging_punctuation_width > 0.0 || hung_terminal_blank || closed_tab;
                 let extra_total = if justify_line {
                     // Word excludes ASCII spaces before a justified manual
                     // break from the content width but retains their carets.

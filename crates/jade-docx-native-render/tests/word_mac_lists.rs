@@ -703,6 +703,51 @@ fn tracking_after_the_last_character_has_to_fit() {
     assert_eq!((fitted(20, 220.0), fitted(20, 219.0)), (20, 19));
 }
 
+/// Up to Word 2010 layout a ragged line whose final mark hangs is fitted as a
+/// justified one: the tab gives up the mark's width.
+#[test]
+fn a_tab_closes_for_the_final_mark_of_a_ragged_line() {
+    let text = format!("{}、{}", "あ".repeat(16), "う".repeat(15));
+    let lines = |compatibility: u32| {
+        lines(Parts {
+            body: &format!(
+                r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="800"/></w:tabs>{}<w:jc w:val="left"/></w:pPr><w:r><w:t>い</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>{text}</w:t></w:r></w:p>"#,
+                width(205.0)
+            ),
+            normal: JAPANESE,
+            compat: &mode(compatibility),
+            ..Parts::default()
+        })
+    };
+    let legacy = lines(14);
+    assert_eq!(legacy[0].len(), 18);
+    assert_at(&legacy[0], 1, 30.0);
+    assert_at(&legacy[0], 17, 195.0);
+    assert_eq!(lines(15)[0].len(), 16);
+}
+
+/// A mark that overflows by more than the half that may hang takes the rest
+/// from the punctuation inside a ragged line.
+#[test]
+fn punctuation_of_a_ragged_line_narrows_for_its_final_mark() {
+    let mut text: Vec<char> = "あ".repeat(35).chars().collect();
+    for index in [5, 12, 19] {
+        text[index] = '、';
+    }
+    let text: String = text.into_iter().collect();
+    let lines = lines(Parts {
+        body: &paragraph(&(width(192.0) + r#"<w:jc w:val="left"/>"#), &text),
+        settings: COMPRESSED,
+        normal: JAPANESE,
+        compat: &mode(14),
+        ..Parts::default()
+    });
+    assert_eq!(lines[0].len(), 20);
+    assert_at(&lines[0], 6, 56.0);
+    assert_at(&lines[0], 13, 122.0);
+    assert_at(&lines[0], 19, 182.0);
+}
+
 #[test]
 fn text_box_characters_take_the_pitch_of_the_section_grid() {
     let lines = lines(Parts {
