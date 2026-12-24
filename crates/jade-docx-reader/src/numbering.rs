@@ -181,7 +181,52 @@ impl NumberingPart {
     pub fn from_xml(xml: &str) -> ParseResult<Self> {
         let mut part = Self::new();
         part.parse(xml)?;
+        part.resolve_list_style_links(xml);
         Ok(part)
+    }
+
+    /// An abstract definition with a `w:numStyleLink` has no levels of its own:
+    /// it takes those of the definition the list style names (`w:styleLink`).
+    fn resolve_list_style_links(&mut self, xml: &str) {
+        if !xml.contains("numStyleLink") {
+            return;
+        }
+        let mut reader = Reader::from_str(xml);
+        let mut current = None;
+        let (mut links, mut definitions) = (Vec::new(), HashMap::new());
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                    b"w:abstractNum" => {
+                        current = attr_value(e, b"w:abstractNumId").map(|id| id.into_owned());
+                    }
+                    name @ (b"w:numStyleLink" | b"w:styleLink") => {
+                        let style = attr_value(e, b"w:val").map(|style| style.into_owned());
+                        if let (Some(id), Some(style)) = (current.clone(), style) {
+                            if name == b"w:numStyleLink" {
+                                links.push((id, style));
+                            } else {
+                                definitions.insert(style, id);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        for (id, style) in links {
+            let levels = definitions
+                .get(&style)
+                .and_then(|definition| self.abstract_nums.get(definition))
+                .map(|definition| definition.levels.clone());
+            if let (Some(levels), Some(linked)) = (levels, self.abstract_nums.get_mut(&id)) {
+                if linked.levels.is_empty() {
+                    linked.levels = levels;
+                }
+            }
+        }
     }
 
     /// The `w:numPicBullet`s of a numbering part.
@@ -3181,6 +3226,20 @@ mod tests {
         assert_eq!(fonts.ascii.as_deref(), Some("A&B"));
         assert_eq!(fonts.east_asia.as_deref(), Some("&unknown;"));
         assert_eq!(part.numbering_instances["1"].overrides[&0].start, Some(0));
+    }
+
+    #[test]
+    fn a_list_style_link_takes_the_levels_of_the_linked_definition() {
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Alpha"/></w:abstractNum>
+            <w:abstractNum w:abstractNumId="1"><w:styleLink w:val="Alpha"/>
+            <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1)"/><w:pPr><w:ind w:left="960" w:hanging="960"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let level = part.get_level_info("2", 0).unwrap();
+        assert_eq!(level.lvl_text.as_deref(), Some("%1)"));
+        assert_eq!(level.indent.as_ref().unwrap().left, Some(48.0));
     }
 
     #[test]
