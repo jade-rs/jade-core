@@ -11391,6 +11391,8 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         .available_width_for_line(frame_available, 0)
         .max(1.0);
 
+    // Auto spacing of the characters that start a line: `(offset, gap)`.
+    let mut dropped_auto_space = Vec::new();
     let mut lines: Vec<WrappedLine> = Vec::new();
     let mut current_line: Vec<TextSegment> = Vec::new();
     let mut current_width = 0.0;
@@ -13104,9 +13106,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         candidate_auto_space_leading,
                         candidate_overflow,
                         effective_available - current_width,
-                        mac_punctuation_compression_enabled(paragraph_style),
+                        paragraph_style,
                         starts_text_run,
                     );
+                if candidate_overflow > WRAP_FIT_TOLERANCE_PX
+                    && !fits_with_mac_punctuation_squeeze
+                    && candidate_auto_space_leading > 0.0
+                {
+                    dropped_auto_space.push((grapheme_start_abs, candidate_auto_space_leading));
+                }
                 let fits_with_windows_punctuation_squeeze = candidate_overflow
                     > WRAP_FIT_TOLERANCE_PX
                     && !fits_with_justified_space_shrink
@@ -14186,6 +14194,16 @@ fn punctuation_side(cluster: &InlineCluster) -> Option<(&str, ScriptCategory, u6
     })
 }
 
+/// Before Word 2013 layout auto spaces only narrow to admit a character when
+/// punctuation may be compressed.
+fn mac_auto_spaces_narrow(style: &ParagraphStyle) -> bool {
+    mac_punctuation_compression_enabled(style)
+        || style
+            .east_asian_rules
+            .compatibility_mode
+            .is_none_or(|mode| mode >= 15)
+}
+
 /// Whether squeezing `clusters` (see [`MacSqueezeBudget`]) keeps a candidate
 /// that overflows by `overflow`, where `slack` is the room left without it.
 #[allow(clippy::too_many_arguments)]
@@ -14196,22 +14214,35 @@ fn mac_squeeze_admits(
     candidate_auto_space_leading: f64,
     overflow: f64,
     slack: f64,
-    punctuation: bool,
+    style: &ParagraphStyle,
     candidate_starts_run: bool,
 ) -> bool {
+    let punctuation = mac_punctuation_compression_enabled(style);
     let trailing_whitespace = clusters
         .iter()
         .rev()
         .take_while(|cluster| cluster.is_whitespace)
         .count();
     let characters = clusters.len() - trailing_whitespace;
-    // Pushed out, the candidate would leave the trailing spaces hanging and
-    // the line ending at its last character.
-    let bound = clusters[..clusters.len() - trailing_whitespace]
-        .iter()
-        .rev()
-        .take_while(|cluster| cluster.forbid_line_end)
-        .count();
+    // Pushed out, the candidate would take the number or word it belongs to
+    // with it and leave the trailing spaces hanging, the line ending at its
+    // last character.
+    let in_word = |text: &str| text.chars().all(char::is_alphanumeric) && text.is_ascii();
+    let word = if in_word(candidate.0) && trailing_whitespace == 0 {
+        clusters
+            .iter()
+            .rev()
+            .take_while(|cluster| in_word(&cluster.text))
+            .count()
+    } else {
+        0
+    };
+    let bound = word
+        + clusters[..characters - word]
+            .iter()
+            .rev()
+            .take_while(|cluster| cluster.forbid_line_end)
+            .count();
     let slack = slack
         + trailing_whitespace_width(clusters)
         + clusters
@@ -14219,6 +14250,15 @@ fn mac_squeeze_admits(
             .iter()
             .map(|cluster| cluster.width)
             .sum::<f64>();
+    // The auto space before that number or word is not one the line could
+    // stretch without it.
+    let word_auto_space = if !in_word(candidate.0) {
+        0.0
+    } else if word > 0 {
+        clusters[characters - word].auto_space_leading
+    } else {
+        candidate_auto_space_leading
+    };
     let characters = characters - bound;
     if characters == 0 || slack <= 0.0 {
         return false;
@@ -14240,11 +14280,16 @@ fn mac_squeeze_admits(
         0.0
     };
     let shrink = budget.shrink() - leading_blank;
+    if budget.punctuation_shrink <= 0.0 && !mac_auto_spaces_narrow(style) {
+        return false;
+    }
     if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
         return false;
     }
     let stretch = (characters - 1) as f64 * budget.east_asian_em * MAC_INTER_CHARACTER_STRETCH_EM
-        + budget.auto_space_stretch;
+        + (mac_squeeze_budget(&clusters[..characters], false).auto_space_stretch
+            - word_auto_space * MAC_AUTO_SPACE_STRETCH_SHARE)
+            .max(0.0);
     overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
 }
 
@@ -14254,7 +14299,7 @@ fn mac_squeeze_admits(
 fn mac_squeeze_keeps_last_character(
     clusters: &[InlineCluster],
     overflow: f64,
-    punctuation: bool,
+    style: &ParagraphStyle,
 ) -> bool {
     let content = clusters
         .iter()
@@ -14274,7 +14319,7 @@ fn mac_squeeze_keeps_last_character(
             last.auto_space_leading,
             overflow,
             last.width - overflow,
-            punctuation,
+            style,
             last.starts_text_run,
         )
 }
@@ -17091,7 +17136,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         && mac_squeeze_keeps_last_character(
                             &line.clusters,
                             width - trailing_whitespace_width(&line.clusters) - effective_available,
-                            mac_punctuation_compression_enabled(paragraph_style),
+                            paragraph_style,
                         )
                 };
             // So is a line Word for Windows narrows (`windows_squeeze_admits`).
@@ -27267,6 +27312,54 @@ mod tests {
         for width in &widths[2..widths.len() - 1] {
             assert!((width - 11.2).abs() < 0.1, "{widths:?}");
         }
+    }
+
+    /// Word for Mac 16.114 narrows auto spaces for one more character from
+    /// compatibility mode 15 on, or with `compressPunctuation`.
+    #[test]
+    fn mac_auto_spaces_admit_a_character_by_layout_and_compression() {
+        let first_line = |mode: u32, compress: bool, text: &str, right_edge: f64| {
+            let mut style = mac_punctuation_test_style();
+            if !compress {
+                style.east_asian_rules.character_spacing_control = None;
+            }
+            style.east_asian_rules.compatibility_mode = Some(mode);
+            wrap_text_into_lines(
+                &TestContext::new(10.0),
+                text,
+                &[make_run(text)],
+                0.0,
+                &style,
+                0,
+                right_edge,
+            )
+            .unwrap()[0]
+                .clusters
+                .len()
+        };
+        let text = "あ3い4う5え6おかきくけこ";
+        let natural = |count: usize| {
+            let style = mac_punctuation_test_style();
+            wrap_text_into_lines(
+                &TestContext::new(10.0),
+                text,
+                &[make_run(text)],
+                0.0,
+                &style,
+                0,
+                1000.0,
+            )
+            .unwrap()[0]
+                .clusters
+                .iter()
+                .take(count)
+                .map(|cluster| cluster.width)
+                .sum::<f64>()
+        };
+        let edge = natural(10) - 2.0 + WRAP_SAFETY_PX;
+        assert_eq!(first_line(15, false, text, edge), 10);
+        assert_eq!(first_line(14, false, text, edge), 9);
+        assert_eq!(first_line(14, true, text, edge), 10);
     }
 
     /// The spaces that start a justified line keep their width when it narrows.
