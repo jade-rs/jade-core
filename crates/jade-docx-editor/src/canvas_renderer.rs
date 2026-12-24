@@ -58696,6 +58696,7 @@ mod tests {
 
     mod cell_highlight_tests;
     mod decoration_histories;
+    mod enter_window_seek;
     mod float_seek_tests;
     mod float_wrap_witness_tests;
     mod note_host_flow_tests;

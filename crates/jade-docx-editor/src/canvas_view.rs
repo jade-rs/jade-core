@@ -12367,7 +12367,13 @@ impl OffscreenDocumentView {
                 );
                 // Wrap cache includes marker width and remains a tail invalidation for now.
                 renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
-                renderer.disable_seek_replay_once();
+                if lazy_mode {
+                    // The page start restores the counters its markers go on
+                    // from; without a usable one this walks from the start.
+                    renderer.prefer_visible_window_seek_once();
+                } else {
+                    renderer.disable_seek_replay_once();
+                }
             } else if !use_single_break_optimizations {
                 renderer.set_incremental_dirty_from(dirty_from);
                 // Preserve downstream render cache for multi-break inserts by shifting
@@ -12435,6 +12441,12 @@ impl OffscreenDocumentView {
                     split_at_end,
                     old_height,
                 );
+                if lazy_mode {
+                    // As for typing: resume at the first visible page, which
+                    // is never past the split paragraph, rather than walk
+                    // from the start of the document.
+                    renderer.prefer_visible_window_seek_once();
+                }
             }
 
             // Paragraph break can reflow content across subsequent pages.
