@@ -20594,6 +20594,7 @@ where
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && self.horizontal_float_wrap_cache.get(&document_rc)
             && floating_table_wrap::document_may_wrap_before_floating_tables(&document_rc);
+        self.page_drawing_wrap.forget_other_documents(&document_rc);
         self.floating_table_wrap =
             measure_floating_tables.then(floating_table_wrap::FloatingTableWrap::start_measurement);
         if measure_first || measure_floating_tables {
@@ -23202,6 +23203,7 @@ where
                         .map(|line| self.page_for_y(line.absolute_top) + 1);
                     if let Some(page) = page {
                         self.page_drawing_wrap.landed(body_element_index, page);
+                        self.stop_stale_page_drawing_pass();
                     }
                 }
                 if self.floating_table_wrap.is_some()
@@ -28649,7 +28651,10 @@ where
             // Word for Mac 16.118 gives it the height of an empty paragraph.
             let empty = Paragraph {
                 runs: Vec::new(),
-                ..paragraph.clone()
+                properties: paragraph.properties.clone(),
+                node_id: None,
+                comment_ranges: Vec::new(),
+                comment_markers: Vec::new(),
             };
             paragraph_style.empty_end_line_height_px = Some(points_to_px(
                 self.resolve_paragraph_line_height_points(&empty)?,
@@ -30039,6 +30044,7 @@ where
                     page_drawings,
                 );
             }
+            self.stop_stale_page_drawing_pass();
         }
         let owns_fixed_clearance = paragraph_float_exclusions
             .iter()
@@ -32476,6 +32482,14 @@ where
             ),
             proportional_sizing,
         ))
+    }
+
+    /// Ends a measuring pass on the page where a drawing's placement changed;
+    /// the next pass lays out what follows. The render entry restores the limit.
+    fn stop_stale_page_drawing_pass(&mut self) {
+        if self.page_drawing_wrap.is_stale() {
+            self.layout_page_limit = Some(self.current_page_number);
+        }
     }
 
     /// The run properties Word sizes a paragraph's only line by when the
@@ -38654,7 +38668,7 @@ where
                 // (16.118), a Western one on Windows.
                 let keeps_natural_width = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                    && !!paragraph_style.enable_line_break_rules;
+                    || !paragraph_style.enable_line_break_rules;
                 let extra_per_gap = if justify
                     && segment_count > 1
                     && justification_start == 0

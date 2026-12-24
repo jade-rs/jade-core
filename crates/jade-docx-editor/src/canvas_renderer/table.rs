@@ -18252,13 +18252,18 @@ fn split_prepared_row_for_available_height(
                 }
             }
             if let CellBlockKind::Table(table) = &block.kind {
-                if let Some((head, tail)) = split_nested_table_for_available_height(
+                // Below its anchor; the rest starts at the top of the cell.
+                let float_top = table.cell_float_origin.map_or(0.0, |(_, top)| top);
+                if let Some((head, mut tail)) = split_nested_table_for_available_height(
                     table,
-                    content_limit - consumed,
+                    content_limit - consumed - float_top,
                     (full_page_content_height - cell.padding.vertical() - 2.0 * cell.cell_spacing)
                         .max(0.0),
                     keep_after_spacing,
                 ) {
+                    if let Some((_, top)) = tail.cell_float_origin.as_mut() {
+                        *top = 0.0;
+                    }
                     let mut following = &cell.blocks[index + 1..];
                     let float_rewind = tail.cell_float_origin.and(following.split_first());
                     let float_rewind = float_rewind.map(|(rewind, rest)| {
@@ -18269,7 +18274,7 @@ fn split_prepared_row_for_available_height(
                         }
                     });
                     head_blocks.push(CellBlock {
-                        height: head.height,
+                        height: head.height + float_top,
                         kind: CellBlockKind::Table(head),
                         paragraph_indices: Vec::new(),
                         source_index: block.source_index,
@@ -20435,6 +20440,12 @@ fn refresh_prepared_row_text<P: Painter<Error: PainterError>>(
             let Some(fresh_block) = fresh_cell.blocks.get(block.source_index) else {
                 continue;
             };
+            // The text beside a floating table has a block of its own to get
+            // back to the table's top.
+            let element_index = fresh_cell.blocks[..block.source_index]
+                .iter()
+                .filter(|block| !matches!(block.kind, CellBlockKind::Spacing if block.height < 0.0))
+                .count();
             let start = match &block.kind {
                 CellBlockKind::Paragraph(paragraph) => paragraph.segment_start,
                 _ => 0,
@@ -20453,7 +20464,7 @@ fn refresh_prepared_row_text<P: Painter<Error: PainterError>>(
                         let source = row
                             .cells
                             .get(index)
-                            .and_then(|cell| cell.blocks.get(block.source_index));
+                            .and_then(|cell| cell.blocks.get(element_index));
                         let (left_inset, mut style) = match source {
                             Some(BodyElement::Paragraph(paragraph)) => {
                                 config.paragraph_style(paragraph)

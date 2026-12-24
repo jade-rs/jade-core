@@ -75,6 +75,19 @@ impl PageDrawingWrap {
         self.measuring && !self.changed
     }
 
+    /// Whether the running pass changed a placement.
+    pub(super) fn is_stale(&self) -> bool {
+        self.measuring && self.changed
+    }
+
+    /// Passes that run before [`Self::start`] must not see the pages of the
+    /// document before an edit.
+    pub(super) fn forget_other_documents(&mut self, document: &Rc<Document>) {
+        if !self.document.ptr_eq(&Rc::downgrade(document)) {
+            *self = Self::default();
+        }
+    }
+
     pub(super) fn exclusions(&self) -> impl Iterator<Item = PageFloatExclusion> + '_ {
         self.anchors.iter().flat_map(|anchor| {
             let bounds: &[FloatExclusion] = match &anchor.placement {

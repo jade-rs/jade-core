@@ -123,7 +123,20 @@ pub struct NumberingLevel {
     pub is_legal: bool,
 }
 
+/// The number a level without `w:start` begins at: 0 on Word for Mac, as
+/// ECMA-376 Part 1 §17.9.25 has it. Word for Windows is not measured and keeps
+/// counting from one.
+pub fn omitted_level_start() -> u32 {
+    let mac = crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Mac;
+    u32::from(!mac)
+}
+
 impl NumberingLevel {
+    fn first_value(&self) -> Option<u32> {
+        Some(self.start.unwrap_or_else(omitted_level_start))
+    }
+
     fn valid_restart(&self) -> Option<u32> {
         self.restart
             .filter(|restart| *restart <= self.ilvl && *restart <= 7)
@@ -432,8 +445,7 @@ impl NumberingPart {
                 if let Some(ilvl) = attr_value(e, b"w:ilvl") {
                     let level = NumberingLevel {
                         ilvl: ilvl.parse().unwrap_or(0),
-                        // An omitted w:start is 0 (ECMA-376 Part 1 §17.9.25).
-                        start: Some(0),
+                        start: None,
                         restart: None,
                         num_fmt: None,
                         lvl_text: None,
@@ -1147,7 +1159,7 @@ impl NumberingPart {
             }
         }
         self.abstract_level_info(num_id, level)
-            .and_then(|level| level.start)
+            .and_then(NumberingLevel::first_value)
     }
 
     fn abstract_level_info(&self, num_id: &str, level: u32) -> Option<&NumberingLevel> {
@@ -1675,7 +1687,9 @@ impl NumberingCounter {
                 // numbers it, and a label that names it shows the shared list.
                 if level_override.is_none_or(|value| value.start.is_none()) {
                     concrete[index] = Some(shared[index].unwrap_or_else(|| {
-                        abstract_level.and_then(|level| level.start).unwrap_or(1)
+                        abstract_level
+                            .and_then(NumberingLevel::first_value)
+                            .unwrap_or(1)
                     }));
                     shared[index] = concrete[index];
                 }
@@ -1767,7 +1781,7 @@ impl NumberingCounter {
                     match numbering {
                         Some(part) if shared.is_none() => part
                             .abstract_level_info(num_id, level)
-                            .and_then(|level| level.start),
+                            .and_then(NumberingLevel::first_value),
                         _ => start,
                     },
                 ),
@@ -3245,6 +3259,22 @@ mod tests {
             ["0.", "1.", ".", "I."]
         );
         set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut counter = NumberingCounter::new();
+        let mut label = |level: u32| {
+            counter.increment_with(
+                Some(&part),
+                "1",
+                "0",
+                level,
+                part.start_value("1", level),
+                part.has_start_override("1", level),
+            );
+            part.format_number("1", level, &counter)
+        };
+        assert_eq!(
+            [label(0), label(0), label(1), label(1)],
+            ["1.", "2.", "I.", "II."]
+        );
     }
 
     #[test]

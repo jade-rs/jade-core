@@ -47069,6 +47069,13 @@ impl WordDocument {
                 ),
             );
         }
+        let style_draws_line = child_mut(wsp, "wps:style")
+            .and_then(|style| child_mut(style, "a:lnRef"))
+            .is_some_and(|line| {
+                line.attributes
+                    .iter()
+                    .any(|attribute| attribute.name == "idx" && attribute.value != "0")
+            });
         let Some(sp_pr) = child_mut(wsp, "wps:spPr") else {
             return;
         };
@@ -47147,11 +47154,24 @@ impl WordDocument {
                 .width_px
                 .map(|width| (width.max(0.0) * EMU_PER_PX).round() as i64);
             let has_line = child_mut(sp_pr, "a:ln").is_some();
-            if !has_line
-                && (desired_color.is_some() || text_box.border.style == TextBoxBorderStyle::None)
-            {
+            // A shape that has no outline of its own or from its style needs
+            // none taken away.
+            let removes_line =
+                text_box.border.style == TextBoxBorderStyle::None && style_draws_line;
+            if !has_line && (desired_color.is_some() || removes_line) {
                 let line = doc.create_element("a:ln", Vec::new(), Vec::new());
-                sp_pr.children.push(XmlNode::Element(line));
+                let at = child_index(
+                    sp_pr,
+                    &[
+                        "a:effectLst",
+                        "a:effectDag",
+                        "a:scene3d",
+                        "a:sp3d",
+                        "a:extLst",
+                    ],
+                )
+                .unwrap_or(sp_pr.children.len());
+                sp_pr.children.insert(at, XmlNode::Element(line));
             }
             if let Some(line) = child_mut(sp_pr, "a:ln") {
                 if let Some(width_emu) = width_emu.filter(|width| *width > 0) {
@@ -58788,6 +58808,59 @@ mod tests {
         );
         assert!(document.contains("w14:textOutline"), "{document}");
         assert!(document.contains("<a:outerShdw"), "{document}");
+    }
+
+    /// Resizing a shape that has no outline writes none, and one its style
+    /// outlines gets its `a:ln` before the effects, where the schema has it.
+    #[test]
+    fn resizing_a_shape_keeps_its_outline_valid() {
+        use crate::commands::{
+            transform_object::TransformObjectCommand, CommandContext, CommandExecutor,
+        };
+        let resized = |style: &str, remove_outline: bool| {
+            let body = format!(
+                r#"<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="952500" cy="952500"/><wp:wrapNone/><wp:docPr id="3" name="Shape 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:effectLst/></wps:spPr>{style}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#
+            );
+            let data = object_docx(&body, "", &[]);
+            let mut word_doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("shape");
+            if remove_outline {
+                let text_box = word_doc.paragraph_mut(0).unwrap().runs[0].text_box.as_mut();
+                text_box.unwrap().border.style = TextBoxBorderStyle::None;
+            }
+            let transform = FloatingObjectTransform {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+                rotation_deg: 0.0,
+            };
+            let target = FloatingObjectTarget {
+                paragraph_index: 0,
+                run_index: 0,
+                kind: FloatingObjectKind::TextBox,
+            };
+            let mut selection = None;
+            let mut context = CommandContext::new(&mut word_doc, &mut selection);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(TransformObjectCommand::new(target, transform)),
+                    &mut context,
+                )
+                .expect("resize");
+            exported_document_xml(&word_doc)
+        };
+        let plain = resized("", false);
+        assert!(plain.contains(r#"cx="1905000""#), "{plain}");
+        assert!(!plain.contains("<a:ln"), "{plain}");
+        let styled = resized(
+            r#"<wps:style><a:lnRef idx="2"><a:srgbClr val="000000"/></a:lnRef></wps:style>"#,
+            true,
+        );
+        assert!(
+            styled.contains("<a:ln><a:noFill/></a:ln><a:effectLst/>"),
+            "{styled}"
+        );
     }
 
     #[test]

@@ -280,7 +280,7 @@ fn mac_table_floating_in_a_cell_breaks_across_pages() {
         let spacer = format!(
             r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{space}" w:lineRule="exact"/></w:pPr></w:p>"#
         );
-        let body = spacer + &table(&[cell.clone()], "");
+        let body = spacer + &table(std::slice::from_ref(&cell), "");
         let at = words(WordLayoutPlatform::Mac, 15, &body, "NOPAC");
         let Some(first) = (1..3).find(|&row| at[row].2 < at[row - 1].2) else {
             continue;

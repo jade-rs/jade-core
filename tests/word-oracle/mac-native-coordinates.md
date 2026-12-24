@@ -210,7 +210,7 @@ Lines and fonts:
 | Half-width voicing mark | A character of its own |
 | Fraction of a twip in a paragraph or page length | Dropped |
 | Scaled text (`w:w` other than 100) in a Yu face | Sizes its line by the face's OS/2 usWin box, not by its `hhea` one |
-| East Asian character missing in a registered face | Takes the line box of the face that draws it |
+| East Asian character missing in a registered face | Takes the line box of the face that draws it (measured with MS Mincho and circled Hangul alone) |
 | Multiple line spacing beside a tall list label | Multiplies the text's own line, not what the label adds to it |
 
 Line breaking:
@@ -277,7 +277,7 @@ Pages, lists and fields:
 | Paragraph that opens with page breaks | Its first-line or hanging indent is on the line after them |
 | Page break that opens a paragraph with text | Needs no room of its own, and space before and `w:keepNext` add none. The text keeps its space before on the new page below mode 15, and loses it in mode 15 |
 | `splitPgBreakAndParaMark` below mode 15 | The mark after a final page break is an empty line of the new page |
-| Hidden paragraph mark | Joins the paragraph to the next one. The joined paragraph has the properties of the last one; a style separator gives it the number and indents of the first. Hidden numbered paragraphs still count |
+| Hidden paragraph mark | Joins the paragraph to the next one. The joined paragraph has the properties of the last one; a style separator gives it the number and indents of the first. Its number is that of the first paragraph with text, if the last one is numbered too. Hidden numbered paragraphs still count |
 | Page background | Adds an empty paragraph to every header |
 | `printTwoOnOne` | `w:pgSz` is one page; landscape pages face each other |
 | Toggle property in a based-on chain | The nearest style decides |

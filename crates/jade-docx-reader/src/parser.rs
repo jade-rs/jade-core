@@ -3835,12 +3835,12 @@ impl DocumentParser {
                                     let value = String::from_utf8_lossy(&attr.value).to_string();
                                     match key {
                                         b"w:w" => {
-                                            if let Ok(v) = value.parse::<f32>() {
+                                            if let Some(v) = crate::styles::parse_twips(&value) {
                                                 page_settings.width = Some(v / 20.0);
                                             }
                                         }
                                         b"w:h" => {
-                                            if let Ok(v) = value.parse::<f32>() {
+                                            if let Some(v) = crate::styles::parse_twips(&value) {
                                                 page_settings.height = Some(v / 20.0);
                                             }
                                         }
@@ -3864,7 +3864,7 @@ impl DocumentParser {
                                 for attr in e.attributes().flatten() {
                                     let key = attr.key.as_ref();
                                     let value = String::from_utf8_lossy(&attr.value).to_string();
-                                    if let Ok(v) = value.parse::<f32>() {
+                                    if let Some(v) = crate::styles::parse_twips(&value) {
                                         match key {
                                             b"w:left" => page_settings.margin_left = Some(v / 20.0),
                                             b"w:right" => {
@@ -19032,6 +19032,20 @@ mod tests {
             .as_ref()
             .and_then(|p| p.border.as_ref())
             .is_some_and(BorderEdge::is_visible));
+    }
+
+    #[test]
+    fn page_lengths_drop_the_fraction_of_a_twip() {
+        let settings = parse_document_from_body(
+            r#"<w:sectPr><w:pgSz w:w="12000.9" w:h="16000.9"/><w:pgMar w:left="1440.9"/></w:sectPr>"#,
+        )
+        .page_settings
+        .expect("page settings");
+        assert_eq!(
+            (settings.width, settings.height),
+            (Some(600.0), Some(800.0))
+        );
+        assert_eq!(settings.margin_left, Some(72.0));
     }
 
     #[test]

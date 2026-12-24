@@ -1782,3 +1782,38 @@ fn scaled_yu_mincho_lines_are_as_tall_as_word_for_mac_sets_them() {
     assert!((plain - 14.33).abs() < 0.15, "{plain}");
     assert!((scaled - 16.73).abs() < 0.15, "{scaled}");
 }
+
+/// A long word set in two runs has no gap to widen: neither platform parts it
+/// between the runs.
+#[test]
+fn justified_line_without_a_gap_keeps_its_runs_together() {
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        let _platform = RestorePlatform::after_setting(platform);
+        let end_of_line = |alignment: &str| {
+            let run = |bold: &str, text: &str| {
+                format!(
+                    r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>{bold}<w:sz w:val="24"/></w:rPr><w:t>{text}</w:t></w:r>"#
+                )
+            };
+            let body = format!(
+                r#"<w:p><w:pPr><w:jc w:val="{alignment}"/></w:pPr>{}{}</w:p>{GRIDLESS_SECTION}"#,
+                run("", &"m".repeat(20)),
+                run("<w:b/>", &"w".repeat(80)),
+            );
+            let data = super::section_tests::build_docx_with_body(&body);
+            let document = futures::executor::block_on(crate::word_document::WordDocument::load(
+                &data,
+                &Options::default(),
+            ))
+            .expect("load");
+            ops(document.document.as_ref().expect("document"))
+                .iter()
+                .find_map(|op| match op {
+                    Op::FillText(text, x, _) if text.starts_with('w') => Some(*x),
+                    _ => None,
+                })
+                .expect("the second run")
+        };
+        assert!((end_of_line("both") - end_of_line("left")).abs() < 0.01);
+    }
+}

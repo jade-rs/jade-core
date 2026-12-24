@@ -4763,7 +4763,10 @@ pub fn digit_auto_space_with_balance(
     font_descriptor: &str,
     balance_single_byte_double_byte_width: bool,
 ) -> Option<crate::line_metrics::WordAutoSpace> {
-    (is_ascii_digit_grapheme(grapheme) || is_full_width_kana(grapheme))
+    (is_ascii_digit_grapheme(grapheme)
+        || is_full_width_kana(grapheme)
+            && crate::line_metrics::word_layout_platform()
+                == crate::line_metrics::WordLayoutPlatform::Mac)
         .then(|| {
             crate::line_metrics::word_auto_space_metrics_with_balance(
                 font_descriptor,
@@ -6356,8 +6359,7 @@ impl WrappedLine {
             == crate::line_metrics::WordLayoutPlatform::Mac;
         let has = |object: bool| {
             self.clusters.iter().any(|cluster| {
-                !cluster.sizes_no_line(mac)
-                    && !(mac && cluster.kind == InlineClusterKind::Tab)
+                !(cluster.sizes_no_line(mac) || mac && cluster.kind == InlineClusterKind::Tab)
                     && cluster.inline_object.is_some() == object
             })
         };
@@ -7288,7 +7290,7 @@ impl WrappedLine {
             {
                 continue;
             }
-            even[index] = mac_gap_widens_evenly(clusters, index, style);
+            even[index] = mac_gap_widens_evenly(clusters, index, em, style);
             if left.text == " " {
                 if before_2013 || !even[index] {
                     spaces[index] = mac_word_space(clusters, index, None, em, style).stretch;
@@ -11737,6 +11739,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     let mut snap_to_chars_cell_width_cache: FxHashMap<SnapToCharsCacheKey, f64> =
         FxHashMap::default();
     let mut font_vertical_metrics_cache: FxHashMap<u64, Option<(f64, f64)>> = FxHashMap::default();
+    let mut substitute_box_cache: FxHashMap<(u64, char), Option<(f64, f64)>> = FxHashMap::default();
     let mut pair_measure_cache = PairMeasureCache::default();
     let mut advance_state_across_runs = TextAdvanceState::default();
     let mut fit_group_end = 0;
@@ -11903,7 +11906,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             .properties
             .as_ref()
             .and_then(|props| props.text_scale);
-        let caches_font_box = script_line_size.is_none() && text_scale.is_none();
+        let caches_font_box = script_line_size.is_none()
+            && !(paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                && text_scale.is_some_and(|scale| scale != 100.0));
         let run_overflow_punctuation_set = word_overflow_punctuation_set(run_properties.as_deref())
             .or(hangs_windows_marks.then_some(WORD_OVERFLOW_PUNCT_JAPANESE))
             .map(|set| {
@@ -13512,6 +13517,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         candidate_width
                             - candidate_auto_space_leading
                             - computed.advance.kerning_adjustment,
+                        effective_available,
                         overflow_punctuation_set,
                         paragraph_style,
                         |marks| {
@@ -13627,7 +13633,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                                 + final_centred_blank(candidate_side, paragraph_style)
                                 + cell_hanging_half(candidate_side, paragraph_style)
                                 + mac_spaces_room(
-                                    &current_line_clusters,
+                                    &current_line_clusters
+                                        [after_last_tab(&current_line_clusters)..],
                                     Some(candidate_side),
                                     paragraph_style,
                                 )
@@ -13850,7 +13857,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     && paragraph_style.word_east_asian_font_line_box
                     && script == ScriptCategory::EastAsia
                     && script_line_size.is_none())
-                .then(|| ctx.measure_substitute_line_box(grapheme, font_desc))
+                .then(|| {
+                    *substitute_box_cache
+                        .entry((font_desc_hash, grapheme.chars().next()?))
+                        .or_insert_with(|| ctx.measure_substitute_line_box(grapheme, font_desc))
+                })
                 .flatten()
                 {
                     Some(metrics)
@@ -14568,6 +14579,17 @@ fn mac_auto_space_shrink(auto_space: f64) -> f64 {
     (auto_space * 0.5).max((twips * 0.5).ceil() / 15.0)
 }
 
+/// [`mac_squeeze_budget`] of a line: only the text after its last tab, whose
+/// first mark follows the tab and keeps its leading blank.
+fn mac_line_squeeze_budget(line: &[InlineCluster], punctuation: bool) -> MacSqueezeBudget {
+    let start = after_last_tab(line);
+    let mut budget = mac_squeeze_budget(&line[start..], punctuation);
+    if punctuation && start > 0 {
+        budget.punctuation_shrink -= line.get(start).map_or(0.0, line_start_centred_blank);
+    }
+    budget
+}
+
 /// [`MacSqueezeBudget`] of the gaps between the characters of `clusters`;
 /// punctuation blanks count only when `punctuation` (compressPunctuation).
 fn mac_squeeze_budget(clusters: &[InlineCluster], punctuation: bool) -> MacSqueezeBudget {
@@ -14699,7 +14721,13 @@ fn mac_word_space(
 /// that hold auto spacing or a space. With
 /// `w:balanceSingleByteDoubleByteWidth` a lone space between East Asian
 /// characters is one of them in mode 15.
-fn mac_gap_widens_evenly(clusters: &[InlineCluster], index: usize, style: &ParagraphStyle) -> bool {
+/// `em` is the [`mac_east_asian_em`] of `clusters`.
+fn mac_gap_widens_evenly(
+    clusters: &[InlineCluster],
+    index: usize,
+    em: f64,
+    style: &ParagraphStyle,
+) -> bool {
     let rules = &style.east_asian_rules;
     let before_2013 = rules.compatibility_mode.is_some_and(|mode| mode < 15);
     let text = |index: usize| {
@@ -14717,19 +14745,18 @@ fn mac_gap_widens_evenly(clusters: &[InlineCluster], index: usize, style: &Parag
     if right == " " {
         return is_non_whitespace_east_asian_grapheme(left);
     }
-    let em = mac_east_asian_em(clusters);
-    let judged = |cluster: &'_ InlineCluster| {
+    fn judged(cluster: &InlineCluster, em: f64) -> &str {
         let width = cluster
             .layout
             .as_ref()
             .map_or(cluster.width, |layout| layout.measured_glyph_width);
-        mac_justification_text(&cluster.text, width, em).to_owned()
-    };
+        mac_justification_text(&cluster.text, width, em)
+    }
     let (left, right) = match clusters.get(index..index + 2) {
-        Some([left, right]) => (judged(left), judged(right)),
-        _ => (left.to_owned(), right.to_owned()),
+        Some([left, right]) => (judged(left, em), judged(right, em)),
+        _ => (left, right),
     };
-    match justification_gap(style, &left, &right) {
+    match justification_gap(style, left, right) {
         Some(EastAsianJustificationGap::AutoSpace { .. }) => before_2013,
         Some(EastAsianJustificationGap::InterCharacter) => true,
         None => false,
@@ -14822,7 +14849,7 @@ fn mac_squeeze_budget_with(
     candidate_auto_space_leading: f64,
     punctuation: bool,
 ) -> MacSqueezeBudget {
-    let mut budget = mac_squeeze_budget(clusters, punctuation);
+    let mut budget = mac_line_squeeze_budget(clusters, punctuation);
     if let Some(last) = clusters.last() {
         budget.add_pair(
             last,
@@ -14863,11 +14890,13 @@ struct BoundMarks {
 impl BoundMarks {
     /// The marks at the start of `text`, the rest of the paragraph after an
     /// East Asian `candidate` of `cell` width. `overflow_set` lists the marks
-    /// that may hang and `advance` measures a prefix of `text`.
+    /// that may hang and `advance` measures a prefix of `text`. Marks wider
+    /// than `line_width` cannot follow on any line, so it stops there.
     fn after<E>(
         text: &str,
         candidate: &str,
         cell: f64,
+        line_width: f64,
         overflow_set: Option<&str>,
         style: &ParagraphStyle,
         mut advance: impl FnMut(&str) -> Result<f64, E>,
@@ -14883,6 +14912,9 @@ impl BoundMarks {
             end += mark.len();
             let width = advance(&text[..end])? - bound.width;
             bound.width += width;
+            if bound.width > line_width {
+                break;
+            }
             // `w:kern` has taken the blank between two marks already.
             let closed = blank_before && width < cell * 0.75;
             if blank_before && !closed {
@@ -15064,8 +15096,9 @@ fn mac_squeeze_admits(
     if overflow > shrink + WRAP_FIT_TOLERANCE_PX {
         return false;
     }
+    let kept_em = mac_east_asian_em(kept);
     let even_gaps = (0..kept.len().saturating_sub(1))
-        .filter(|&index| mac_gap_widens_evenly(kept, index, style))
+        .filter(|&index| mac_gap_widens_evenly(kept, index, kept_em, style))
         .count();
     let stretch = even_gaps as f64 * pitch * MAC_INTER_CHARACTER_STRETCH_EM
         + mac_squeeze_budget(kept, false).auto_space_shrink * 2.0
@@ -15573,14 +15606,8 @@ fn compress_mac_punctuation_on_completed_line(
         .iter()
         .rposition(|cluster| !cluster.is_whitespace)
         .map_or(start, |last| (last + 1).max(start));
-    let mut budget = mac_squeeze_budget(&line.clusters[start..content], punctuation);
+    let mut budget = mac_line_squeeze_budget(&line.clusters[..content], punctuation);
     budget.space_shrink = mac_spaces_room(&line.clusters[start..content], None, style).shrink;
-    if start > 0 {
-        budget.punctuation_shrink -= line
-            .clusters
-            .get(start)
-            .map_or(0.0, line_start_centred_blank);
-    }
     let capacity = budget.shrink();
     // A final mark that may hang (`、`, `。`, `）`…) is handled the way Word for
     // Mac 16.114 sets it (squeeze probes, scroll-offset-repro): its blank half
@@ -15710,8 +15737,7 @@ fn compress_mac_punctuation_on_completed_line(
     }
     // Word narrows the spaces first, then the punctuation, every blank by the
     // same share of what it can give, and only then the auto spacing
-    // (math.docx keeps the gaps around `8pt` while `、` and `。` narrow 4.58pt
-    // each).
+    // (math.docx keeps the gaps around `8pt` while `、` and `。` narrow).
     let space_capacity = budget.space_shrink;
     let space_fraction = if space_capacity > f64::EPSILON {
         (remaining / space_capacity).min(1.0)
@@ -16808,6 +16834,7 @@ fn windows_decimal_tab_leader_prefix_dots<C: LineWrapContext>(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_tab_leader<C: LineWrapContext>(
     ctx: &C,
     paragraph_style: &ParagraphStyle,
@@ -18218,7 +18245,8 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                     } else {
                         0.0
                     };
-                    let text = &line.clusters[after_last_tab(&line.clusters)..];
+                    let start = after_last_tab(&line.clusters);
+                    let text = &line.clusters[start..];
                     let content = text
                         .iter()
                         .rposition(|cluster| !cluster.is_whitespace)
@@ -18233,8 +18261,8 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         is_auto_space_boundary(paragraph_style, &last.text, next)
                     });
                     let last = last.and_then(punctuation_side);
-                    let squeeze = mac_squeeze_budget(
-                        &text[..content],
+                    let squeeze = mac_line_squeeze_budget(
+                        &line.clusters[..start + content],
                         mac_punctuation_compression_enabled(paragraph_style),
                     )
                     .shrink()
@@ -19235,8 +19263,10 @@ fn prevent_mid_word_breaks(
                 .is_some_and(|(i, c)| {
                     c.text == "-" && i > 0 && prev_line.clusters[i - 1].is_whitespace
                 });
-        let has_word_boundary = has_preceding_latin_break_opportunity(prev_line)
-            || windows_negative_number
+        let has_word_boundary = has_preceding_latin_break_opportunity(
+            prev_line,
+            paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac,
+        ) || windows_negative_number
             || (follows_east_asian_text(
                 prev_line,
                 paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac,
@@ -19379,7 +19409,7 @@ fn follows_east_asian_text(line: &WrappedLine, mac: bool) -> bool {
         .enumerate()
         .rev()
         .find(|(index, cluster)| {
-            !is_latin_word_cluster(line, *index) && !(mac && cluster.forbid_line_end)
+            !(is_latin_word_cluster(line, *index) || mac && cluster.forbid_line_end)
         })
         .is_some_and(|(_, cluster)| {
             !cluster.forbid_line_end && is_non_whitespace_east_asian_grapheme(&cluster.text)
@@ -19401,7 +19431,7 @@ fn split_latin_word_width(prev: &WrappedLine, next: &WrappedLine) -> f64 {
     head + tail
 }
 
-fn has_preceding_latin_break_opportunity(line: &WrappedLine) -> bool {
+fn has_preceding_latin_break_opportunity(line: &WrappedLine, mac: bool) -> bool {
     let mut saw_trailing_latin = false;
     for (index, cluster) in line.clusters.iter().enumerate().rev() {
         if is_latin_word_cluster(line, index) {
@@ -19425,7 +19455,9 @@ fn has_preceding_latin_break_opportunity(line: &WrappedLine) -> bool {
                     && index > 0
                     && !line.clusters[index - 1].text.is_empty()
                     && (is_latin_word_grapheme(&line.clusters[index - 1].text)
-                        || line.clusters[index - 1]
+                        // Measured on Word for Mac only.
+                        || mac
+                            && line.clusters[index - 1]
                                 .layout
                                 .as_ref()
                                 .is_some_and(|layout| layout.script == ScriptCategory::EastAsia)))
@@ -19488,7 +19520,9 @@ fn detach_remaining_split_latin_word(
                 && kept + moved <= available + WRAP_FIT_TOLERANCE_PX
         })
     };
-    if !has_preceding_latin_break_opportunity(current) && !ends_after_east_asian_text() {
+    if !has_preceding_latin_break_opportunity(current, mac_available.is_some())
+        && !ends_after_east_asian_text()
+    {
         return 0.0;
     }
 
@@ -29279,6 +29313,29 @@ mod tests {
     }
 
     #[test]
+    fn only_mac_ends_a_line_after_a_hyphen_that_follows_east_asian_text() {
+        let mut style = mac_punctuation_test_style();
+        style.alignment = "left".into();
+        assert_eq!(mac_first_line("ああ-abcdef", 65.0, &style), "ああ-");
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        assert_ne!(mac_first_line("ああ-abcdef", 65.0, &style), "ああ-");
+    }
+
+    /// Hand-made leaders are longer than any line.
+    #[test]
+    fn mac_long_run_of_marks_is_measured_no_further_than_a_line() {
+        let style = mac_punctuation_test_style();
+        let mut measured = 0;
+        let marks = "。".repeat(5000);
+        BoundMarks::after(&marks, "あ", 10.0, 100.0, None, &style, |prefix| {
+            measured += 1;
+            Ok::<_, ()>(prefix.chars().count() as f64 * 10.0)
+        })
+        .unwrap();
+        assert!(measured <= 11, "{measured}");
+    }
+
+    #[test]
     fn mac_text_without_a_language_hangs_its_marks_except_before_a_digit() {
         let mut style = mac_punctuation_test_style();
         style.east_asian_rules.character_spacing_control = None;
@@ -30297,8 +30354,9 @@ mod tests {
                 let layout = line.clusters[index].layout.as_mut().unwrap();
                 layout.measured_glyph_width = width;
             }
+            let gap_em = mac_east_asian_em(&line.clusters);
             let even: Vec<bool> = (0..5)
-                .map(|index| mac_gap_widens_evenly(&line.clusters, index, &style))
+                .map(|index| mac_gap_widens_evenly(&line.clusters, index, gap_em, &style))
                 .collect();
             assert_eq!(even, expected);
         }
@@ -37602,14 +37660,14 @@ mod tests {
         lines[0].clusters.push(InlineCluster::grapheme(
             7, 8, 10.0, "r", false, false, false,
         ));
-        assert!(has_preceding_latin_break_opportunity(&lines[0]));
+        assert!(has_preceding_latin_break_opportunity(&lines[0], false));
         let hyphen = lines[0]
             .clusters
             .iter_mut()
             .find(|c| c.text == "-")
             .unwrap();
         hyphen.forbid_line_end = true;
-        assert!(!has_preceding_latin_break_opportunity(&lines[0]));
+        assert!(!has_preceding_latin_break_opportunity(&lines[0], false));
     }
 
     /// Word for Mac 16.118 ends a line after a hyphen between digits or at the

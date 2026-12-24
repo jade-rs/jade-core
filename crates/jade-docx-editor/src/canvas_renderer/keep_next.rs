@@ -449,6 +449,7 @@ where
         measurer.document_keeps_contextual_spacing_in_tables =
             self.document_keeps_contextual_spacing_in_tables;
         measurer.document_splits_page_break_and_mark = self.document_splits_page_break_and_mark;
+        measurer.mac_space_before_follows_break = self.mac_space_before_follows_break;
         measurer.document_east_asian_rules = self.document_east_asian_rules.clone();
         measurer
             .contextual_suppress_before
