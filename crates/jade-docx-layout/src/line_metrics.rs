@@ -4837,8 +4837,9 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
 }
 
 /// The advance, in px, of a circled number in a run without the East Asian
-/// font hint whose high-ANSI face is Century. Century has no such glyph and
-/// Word for Mac 16.114 sets it in Cambria Math, 2459/2048 em wide.
+/// font hint whose high-ANSI face is Century, Times New Roman or Arial. Those
+/// have no such glyph and Word for Mac 16.114 sets it in Cambria Math,
+/// 2459/2048 em wide.
 #[inline]
 pub(crate) fn word_mac_circled_number_advance_px(
     grapheme: &str,
@@ -4849,8 +4850,11 @@ pub(crate) fn word_mac_circled_number_advance_px(
         return None;
     }
     let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
-    (family.trim_matches(['\'', '"']) == "Century")
-        .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
+    matches!(
+        family.trim_matches(['\'', '"']),
+        "Century" | "Times New Roman" | "Arial"
+    )
+    .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
 }
 
 /// Word for Mac supplies these advances independently of the substituted face.

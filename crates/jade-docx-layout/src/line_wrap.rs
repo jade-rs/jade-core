@@ -33736,7 +33736,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_circled_number_in_century_takes_cambria_math_advance() {
+    fn mac_circled_number_in_a_latin_face_takes_cambria_math_advance() {
         let ctx = TestContext::new(10.0);
         let width = |hint, family: &str, word_platform| {
             let paragraph = ParagraphStyle {
@@ -33772,8 +33772,10 @@ mod tests {
             width * 0.75
         };
         use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
-        let century = width(None, "Century", Mac);
-        assert!((century - 14.41).abs() < 0.01, "{century}");
+        for family in ["Century", "Times New Roman", "Arial"] {
+            let width = width(None, family, Mac);
+            assert!((width - 14.41).abs() < 0.01, "{family}: {width}");
+        }
         for other in [
             width(Some(FontHint::EastAsia), "Century", Mac),
             width(None, "MS Mincho", Mac),
