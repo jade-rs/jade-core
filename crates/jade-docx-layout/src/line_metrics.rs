@@ -4131,8 +4131,9 @@ const MAC_SYNTHETIC_BOLD_EM: f64 = 0.02;
 
 /// Extra advance, in px, that Word for Mac gives a glyph it emboldens itself:
 /// 1/50 em for a bold run in a face without a bold style (Yu Mincho, MS
-/// Mincho, MS Gothic, Yu Gothic Light and Century, which Word for Mac ships without one, and
-/// Arial Unicode MS, whose bold 12pt kanji Word for Mac 16.114 sets at 12.24pt).
+/// Mincho, MS Gothic, SimSun, Yu Gothic Light, Century and Nova Mono, which Word
+/// for Mac has without one, and Arial Unicode MS, whose bold 12pt kanji Word for
+/// Mac 16.114 sets at 12.24pt).
 /// Word for Mac 16.113 sets bold 10.5pt `第1条（目的）` in either face at a
 /// 10.71pt pitch and the 16pt title at 16.32pt. Windows CJK uses the
 /// separate, smaller observed advance above; half cells retain their own policy.
@@ -4186,6 +4187,9 @@ pub fn word_synthetic_bold_extra_advance_px(font_descriptor: &str) -> f64 {
             | "游ゴシック Light"
             | "Yu Gothic Light"
             | "YuGothic-Light"
+            | "SimSun"
+            | "宋体"
+            | "Nova Mono"
     );
     if synthesized {
         f64::from(size_pt) * 96.0 / 72.0 * MAC_SYNTHETIC_BOLD_EM
@@ -8183,7 +8187,9 @@ mod tests {
     fn arial_unicode_bold_gets_synthetic_advance_on_mac() {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let bold = "bold 12.00pt 'Arial Unicode MS', 'Arial', sans-serif";
-        assert!((word_synthetic_bold_extra_advance_px(bold) - 0.32).abs() < 1e-9);
+        for bold in [bold, "bold 12.00pt 'SimSun'", "bold 12.00pt 'Nova Mono'"] {
+            assert!((word_synthetic_bold_extra_advance_px(bold) - 0.32).abs() < 1e-9);
+        }
         assert_eq!(
             word_synthetic_bold_extra_advance_px("12.00pt 'Arial Unicode MS'"),
             0.0
