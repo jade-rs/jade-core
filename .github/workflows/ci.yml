@@ -370,9 +370,10 @@ jobs:
         # GitHub runs explicit bash with -e -o pipefail. An earlier Python
         # assertion must fail the step even if a later command would pass.
         shell: bash
-    # A cold hosted Windows run needs about two hours to build the
-    # renderer and compare the expanded original Word corpus.
-    timeout-minutes: 150
+    # A hosted Windows run takes from an hour and a half to two and a half
+    # hours to build the renderer and compare the original Word corpus,
+    # depending on the runner it gets.
+    timeout-minutes: 210
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-word-baselines
       RUSTUP_TOOLCHAIN: stable
