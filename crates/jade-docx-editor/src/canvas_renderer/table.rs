@@ -9941,6 +9941,7 @@ where
                 base_top - baseline,
                 color.as_ref(),
                 None,
+                None,
             )?;
             if self.auxiliary_story_capture_mode.enabled() {
                 guides.push(CellRubyGuide { baseline, glyphs });
@@ -22960,6 +22961,13 @@ fn collect_paragraph_text_and_floats(
             let end = text.len();
             ParagraphStyle::record_field_result(&mut floats.field_results, run, start..end);
             let mut properties = run.properties.clone();
+            if let Some(ruby) = run
+                .field
+                .as_ref()
+                .and_then(|field| field.kind.base_kind().eq_overstrike_annotation())
+            {
+                properties.get_or_insert_with(Default::default).ruby = Some(Box::new(ruby));
+            }
             if let Some(kind @ crate::document::RunFieldKind::EqDistributed { .. }) =
                 run.field.as_ref().map(|field| &field.kind)
             {

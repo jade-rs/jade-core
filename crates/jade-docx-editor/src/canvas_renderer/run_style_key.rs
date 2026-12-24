@@ -126,7 +126,7 @@ pub(super) fn windows_key_impl<const INCLUDE_LANGUAGES: bool>(
             ruby.raise_half_points.hash(&mut hasher);
             ruby.fonts.hash(&mut hasher);
             format!("{:?}", ruby.guide_runs).hash(&mut hasher);
-            ruby.continuation.hash(&mut hasher);
+            (ruby.continuation, ruby.overstrike).hash(&mut hasher);
         }
         if let Some(border) = props.border.as_ref() {
             present |= 1 << 7;

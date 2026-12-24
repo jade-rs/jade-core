@@ -9953,6 +9953,7 @@ impl WordDocument {
                             }
                         }
                         crate::document::RunFieldKind::EqDistributed { text, .. }
+                        | crate::document::RunFieldKind::EqOverstrike { text, .. }
                         | crate::document::RunFieldKind::EqRuby { text, .. }
                         | crate::document::RunFieldKind::EqEnclosed { text, .. } => {
                             Self::push_header_text(

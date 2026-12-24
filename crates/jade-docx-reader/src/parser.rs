@@ -4135,6 +4135,7 @@ impl DocumentParser {
                                         fonts: pending.fonts.clone(),
                                         guide_runs: pending.guide_runs.clone(),
                                         continuation: index > 0,
+                                        overstrike: false,
                                     }));
                                 }
                             }
@@ -11110,6 +11111,7 @@ impl DocumentParser {
             "GOTOBUTTON" => Self::parse_gotobutton_field(&raw_tokens, name_idx),
             "EQ" => parse_eq_ruby_field(normalized)
                 .or_else(|| parse_eq_enclosed_field(normalized))
+                .or_else(|| parse_eq_overstrike_field(normalized))
                 .or_else(|| {
                     parse_eq_distributed_field(normalized)
                         .map(|(text, guide)| RunFieldKind::EqDistributed { text, guide })
@@ -11905,6 +11907,41 @@ fn parse_eq_enclosed_field(instr: &str) -> Option<RunFieldKind> {
         return None;
     };
     Some(RunFieldKind::EqEnclosed { text, enclosure })
+}
+
+/// Extracts an `EQ` overstrike of two plain strings:
+/// `EQ \o[\al|\ac|\ar|\ad](text,over)` (ECMA-376 §17.16.5.22). A blank second
+/// string of a distributed one is its guide ([`parse_eq_distributed_field`]).
+fn parse_eq_overstrike_field(instr: &str) -> Option<RunFieldKind> {
+    let (name, rest) = instr.trim().split_once(char::is_whitespace)?;
+    if !name.eq_ignore_ascii_case("EQ") {
+        return None;
+    }
+    let (switches, args) = rest.split_once('(')?;
+    let align = match switches.trim().to_ascii_lowercase().as_str() {
+        "\\o" | "\\o\\ac" => EqOverstrikeAlign::Center,
+        "\\o\\al" => EqOverstrikeAlign::Left,
+        "\\o\\ar" => EqOverstrikeAlign::Right,
+        "\\o\\ad" => EqOverstrikeAlign::Distribute,
+        _ => return None,
+    };
+    let (text, over) = args.trim_end().strip_suffix(')')?.split_once(',')?;
+    if [text, over]
+        .iter()
+        .any(|arg| arg.contains(['(', ')', ',', '\\', '"']))
+    {
+        return None;
+    }
+    let (text, over) = (
+        clean_eq_distributed_arg(text),
+        clean_eq_distributed_arg(over),
+    );
+    let over_is_guide = align == EqOverstrikeAlign::Distribute && over.trim().is_empty();
+    (!text.is_empty() && !over.is_empty() && !over_is_guide).then_some(RunFieldKind::EqOverstrike {
+        text,
+        over,
+        align,
+    })
 }
 
 fn find_matching_field_paren(text: &str) -> Option<usize> {
@@ -23803,6 +23840,38 @@ mod tests {
                 guide: String::new(),
             })
         );
+    }
+
+    #[test]
+    fn eq_overstrike_of_two_plain_strings_keeps_both() {
+        let overstrike = |align| {
+            Some(RunFieldKind::EqOverstrike {
+                text: "あい".into(),
+                over: "AB".into(),
+                align,
+            })
+        };
+        for (instruction, expected) in [
+            (
+                r"eq \o\ad(あい,AB)",
+                overstrike(EqOverstrikeAlign::Distribute),
+            ),
+            (r"EQ \o\al(あい, AB )", overstrike(EqOverstrikeAlign::Left)),
+            (r"EQ \o\ac(あい,AB)", overstrike(EqOverstrikeAlign::Center)),
+            (r"EQ \o\ar(あい,AB)", overstrike(EqOverstrikeAlign::Right)),
+            (r"EQ \o(あい,AB)", overstrike(EqOverstrikeAlign::Center)),
+            (r"EQ \o\ad(あい,　　　)", None),
+            (r"EQ \o\ac(あい,)", None),
+            (r"EQ \o\ac(あい,AB,C)", None),
+            (r"EQ \o\ac(あい,\s\up5(AB))", None),
+            (r"EQ \f(あい,AB)", None),
+        ] {
+            assert_eq!(
+                parse_eq_overstrike_field(instruction),
+                expected,
+                "{instruction}"
+            );
+        }
     }
 
     #[test]

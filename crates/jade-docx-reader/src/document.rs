@@ -2881,6 +2881,13 @@ pub enum RunFieldKind {
         text: String,
         guide: String,
     },
+    /// Two plain strings printed over each other on one baseline
+    /// (`EQ \o\ad(text,over)`, §17.16.5.22), in a box as wide as the wider.
+    EqOverstrike {
+        text: String,
+        over: String,
+        align: EqOverstrikeAlign,
+    },
     /// Word's 囲い文字: an `EQ` overstrike of an enclosure and a character
     /// (`EQ \o\ac(○,秘)`, §17.16.5.22), drawn one over the other.
     EqEnclosed {
@@ -2921,6 +2928,20 @@ pub enum RunFieldKind {
     },
 }
 
+/// How an `EQ \o` overstrike sets each string in its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EqOverstrikeAlign {
+    /// `\al`
+    Left,
+    /// `\ac`, and without a switch.
+    Center,
+    /// `\ar`
+    Right,
+    /// `\ad`: spread from edge to edge with equal gaps between characters.
+    Distribute,
+}
+
 impl RunFieldKind {
     /// Marks `properties` to spread an `EQ \o\ad` field's text over its guide.
     /// Word for Mac 16.114 keeps the characters at their own size, as
@@ -2951,6 +2972,27 @@ impl RunFieldKind {
             size_pt: size_half_points.map(|half_points| half_points as f32 / 2.0),
             align: align.clone(),
             raise_half_points: Some(raise_points * 2),
+            ..RubyAnnotation::default()
+        })
+    }
+
+    /// The second string of an `EQ` overstrike, as a guide on the baseline of
+    /// the first: Word sizes and aligns both as it does a ruby's.
+    pub fn eq_overstrike_annotation(&self) -> Option<RubyAnnotation> {
+        let Self::EqOverstrike { over, align, .. } = self else {
+            return None;
+        };
+        let align = match align {
+            EqOverstrikeAlign::Left => "left",
+            EqOverstrikeAlign::Center => "center",
+            EqOverstrikeAlign::Right => "right",
+            EqOverstrikeAlign::Distribute => "justify",
+        };
+        Some(RubyAnnotation {
+            text: over.clone(),
+            align: Some(align.to_string()),
+            raise_half_points: Some(0),
+            overstrike: true,
             ..RubyAnnotation::default()
         })
     }
@@ -7131,6 +7173,10 @@ pub struct RubyAnnotation {
     /// but only the run that starts it (`false`) draws the guide.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continuation: bool,
+    /// Render-time only: the guide is the second string of an `EQ` overstrike,
+    /// in the base's own formatting.
+    #[serde(skip)]
+    pub overstrike: bool,
 }
 
 /// Run-level fixed-width fit text property (`w:fitText`).

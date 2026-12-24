@@ -5609,14 +5609,31 @@ fn has_ink_strokes(image: &RunImage) -> bool {
     image.ink.as_ref().is_some_and(|ink| !ink.traces.is_empty())
 }
 
-fn eq_field_instruction(kind: &RunFieldKind) -> Option<&str> {
+/// The instruction of an `EQ` field drawn as math. Word for Mac's overstrikes
+/// of two strings are text.
+fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>> {
+    use crate::document::EqOverstrikeAlign;
+    use std::borrow::Cow;
+
     match kind {
         RunFieldKind::Unsupported { instruction } => {
             let trimmed = instruction.trim_start();
             trimmed
                 .get(..2)
                 .is_some_and(|name| name.eq_ignore_ascii_case("EQ"))
-                .then_some(instruction.as_str())
+                .then_some(Cow::Borrowed(instruction.as_str()))
+        }
+        RunFieldKind::EqOverstrike { text, over, align }
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows =>
+        {
+            let switch = match align {
+                EqOverstrikeAlign::Left => "al",
+                EqOverstrikeAlign::Center => "ac",
+                EqOverstrikeAlign::Right => "ar",
+                EqOverstrikeAlign::Distribute => return None,
+            };
+            Some(Cow::Owned(format!("EQ \\o\\{switch}({text},{over})")))
         }
         RunFieldKind::Locked { kind } => eq_field_instruction(kind),
         _ => None,
@@ -14483,6 +14500,7 @@ where
                             ruby.fonts.as_ref(),
                             format!("{:?}", ruby.guide_runs),
                             ruby.continuation,
+                            ruby.overstrike,
                         )
                     })
                     .hash(&mut hasher);
@@ -16422,7 +16440,7 @@ where
                     ruby.raise_half_points.hash(&mut hasher);
                     ruby.fonts.hash(&mut hasher);
                     format!("{:?}", ruby.guide_runs).hash(&mut hasher);
-                    ruby.continuation.hash(&mut hasher);
+                    (ruby.continuation, ruby.overstrike).hash(&mut hasher);
                 }
                 if let Some(border) = props.border.as_ref() {
                     style_presence |= 1 << 6;
@@ -16684,6 +16702,12 @@ where
                         text.hash(&mut hasher);
                         guide.hash(&mut hasher);
                         8
+                    }
+                    RunFieldKind::EqOverstrike { text, over, align } => {
+                        text.hash(&mut hasher);
+                        over.hash(&mut hasher);
+                        align.hash(&mut hasher);
+                        46
                     }
                     RunFieldKind::EqEnclosed { text, enclosure } => {
                         text.hash(&mut hasher);
@@ -27863,7 +27887,9 @@ where
                 .as_ref()
                 .filter(|_| field_code.is_none())
                 .and_then(|field| eq_field_instruction(&field.kind))
-                .and_then(jade_docx_layout::math_layout::eq_field::eq_field_elements)
+                .and_then(|instruction| {
+                    jade_docx_layout::math_layout::eq_field::eq_field_elements(&instruction)
+                })
             {
                 let start_pos = current_pos;
                 if debug_text.is_none() {
@@ -28234,6 +28260,23 @@ where
                             Some(&paragraph_style),
                         )?;
                     }
+                }
+                if let Some(kind @ RunFieldKind::EqOverstrike { over, .. }) =
+                    run.field.as_ref().map(|field| field.kind.base_kind())
+                {
+                    let ruby = kind.eq_overstrike_annotation();
+                    if paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    {
+                        self.apply_eq_distributed_text_scale(
+                            &mut effective_props,
+                            &segment,
+                            over,
+                            Some(&paragraph_style),
+                        )?;
+                    }
+                    Rc::make_mut(effective_props.get_or_insert_with(Rc::default)).ruby =
+                        ruby.map(Box::new);
                 }
                 // 囲い文字: the enclosure is drawn round the character.
                 if let Some(RunFieldKind::EqEnclosed { enclosure, .. }) =
@@ -39045,6 +39088,7 @@ where
                         guide_top_offset,
                         &base_color,
                         commands_out.as_deref_mut(),
+                        Some(paragraph_style),
                     )?;
                     self.capture_ruby_guide(
                         guide_baseline,
@@ -44912,6 +44956,7 @@ where
                                 .cmd_text_style(segment.properties.as_deref(), &style)
                                 .fill_color,
                             None,
+                            Some(&paragraph_style),
                         )?;
                         self.capture_ruby_guide(
                             guide_baseline,
@@ -48321,6 +48366,7 @@ where
                         raise_pt: annotation
                             .raise_half_points
                             .map(jade_docx_layout::ruby::ruby_raise_pt),
+                        overstrike: annotation.overstrike,
                         runs,
                     });
                 }
@@ -48489,7 +48535,7 @@ where
                 ruby.raise_half_points.hash(&mut hasher);
                 ruby.fonts.hash(&mut hasher);
                 format!("{:?}", ruby.guide_runs).hash(&mut hasher);
-                ruby.continuation.hash(&mut hasher);
+                (ruby.continuation, ruby.overstrike).hash(&mut hasher);
             } else {
                 Option::<String>::None.hash(&mut hasher);
             }
@@ -50772,10 +50818,13 @@ where
         top_offset: f64,
         base_color: &str,
         commands_out: Option<&mut Vec<DrawCommand>>,
+        paragraph_style: Option<&ParagraphStyle>,
     ) -> Result<(f64, Vec<RubyGuideGlyph>), JsValue> {
         if ruby.text.is_empty() {
             return Ok((baseline_y, Vec::new()));
         }
+        // An overstrike's second string takes the character grid as its first does.
+        let paragraph_style = paragraph_style.filter(|_| ruby.overstrike);
         let mut glyphs = Vec::new();
         let mut glyph_styles = Vec::new();
         let mut run_ranges = Vec::new();
@@ -50788,7 +50837,7 @@ where
             let style = self.apply_run_style(Some(&properties))?;
             let command_style = self.cmd_text_style(Some(&properties), &style);
             for grapheme in run.text.graphemes(true) {
-                let width = self.measure_text_with_spacing(grapheme, &style, None)?;
+                let width = self.measure_text_with_spacing(grapheme, &style, paragraph_style)?;
                 glyphs.push(RubyGuideGlyph {
                     text: grapheme.to_string(),
                     x: 0.0,
@@ -50806,6 +50855,10 @@ where
             segment_width - guide_width,
         );
         let mut x = segment_x + leading;
+        if ruby.overstrike {
+            // Cells pass the span from the first glyph, not from the box's edge.
+            x += (segment_width - guide_width).min(0.0);
+        }
         for glyph in &mut glyphs {
             glyph.x = x;
             x += glyph.width + gap;
@@ -56809,6 +56862,7 @@ where
                 field.resolved_value.clone()
             }
             RunFieldKind::EqDistributed { text, .. }
+            | RunFieldKind::EqOverstrike { text, .. }
             | RunFieldKind::EqRuby { text, .. }
             | RunFieldKind::EqEnclosed { text, .. } => Some(text.clone()),
             RunFieldKind::Hyperlink { .. } => field.cached_text.clone(),
@@ -58332,6 +58386,8 @@ struct ResolvedRuby {
     align: Option<Rc<str>>,
     /// Guide baseline above the base baseline (`w:hpsRaise`, whole points).
     raise_pt: Option<f32>,
+    /// [`RubyAnnotation::overstrike`].
+    overstrike: bool,
     /// Guide intervals with their independently resolved formatting.
     runs: Vec<ResolvedRubyRun>,
 }
@@ -75719,6 +75775,7 @@ mod tests {
                 -14.0,
                 "#000000",
                 Some(&mut commands),
+                None,
             )
             .unwrap();
         let painted: Vec<_> = painter
@@ -75824,6 +75881,7 @@ mod tests {
                     -14.0,
                     "#000000",
                     Some(&mut commands),
+                    None,
                 )
                 .unwrap();
             let strikes: Vec<_> = commands
@@ -75965,6 +76023,7 @@ mod tests {
                     -14.0,
                     "#000000",
                     Some(&mut commands),
+                    None,
                 )
                 .unwrap();
             let DrawCommand::Text { style, .. } = &commands[0] else {
@@ -76025,6 +76084,7 @@ mod tests {
                 -14.0,
                 "#000000",
                 Some(&mut commands),
+                None,
             )
             .unwrap();
         assert_eq!(glyphs.len(), 2);

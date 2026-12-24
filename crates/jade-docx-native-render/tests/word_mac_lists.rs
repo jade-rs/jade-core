@@ -605,6 +605,78 @@ fn an_eq_distributed_label_spreads_over_its_guide() {
     }
 }
 
+/// Both strings stand on the line's baseline at their own size, in a box as
+/// wide as the wider one, in the body and in a cell.
+#[test]
+fn an_eq_overstrike_draws_both_strings() {
+    let field = |align: &str, text: &str, over: &str| {
+        format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">eq \o\{align}({text},{over})</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>う</w:t></w:r></w:p>"#
+        )
+    };
+    let fields: String = ["ad", "al", "ac", "ar"]
+        .iter()
+        .map(|align| field(align, "あい", "かきくけ"))
+        .chain([field("ad", "かきくけ", "あい"), field("ad", "あ", "かき")])
+        .collect();
+    let lines = lines(Parts {
+        body: &(fields.clone() + &unstyled_table(&fields) + "<w:p/>"),
+        ..Parts::default()
+    });
+    assert_eq!(lines.len(), 12, "{:?}", texts(&lines));
+    let expected: [&[(&str, f64)]; 6] = [
+        &[("あ", 0.0), ("い", 30.0)],
+        &[("あ", 0.0), ("い", 10.0)],
+        &[("あ", 10.0), ("い", 20.0)],
+        &[("あ", 20.0), ("い", 30.0)],
+        &[("あ", 0.0), ("い", 30.0)],
+        &[("あ", 0.0)],
+    ];
+    for (index, line) in lines.iter().enumerate() {
+        let over: &[(&str, f64)] = &[("か", 0.0), ("き", 10.0), ("く", 20.0), ("け", 30.0)];
+        let over = if index % 6 == 5 { &over[..2] } else { over };
+        let end = [("う", 10.0 * over.len() as f64)];
+        let drawn = expected[index % 6].iter().chain(over).chain(&end);
+        assert_eq!(line.len(), drawn.clone().count(), "line {index}: {line:?}");
+        let left = line[0].1;
+        for (character, offset) in drawn {
+            let (_, x) = line.iter().find(|(text, _)| text == character).unwrap();
+            assert!(
+                (x - left - offset).abs() < 0.3,
+                "line {index} {character}: {} {offset}",
+                x - left
+            );
+        }
+    }
+}
+
+#[test]
+fn an_eq_overstrike_spaces_both_strings_on_a_character_grid() {
+    let field = |align: &str| {
+        format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">eq \o\{align}(あい,かきくけ)</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        )
+    };
+    let lines = lines(Parts {
+        body: &(field("ad") + &field("ar")),
+        grid: r#"<w:docGrid w:type="linesAndChars" w:linePitch="360" w:charSpace="8192"/>"#,
+        ..Parts::default()
+    });
+    for (line, base) in lines.iter().zip([[0.0, 36.0], [24.0, 36.0]]) {
+        let left = line[0].1;
+        let expected = ["か", "き", "く", "け"]
+            .into_iter()
+            .zip([0.0, 12.0, 24.0, 36.0]);
+        for (character, offset) in expected.chain(["あ", "い"].into_iter().zip(base)) {
+            let (_, x) = line.iter().find(|(text, _)| text == character).unwrap();
+            assert!(
+                (x - left - offset).abs() < 0.3,
+                "{character} {offset}: {line:?}"
+            );
+        }
+    }
+}
+
 fn unstyled_table(paragraphs: &str) -> String {
     format!(
         r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{paragraphs}</w:tc></w:tr></w:tbl>"#
