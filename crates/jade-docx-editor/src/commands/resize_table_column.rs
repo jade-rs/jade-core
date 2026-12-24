@@ -486,15 +486,22 @@ impl Command for ResizeTableColumnCommand {
                     ctx.document
                         .sync_table_layout(table_id, Some(TableLayoutMode::Fixed))
                         .map_err(|err| CommandError::Custom(err.to_string()))?;
-                    self.previous_table_width =
-                        resized_table_width(ctx.document, order, self.previous_rendered_width)
-                            .map(|(previous, width)| {
-                                ctx.document
-                                    .set_table_width(order, &width)
-                                    .map(|()| previous)
-                            })
-                            .transpose()
-                            .map_err(CommandError::Custom)?;
+                    // Widths set by value leave the table's own width, which has
+                    // a command of its own.
+                    let by_value =
+                        self.replacement_widths.is_some() && !self.preserve_rendered_widths;
+                    self.previous_table_width = (!by_value)
+                        .then(|| {
+                            resized_table_width(ctx.document, order, self.previous_rendered_width)
+                        })
+                        .flatten()
+                        .map(|(previous, width)| {
+                            ctx.document
+                                .set_table_width(order, &width)
+                                .map(|()| previous)
+                        })
+                        .transpose()
+                        .map_err(CommandError::Custom)?;
                 }
             }
             Ok(())
