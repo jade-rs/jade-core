@@ -806,3 +806,15 @@ fn text_box_characters_take_the_pitch_of_the_section_grid() {
     assert!((advance - 28.5).abs() < 0.1, "{advance}");
 }
 
+#[test]
+fn the_spaces_that_end_a_justified_line_do_not_grow() {
+    let lines = lines(Parts {
+        body: &paragraph(
+            &(width(60.0) + r#"<w:jc w:val="both"/>"#),
+            "aaaa aaaa  aaaaaaaaaa",
+        ),
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["aaaaaaaa", "aaaaaaaaaa"]);
+    assert_at(&lines[0], 7, 55.0);
+}

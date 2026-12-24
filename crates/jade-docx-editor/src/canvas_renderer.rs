@@ -35496,10 +35496,14 @@ where
                 // The space a line ends with takes no extra. A line that
                 // Word for Windows breaks after a hyphen or a dash ends with
                 // none: its last space is widened like the others.
-                if matches!(opportunities.last(), Some(&(last_segment, last_glyph))
+                while matches!(opportunities.last(), Some(&(last_segment, last_glyph))
                     if only_whitespace_from(last_segment, last_glyph + 1))
                 {
                     opportunities.pop();
+                    // Word for Mac leaves every space at the end as it is.
+                    if !mac {
+                        break;
+                    }
                 }
 
                 if opportunities.is_empty() {
