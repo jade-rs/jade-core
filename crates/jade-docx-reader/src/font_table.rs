@@ -183,19 +183,6 @@ impl FontTablePart {
         })
     }
 
-    /// The face Word for Mac 16.114 sets a missing face in: Yu Gothic for a
-    /// Shift JIS one, Cambria for the Latin text of another roman one.
-    pub fn mac_fallback_names(&self) -> impl Iterator<Item = (&str, &'static str)> {
-        self.fonts.iter().filter_map(|font| {
-            let fallback = match (font.charset.as_deref()?, font.family.as_deref()) {
-                ("80", _) => "Yu Gothic",
-                (_, Some("roman")) => "Cambria",
-                _ => return None,
-            };
-            Some((font.name.as_str(), fallback))
-        })
-    }
-
     /// Windows Word's measured missing-face candidates. Explicit alt names
     /// and known aliases retain precedence; an installed primary still wins.
     /// PANOSE-qualified designs need independent measurements.

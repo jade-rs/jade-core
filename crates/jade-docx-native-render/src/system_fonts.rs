@@ -562,9 +562,9 @@ fn collect_xml_families(xml: &str, font_table: bool, windows: bool, names: &mut 
                 names
                     .named
                     .extend(table.alt_names().map(|(_, alt)| alt.to_string()));
-                names
-                    .named
-                    .extend(table.mac_fallback_names().map(|(_, face)| face.to_string()));
+                if table.fonts.iter().any(|font| !font.name.is_ascii()) {
+                    names.named.insert("Yu Gothic".into());
+                }
             }
         }
     }

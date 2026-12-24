@@ -214,8 +214,7 @@ pub fn set_document_font_table(table: Option<&jade_docx_reader::FontTablePart>) 
     let pair = |(name, face): (&str, &str)| (name.to_string(), vec![face.to_string()]);
     let fallbacks: Vec<_> = match table {
         Some(table) if windows => table.windows_fallback_names().map(pair).collect(),
-        Some(table) => table.mac_fallback_names().map(pair).collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     set_document_font_substitutions(declared, fallbacks);
 }
@@ -1033,9 +1032,9 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
 
 /// The family Word for Mac 16.114 sets a missing face in, when it is not
 /// `requested`: the font table's `w:altName`, for a name that lists several
-/// families (`Times New Roman;Times;serif`) the slot's default, or the face of
-/// its character set. Neither platform's Word takes the first of the listed
-/// families.
+/// families (`Times New Roman;Times;serif`) the slot's default, or Yu Gothic for
+/// a Japanese name, whatever the font table says of the face. Neither
+/// platform's Word takes the first of the listed families.
 fn word_mac_substitute_family(requested: &str, east_asia: bool) -> Option<String> {
     use crate::line_metrics::{
         word_font_family_is_known, word_layout_platform, WordLayoutPlatform,
@@ -1076,17 +1075,7 @@ fn word_mac_substitute_family(requested: &str, east_asia: bool) -> Option<String
                 }
             })
         })
-        .or_else(|| {
-            DOCUMENT_FONT_FALLBACK_NAMES
-                .with(|registry| {
-                    let registry = registry.borrow();
-                    registry
-                        .get(&requested.to_ascii_lowercase())?
-                        .first()
-                        .cloned()
-                })
-                .filter(|name| !(east_asia && name == "Cambria"))
-        })
+        .or_else(|| (!requested.is_ascii()).then(|| "Yu Gothic".into()))
 }
 
 /// Faces measured to have Word for Mac draw kanji in MS Mincho when named by
@@ -2574,7 +2563,8 @@ mod tests {
             assert_eq!(first(resolved.latin_ascii_stack()), latin, "{requested}");
             assert_eq!(first(resolved.east_asia_stack()), east_asia, "{requested}");
         }
-        // Otherwise the font table's character set names the substitute.
+        // Otherwise a Japanese name asks for Yu Gothic, whatever character set
+        // and family the font table gives the face.
         let table = |name: &str, charset: &str, family: &str| {
             jade_docx_reader::FontTablePart::from_xml(&format!(
                 "<w:fonts xmlns:w='w'><w:font w:name='{name}'><w:charset w:val='{charset}'/><w:family w:val='{family}'/></w:font></w:fonts>"
@@ -2582,19 +2572,26 @@ mod tests {
             .unwrap()
         };
         for (name, charset, family, latin, east_asia) in [
-            ("Missing Face", "80", "roman", "Yu Gothic", "Yu Gothic"),
+            ("日本語書体", "80", "roman", "Yu Gothic", "Yu Gothic"),
+            ("日本語書体", "00", "roman", "Yu Gothic", "Yu Gothic"),
+            (
+                "游明朝体 ミディアム",
+                "01",
+                "roman",
+                "Yu Gothic",
+                "Yu Gothic",
+            ),
             (
                 "ヒラギノ角ゴ Pro W3",
-                "80",
+                "00",
                 "swiss",
                 "Yu Gothic",
                 "Yu Gothic",
             ),
-            ("Missing Face", "00", "roman", "Cambria", "Missing Face"),
             (
                 "Missing Face",
                 "00",
-                "swiss",
+                "roman",
                 "Missing Face",
                 "Missing Face",
             ),
