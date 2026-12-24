@@ -2472,10 +2472,21 @@ impl LayoutConfig {
                         .and_then(|props| props.spacing.as_ref()),
                 )
                 .map(points_to_px);
+            style.word_proportional_line_sizing =
+                jade_docx_layout::line_metrics::WordProportionalLineSizing::new(
+                    paragraph
+                        .properties
+                        .as_ref()
+                        .and_then(|props| props.spacing.as_ref()),
+                    false,
+                    true,
+                )
+                .filter(|sizing| sizing.multiple() > 0.0 && sizing.multiple() < 1.0);
         }
         // Explicit placement needs ascent/descent for Latin-only cells too.
         // This flag also keys the wrap cache's font-metric policy.
         style.word_east_asian_font_line_box |= style.exact_line_spacing
+            || style.word_proportional_line_sizing.is_some()
             || matches!(text_alignment, Some("top" | "center" | "bottom"))
             || paragraph.runs.iter().any(|run| {
                 run.properties
@@ -4435,19 +4446,11 @@ where
                     {
                         continue;
                     }
-                    let content_height = cells
-                        .iter()
-                        .enumerate()
-                        .filter(|(cell_index, cell)| {
-                            !cell.skip_render && !spans_merged_owner(&spans[row_index], *cell_index)
-                        })
-                        .map(|(_, cell)| cell.height)
-                        .fold(0.0_f64, f64::max);
-                    row_heights[row_index] = resolve_row_height(
-                        content_height,
+                    row_heights[row_index] = row_height_without_merge_owners(
+                        cells,
+                        &spans[row_index],
                         layout_config.line_height + 2.0 * padding_y,
                         &table.rows[row_index],
-                        cells,
                     );
                 }
                 merge_growth.clone_from(&row_heights);
@@ -4542,6 +4545,14 @@ where
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && first_visible_row.is_some_and(|index| table_row_keeps_with_next(&table.rows[index]));
+        self.table_drawing_limit = None;
+        if let Some(first) = first_visible_row.filter(|_| !table_floats(table)) {
+            self.clear_drawings_for_table(
+                (table_x, table_x + table_width),
+                row_heights[first],
+                row_heights.iter().sum(),
+            );
+        }
         if self.balance_log.is_some() {
             self.current_y += row_heights.iter().sum::<f64>();
             let balanced = BalanceTable::new(
@@ -11018,7 +11029,50 @@ where
         if self.pageless_mode || self.rendering_header_footer_story {
             self.page_height - self.margin_bottom
         } else {
-            self.effective_body_bottom()
+            self.table_drawing_limit
+                .filter(|&(page, _)| page == self.current_page_number)
+                .map_or(f64::INFINITY, |(_, top)| top)
+                .min(self.effective_body_bottom())
+        }
+    }
+
+    /// Word for Mac 16.114 starts a table that would run into a wrapped
+    /// drawing below it. Where not even the first row fits there, the rows
+    /// stop above the drawing and go on on the next page.
+    fn clear_drawings_for_table(
+        &mut self,
+        (left, right): (f64, f64),
+        first_row_height: f64,
+        height: f64,
+    ) {
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            || self.pageless_mode
+            || self.rendering_header_footer_story
+            || self.rendering_note_story
+        {
+            return;
+        }
+        let page_bottom = self.table_row_bottom_limit();
+        while let Some((top, bottom)) = self
+            .active_float_exclusions
+            .iter()
+            .filter(|entry| !entry.is_table && entry.page_number == self.current_page_number)
+            .map(|entry| &entry.bounds)
+            .filter(|bounds| {
+                bounds.top < (self.current_y + height).min(page_bottom)
+                    && bounds.bottom > self.current_y
+                    && bounds.left < right
+                    && bounds.right > left
+            })
+            .map(|bounds| (bounds.top, bounds.bottom))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            if bottom + first_row_height > page_bottom {
+                self.table_drawing_limit = Some((self.current_page_number, top));
+                return;
+            }
+            self.current_y = bottom;
         }
     }
 
@@ -11225,7 +11279,7 @@ where
         self.advance_page_offset(previous_page_height);
         let next_page = self.current_page_number + 1;
         self.apply_deferred_vertical_margins();
-        if windows_body_frame && !self.rendering_note_story {
+        if self.paragraph_frame_column.is_none() && !self.rendering_note_story {
             self.apply_mirrored_margins_for_page(next_page, None);
         }
         // `switch_host_page` releases a band-redraw clip left on the page we
@@ -16662,6 +16716,22 @@ fn row_starts_in_space(
         })
 }
 
+/// The height of a row by the cells that do not own a merge over more rows.
+fn row_height_without_merge_owners(
+    cells: &[PreparedCell],
+    row_spans: &[usize],
+    minimum: f64,
+    row: &TableRow,
+) -> f64 {
+    let content_height = cells
+        .iter()
+        .enumerate()
+        .filter(|(index, cell)| !cell.skip_render && !spans_merged_owner(row_spans, *index))
+        .map(|(_, cell)| cell.height)
+        .fold(0.0_f64, f64::max);
+    resolve_row_height(content_height, minimum, row, cells)
+}
+
 /// Word sizes the rows a `w:vMerge` owner spans from their other cells and
 /// adds only the part of the owner taller than all of them to the last row.
 fn grow_rows_for_vertical_merges(row_heights: &mut [f64], owners: &[(usize, usize, f64)]) {
@@ -17182,7 +17252,10 @@ fn add_border_extents_with(
     let merge_edges = spans
         .as_ref()
         .filter(|rows| mac && rows.iter().flatten().any(|&span| span > 1))
-        .map(|rows| vertical_merge_edges(prepared_rows, rows));
+        .map(|spans| {
+            let rows: Vec<&[PreparedCell]> = prepared_rows.iter().map(Vec::as_slice).collect();
+            vertical_merge_edges(&rows, spans)
+        });
     // The last visible row, the bottom border band it added and whether it grows.
     let mut previous: Option<(usize, f64, bool)> = None;
     for (index, (row, cells)) in table.rows.iter().zip(prepared_rows.iter_mut()).enumerate() {
@@ -17394,10 +17467,7 @@ pub(super) fn windows_float_may_wrap_before(table: &Table, mode: Option<u32>) ->
 /// its row (`Some(true)`: the owner of a span over more rows and every
 /// continuation but the last) or ends there (`Some(false)`: the last
 /// continuation); `None` for cells outside a merge.
-fn vertical_merge_edges(
-    rows: &[Vec<PreparedCell>],
-    spans: &[Vec<usize>],
-) -> Vec<Vec<Option<bool>>> {
+fn vertical_merge_edges(rows: &[&[PreparedCell]], spans: &[Vec<usize>]) -> Vec<Vec<Option<bool>>> {
     let mut edges: Vec<Vec<Option<bool>>> = rows.iter().map(|row| vec![None; row.len()]).collect();
     for (row_index, row) in rows.iter().enumerate() {
         for (cell_index, owner) in row.iter().enumerate() {
@@ -17421,6 +17491,23 @@ fn vertical_merge_edges(
     edges
 }
 
+/// The bottom border Word for Mac gives room to under a row holding part of a
+/// `w:vMerge` region: that of the cells ending there or, when every cell goes
+/// on below, the declared one.
+fn mac_bottom_border_with_vertical_merges(cells: &[PreparedCell], edges: &[Option<bool>]) -> f64 {
+    let edge = |index: usize| edges.get(index).copied().flatten();
+    let every_cell_goes_on = (0..cells.len()).all(|index| edge(index) == Some(true));
+    cells
+        .iter()
+        .enumerate()
+        .filter(|(index, cell)| match edge(*index) {
+            Some(continues) => !continues || every_cell_goes_on,
+            None => !cell.skip_render,
+        })
+        .map(|(_, cell)| cell.bottom_border_extent())
+        .fold(0.0_f64, f64::max)
+}
+
 /// Word for Mac's height of a row holding part of a `w:vMerge` region. The
 /// row ends where its tallest cell's bottom margin and bottom border end,
 /// less the widest bottom border in the row, and the next row's top border
@@ -17442,16 +17529,7 @@ fn mac_row_height_with_vertical_merges<'a>(
     if !(0..cells.len()).any(|index| edge(index).is_some()) {
         return None;
     }
-    let every_cell_goes_on = (0..cells.len()).all(|index| edge(index) == Some(true));
-    let drawn_bottom = cells
-        .iter()
-        .enumerate()
-        .filter(|(index, cell)| match edge(*index) {
-            Some(continues) => !continues || every_cell_goes_on,
-            None => !cell.skip_render,
-        })
-        .map(|(_, cell)| cell.bottom_border_extent())
-        .fold(0.0_f64, f64::max);
+    let drawn_bottom = mac_bottom_border_with_vertical_merges(cells, edges);
     let merged = cells
         .iter()
         .enumerate()
@@ -17678,6 +17756,11 @@ fn add_row_border_extents(
             cell.padding.top += inset;
             cell.height += inset;
             cell.page_top_inset = inset;
+        }
+    }
+    if !grows {
+        if let Some(edges) = merge_edges {
+            bottom = mac_bottom_border_with_vertical_merges(cells, edges);
         }
     }
     *first_visible = false;
@@ -18303,7 +18386,8 @@ fn split_nested_table_for_available_height(
     ))
 }
 
-/// Keep top-aligned horizontal paragraphs in the exact rows where they fit.
+/// Keep top-aligned horizontal paragraphs in the rows where they fit. Only an
+/// exact row can be shorter than its merged cell in the Windows layout.
 fn split_nested_exact_merge_owner(
     owner: &mut PreparedCell,
     span: usize,
@@ -18314,7 +18398,9 @@ fn split_nested_exact_merge_owner(
 ) -> Option<PreparedCell> {
     if owner.vertical_merge.as_deref() != Some("restart")
         || owner.span != span
-        || !owner.row_height_is_exact
+        || !(owner.row_height_is_exact
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
         || owner.vertical_align_share != 0.0
         || !cell_ink_projection_is_horizontal(owner.text_direction)
         || owner.blocks.iter().any(|block| {
@@ -22642,6 +22728,39 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
         total_height += row_height;
     }
 
+    // As in the body, a merged cell does not size its first row.
+    let mut merge_spans: Vec<Vec<usize>> = Vec::new();
+    let mut merge_edges: Vec<Vec<Option<bool>>> = Vec::new();
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+    {
+        let cells: Vec<&[PreparedCell]> = rows.iter().map(|row| row.cells.as_slice()).collect();
+        let spans = compute_vertical_merge_row_spans(&cells);
+        let owners = merged_cell_owners(&cells, &spans);
+        if !owners.is_empty() {
+            merge_edges = vertical_merge_edges(&cells, &spans);
+            let mut heights: Vec<f64> = rows.iter().map(|row| row.height).collect();
+            for (index, row) in rows.iter().enumerate() {
+                if !row.hidden
+                    && (0..row.cells.len()).any(|cell| spans_merged_owner(&spans[index], cell))
+                {
+                    heights[index] = row_height_without_merge_owners(
+                        &row.cells,
+                        &spans[index],
+                        config.line_height + 2.0 * config.padding_y,
+                        &table.rows[index],
+                    );
+                }
+            }
+            grow_rows_for_vertical_merges(&mut heights, &owners);
+            for (row, height) in rows.iter_mut().zip(heights) {
+                total_height += height - row.height;
+                row.height = height;
+            }
+            merge_spans = spans;
+        }
+    }
+
     let mut first_visible = true;
     let mut previous_row_grows = false;
     for boundary in 0..rows.len().saturating_sub(1) {
@@ -22665,8 +22784,8 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
                 &mut upper.height,
                 &mut first_visible,
                 &mut previous_row_grows,
-                None,
-                None,
+                merge_spans.get(boundary).map(Vec::as_slice),
+                merge_edges.get(boundary).map(Vec::as_slice),
                 true,
             );
             total_height += upper.height - previous_height;
@@ -22681,8 +22800,8 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
             &mut last.height,
             &mut first_visible,
             &mut previous_row_grows,
-            None,
-            None,
+            merge_spans.get(last.source_index).map(Vec::as_slice),
+            merge_edges.get(last.source_index).map(Vec::as_slice),
             true,
         );
         total_height += last.height - previous_height;

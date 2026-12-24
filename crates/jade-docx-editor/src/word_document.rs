@@ -2638,6 +2638,15 @@ struct MixedRunDrawing {
     unmodeled_vml: bool,
 }
 
+/// See [`WordDocument::background_header_stories`].
+#[derive(Clone)]
+pub(crate) struct BackgroundHeaderStories {
+    /// Follows the header the page has.
+    pub(crate) after_header: Rc<Body>,
+    /// Stands for the header of a page that has none.
+    pub(crate) without_header: Rc<Body>,
+}
+
 // Some header/footer editing helpers are consumed only by the visual editor.
 // The headless core intentionally compiles this implementation without those
 // callers, so retain the shared methods without treating them as dead code.
@@ -2672,6 +2681,39 @@ impl WordDocument {
             Some(section) => hf_reference_for_section(document, section, role, variant),
             None => document_wide_hf_reference(document, role, variant),
         }
+    }
+
+    /// The empty paragraphs Word for Mac lays out in the header for a page
+    /// background, or `None` for a document without one.
+    pub(crate) fn background_header_stories(&self) -> Option<BackgroundHeaderStories> {
+        self.document.as_ref()?.background_color.as_ref()?;
+        let styles = self.styles_part.as_ref();
+        let story = |style_ids: &[Option<&str>]| {
+            let mut elements = style_ids
+                .iter()
+                .map(|style_id| {
+                    BodyElement::from_paragraph(Paragraph {
+                        runs: Vec::new(),
+                        properties: Some(ParagraphProperties {
+                            style: style_id.map(Into::into),
+                            ..Default::default()
+                        }),
+                        node_id: None,
+                        comment_ranges: Vec::new(),
+                        comment_markers: Vec::new(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(styles) = styles {
+                Self::apply_style_paragraph_defaults_to_elements(&mut elements, styles, false);
+            }
+            Rc::new(Body { elements })
+        };
+        let header = styles.and_then(|styles| styles.resolve_paragraph_style_id("header"));
+        Some(BackgroundHeaderStories {
+            after_header: story(&[None]),
+            without_header: story(&[header, None]),
+        })
     }
 
     fn header_footer_body_for_reference(&self, relationship_id: &str) -> Option<Rc<Body>> {

@@ -437,6 +437,7 @@ where
         measurer.document_no_tab_hanging_indent = self.document_no_tab_hanging_indent;
         measurer.document_hyphenation = self.document_hyphenation;
         measurer.document_expands_shift_return = self.document_expands_shift_return;
+        measurer.document_numbering_tab_ignores_indent = self.document_numbering_tab_ignores_indent;
         measurer.document_underlines_trailing_spaces = self.document_underlines_trailing_spaces;
         measurer.document_html_auto_spacing = self.document_html_auto_spacing;
         measurer.document_aligns_tables_row_by_row = self.document_aligns_tables_row_by_row;

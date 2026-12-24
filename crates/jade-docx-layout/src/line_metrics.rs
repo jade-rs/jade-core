@@ -612,8 +612,8 @@ pub fn word_mac_shifted_script_size_pt(size_pt: f32, latin_ascii_stack: &str) ->
 /// (`mac-probes-20261030/word-mac-probe-vert-align`, 8–20pt) follows the
 /// face's OS/2 `ySuperscriptYOffset` and `ySubscriptYOffset`, kept to where
 /// the reduced glyphs still end inside the face's own ascent and descent:
-/// Century 0.257 and 0.066 and Yu Mincho 0.350 and 0.075, as their tables
-/// say; Calibri, whose table asks for 0.477 and 0.140, 0.333 and 0.094 (its
+/// Century 0.257 and 0.066, Cambria 0.246 and 0.076 and Yu Mincho 0.350 and
+/// 0.075, as their tables say; Calibri, whose table asks for 0.477 and 0.140, 0.333 and 0.094 (its
 /// 0.952 ascent and 0.269 descent less the 0.65 script). MS Mincho's table
 /// repeats its ascent and descent, and Word draws it 0.40 up and 0.11 down;
 /// MS PMincho shares its vertical metrics. Calibri's shares and MS Mincho's
@@ -624,6 +624,7 @@ pub fn word_mac_shifted_script_size_pt(size_pt: f32, latin_ascii_stack: &str) ->
 pub fn word_mac_script_baseline_offset_em(latin_ascii_stack: &str, superscript: bool) -> f32 {
     let (raise, lower) = match word_mac_script_face(latin_ascii_stack) {
         Some(MacScriptFace::Century) => (0.257, 0.066),
+        Some(MacScriptFace::Cambria) => (0.246, 0.076),
         Some(MacScriptFace::Calibri) => (0.333, 0.094),
         Some(MacScriptFace::YuMincho) => (0.350, 0.075),
         Some(MacScriptFace::MsMincho) => (0.40, 0.11),
@@ -640,6 +641,7 @@ pub fn word_mac_script_baseline_offset_em(latin_ascii_stack: &str, superscript: 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MacScriptFace {
     Century,
+    Cambria,
     Calibri,
     YuMincho,
     MsMincho,
@@ -656,6 +658,7 @@ fn word_mac_script_face(latin_ascii_stack: &str) -> Option<MacScriptFace> {
         .to_ascii_lowercase();
     match family.as_str() {
         "century" => Some(MacScriptFace::Century),
+        "cambria" => Some(MacScriptFace::Cambria),
         "calibri" => Some(MacScriptFace::Calibri),
         "yu mincho" | "yumincho" | "游明朝" => Some(MacScriptFace::YuMincho),
         "ms mincho" | "ms pmincho" | "ＭＳ 明朝" | "ＭＳ明朝" | "ms 明朝" | "ＭＳ Ｐ明朝"
@@ -1622,6 +1625,42 @@ pub(crate) fn word_windows_scaled_advance_px(
         units = units.round();
     }
     Some((units * width / average + 0.5 + 1e-9).floor() * em_px / UNITS_PER_EM)
+}
+
+/// Whether the requested face is MS PMincho, MS PGothic or Meiryo UI, which
+/// set kana and marks at their own widths. Meiryo is not one of them.
+pub(crate) fn is_proportional_japanese_face(font_descriptor: &str) -> bool {
+    split_font_descriptor(font_descriptor).is_some_and(|(_, family)| {
+        matches!(
+            family.trim_matches(['\'', '"']),
+            "ＭＳ Ｐ明朝"
+                | "ＭＳＰ明朝"
+                | "MS PMincho"
+                | "ＭＳ Ｐゴシック"
+                | "ＭＳＰゴシック"
+                | "MS PGothic"
+                | "Meiryo UI"
+        )
+    })
+}
+
+/// The advance of a character of MS Mincho or MS Gothic at a character scale
+/// (`w:w`) in Word for Mac 16.114, which cuts the scale to a 128th: at 99% a
+/// 10pt character advances 9.84pt. Yu Mincho and Meiryo UI keep the scale.
+pub(crate) fn word_mac_scaled_advance_px(
+    descriptor: &str,
+    advance_px: f64,
+    scale: f64,
+) -> Option<f64> {
+    word_fixed_east_asian_em_px(descriptor)?;
+    let (_, family) = split_font_descriptor(descriptor)?;
+    if matches!(
+        metric_family_for_platform(family.trim_matches(['\'', '"'])),
+        "游明朝" | "Yu Mincho" | "YuMincho" | "YuMincho-Regular"
+    ) {
+        return None;
+    }
+    Some(advance_px * (scale * 128.0 + 1e-6).floor() / 128.0)
 }
 
 /// The average width used by Windows Word's compatibility-mode-14 mixed
@@ -5504,15 +5543,42 @@ pub fn text_uses_east_asian_font(text: &str) -> bool {
     })
 }
 
+/// Whether `text` is nothing but blanks that do not size a line beside other
+/// text. Word for Mac 16.114 leaves out only the space, the tab, the em, en,
+/// quarter-em and ideographic spaces and the zero-width space: a 20pt no-break,
+/// thin or hair space beside 10pt Times New Roman makes a 23pt line.
+#[inline]
+pub fn blank_text_sizes_no_line(text: &str, platform: WordLayoutPlatform) -> bool {
+    match platform {
+        WordLayoutPlatform::Windows => text.chars().all(char::is_whitespace),
+        WordLayoutPlatform::Mac => text.chars().all(|ch| match ch {
+            '\u{2002}' | '\u{2003}' | '\u{2005}' | '\u{200b}' | '\u{3000}' => true,
+            '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' => false,
+            ch => ch.is_whitespace(),
+        }),
+    }
+}
+
 /// Font slots used by a run, including neutral inline note rules. In East
 /// Asian documents those rules use the East Asian face's line box, even
 /// though they have no text glyphs; ordinary empty runs remain empty.
 #[inline]
 pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
-    if run.note_separator.is_none() {
-        return text_font_slots(&run.text);
+    let (mut latin, mut east_asian) = text_font_slots(&run.text);
+    if !run.text.is_ascii() && word_layout_platform() == WordLayoutPlatform::Mac {
+        let mut buffer = [0_u8; 4];
+        for ch in run.text.chars().filter(|ch| ch.is_whitespace()) {
+            let text = ch.encode_utf8(&mut buffer);
+            if !blank_text_sizes_no_line(text, WordLayoutPlatform::Mac) {
+                let script = crate::line_wrap::classify_script(text);
+                east_asian |= script == crate::line_wrap::ScriptCategory::EastAsia;
+                latin |= script != crate::line_wrap::ScriptCategory::EastAsia;
+            }
+        }
     }
-    let (latin, east_asian) = text_font_slots(&run.text);
+    if run.note_separator.is_none() {
+        return (latin, east_asian);
+    }
     (
         latin || !east_asian_document,
         east_asian || east_asian_document,
@@ -6966,6 +7032,7 @@ mod tests {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         for (stack, raise, lower) in [
             ("\"Century\", serif", 5.0, 1.5),
+            ("Cambria, serif", 5.0, 1.5),
             ("Calibri, sans-serif", 7.0, 2.0),
             ("\"Yu Mincho\", \"YuMincho\"", 7.0, 1.5),
             ("游明朝", 7.0, 1.5),
@@ -7297,6 +7364,27 @@ mod tests {
             resolve_line_height_points(10.5, None, Some(&cell), true, Some(600.0), None),
             resolve_line_height_points(10.5, None, None, true, Some(600.0), None),
         );
+    }
+
+    /// Word for Mac 16.114, 10pt: 9.84pt at 99%, 8.4375pt at 85%, 10.078pt at
+    /// 101%. Yu Mincho and Meiryo UI take the scale as it is.
+    #[test]
+    fn mac_cuts_the_character_scale_of_a_fixed_face_to_a_128th() {
+        for (scale, expected) in [(0.99, 9.84375), (0.85, 8.4375), (1.01, 10.078125)] {
+            for family in ["ＭＳ 明朝", "MS Gothic"] {
+                let advance = word_mac_scaled_advance_px(&format!("10pt '{family}'"), 10.0, scale);
+                assert!(
+                    (advance.unwrap() - expected).abs() < 1e-9,
+                    "{family} {scale}"
+                );
+            }
+            for family in ["游明朝", "Meiryo UI"] {
+                assert_eq!(
+                    word_mac_scaled_advance_px(&format!("10pt '{family}'"), 10.0, scale),
+                    None
+                );
+            }
+        }
     }
 
     #[test]

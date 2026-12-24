@@ -15,7 +15,7 @@ struct Inputs {
     fallback: f64,
     grid: Option<WordGridLineSizing>,
     proportional: Option<WordProportionalLineSizing>,
-    windows_empty_end_line_height_px: Option<f64>,
+    empty_end_line_height_px: Option<f64>,
     windows_empty_break_line_multiple: Option<f64>,
     windows_auto_line_sizing: Option<u64>,
     mark: Option<(f64, f64)>,
@@ -89,7 +89,7 @@ impl LineHeightPlanCache {
             fallback,
             grid: style.word_grid_line_sizing,
             proportional: style.word_proportional_line_sizing,
-            windows_empty_end_line_height_px: style.windows_empty_end_line_height_px,
+            empty_end_line_height_px: style.empty_end_line_height_px,
             windows_empty_break_line_multiple: style.windows_empty_break_line_multiple,
             windows_auto_line_sizing: style
                 .windows_auto_line_sizing
