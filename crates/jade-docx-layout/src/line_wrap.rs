@@ -346,9 +346,9 @@ pub struct ParagraphStyle {
     /// A justified line that ends in a manual line break is spread like any
     /// other: Word does so unless the document sets `doNotExpandShiftReturn`.
     pub expand_lines_ending_in_breaks: bool,
-    /// The paragraph stands in a table cell, where Word for Windows aligns
-    /// every line on a lone decimal tab stop (`cell_decimal_stop_px`) and Word
-    /// for Mac hangs no punctuation.
+    /// The paragraph stands in a table cell, where Word aligns every line on a
+    /// lone decimal tab stop (`cell_decimal_stop_px`) and Word for Mac hangs no
+    /// punctuation.
     pub in_table_cell: bool,
     pub east_asian_rules: EastAsianLineBreakingRules,
     pub enable_line_break_rules: bool,
@@ -1082,10 +1082,11 @@ impl ParagraphStyle {
             .flatten()
     }
 
-    /// The decimal stop on which Word for Windows aligns the lines of a table
-    /// cell without a tab character, from the paragraph's indented base. Word
-    /// 16.0.19127.20936 does so only when that stop is the paragraph's single
-    /// custom one: a second stop of any kind, even a bar, turns it off.
+    /// The decimal stop on which Word aligns the lines of a table cell without a
+    /// tab character, from the paragraph's indented base. Word for Windows
+    /// 16.0.19127.20936 and Word for Mac 16.114 do so only when that stop is the
+    /// paragraph's single custom one: a second stop of any kind, even a bar,
+    /// turns it off.
     fn cell_decimal_stop_px(&self) -> Option<f64> {
         if !self.in_table_cell {
             return None;
@@ -1093,9 +1094,7 @@ impl ParagraphStyle {
         let [stop] = self.tab_stops.as_slice() else {
             return None;
         };
-        (stop.alignment == TabAlignment::Decimal
-            && self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-            && !self.bidi)
+        (stop.alignment == TabAlignment::Decimal && !self.bidi)
             .then(|| self.tab_origin_offset + points_to_px(stop.position_pt))
     }
 
@@ -11490,9 +11489,10 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
             && paragraph_style.float_line_segments.is_empty()
             && paragraph_style.hyphenation.is_none()
             && text.contains('\t'));
-    let cell_decimal_stop = paragraph_style
-        .cell_decimal_stop_px()
-        .filter(|_| positional_tab_stops.is_none());
+    let cell_decimal_stop = paragraph_style.cell_decimal_stop_px().filter(|_| {
+        positional_tab_stops.is_none()
+            && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+    });
     // Count source tabs between successive offsets. Skipped run ranges still
     // contribute to the ordinal, as they do when scanning from the start.
     let (mut tab_offset, mut tab_ordinal) = (0, 0);
@@ -11798,14 +11798,15 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // Inflating a balanced-SBCS prefix can skip the next stop and
                 // move a fitting header segment onto another line on Windows.
                 let cursor_x = line_origin + current_width;
-                // A lone decimal stop already places the line of a table cell.
-                // Its first tab holds that distance until the line is complete
-                // (`align_lines_on_cell_decimal_stop`); no tab adds to it.
+                // On Windows a lone decimal stop already places the line of a
+                // table cell. Its first tab holds that distance until the line
+                // is complete (`align_lines_on_cell_decimal_stop`); no tab adds
+                // to it.
                 if let Some(stop) = cell_decimal_stop {
                     let gap = if current_line_tab_stops.is_empty()
                         && !is_end_alignment(&paragraph_style.alignment)
                     {
-                        (stop - current_line_indent - decimal_prefix(&current_line_clusters))
+                        (stop - current_line_indent - decimal_prefix(&current_line_clusters, false))
                             .min(current_available - current_width)
                             .max(0.0)
                     } else {
@@ -16108,16 +16109,21 @@ fn is_end_alignment(alignment: &str) -> bool {
 }
 
 /// Width of a cell line before its decimal point, after its first number when
-/// that has no point, or up to its first tab or its end.
-fn decimal_prefix(clusters: &[InlineCluster]) -> f64 {
+/// that has no point, or up to its first tab or its end. Word for Mac also
+/// counts fullwidth digits and the auto space after the number.
+fn decimal_prefix(clusters: &[InlineCluster], mac: bool) -> f64 {
     let mut width = 0.0;
     let mut number_end = None;
     for cluster in clusters {
-        let digit = cluster.text.bytes().all(|byte| byte.is_ascii_digit());
-        if cluster.kind == InlineClusterKind::Tab
-            || cluster.text == "."
-            || (number_end.is_some() && !digit && cluster.text != ",")
-        {
+        let digit = cluster
+            .text
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || mac && matches!(ch, '０'..='９'));
+        let after_number = number_end.is_some() && !digit && cluster.text != ",";
+        if cluster.kind == InlineClusterKind::Tab || cluster.text == "." || after_number {
+            if mac && after_number {
+                width += cluster.auto_space_leading;
+            }
             break;
         }
         width += cluster.width;
@@ -16128,10 +16134,11 @@ fn decimal_prefix(clusters: &[InlineCluster]) -> f64 {
     width
 }
 
-/// Word for Windows aligns every line of a table cell whose paragraph has one
-/// decimal stop and no other, with or without a tab character: the decimal
-/// point stands at the stop, as far as the text keeps inside the cell. The
-/// distance belongs to the line, which is then centred as a whole.
+/// Word aligns every line of a table cell whose paragraph has one decimal stop
+/// and no other: the decimal point stands at the stop, as far as the text keeps
+/// inside the cell. The distance belongs to the line, which is then centred as
+/// a whole. Word for Windows does so for a line with a tab character too; the
+/// lines of Word for Mac with one are left to their tabs.
 pub fn align_lines_on_cell_decimal_stop(
     lines: &mut [WrappedLine],
     max_width: f64,
@@ -16143,7 +16150,11 @@ pub fn align_lines_on_cell_decimal_stop(
     else {
         return;
     };
+    let mac = style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     for (index, line) in lines.iter_mut().enumerate() {
+        if mac && !line.tab_stops.is_empty() {
+            continue;
+        }
         let shift = if let Some(tab) = line
             .clusters
             .iter_mut()
@@ -16157,7 +16168,7 @@ pub fn align_lines_on_cell_decimal_stop(
             let indent = style.line_indent(index);
             let width: f64 = line.clusters.iter().map(|cluster| cluster.width).sum();
             let visible = width - trailing_whitespace_width(&line.clusters);
-            (stop - indent - decimal_prefix(&line.clusters))
+            (stop - indent - decimal_prefix(&line.clusters, mac))
                 .min(max_width - indent - style.right_indent - visible)
                 .max(0.0)
         };
@@ -16621,11 +16632,13 @@ fn measure_tab_segment<C: LineWrapContext>(
             // character after a digit (except grouping commas). Thus 12 EUR
             // anchors before its space, and 12/34.56 before its slash, even
             // though a point appears later. On Mac the first point takes
-            // precedence, and an integer anchors after its final digit.
+            // precedence, and an integer anchors at the character after it.
             let look_for_decimal = has_decimal_stop && decimal_prefix_width.is_none();
             let digit = look_for_decimal && grapheme.bytes().all(|byte| byte.is_ascii_digit());
+            let end_of_number =
+                look_for_decimal && numeric_prefix_width.is_some() && !digit && grapheme != ",";
+            let first_after_number = end_of_number && !numeric_prefix_ended;
             if look_for_decimal {
-                let end_of_number = numeric_prefix_width.is_some() && !digit && grapheme != ",";
                 if grapheme == "." || (windows && end_of_number) {
                     decimal_prefix_width = Some(width);
                 }
@@ -16832,6 +16845,13 @@ fn measure_tab_segment<C: LineWrapContext>(
             width += advance + fitted_gap;
             if digit && !numeric_prefix_ended {
                 numeric_prefix_width = Some(width);
+            } else if first_after_number && !windows {
+                // Word for Mac 16.114 counts the auto space after the number.
+                numeric_prefix_width = numeric_prefix_width.map(|prefix| {
+                    prefix
+                        + computed.advance.implicit_latin_gap
+                        + computed.advance.implicit_numeric_gap
+                });
             }
             update_text_advance_state(
                 &mut state,

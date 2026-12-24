@@ -795,6 +795,46 @@ fn a_final_mark_stays_inside_when_the_auto_spaces_make_room() {
     );
 }
 
+fn decimal_tab(alignment: &str) -> String {
+    format!(r#"<w:tabs><w:tab w:val="decimal" w:pos="1200"/></w:tabs><w:jc w:val="{alignment}"/>"#)
+}
+
+/// A cell whose paragraph has one decimal stop is aligned on it without a tab.
+/// The character after the number stands at the stop, behind the auto space.
+#[test]
+fn a_cell_aligns_its_text_on_its_only_decimal_stop() {
+    for (text, alignment, first) in [
+        ("123あ", "left", 42.5),
+        ("12.5", "left", 50.0),
+        ("(12)", "left", 45.0),
+        ("１２あ", "left", 40.0),
+        ("あ", "left", 50.0),
+        ("12345678901234", "left", 0.0),
+    ] {
+        let cell = unstyled_table(&paragraph(&decimal_tab(alignment), text));
+        let lines = lines(Parts {
+            body: &(cell + "<w:p/>"),
+            compat: &mode(15),
+            ..Parts::default()
+        });
+        assert_at(&lines[0], 0, first + 0.5);
+    }
+}
+
+#[test]
+fn a_decimal_tab_ends_at_the_character_after_the_number() {
+    let tabbed = format!(
+        "<w:p><w:pPr>{}</w:pPr><w:r><w:tab/><w:t>123あ</w:t></w:r></w:p>",
+        decimal_tab("left")
+    );
+    let lines = lines(Parts {
+        body: &tabbed,
+        ..Parts::default()
+    });
+    assert_at(&lines[0], 0, 42.5);
+    assert_at(&lines[0], 3, 60.0);
+}
+
 #[test]
 fn text_box_characters_take_the_pitch_of_the_section_grid() {
     let lines = lines(Parts {
