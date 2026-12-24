@@ -20747,25 +20747,28 @@ fn table_row_slot_scale(
     )
 }
 
-/// Exact-height merges wrap along their combined row height. Leave dynamic
-/// row heights to the normal row sizing path.
-fn exact_vertical_merge_height(
+/// Exact-height merges wrap along their combined row height, on Mac also
+/// those of at-least heights. Leave dynamic row heights to the normal row
+/// sizing path.
+fn vertical_merge_height(
     table: &Table,
     row: &TableRow,
     visible_index: usize,
     column: usize,
     span: usize,
 ) -> Option<f64> {
-    let exact_height = |row: &TableRow| {
+    let mac = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+    let authored_height = |row: &TableRow| {
         row.height
             .filter(|height| {
-                row.height_rule == Some(TableRowHeightRule::Exact)
+                (mac || row.height_rule == Some(TableRowHeightRule::Exact))
                     && height.is_finite()
                     && *height >= 0.0
             })
             .map(points_to_px)
     };
-    let mut height = exact_height(row)?;
+    let mut height = authored_height(row)?;
     // The style row index omits hidden rows. Find the source row only when
     // the visible index can no longer address it directly.
     let index = if table
@@ -20794,7 +20797,7 @@ fn exact_vertical_merge_height(
             break;
         }
         if !table_row_is_hidden(following) {
-            height += exact_height(following)?;
+            height += authored_height(following)?;
         }
     }
     height.is_finite().then_some(height)
@@ -21121,13 +21124,12 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             let vertical_text = cell
                 .text_direction
                 .is_some_and(direction_requires_vertical_stack);
-            let cell_height_hint = if vertical_text
-                && cell.vertical_merge.as_deref() == Some("restart")
-            {
-                exact_vertical_merge_height(table, row, row_index, start, span).or(row_height_hint)
-            } else {
-                row_height_hint
-            };
+            let cell_height_hint =
+                if vertical_text && cell.vertical_merge.as_deref() == Some("restart") {
+                    vertical_merge_height(table, row, row_index, start, span).or(row_height_hint)
+                } else {
+                    row_height_hint
+                };
             let text_direction_available_height = if vertical_text {
                 if windows_vertical_cell(cell.text_direction) {
                     cell_height_hint
@@ -30438,7 +30440,12 @@ mod tests {
         let text = "甲乙丙丁戊己";
         let paragraph =
             format!(r#"<w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#,);
-        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        // Word for Mac 16.118 also adds up heights that rows may exceed.
+        for (platform, rule) in [
+            (WordLayoutPlatform::Mac, r#" w:hRule="exact""#),
+            (WordLayoutPlatform::Mac, ""),
+            (WordLayoutPlatform::Windows, r#" w:hRule="exact""#),
+        ] {
             set_word_layout_platform(platform);
             for nested in [false, true] {
                 let render = |merged| {
@@ -30446,13 +30453,15 @@ mod tests {
                         (
                             300,
                             r#"<w:vMerge w:val="restart"/>"#,
-                            r#"<w:tr><w:trPr><w:trHeight w:val="1140" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"#,
+                            format!(
+                                r#"<w:tr><w:trPr><w:trHeight w:val="1140"{rule}/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"#
+                            ),
                         )
                     } else {
-                        (1440, "", "")
+                        (1440, "", String::new())
                     };
                     let table = format!(
-                        r#"<w:tbl><w:tblPr><w:tblW w:w="1600" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="1600"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="{height}" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/>{owner}<w:textDirection w:val="tbRlV"/></w:tcPr>{paragraph}</w:tc></w:tr>{continuation}</w:tbl>"#,
+                        r#"<w:tbl><w:tblPr><w:tblW w:w="1600" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="1600"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="{height}"{rule}/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1600" w:type="dxa"/>{owner}<w:textDirection w:val="tbRlV"/></w:tcPr>{paragraph}</w:tc></w:tr>{continuation}</w:tbl>"#,
                     );
                     let body = if nested {
                         format!(
