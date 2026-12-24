@@ -1718,7 +1718,12 @@ impl TableMathContext {
 /// A nested table or page-fragment spacing starts a new block band.
 fn cell_content_height(blocks: &[CellBlock], direction: Option<TextDirection>) -> f64 {
     if !direction.is_some_and(direction_requires_vertical_stack) {
-        return blocks.iter().map(|block| block.height).sum();
+        // A block with a negative height returns to the top of a floating table.
+        let mut bottom = 0.0_f64;
+        return blocks.iter().fold(0.0, |content, block| {
+            bottom += block.height;
+            content.max(bottom)
+        });
     }
     let mut height = 0.0;
     let mut paragraph_height: f64 = 0.0;
@@ -1861,6 +1866,9 @@ struct NestedTableLayout {
     line_height: f64,
     /// See [`windows_nested_border_halves`].
     border_halves: [f64; 2],
+    /// Where a table floating in its cell starts, from the cell's text edge
+    /// and the paragraph it is anchored to.
+    cell_float_origin: Option<(f64, f64)>,
 }
 
 /// A real table in a drawing's text story, prepared against its content box.
@@ -1894,6 +1902,7 @@ impl NestedTableLayout {
             margin_bottom,
             line_height: self.line_height,
             border_halves: self.border_halves,
+            cell_float_origin: self.cell_float_origin,
         }
     }
 
@@ -7370,7 +7379,11 @@ where
                         clip_guard = cell_clip(x_start, cell_width);
                     }
 
-                    let consumed = nested_height.max(block.height.max(line_height));
+                    let consumed = if nested_table.cell_float_origin.is_some() {
+                        block.height
+                    } else {
+                        nested_height.max(block.height.max(line_height))
+                    };
                     block_top += consumed;
                     consumed_height += consumed;
                 }
@@ -8705,24 +8718,28 @@ where
             return Ok(());
         }
         let page_margin_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
-        let table_x = compute_floating_table_x_in_frames(
-            self.margin_left,
-            page_margin_width,
-            self.page_width,
-            x_start,
-            available_width,
-            layout.width,
-            &layout.table,
-            self.current_page_number,
-        )
-        .unwrap_or_else(|| layout.x_in_cell(x_start, available_width));
+        let table_x = match layout.cell_float_origin {
+            Some((left, _)) => x_start + left,
+            None => compute_floating_table_x_in_frames(
+                self.margin_left,
+                page_margin_width,
+                self.page_width,
+                x_start,
+                available_width,
+                layout.width,
+                &layout.table,
+                self.current_page_number,
+            )
+            .unwrap_or_else(|| layout.x_in_cell(x_start, available_width)),
+        };
 
         let row_refs: Vec<&[PreparedCell]> =
             layout.rows.iter().map(|row| row.cells.as_slice()).collect();
         let row_spans = compute_vertical_merge_row_spans(&row_refs);
         let row_heights: Vec<f64> = layout.rows.iter().map(|row| row.height).collect();
         let column_count = layout.column_widths.len();
-        let mut y_top = y_start + layout.margin_top;
+        let float_top = layout.cell_float_origin.map_or(0.0, |(_, top)| top);
+        let mut y_top = y_start + float_top + layout.margin_top;
         for (row_index, row) in layout.rows.iter().enumerate() {
             if row.hidden {
                 continue;
@@ -10638,17 +10655,20 @@ where
 
         let is_floating_table = table_floats(&layout.table);
         let page_margin_width = (self.page_width - self.margin_left - self.margin_right).max(1.0);
-        let table_x = compute_floating_table_x_in_frames(
-            self.margin_left,
-            page_margin_width,
-            self.page_width,
-            x_start,
-            available_width,
-            layout.width,
-            &layout.table,
-            self.current_page_number,
-        )
-        .unwrap_or_else(|| layout.x_in_cell(x_start, available_width));
+        let table_x = match layout.cell_float_origin {
+            Some((left, _)) => x_start + left,
+            None => compute_floating_table_x_in_frames(
+                self.margin_left,
+                page_margin_width,
+                self.page_width,
+                x_start,
+                available_width,
+                layout.width,
+                &layout.table,
+                self.current_page_number,
+            )
+            .unwrap_or_else(|| layout.x_in_cell(x_start, available_width)),
+        };
 
         let order = layout.order.unwrap_or_else(|| {
             let order = self.table_counter;
@@ -10679,7 +10699,8 @@ where
             });
         let nested_column_count = layout.column_widths.len();
 
-        let logical_y = y_start + layout.margin_top;
+        let float_top = layout.cell_float_origin.map_or(0.0, |(_, top)| top);
+        let logical_y = y_start + float_top + layout.margin_top;
         let mut current_y = logical_y;
         let floating_table_frame = if is_floating_table {
             let margin_height = (self.page_height - self.margin_top - self.margin_bottom).max(0.0);
@@ -10697,6 +10718,7 @@ where
                 table_height,
                 &layout.table,
             )
+            .filter(|_| layout.cell_float_origin.is_none())
             .unwrap_or(logical_y);
             let prevents_overlap = layout
                 .table
@@ -18172,6 +18194,15 @@ fn split_prepared_row_for_available_height(
                         .max(0.0),
                     keep_after_spacing,
                 ) {
+                    let mut following = &cell.blocks[index + 1..];
+                    let float_rewind = tail.cell_float_origin.and(following.split_first());
+                    let float_rewind = float_rewind.map(|(rewind, rest)| {
+                        following = rest;
+                        CellBlock {
+                            height: -tail.height,
+                            ..rewind.clone()
+                        }
+                    });
                     head_blocks.push(CellBlock {
                         height: head.height,
                         kind: CellBlockKind::Table(head),
@@ -18184,7 +18215,8 @@ fn split_prepared_row_for_available_height(
                         paragraph_indices: Vec::new(),
                         source_index: block.source_index,
                     });
-                    tail_blocks.extend_from_slice(&cell.blocks[index + 1..]);
+                    tail_blocks.extend(float_rewind);
+                    tail_blocks.extend_from_slice(following);
                     break;
                 }
             }
@@ -21598,7 +21630,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                     BodyElement::Table(table) => {
                         previous_after = 0.0;
                         let nested_width = available_width.max(1.0);
-                        let nested_layout = layout_nested_table(
+                        let mut nested_layout = layout_nested_table(
                             wrap_context,
                             table.as_ref(),
                             nested_width,
@@ -21608,13 +21640,28 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 .nested
                                 .get(&(table.as_ref() as *const Table)),
                         )?;
-                        let height = nested_layout.height.max(config.line_height); // ensure measurable height
+                        let mut height = nested_layout.height.max(config.line_height); // ensure measurable height
+                        let anchor_top = blocks.iter().map(|block| block.height).sum::<f64>();
+                        let float_origin = float_wrap.anchor_table(&nested_layout, anchor_top);
+                        if let Some((_, top)) = float_origin {
+                            nested_layout.cell_float_origin = float_origin;
+                            height += top;
+                        }
                         blocks.push(CellBlock {
                             source_index: 0,
                             kind: CellBlockKind::Table(nested_layout),
                             height,
                             paragraph_indices: Vec::new(),
                         });
+                        if float_origin.is_some() {
+                            // The text beside the table starts at its anchor.
+                            blocks.push(CellBlock {
+                                source_index: 0,
+                                kind: CellBlockKind::Spacing,
+                                height: -height,
+                                paragraph_indices: Vec::new(),
+                            });
+                        }
                     }
                     BodyElement::Math(math) => {
                         if let Some(context) = wrap_context.math.as_ref().filter(|_| {
@@ -21663,7 +21710,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
 
             let text_bottom = blocks.iter().map(|block| block.height).sum::<f64>();
             if let Some(last) = blocks.last_mut() {
-                last.height += (float_wrap.bottom() - text_bottom).max(0.0);
+                last.height += (float_wrap.drawing_bottom() - text_bottom).max(0.0);
             }
 
             if blocks.is_empty() && !contains_only_hidden_end_marker {
@@ -22824,6 +22871,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
 
     Ok(NestedTableLayout {
         border_halves,
+        cell_float_origin: None,
         table: Box::new(table.clone()),
         order: None,
         resize_geometry: autofit.filter(|_| windows_preferred_grid).map(|autofit| {
@@ -31534,6 +31582,7 @@ mod tests {
             margin_bottom: 0.0,
             line_height: 12.0,
             border_halves: [0.0; 2],
+            cell_float_origin: None,
         }
     }
 

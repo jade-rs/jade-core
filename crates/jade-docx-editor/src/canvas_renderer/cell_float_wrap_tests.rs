@@ -217,6 +217,84 @@ fn mac_row_holds_the_box_its_text_wraps_around() {
     assert!((below[1].2 - y - 30.0 - pitch).abs() < 0.1, "{below:?}");
 }
 
+/// A 100pt table of three 20pt rows with 1pt rules, floating in its cell.
+fn floating_table(position: &str) -> String {
+    let border = |side: &str| format!(r#"<w:{side} w:val="single" w:sz="8"/>"#);
+    let rows = ["Nxx", "Oxx", "Pxx"].map(|text| {
+        format!(r#"<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr>"#, paragraph(text))
+    });
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="text" {position}/><w:tblW w:w="2000" w:type="dxa"/><w:tblBorders>{}{}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>{}</w:tbl>"#,
+        border("left"),
+        border("right"),
+        rows.concat()
+    )
+}
+
+/// Word for Mac 16.118 counts the position from the cell's text edges whatever
+/// `w:horzAnchor` names, and runs the cell's text beside the table.
+#[test]
+fn mac_cell_text_runs_beside_a_table_floating_in_the_cell() {
+    let (x, y, pitch) = plain(WordLayoutPlatform::Mac, 15);
+    let at = |cell: &str, marks: &str| {
+        words(
+            WordLayoutPlatform::Mac,
+            15,
+            &table(&[cell.into()], ""),
+            marks,
+        )
+    };
+    for anchor in ["margin", "page", "text"] {
+        for (align, left) in [("left", 1.0), ("center", 40.85), ("right", 80.7)] {
+            let position = format!(r#"w:horzAnchor="{anchor}" w:tblpXSpec="{align}""#);
+            let placed = at(&(floating_table(&position) + &paragraph("Axx")), "N");
+            assert!(
+                (placed[0].1 - x - left).abs() < 0.1,
+                "{anchor} {align}: {placed:?}"
+            );
+        }
+    }
+    let right = floating_table(r#"w:horzAnchor="margin" w:tblpXSpec="right""#);
+    let beside = at(
+        &(right.clone() + &paragraph("Axx") + &paragraph("Bxx")),
+        "ABZ",
+    );
+    assert_eq!((beside[0].1, beside[0].2), (x, y), "{beside:?}");
+    assert!((beside[1].2 - y - pitch).abs() < 0.1, "{beside:?}");
+    // The row holds the table.
+    assert!((beside[2].2 - y - 60.0).abs() < 1.1, "{beside:?}");
+    let longer = right + &paragraph("Axx").repeat(8);
+    let after = at(&longer, "Z");
+    assert!((after[0].2 - y - 8.0 * pitch).abs() < 0.1, "{after:?}");
+}
+
+/// The rows of such a table that fit stay on the page, and the text goes with
+/// the rest.
+#[test]
+fn mac_table_floating_in_a_cell_breaks_across_pages() {
+    let (.., pitch) = plain(WordLayoutPlatform::Mac, 15);
+    let nested = floating_table(r#"w:horzAnchor="margin" w:tblpXSpec="right""#);
+    let cell = nested + &["Axx", "Bxx", "Cxx"].map(paragraph).concat();
+    let mut broken = 0;
+    for space in (11_400..12_900).step_by(100) {
+        let spacer = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{space}" w:lineRule="exact"/></w:pPr></w:p>"#
+        );
+        let body = spacer + &table(&[cell.clone()], "");
+        let at = words(WordLayoutPlatform::Mac, 15, &body, "NOPAC");
+        let Some(first) = (1..3).find(|&row| at[row].2 < at[row - 1].2) else {
+            continue;
+        };
+        broken += 1;
+        assert!((at[3].2 - at[first].2).abs() < 3.0, "{space}: {at:?}");
+        assert!(
+            (at[4].2 - at[3].2 - 2.0 * pitch).abs() < 0.1,
+            "{space}: {at:?}"
+        );
+    }
+    assert!(broken > 0, "the table never broke");
+}
+
 #[test]
 fn mac_page_break_keeps_the_parts_of_a_line_beside_a_box_together() {
     let cell = boxed(&square("bothSides"), CENTER, (40, 20), 0, WORDS);

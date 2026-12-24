@@ -1,4 +1,5 @@
-//! Text of a table cell wraps around the drawings anchored in that cell.
+//! Text of a table cell wraps around the drawings and tables anchored in
+//! that cell.
 //!
 //! Word for Mac 16.114 does so alike in body, header and footer tables, and
 //! makes the row hold the drawings.
@@ -24,6 +25,8 @@ struct Obstacle {
     side: WrapTextSide,
     /// Compatibility mode below 15 (Word 2013).
     legacy: bool,
+    /// A table holds its own height in the cell; a drawing does not.
+    table: bool,
 }
 
 impl Obstacle {
@@ -136,8 +139,65 @@ impl CellFloatWrap {
                     WrapTextSide::BothSides
                 },
                 legacy: compatibility_mode.is_some_and(|mode| mode < 15),
+                table: false,
             });
         }
+    }
+
+    /// Places a table floating from the paragraph at `top` and wraps the text
+    /// around it. Word for Mac 16.118 counts its horizontal position from the
+    /// cell's text edges for every `w:horzAnchor`. Returns the table's left
+    /// edge from the cell's text and its top edge from `top`.
+    pub(super) fn anchor_table(
+        &mut self,
+        layout: &NestedTableLayout,
+        top: f64,
+    ) -> Option<(f64, f64)> {
+        let table = &layout.table;
+        let from_text = table
+            .style
+            .get("table-position-vertical-anchor")
+            .is_some_and(|anchor| anchor.trim().eq_ignore_ascii_case("text"));
+        if !self.active || !from_text {
+            return None;
+        }
+        let width = self.cell.content_width;
+        // Word positions the outer edges of the rules.
+        let leading = leading_cell_border_half_px(table, false);
+        let trailing = trailing_cell_border_half_px(table);
+        let frame_width = leading + layout.width + trailing;
+        let left = compute_floating_table_x_in_frames(
+            0.0,
+            width,
+            width,
+            0.0,
+            width,
+            frame_width,
+            table,
+            1,
+        )?;
+        let y = compute_floating_table_y(0.0, 0.0, 0.0, 0.0, layout.height, table)?;
+        let bounds = floating_table_text_exclusion(
+            table,
+            FloatingTableFrame {
+                page_number: 1,
+                left,
+                right: left + frame_width,
+                top: top + y,
+                bottom: top + y + layout.height,
+                prevents_overlap: false,
+            },
+        );
+        self.obstacles.push(Obstacle {
+            top: bounds.top,
+            bottom: bounds.bottom,
+            left: bounds.left,
+            right: bounds.right,
+            side: WrapTextSide::BothSides,
+            legacy: false,
+            table: true,
+        });
+        Some((left + leading, y))
     }
 
     /// The lanes, from `left`, for lines of `line_height` from `top` down to
@@ -198,10 +258,19 @@ impl CellFloatWrap {
         }
     }
 
-    /// The bottom of the lowest drawing, or zero.
-    pub(super) fn bottom(&self) -> f64 {
+    /// The bottom of the lowest obstacle, or zero.
+    fn bottom(&self) -> f64 {
         self.obstacles
             .iter()
+            .map(|obstacle| obstacle.bottom)
+            .fold(0.0, f64::max)
+    }
+
+    /// The bottom of the lowest drawing, or zero.
+    pub(super) fn drawing_bottom(&self) -> f64 {
+        self.obstacles
+            .iter()
+            .filter(|obstacle| !obstacle.table)
             .map(|obstacle| obstacle.bottom)
             .fold(0.0, f64::max)
     }
