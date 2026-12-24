@@ -7319,15 +7319,7 @@ where
                     consumed_height += block.height;
                 }
                 CellBlockKind::Table(nested_table) => {
-                    let [border_left_inset, border_right_inset] = nested_border_frame_insets(
-                        word_modern_nested_border_frame_enabled(
-                            self.document_east_asian_rules.compatibility_mode,
-                        ),
-                        &cell.border_left,
-                        &cell.border_right,
-                    );
-                    let content_width =
-                        cell_width - pad_horizontal - border_left_inset - border_right_inset;
+                    let content_width = cell_width - pad_horizontal;
                     if content_width <= 0.0 {
                         let consumed = block.height.max(line_height);
                         block_top += consumed;
@@ -7350,7 +7342,7 @@ where
                     // An inner table can let its descendants paint past its
                     // own frame as well. Keep the row's vertical clip while
                     // painting nested tables in growing Windows rows.
-                    let content_left = x_start + pad_left + border_left_inset;
+                    let content_left = x_start + pad_left;
                     let overflow =
                         allow_nested_overflow && nested_table.uses_windows_inline_placement();
                     let nested_clip = if overflow {
@@ -8375,17 +8367,9 @@ where
             if let CellBlockKind::Table(nested) = &block.kind {
                 // Word repeats the whole header row, including a table nested
                 // in one of its cells.
-                let [border_left_inset, border_right_inset] = nested_border_frame_insets(
-                    word_modern_nested_border_frame_enabled(
-                        self.document_east_asian_rules.compatibility_mode,
-                    ),
-                    &cell.border_left,
-                    &cell.border_right,
-                );
-                let content_width =
-                    cell_width - pad_horizontal - border_left_inset - border_right_inset;
+                let content_width = cell_width - pad_horizontal;
                 if content_width > 0.0 {
-                    let content_left = x_start + pad_left + border_left_inset;
+                    let content_left = x_start + pad_left;
                     let overflow = allow_nested_overflow && nested.uses_windows_inline_placement();
                     let nested_clip = if overflow {
                         drop(clip_guard.take());
@@ -17170,26 +17154,6 @@ fn word_exact_row_hangs_bottom_border(compatibility_mode: Option<u32>) -> bool {
         || compatibility_mode.is_some_and(|mode| mode >= 15)
 }
 
-/// Word's saved modern nested grids reserve the parent's two half-strokes
-/// outside its cell margins. Ordinary paragraph text keeps its text extent.
-fn nested_border_frame_insets(
-    enabled: bool,
-    left: &CellBorderSpec,
-    right: &CellBorderSpec,
-) -> [f64; 2] {
-    if enabled
-        && jade_docx_layout::line_metrics::word_layout_platform()
-            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-    {
-        [
-            visible_border_width(left) * 0.5,
-            visible_border_width(right) * 0.5,
-        ]
-    } else {
-        [0.0, 0.0]
-    }
-}
-
 /// In a collapsed cell the text starts inside the leading half-rule
 /// and the width reserves the larger of the two complete horizontal insets.
 fn collapsed_cell_padding(mut padding: CellPadding, left: f64, right: f64) -> CellPadding {
@@ -21618,13 +21582,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                     }
                     BodyElement::Table(table) => {
                         previous_after = 0.0;
-                        let [border_left_inset, border_right_inset] = nested_border_frame_insets(
-                            config.word_modern_border_insets && !separated,
-                            &border_left,
-                            &border_right,
-                        );
-                        let nested_width =
-                            (available_width - border_left_inset - border_right_inset).max(1.0);
+                        let nested_width = available_width.max(1.0);
                         let nested_layout = layout_nested_table(
                             wrap_context,
                             table.as_ref(),
@@ -34256,15 +34214,15 @@ mod tests {
                     cell.padding.left
                 }
             };
-            // Windows reserves the winning rule when it fits the cell text.
-            let expected_inset = if windows { 6.0 } else { 0.0 };
+            // The winning rule is reserved when it fits the cell text.
+            let expected_inset = 6.0;
             assert_eq!(inset(&cells[0], true), expected_inset);
             assert_eq!(inset(&cells[1], false), expected_inset);
             let line_count = |cell: &PreparedCell| match &cell.blocks[0].kind {
                 CellBlockKind::Paragraph(paragraph) => paragraph.lines.len(),
                 _ => panic!("paragraph"),
             };
-            let expected_lines = if windows { 2 } else { 1 };
+            let expected_lines = 2;
             assert_eq!(line_count(&cells[0]), expected_lines);
             assert_eq!(line_count(&cells[1]), expected_lines);
             let nested = |cell: &PreparedCell| match &cell.blocks[1].kind {
@@ -34279,10 +34237,7 @@ mod tests {
             assert_eq!(inset(&legacy[1], false), 0.0);
             assert_eq!(line_count(&legacy[0]), expected_lines);
             assert_eq!(line_count(&legacy[1]), 1);
-            assert_eq!(
-                nested(&legacy[0]),
-                if windows { (34.0, 2) } else { (40.0, 1) }
-            );
+            assert_eq!(nested(&legacy[0]), (34.0, 2));
             assert_eq!(nested(&legacy[1]), (40.0, 1));
             config.word_modern_border_insets = true;
             row.cell_spacing = Some(1.0);

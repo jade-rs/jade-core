@@ -92,6 +92,26 @@ fn mac_cell_text_starts_past_half_its_border() {
     assert!((past_margin(48, 100) - inset(5.0)).abs() < 1e-3);
 }
 
+/// A nested table fills the text extent of its cell: Word for Mac 16.114 adds
+/// nothing for the parent's border, in modes 12, 14 and 15.
+#[test]
+fn mac_nested_table_starts_where_its_cells_text_does() {
+    for (mode, border, margin) in [(14, 48, 0), (15, 48, 0), (15, 48, 100), (15, 96, 100)] {
+        let nested = r#"<w:tbl><w:tblPr><w:tblW w:w="1000" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:left w:val="single" w:sz="{border}"/><w:right w:val="single" w:sz="{border}"/></w:tblBorders><w:tblCellMar><w:left w:w="{margin}" w:type="dxa"/><w:right w:w="{margin}" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p>{nested}<w:p/></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let starts = text_starts(WordLayoutPlatform::Mac, &body, |document| {
+            document.east_asian_line_breaking.compatibility_mode = Some(mode);
+        });
+        let (text, nested) = (start(&starts, "A"), start(&starts, "B"));
+        assert!(
+            (text - nested).abs() < 1e-3,
+            "{mode} {border} {margin}: {starts:?}"
+        );
+    }
+}
+
 /// `w:numId w:val="0"` on a paragraph takes away the left and first-line
 /// indent of its style, and not the paragraph's own.
 #[test]
@@ -100,8 +120,14 @@ fn mac_numbering_taken_off_drops_the_indent_of_the_style() {
         r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Indented"><w:pPr><w:ind w:left="1620" w:hanging="1260" w:right="200"/></w:pPr></w:style></w:styles>"#,
     )
     .expect("styles");
+    let data = super::section_tests::build_docx_with_body("<w:p><w:r><w:t>Body</w:t></w:r></w:p>");
+    let document = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
     let indent = |platform, own: Option<Indent>| {
-        let mut paragraph = Paragraph::default();
+        let mut paragraph = document.paragraph(0).cloned().expect("paragraph");
         paragraph.properties = Some(ParagraphProperties {
             style: Some("Indented".into()),
             numbering: Some(crate::document::Numbering {
