@@ -35934,15 +35934,12 @@ where
                             {
                                 text = jade_docx_layout::line_wrap::mac_justification_text(
                                     text,
-                                    prepared.style.resolved.descriptor_for_grapheme(
-                                        text,
-                                        jade_docx_layout::line_wrap::classify_script(text),
-                                    ),
                                     prepared
                                         .fragment
                                         .glyphs
                                         .get(glyph_index)
                                         .map_or(0.0, |glyph| glyph.width),
+                                    em,
                                 );
                             }
                             if let Some((prev_segment, prev_glyph, prev_text, prev_em)) = previous {

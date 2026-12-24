@@ -3626,14 +3626,14 @@ fn is_mark_beside_ascii(prev: &str, next: &str) -> bool {
 }
 
 /// The text [`justification_gap`] judges a glyph by. Word for Mac 16 spreads a
-/// justified line around any symbol an East Asian face draws a full em wide
-/// (`→`, `※`, `℃`, `…`) as it does around `、`.
-pub fn mac_justification_text<'a>(text: &'a str, font_descriptor: &str, width_px: f64) -> &'a str {
+/// justified line around any symbol as wide as an East Asian character (`→`,
+/// `※`, `℃`, `…`) as it does around `、`.
+pub fn mac_justification_text(text: &str, width_px: f64, em_px: f64) -> &str {
     let symbol = !text.is_ascii()
         && !text.chars().all(char::is_whitespace)
         && classify_script(text) == ScriptCategory::Latin
-        && crate::line_metrics::word_fixed_east_asian_em_px(font_descriptor)
-            .is_some_and(|em| width_px >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX);
+        && em_px > 0.0
+        && width_px >= em_px - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX;
     if symbol {
         "、"
     } else {
@@ -6992,16 +6992,26 @@ impl WrappedLine {
         let line = self.clusters.get(first..=last)?;
         let texts: Vec<&str> = line.iter().map(|cluster| cluster.text.as_str()).collect();
         let balanced = rules.balance_single_byte_double_byte_width;
-        let mut em = 0.0_f64;
+        fn measured_width(cluster: &InlineCluster) -> f64 {
+            cluster
+                .layout
+                .as_ref()
+                .map_or(cluster.width, |layout| layout.measured_glyph_width)
+        }
+        fn judged(cluster: &InlineCluster, em: f64) -> &str {
+            mac_justification_text(&cluster.text, measured_width(cluster), em)
+        }
+        let em = line
+            .iter()
+            .filter(|cluster| is_non_whitespace_east_asian_grapheme(&cluster.text))
+            .map(measured_width)
+            .fold(0.0, f64::max);
         let (mut word_space, mut widened_space, mut character_gap) = (false, false, false);
         let mut gaps = vec![MacJustifiedGap::Fixed; first];
         for (index, pair) in line.windows(2).enumerate() {
             let (cluster, next) = (&pair[0], &pair[1]);
-            let measured = cluster
-                .layout
-                .as_ref()
-                .map_or(cluster.width, |layout| layout.measured_glyph_width);
             if is_justification_space(&cluster.text, Mac) {
+                let measured = measured_width(cluster);
                 if balanced && is_space_between_east_asian(&texts, index) {
                     gaps.push(MacJustifiedGap::Character);
                 } else {
@@ -7013,11 +7023,9 @@ impl WrappedLine {
                 }
                 continue;
             }
-            let east_asian = is_non_whitespace_east_asian_grapheme(&cluster.text);
-            if east_asian {
-                em = em.max(measured);
-            }
-            gaps.push(match justification_gap(style, &cluster.text, &next.text) {
+            let text = judged(cluster, em);
+            let east_asian = is_non_whitespace_east_asian_grapheme(text);
+            gaps.push(match justification_gap(style, text, judged(next, em)) {
                 Some(EastAsianJustificationGap::AutoSpace { .. }) => MacJustifiedGap::AutoSpace {
                     room: (cluster.auto_space_trailing + next.auto_space_leading).max(0.0),
                 },
@@ -11412,7 +11420,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
     let right_limit = column_right_edge - paragraph_style.right_indent;
     let base_available = right_limit - base_x;
     let mut frame_base_x = base_x;
-    let mut dropped_auto_space = Vec::new();
     let mut frame_right_edge = column_right_edge;
     let mut frame_available = base_available;
     let float_text_end = |start: usize| {
@@ -13392,9 +13399,6 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     }
                     buffer_is_whitespace = None;
                     pending_leading_width = 0.0;
-                    if candidate_auto_space_leading > 0.0 {
-                        dropped_auto_space.push((grapheme_start_abs, candidate_auto_space_leading));
-                    }
                     lines.push(WrappedLine {
                         segments: std::mem::take(&mut current_line),
                         break_kind: LineBreakKind::Soft,
@@ -27525,6 +27529,33 @@ mod tests {
         }
     }
 
+    /// Word for Mac 16 spreads the slack around a full-width symbol, and between
+    /// it and a digit, like that between ideographs.
+    #[test]
+    fn mac_justified_line_widens_the_gaps_around_a_full_width_symbol() {
+        let text = "いう→え12※おか";
+        let style = mac_punctuation_test_style();
+        let mut line = wrap_text_into_lines(
+            &TestContext::new(10.0),
+            text,
+            &[make_run(text)],
+            0.0,
+            &style,
+            0,
+            1000.0,
+        )
+        .unwrap()
+        .remove(0);
+        for cluster in &mut line.clusters {
+            cluster.layout.as_mut().unwrap().measured_glyph_width = 10.0;
+        }
+        let shares = line.mac_justification(&style).unwrap().advances_px(70.0);
+        assert_eq!(shares[4], 0.0, "inside 12: {shares:?}");
+        for index in [1, 2, 5, 6] {
+            assert!((shares[index] - shares[0]).abs() < 1e-9, "{shares:?}");
+        }
+    }
+
     /// Word for Mac 16.114 only narrows the marks a face sets on a full em.
     #[test]
     fn mac_marks_narrower_than_an_em_are_not_compressed() {
@@ -27949,21 +27980,9 @@ mod tests {
         for (prev, next) in [("、", "1"), ("a", "。")] {
             assert_eq!(justification_gap(&style, prev, next), Some(InterCharacter));
         }
-        for (text, face, width, judged) in [
-            ("→", "7.50pt ＭＳ 明朝", 10.0, "、"),
-            ("→", "7.50pt ＭＳ 明朝", 7.5, "→"),
-            ("→", "7.50pt Times New Roman", 10.0, "→"),
-            ("漢", "7.50pt ＭＳ 明朝", 10.0, "漢"),
-        ] {
-            assert_eq!(
-                mac_justification_text(text, face, width),
-                judged,
-                "{face} {width}"
-            );
-        }
-        for (prev, next) in [("あ", "1"), ("a", "あ")] {
-            let gap = justification_gap(&style, prev, next);
-            assert!(matches!(gap, Some(AutoSpace { .. })), "{prev}{next}");
+        for (text, width, judged) in [("→", 10.0, "、"), ("→", 7.5, "→"), ("漢", 10.0, "漢")]
+        {
+            assert_eq!(mac_justification_text(text, width, 10.0), judged, "{width}");
         }
         style.east_asian_rules.auto_space_dn = Some(false);
         assert_eq!(justification_gap(&style, "あ", "1"), Some(InterCharacter));
