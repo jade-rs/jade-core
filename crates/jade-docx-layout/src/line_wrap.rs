@@ -11880,6 +11880,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             &run_style.properties
         };
         let script_line_size = mac_script_line_size_pt(run_properties.as_deref());
+        let text_scale = run_style
+            .properties
+            .as_ref()
+            .and_then(|props| props.text_scale);
+        let caches_font_box = script_line_size.is_none() && text_scale.is_none();
         let run_overflow_punctuation_set = word_overflow_punctuation_set(run_properties.as_deref())
             .or(hangs_windows_marks.then_some(WORD_OVERFLOW_PUNCT_JAPANESE))
             .map(|set| {
@@ -13830,7 +13835,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     Some(metrics)
                 } else if let Some(cached) = font_vertical_metrics_cache
                     .get(&font_desc_hash)
-                    .filter(|_| script_line_size.is_none())
+                    .filter(|_| caches_font_box)
                 {
                     *cached
                 } else {
@@ -13839,13 +13844,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     let line_desc = sized.as_deref().unwrap_or(font_desc);
                     let word_line_box = paragraph_style
                         .word_east_asian_font_line_box
-                        .then(|| crate::line_metrics::word_font_vertical_metrics_px(line_desc))
+                        .then(|| {
+                            crate::line_metrics::word_scaled_font_vertical_metrics_px(
+                                line_desc, text_scale,
+                            )
+                        })
                         .flatten();
                     let measured = match word_line_box {
                         Some(metrics) => Some(metrics),
                         None => ctx.measure_font_vertical_metrics(line_desc)?,
                     };
-                    if script_line_size.is_none() {
+                    if caches_font_box {
                         font_vertical_metrics_cache.insert(font_desc_hash, measured);
                     }
                     measured

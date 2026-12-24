@@ -1624,3 +1624,21 @@ fn mac_automatic_numbers_do_not_take_the_kerning_of_the_mark() {
         }
     }
 }
+
+#[test]
+fn scaled_yu_mincho_lines_are_as_tall_as_word_for_mac_sets_them() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let height = |scale: &str| {
+        let body = format!(
+            r#"{}<w:p><w:r><w:rPr><w:rFonts w:ascii="游明朝" w:hAnsi="游明朝" w:eastAsia="游明朝"/>{scale}<w:sz w:val="20"/></w:rPr><w:t>あ</w:t></w:r></w:p>{}{GRIDLESS_SECTION}"#,
+            times_12pt("A", ""),
+            times_12pt("B", ""),
+        );
+        let y = mac_baselines(&body, &["A", "B"]);
+        y[1] - y[0] - 13.8
+    };
+    let plain = height("");
+    let scaled = height(r#"<w:w w:val="85"/>"#);
+    assert!((plain - 14.33).abs() < 0.15, "{plain}");
+    assert!((scaled - 16.73).abs() < 0.15, "{scaled}");
+}

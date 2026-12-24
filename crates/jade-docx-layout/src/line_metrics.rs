@@ -4337,37 +4337,14 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         // hhea 220/-36, 256 units/em, no line gap.
         "HG丸ｺﾞｼｯｸM-PRO" | "HGMaruGothicMPRO"
             if word_layout_platform() == WordLayoutPlatform::Mac => Some((220.0, 36.0, 256.0)),
-        "游明朝"
-        | "Yu Mincho"
-        | "YuMincho"
-        | "游明朝 Light"
-        | "Yu Mincho Light"
-        | "游明朝 Demibold"
-        | "Yu Mincho Demibold"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
+        // Windows Word 16.0.19127 sizes the Yu faces by their OS/2 usWin box:
+        // 10.5/12/20pt Yu Mincho probes, with and without useFELayout, give
+        // 1.673em single spacing and 1.188em ascent, and Yu Gothic lines at
+        // 9/10/10.5/11/12/20pt have the baseline and pitch of theirs.
+        _ if word_layout_platform() == WordLayoutPlatform::Windows
+            && word_yu_win_units(family).is_some() =>
         {
-            // Windows Word 16.0.19127: Yu Mincho's OS/2 usWin box,
-            // not the Mac hhea box. 10.5/12/20pt probes, with and without
-            // useFELayout, give 1.673em single spacing and 1.188em ascent.
-            Some((2038.0, 598.0, 2048.0))
-        }
-        // Windows YuGoth*.ttc uses its OS/2 usWin box, like Yu Mincho.
-        // Word 16.0.19127 long-line probes at 9/10/10.5/11/12/20pt
-        // reproduce the baseline and successive line pitch from these units.
-        "游ゴシック" | "Yu Gothic" | "YuGothic"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
-        {
-            Some((2017.0, 619.0, 2048.0))
-        }
-        "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
-        {
-            Some((2026.0, 610.0, 2048.0))
-        }
-        "游ゴシック Medium" | "Yu Gothic Medium"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
-        {
-            Some((2028.0, 608.0, 2048.0))
+            word_yu_win_units(family)
         }
         "游明朝"
         | "Yu Mincho"
@@ -4693,6 +4670,51 @@ pub fn word_font_vertical_metrics_px(font_descriptor: &str) -> Option<(f64, f64)
     let (ascent, descent) = word_latin_font_vertical_units(family, Some(font_descriptor))?;
     let size_px = f64::from(size_pt) * 96.0 / 72.0 / 2048.0;
     Some((f64::from(ascent) * size_px, f64::from(descent) * size_px))
+}
+
+/// [`word_font_vertical_metrics_px`] of a run with a character scale of
+/// `text_scale` percent (`w:w`), see [`word_mac_scaled_extent_pt`].
+pub fn word_scaled_font_vertical_metrics_px(
+    font_descriptor: &str,
+    text_scale: Option<f32>,
+) -> Option<(f64, f64)> {
+    word_mac_scaled_extent_pt(font_descriptor, text_scale)
+        .map(|(ascent, descent)| (ascent * 96.0 / 72.0, descent * 96.0 / 72.0))
+        .or_else(|| word_font_vertical_metrics_px(font_descriptor))
+}
+
+/// The ascent and descent, in points, that differ for scaled text: Word for
+/// Mac 16.118 gives it the face's OS/2 usWin box instead of its `hhea` one.
+/// 10pt Yu Mincho lines are 14.33pt apart at 100% and 16.73pt at 85% or 99%.
+fn word_mac_scaled_extent_pt(font_descriptor: &str, text_scale: Option<f32>) -> Option<(f64, f64)> {
+    if word_layout_platform() != WordLayoutPlatform::Mac
+        || text_scale.is_none_or(|scale| scale == 100.0)
+    {
+        return None;
+    }
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    let (ascent, descent, units_per_em) = word_yu_win_units(family)?;
+    let half_leading = word_east_asian_font_half_leading_units(ascent, descent);
+    let size = f64::from(size_pt) / f64::from(units_per_em);
+    Some((
+        f64::from(ascent + half_leading) * size,
+        f64::from(descent + half_leading) * size,
+    ))
+}
+
+/// The OS/2 usWin ascent and descent and the units per em of the Yu faces.
+fn word_yu_win_units(family: &str) -> Option<(f32, f32, f32)> {
+    let family = metric_family_for_platform(family.trim().trim_matches(['\'', '"']).trim());
+    match family {
+        "游明朝" | "Yu Mincho" | "YuMincho" | "游明朝 Light" | "Yu Mincho Light"
+        | "游明朝 Demibold" | "Yu Mincho Demibold" => Some((2038.0, 598.0, 2048.0)),
+        "游ゴシック" | "Yu Gothic" | "YuGothic" => Some((2017.0, 619.0, 2048.0)),
+        "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light" => {
+            Some((2026.0, 610.0, 2048.0))
+        }
+        "游ゴシック Medium" | "Yu Gothic Medium" => Some((2028.0, 608.0, 2048.0)),
+        _ => None,
+    }
 }
 
 fn word_windows_alignment_font_units(family: &str) -> Option<(f64, f64, f64)> {
@@ -5369,6 +5391,28 @@ impl WordRunFaces {
                 .flatten(),
             east_asian_line_pt: word_east_asian_font_line_height_pt(font_descriptor_east_asia),
         }
+    }
+
+    /// These faces in a run scaled to `text_scale` percent (`w:w`).
+    pub fn with_text_scale(
+        mut self,
+        font_descriptor_latin: &str,
+        font_descriptor_east_asia: &str,
+        text_scale: Option<f32>,
+    ) -> Self {
+        if !self.east_asian_faces_size_lines {
+            return self;
+        }
+        let scaled = |descriptor: &str| {
+            word_mac_scaled_extent_pt(descriptor, text_scale)
+                .map(|(ascent, descent)| (ascent as f32, descent as f32))
+        };
+        self.latin = scaled(font_descriptor_latin).or(self.latin);
+        if let Some((ascent, descent)) = scaled(font_descriptor_east_asia) {
+            self.east_asia = Some((ascent, descent));
+            self.east_asian_line_pt = Some(ascent + descent);
+        }
+        self
     }
 
     /// [`word_face_line_height_pt`] of the Latin face these faces were built
@@ -8401,6 +8445,29 @@ mod tests {
             word_east_asian_font_vertical_units("Unregistered CJK face"),
             None
         );
+    }
+
+    #[test]
+    fn scaled_yu_text_takes_its_win_box_on_mac() {
+        let height = |descriptor: &str, scale| {
+            let (ascent, descent) =
+                word_scaled_font_vertical_metrics_px(descriptor, scale).unwrap();
+            (ascent + descent) * 0.75
+        };
+        let close = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 0.005, "{actual} {expected}");
+        };
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for face in ["10pt '游明朝'", "10pt 'Yu Gothic'"] {
+            close(height(face, None), 14.331);
+            close(height(face, Some(100.0)), 14.331);
+            close(height(face, Some(85.0)), 16.729);
+            close(height(face, Some(150.0)), 16.729);
+        }
+        close(height("10pt 'ＭＳ 明朝'", Some(85.0)), 12.969);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        close(height("10pt '游明朝'", None), 16.729);
+        close(height("10pt '游明朝'", Some(85.0)), 16.729);
     }
 
     #[test]

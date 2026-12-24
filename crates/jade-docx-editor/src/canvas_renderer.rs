@@ -32506,6 +32506,11 @@ where
                 )
             } else {
                 self.word_run_faces(&style.resolved, east_asian_faces_size_lines)
+                    .with_text_scale(
+                        &style.resolved.font_descriptor_latin_ascii,
+                        &style.resolved.font_descriptor_east_asia,
+                        Some((style.resolved.text_scale_x * 100.0) as f32),
+                    )
             };
             let slots = run_font_slots(run, self.document_east_asian_rules.use_east_asian_layout);
             if slots.1 {
@@ -50902,7 +50907,13 @@ where
             .or_else(|| {
                 word_font_box
                     .then(|| {
-                        jade_docx_layout::line_metrics::word_font_vertical_metrics_px(descriptor)
+                        jade_docx_layout::line_metrics::word_scaled_font_vertical_metrics_px(
+                            descriptor,
+                            segment
+                                .properties
+                                .as_ref()
+                                .and_then(|props| props.text_scale),
+                        )
                     })
                     .flatten()
             });
