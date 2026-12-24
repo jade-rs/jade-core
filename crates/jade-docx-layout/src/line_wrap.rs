@@ -888,7 +888,7 @@ fn single_char(text: &str) -> Option<char> {
 /// 置けない場合でも、`)`が行末からはみ出せるとは限らない。そのため、禁則文字の
 /// カスタマイズ結果をこのテーブルへ合成してはならない。
 const WORD_OVERFLOW_PUNCT_JAPANESE: &str = ",.’”、。」』〗），．］｝｡､";
-/// Word for Mac 16.114 also hangs `】`, but not `〉`.
+/// Word for Mac 16.118 also hangs `】`, but not `〉`.
 const MAC_OVERFLOW_PUNCT_JAPANESE: &str = ",.’”、。」』】〗），．］｝｡､";
 /// 簡体字中国語の`w:overflowPunct`固定テーブル。
 const WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED: &str =
@@ -1129,7 +1129,7 @@ impl ParagraphStyle {
 
     /// The decimal stop on which Word aligns the lines of a table cell without a
     /// tab character, from the paragraph's indented base. Word for Windows
-    /// 16.0.19127.20936 and Word for Mac 16.114 do so only when that stop is the
+    /// 16.0.19127.20936 and Word for Mac 16.118 do so only when that stop is the
     /// paragraph's single custom one: a second stop of any kind, even a bar,
     /// turns it off.
     fn cell_decimal_stop_px(&self) -> Option<f64> {
@@ -2266,7 +2266,7 @@ fn compute_resolved_grapheme_advance(
             == crate::line_metrics::WordLayoutPlatform::Mac
         {
             let ascii = context.grapheme.as_bytes()[0];
-            // Word for Mac 16.114 widens no emboldened ASCII space in MS Mincho
+            // Word for Mac 16.118 widens no emboldened ASCII space in MS Mincho
             // and MS Gothic, and nothing under `w:useWord97LineBreakRules`.
             let plain = if ascii == b' ' {
                 matches!(
@@ -2547,7 +2547,7 @@ fn windows_times_space_kerning_adjustment(
 }
 
 /// Whether a neighbour of a space is a symbol the run's `w:hint="eastAsia"`
-/// sets in the East Asian face. Word for Mac 16.114 widens the space of
+/// sets in the East Asian face. Word for Mac 16.118 widens the space of
 /// `◯ a` with that hint and leaves it alone without.
 fn beside_hinted_symbol(
     paragraph: Option<&ParagraphStyle>,
@@ -2913,7 +2913,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // 0.5pt on average. With `w:balanceSingleByteDoubleByteWidth` a
     // half-width character takes half of it instead (3pt: Times New Roman
     // and Arial letters, digits and spaces grow by 1.5pt, kana by 3pt).
-    // Word for Mac 16.114 does the same.
+    // Word for Mac 16.118 does the same.
     let grid_spacing = if measured_width_is_oracle {
         0.0
     } else {
@@ -2937,7 +2937,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // character grid or off it, and one without: 12pt MS Mincho kana tracked
     // by -1pt are 10pt apart balanced and 11pt apart otherwise, and an 11pt
     // full-width ellipsis on a 3pt grid takes 12pt balanced and 13pt
-    // otherwise, with `w:useFELayout` or without. Word for Mac 16.114 agrees:
+    // otherwise, with `w:useFELayout` or without. Word for Mac 16.118 agrees:
     // balanced 10.5pt kana tracked by -0.2pt are 10.1pt apart, and on a grid
     // tracked by -1pt they lose 1pt unbalanced.
     let extra_spacing = if extra_spacing != 0.0
@@ -3067,7 +3067,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     } else {
         implicit_numeric_gap
     };
-    // In Word for Mac 16.114 the auto spacing is a quarter of the East Asian
+    // In Word for Mac 16.118 the auto spacing is a quarter of the East Asian
     // pitch rather than of the face's em: each boundary also takes a quarter
     // of what the grid and the tracking add to it, or take from it.
     // indent-with-grid's 12pt text on 20pt cells is 5pt apart from its
@@ -3266,7 +3266,7 @@ pub fn implicit_latin_east_asian_gap_width(
     if paragraph_style.doc_grid_char_pitch_px.is_some() {
         return (0.0, 0.0);
     }
-    // Word for Mac 16.114 sets the Roman numeral characters without auto space,
+    // Word for Mac 16.118 sets the Roman numeral characters without auto space,
     // whichever face draws them.
     if !is_latin_letter_for_auto_spacing(grapheme, script)
         || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
@@ -3886,7 +3886,7 @@ enum MacJustifiedGap {
     AutoSpace { room: f64 },
 }
 
-/// How Word for Mac 16.114 justifies a line of East Asian text: each word
+/// How Word for Mac 16.118 justifies a line of East Asian text: each word
 /// space first grows by up to half the space of its face, then each auto space
 /// by up to its own width. The rest is shared by the gaps after East Asian
 /// characters, the word spaces and the auto spaces. From Word 2013 layout on
@@ -4301,7 +4301,7 @@ fn is_auto_space_east_asian_text(grapheme: &str) -> bool {
         })
 }
 
-/// Word for Mac 16.114 sets auto space beside the squared words and units
+/// Word for Mac 16.118 sets auto space beside the squared words and units
 /// (`㎡`), but none beside `々〆〇`, the kana iteration, voicing and long vowel
 /// marks, the small Ainu kana or the circled katakana.
 fn mac_symbol_auto_space(ch: char) -> Option<bool> {
@@ -4974,7 +4974,7 @@ fn fixed_punctuation_pair_adjustment(
     // trailing half and an opening mark's leading half, so 。）, ）、, 、「 and （「
     // each lose half an em. An opening mark followed by a closing one has no
     // blank between them.
-    // Word for Mac 16.114 counts a centred mark as touching the other's blank.
+    // Word for Mac 16.118 counts a centred mark as touching the other's blank.
     let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     // It never kerns an ideographic space, though the face may.
     if mac && (previous == "\u{3000}" || grapheme == "\u{3000}") {
@@ -5470,7 +5470,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         next_grapheme,
         font_descriptor,
     );
-    // Word for Mac 16.114 tracks a widened space twice, like the East Asian
+    // Word for Mac 16.118 tracks a widened space twice, like the East Asian
     // character it stands beside: 11pt text tracked by -1pt sets it 3.5pt wide.
     let extra_spacing = if space_width.is_some()
         && paragraph_style.is_some_and(|paragraph| {
@@ -6349,7 +6349,7 @@ impl WrappedLine {
             let (ascent, descent) = self.empty_break_font_box_px()?;
             return Some((ascent, descent, ascent + descent));
         }
-        // Beside nothing but a picture, Word for Mac 16.114 counts a space (a
+        // Beside nothing but a picture, Word for Mac 16.118 counts a space (a
         // 249pt picture on an 18pt grid takes 15 pitches, not 14) but not an
         // ideographic one.
         let mac = crate::line_metrics::word_layout_platform()
@@ -9464,7 +9464,7 @@ pub struct InlineCluster {
     pub joins_word: bool,
     /// Word for Windows may end a line of Western text after this hyphen,
     /// dash or zero width space, whatever follows it. So may Word for Mac
-    /// 16.114 after a hyphen or dash.
+    /// 16.118 after a hyphen or dash.
     pub ends_word: bool,
     /// Auto spacing (autoSpaceDE/DN) set before and after this cluster's
     /// glyph, inside its width; Word for Mac narrows it to fit a line.
@@ -9498,7 +9498,7 @@ pub struct InlineClusterLayout {
     pub character_border_edges: u8,
     /// A punctuation mark whose face sets it narrower than an ideograph, or
     /// of a proportional Japanese face: Meiryo UI has full-width brackets.
-    /// Word for Mac 16.114 never compresses one.
+    /// Word for Mac 16.118 never compresses one.
     pub proportional_mark: bool,
     /// The average character width of an ASCII space's face, 0.0 where it is
     /// not known: see [`mac_word_space`].
@@ -10683,7 +10683,7 @@ pub fn resolve_indent_left_pt(indent: &Indent, bidi: bool, char_unit_pt: f64) ->
 }
 
 /// The physical left indent in hundredths of a character, when it is one. A
-/// character hanging makes it one in Word for Mac 16.114, zero without
+/// character hanging makes it one in Word for Mac 16.118, zero without
 /// `w:leftChars`: with 12pt text `w:left="600" w:hangingChars="100"` starts at
 /// the margin and hangs 12pt.
 fn character_left_indent(indent: &Indent, bidi: bool) -> Option<i32> {
@@ -10806,7 +10806,7 @@ pub fn numbered_paragraph_origin(
                 None => indent.hanging.map(f64::from),
             },
         );
-    // Word for Mac 16.114 ignores a zero `w:firstLineChars` that stands alone.
+    // Word for Mac 16.118 ignores a zero `w:firstLineChars` that stands alone.
     let counts_zero_chars =
         crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac;
     let paragraph_first_line = paragraph.is_some_and(|indent| {
@@ -10908,7 +10908,7 @@ pub fn numbering_first_line_offset(
         let tab_origin = tab_base_x + paragraph_style.tab_origin_offset;
         // `w:doNotUseIndentAsNumberingTabStop`: the tab goes to the next
         // declared stop even past the indent, and without one to the indent
-        // or the default stop before it (Word for Mac 16.114).
+        // or the default stop before it (Word for Mac 16.118).
         let limit = if paragraph_style.numbering_tab_ignores_indent {
             f64::INFINITY
         } else {
@@ -11068,7 +11068,7 @@ enum FitTextAdjustment {
         gap_px: f64,
         last_visible_end: usize,
         /// The characters' own `w:spacing` fills the target width. Word for
-        /// Mac 16.114 then keeps each one's own gap, even or not.
+        /// Mac 16.118 then keeps each one's own gap, even or not.
         own_gaps: bool,
     },
 }
@@ -12646,7 +12646,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         let field_end = origin + start + width;
                         (start, (field_end > origin + available).then_some(field_end))
                     };
-                // Word for Mac 16.114 fills the line after a left tab. When not
+                // Word for Mac 16.118 fills the line after a left tab. When not
                 // even the first character or word has room there, the tab goes
                 // down with it (modes 11, 12 and 15).
                 let mac_first_word_fits = if paragraph_style.word_platform
@@ -13346,7 +13346,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 } else {
                     0.0
                 };
-                // Word for Mac 16.114 also counts the character spacing after
+                // Word for Mac 16.118 also counts the character spacing after
                 // the paragraph's last character.
                 let last_character_spacing = if paragraph_style.word_platform
                     == crate::line_metrics::WordLayoutPlatform::Mac
@@ -14403,7 +14403,7 @@ const FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX: f64 = 0.01;
 type PunctuationSide<'a> = (&'a str, ScriptCategory, f64);
 
 /// The cell whose half is the blank of a mark set `width` wide. Word for Mac
-/// 16.114 takes half of the advance with the grid's and the run's character
+/// 16.118 takes half of the advance with the grid's and the run's character
 /// spacing in it: 4.73pt of 9.46pt, 5.5pt of 11pt, 6.25pt of 12.5pt.
 fn mark_cell_width(text: &str, script: ScriptCategory, glyph: f64, width: f64) -> f64 {
     let mark = punctuation_blank_after(text)
@@ -14420,7 +14420,7 @@ fn mark_cell_width(text: &str, script: ScriptCategory, glyph: f64, width: f64) -
 }
 
 /// The blank that the gap between two neighbouring characters can give up.
-/// Word for Mac 16.114 narrows every mark on its own blank side, whatever
+/// Word for Mac 16.118 narrows every mark on its own blank side, whatever
 /// stands there: kana, a letter, another mark, in another font or run
 /// (`、12`, `。）`, `））`, `、「（`; modes 12 and 15, with and without `w:kern`).
 fn punctuation_pair_blank(
@@ -14573,7 +14573,7 @@ fn mac_squeeze_budget(clusters: &[InlineCluster], punctuation: bool) -> MacSquee
 }
 
 /// What an ideographic space gives up in a squeezed line: three quarters of
-/// its advance, before any punctuation narrows (Word for Mac 16.114, one to
+/// its advance, before any punctuation narrows (Word for Mac 16.118, one to
 /// three spaces, modes 12 and 15). `w:balanceSingleByteDoubleByteWidth` keeps
 /// it whole.
 fn ideographic_space_blank(cluster: &InlineCluster, style: &ParagraphStyle) -> f64 {
@@ -14599,7 +14599,7 @@ fn mac_east_asian_em(clusters: &[InlineCluster]) -> f64 {
 }
 
 /// How far an ASCII space on a line of East Asian text narrows and widens.
-/// Word for Mac 16.114, 10.5pt MS Mincho (5.25pt space) and Times New Roman
+/// Word for Mac 16.118, 10.5pt MS Mincho (5.25pt space) and Times New Roman
 /// (2.625pt): in compatibility mode 15 a space gives up a quarter of its
 /// width and grows to one and a half times the width of its glyph; before,
 /// it narrows to half the average character width of its font and grows to
@@ -14746,7 +14746,7 @@ fn mac_spaces_room(
 
 /// The half a mark kept at the end of a line may hang where it may not hang
 /// whole. With `w:lineWrapLikeWord6` as well as `w:useAltKinsokuLineBreakRules`
-/// Word for Mac 16.114 does not count it when it decides whether the mark
+/// Word for Mac 16.118 does not count it when it decides whether the mark
 /// stays (modes 11 and 12).
 fn cell_hanging_half(mark: PunctuationSide<'_>, style: &ParagraphStyle) -> f64 {
     if mark.1 == ScriptCategory::EastAsia
@@ -15115,7 +15115,7 @@ fn is_before_word_2013_layout(style: &ParagraphStyle) -> bool {
 }
 
 /// Whether `mark`, at the end of a line, hangs its blank half and no more: in
-/// a table cell of Word for Mac 16.114 (modes 12 and 15), which without
+/// a table cell of Word for Mac 16.118 (modes 12 and 15), which without
 /// `compressPunctuation` keeps the whole mark inside, a mark that never hangs
 /// whole, such as `〉`, and before Word 2013 layout a bracket under
 /// `w:useAltKinsokuLineBreakRules`.
@@ -15947,7 +15947,7 @@ fn is_widened_space(cluster: &InlineCluster) -> bool {
             .is_some_and(|layout| layout.adjusted_glyph_width > layout.measured_glyph_width + 0.05)
 }
 
-/// Whether a justified line may narrow this space. Word for Mac 16.114 leaves
+/// Whether a justified line may narrow this space. Word for Mac 16.118 leaves
 /// a widened one at its width.
 fn shrinks_in_justified_line(cluster: &InlineCluster, style: &ParagraphStyle) -> bool {
     is_shrinkable_word_space(cluster)
@@ -16046,7 +16046,7 @@ pub fn windows_first_space_growth_px(space_px: f64, em_px: f64) -> f64 {
 
 /// First cluster Word adjusts when it justifies a line. On Windows text up to
 /// the line's last tab keeps its natural widths; only the words after that tab
-/// are spread or drawn together. Word for Mac 16.114 leaves that text, and the
+/// are spread or drawn together. Word for Mac 16.118 leaves that text, and the
 /// ASCII spaces that start the line or follow the tab, as they are.
 fn justified_space_start(clusters: &[InlineCluster], paragraph_style: &ParagraphStyle) -> usize {
     if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows {
@@ -16452,7 +16452,7 @@ fn contract_windows_manual_line(
     }
 }
 
-/// Narrows a ragged Word for Mac 16.114 line whose final mark hangs as a
+/// Narrows a ragged Word for Mac 16.118 line whose final mark hangs as a
 /// justified one's: the tab before the mark, or the punctuation when the mark
 /// overflows by more than the blank half that may hang.
 /// [`WrappedLine::mac_hung_line_advances_px`] spreads the others.
@@ -16975,7 +16975,7 @@ fn find_next_tab_stop(
     // nearer the cursor comes first (trust-beneficiary-sale-keep-next's
     // 600-twip stop under a 630-twip indent).
     //
-    // Word for Mac 16.114 stops a tab at any stop or hanging indent past it,
+    // Word for Mac 16.118 stops a tab at any stop or hanging indent past it,
     // be it by a twip.
     let past = cursor_x
         + if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
@@ -17755,7 +17755,7 @@ fn measure_tab_segment<C: LineWrapContext>(
             if digit && !numeric_prefix_ended {
                 numeric_prefix_width = Some(width);
             } else if first_after_number && !windows {
-                // Word for Mac 16.114 counts the auto space after the number.
+                // Word for Mac 16.118 counts the auto space after the number.
                 numeric_prefix_width = numeric_prefix_width.map(|prefix| {
                     prefix
                         + computed.advance.implicit_latin_gap
@@ -17975,7 +17975,7 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     // and expanded by 0.5pt it needs 0.5pt past it. The walk above gives the
     // line's last character, a space left hanging included, no spacing,
     // while its cluster has the spacing it was wrapped with. Word for Mac
-    // 16.114 counts it too.
+    // 16.118 counts it too.
     if line.break_kind == LineBreakKind::Soft {
         width += last_character_spacing;
     }
@@ -18567,7 +18567,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
 
 /// Moves the spaces that end `current` to `next` when the character before them
 /// may not end a line or the one after them may not start one: Word for Mac
-/// 16.114 sets `（` and the blank after it on the line of the `）`.
+/// 16.118 sets `（` and the blank after it on the line of the `）`.
 fn carry_spaces_between_kinsoku_marks(current: &mut WrappedLine, next: &mut WrappedLine) -> bool {
     let Some(last) = current
         .clusters
@@ -20437,7 +20437,7 @@ mod float_exclusion_tests {
         assert_eq!(offset_with_tabs(&[tab("clear", 120.0)]), 44.0);
     }
 
-    // Word for Mac 16.114, 630 twips of text before a stop 0 to 4 twips on.
+    // Word for Mac 16.118, 630 twips of text before a stop 0 to 4 twips on.
     #[test]
     fn mac_tab_stops_at_a_stop_a_twip_away() {
         let twips = |twips: f64| twips / 15.0;
@@ -20474,7 +20474,7 @@ mod float_exclusion_tests {
         }
     }
 
-    // Word for Mac 16.114, a 420-twip label under 840-twip default stops with
+    // Word for Mac 16.118, a 420-twip label under 840-twip default stops with
     // and without a list stop at 780, in modes 12 and 14.
     #[test]
     fn mac_numbering_tab_can_ignore_the_indent() {
@@ -22966,7 +22966,7 @@ mod tests {
         }
     }
 
-    /// Word for Mac 16.114 kerns the punctuation of every face alike, a centred
+    /// Word for Mac 16.118 kerns the punctuation of every face alike, a centred
     /// mark's blank included, and leaves marks narrower than an em alone.
     #[test]
     fn mac_kerned_punctuation_pairs_do_not_depend_on_the_face() {
@@ -27948,7 +27948,7 @@ mod tests {
         assert!((line.clusters.iter().map(|c| c.width).sum::<f64>() - 80.0).abs() < 1e-9);
     }
 
-    /// Word for Mac 16.114 keeps `〉` or `：`, which may not hang, by as much of
+    /// Word for Mac 16.118 keeps `〉` or `：`, which may not hang, by as much of
     /// the blank at its right as the line needs.
     #[test]
     fn mac_mark_that_may_not_hang_gives_up_its_right_blank() {
@@ -28134,7 +28134,7 @@ mod tests {
             .collect()
     }
 
-    // Word for Mac 16.114 squeeze probes, 40 characters: the last character of
+    // Word for Mac 16.118 squeeze probes, 40 characters: the last character of
     // a paragraph is kept like any other.
     #[test]
     fn mac_squeeze_treats_the_last_character_of_a_paragraph_like_any_other() {
@@ -28150,7 +28150,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114 squeeze probes, 40 characters with a centred mark at
+    // Word for Mac 16.118 squeeze probes, 40 characters with a centred mark at
     // the end: it is kept while its two quarters and the commas cover the
     // overflow, and before mode 15 while the commas alone do.
     #[test]
@@ -28255,7 +28255,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, 10pt MS Mincho, right indent swept in 0.5pt steps:
+    // Word for Mac 16.118, 10pt MS Mincho, right indent swept in 0.5pt steps:
     // modes 12 and 14 and no `compatibilityMode` keep the character at overflow
     // 4.8 and slack 5.2, and refuse it at 5.3 and 4.7. Half an em splits those.
     #[test]
@@ -28368,7 +28368,7 @@ mod tests {
         assert_eq!(mac_squeeze_first_line(&plain, 19, 0.25, &style), 18);
     }
 
-    /// Word for Mac 16.114 squeezes no line with the marks of MS PMincho, MS
+    /// Word for Mac 16.118 squeezes no line with the marks of MS PMincho, MS
     /// PGothic or Meiryo UI; those of Meiryo give what MS Mincho's do.
     #[test]
     fn mac_squeeze_leaves_the_marks_of_proportional_faces_alone() {
@@ -28595,7 +28595,7 @@ mod tests {
         );
     }
 
-    // Word for Mac 16.114 (mode 15, 10.5pt MS Mincho, right indent swept in
+    // Word for Mac 16.118 (mode 15, 10.5pt MS Mincho, right indent swept in
     // 0.125pt steps): the marks that must stay with the candidate weigh in the
     // choice, the last with its whole advance to hang, the one before it with
     // its blank. Each case is the last kept and the first refused overflow of
@@ -28630,7 +28630,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114 (justified 10.5pt MS Mincho, modes 12 and 15): an
+    // Word for Mac 16.118 (justified 10.5pt MS Mincho, modes 12 and 15): an
     // ideographic space gives up three quarters of its advance before any
     // comma narrows, unless `w:balanceSingleByteDoubleByteWidth` is on.
     #[test]
@@ -28791,7 +28791,7 @@ mod tests {
         collect_line_infos(&lines)[0].text.clone()
     }
 
-    // Word for Mac 16.114, 10pt MS Mincho and Times New Roman, balanced and
+    // Word for Mac 16.118, 10pt MS Mincho and Times New Roman, balanced and
     // not, right indent swept. `ああ ab cdああ` in advances of the test font.
     #[test]
     fn mac_mixed_line_fills_word_spaces_and_auto_spaces_before_the_character_gaps() {
@@ -28864,7 +28864,7 @@ mod tests {
         );
     }
 
-    /// Measured in Word for Mac 16.114: the widened spaces of `ab  cd` keep
+    /// Measured in Word for Mac 16.118: the widened spaces of `ab  cd` keep
     /// their half em while the others grow by up to half their own width, and
     /// when those narrow.
     #[test]
@@ -28897,7 +28897,7 @@ mod tests {
         assert!(narrowed[6].width < 4.0, "{narrowed:?}");
     }
 
-    /// Word for Mac 16.114 keeps the ASCII spaces that start a justified line and
+    /// Word for Mac 16.118 keeps the ASCII spaces that start a justified line and
     /// widens everything after them, an ideographic space first of all.
     #[test]
     fn mac_justified_line_widens_the_ideographic_space_that_starts_it() {
@@ -28949,7 +28949,7 @@ mod tests {
         }
     }
 
-    /// Word for Mac 16.114 only narrows the marks a face sets on a full em.
+    /// Word for Mac 16.118 only narrows the marks a face sets on a full em.
     #[test]
     fn mac_marks_narrower_than_an_em_are_not_compressed() {
         struct MarkWidth(TestContext, f64);
@@ -28984,7 +28984,7 @@ mod tests {
         }
     }
 
-    /// Word for Mac 16.114 narrows auto spaces for one more character from
+    /// Word for Mac 16.118 narrows auto spaces for one more character from
     /// compatibility mode 15 on, or with `compressPunctuation`.
     #[test]
     fn mac_auto_spaces_admit_a_character_by_layout_and_compression() {
@@ -29626,7 +29626,7 @@ mod tests {
         style
     }
 
-    // Word for Mac 16.114, right indent swept by a point: a final mark in a
+    // Word for Mac 16.118, right indent swept by a point: a final mark in a
     // cell hangs what overflows up to its blank half, then the other marks
     // narrow; without `compressPunctuation` it goes down.
     #[test]
@@ -29653,7 +29653,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114: before compatibility mode 15 `compressPunctuation`
+    // Word for Mac 16.118: before compatibility mode 15 `compressPunctuation`
     // narrows a line whatever its alignment, and nothing narrows without it.
     #[test]
     fn mac_ragged_lines_narrow_before_word_2013_layout() {
@@ -29685,7 +29685,7 @@ mod tests {
         assert_eq!(line.clusters.len(), 8);
     }
 
-    // Word for Mac 16.114, modes 12 and 14: what follows a word space stays for
+    // Word for Mac 16.118, modes 12 and 14: what follows a word space stays for
     // as long as the marks can make room, however far that moves them.
     #[test]
     fn mac_text_after_a_space_stays_before_word_2013_layout() {
@@ -29704,7 +29704,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114: the auto space between a letter and an ideograph
+    // Word for Mac 16.118: the auto space between a letter and an ideograph
     // takes no room where the line breaks between them.
     #[test]
     fn mac_line_ends_without_the_auto_space_after_a_letter() {
@@ -29721,7 +29721,7 @@ mod tests {
         assert!((end - width).abs() < 1e-6);
     }
 
-    // Word for Mac 16.114, a stop 50px on after three characters: only the
+    // Word for Mac 16.118, a stop 50px on after three characters: only the
     // text after the tab spreads or narrows, the paragraph's last line and
     // ragged lines before Word 2013 layout included.
     #[test]
@@ -29768,7 +29768,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, stops at 60px and 150px of a 200px line.
+    // Word for Mac 16.118, stops at 60px and 150px of a 200px line.
     #[test]
     fn mac_fills_the_line_after_a_left_tab() {
         let lines = |text: &str, stop: f64| -> Vec<String> {
@@ -29809,7 +29809,7 @@ mod tests {
         assert_eq!(lines("あ\t\tabcdef gh", 150.0), ["あ", "abcdef gh"]);
     }
 
-    // Word for Mac 16.114, modes 12 and 14: the space narrows to half the
+    // Word for Mac 16.118, modes 12 and 14: the space narrows to half the
     // average width of its font, then `。` narrows by as much as `、`.
     #[test]
     fn mac_full_stop_before_a_narrow_space_narrows_like_the_others() {
@@ -29830,7 +29830,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, modes 14 and 15, `●` drawn by the Latin font.
+    // Word for Mac 16.118, modes 14 and 15, `●` drawn by the Latin font.
     #[test]
     fn mac_symbols_of_the_latin_font_do_not_break_a_word() {
         for word in ["ab.●●.cd/ef", "ab/cdefg"] {
@@ -29857,7 +29857,7 @@ mod tests {
         assert!((line.clusters[3].width - 1.0 / 15.0).abs() < 1e-3);
     }
 
-    // Word for Mac 16.114 counts half of that auto space among what the line
+    // Word for Mac 16.118 counts half of that auto space among what the line
     // can give up to keep the letter or digit.
     #[test]
     fn mac_auto_space_at_the_break_helps_to_keep_a_letter() {
@@ -29877,7 +29877,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, two commas before the last characters of the line.
+    // Word for Mac 16.118, two commas before the last characters of the line.
     #[test]
     fn mac_kinsoku_before_word_2013_layout_keeps_what_the_line_can_narrow_for() {
         let commas = format!("{0}、{0}、{0}", "あ".repeat(8));
@@ -29929,7 +29929,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, mode 12 with `w:useAltKinsokuLineBreakRules`.
+    // Word for Mac 16.118, mode 12 with `w:useAltKinsokuLineBreakRules`.
     #[test]
     fn mac_alternative_kinsoku_hangs_only_what_overflows_of_a_bracket() {
         let text = format!("{0}、{0}、{0}あ）{0}", "あ".repeat(8));
@@ -29944,7 +29944,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, modes 11 and 12, two commas on the line.
+    // Word for Mac 16.118, modes 11 and 12, two commas on the line.
     #[test]
     fn mac_alternative_kinsoku_like_word_6_does_not_count_the_hanging_half() {
         let text = format!("{0}、{0}、{0}あ）{0}", "あ".repeat(8));
@@ -30011,7 +30011,7 @@ mod tests {
         assert!(last[1].auto_space_leading > 0.0, "{last:?}");
     }
 
-    // Word for Mac 16.114: `w:firstLineChars="0"` alone leaves the level's
+    // Word for Mac 16.118: `w:firstLineChars="0"` alone leaves the level's
     // hanging indent, `w:firstLine="0"` takes it away.
     #[test]
     fn mac_zero_first_line_chars_alone_keep_the_level_hanging_indent() {
@@ -30050,7 +30050,7 @@ mod tests {
         assert!((twips - points_to_px(40.0)).abs() < 1e-9, "{twips}");
     }
 
-    // Word for Mac 16.114, modes 12, 14 and 15: a paragraph that opens with a
+    // Word for Mac 16.118, modes 12, 14 and 15: a paragraph that opens with a
     // manual page break indents the line after it.
     #[test]
     fn mac_first_line_indent_follows_an_opening_page_break() {
@@ -30067,7 +30067,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, 10.5pt MS Mincho: half-width katakana takes the
+    // Word for Mac 16.118, 10.5pt MS Mincho: half-width katakana takes the
     // grid's character space as Western letters do, half of it under
     // `w:balanceSingleByteDoubleByteWidth` and all of it otherwise.
     #[test]
@@ -30122,7 +30122,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114: every mark narrows on its own blank side, whatever
+    // Word for Mac 16.118: every mark narrows on its own blank side, whatever
     // stands there.
     #[test]
     fn mac_mark_blank_does_not_depend_on_its_neighbour() {
@@ -30151,7 +30151,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114: half of the advance with the character spacing of
+    // Word for Mac 16.118: half of the advance with the character spacing of
     // the grid in it (4.73pt of a 9.46pt cell).
     #[test]
     fn mac_mark_blank_is_half_of_its_grid_cell() {
@@ -30182,7 +30182,7 @@ mod tests {
         assert_eq!((kept(3.75), kept(4.25)), (6, 5));
     }
 
-    // Word for Mac 16.114, `doNotCompress`, justified: in mode 15 the auto
+    // Word for Mac 16.118, `doNotCompress`, justified: in mode 15 the auto
     // spacing keeps the final mark inside the edge when it can take the whole
     // overflow, otherwise the mark hangs whole. In mode 12 it always hangs.
     #[test]
@@ -30226,7 +30226,7 @@ mod tests {
         }
     }
 
-    // Word for Mac 16.114, justified, compressPunctuation: a final mark that
+    // Word for Mac 16.118, justified, compressPunctuation: a final mark that
     // neither its half nor the line's punctuation can fit stands whole past
     // the edge, so that the line is justified in front of it.
     #[test]
@@ -30236,7 +30236,7 @@ mod tests {
         assert_eq!(line[4], ("、".to_string(), 0.0));
     }
 
-    // Word for Mac 16.114 page row, justified and with `w:kern`: `）` hangs by
+    // Word for Mac 16.118 page row, justified and with `w:kern`: `）` hangs by
     // its whole advance, though its pair with `。` is closed up, and the two
     // blanks inside the line narrow for what is left.
     #[test]
@@ -30262,7 +30262,7 @@ mod tests {
         assert_eq!((widths[19], widths[20]), (14.0, -7.0));
     }
 
-    // Word for Mac 16.114, modes 14 and 15: a full-width `●` spreads with the
+    // Word for Mac 16.118, modes 14 and 15: a full-width `●` spreads with the
     // characters around it, the narrower one of a Western face does not.
     #[test]
     fn mac_east_asian_face_symbol_spreads_like_a_character() {
@@ -30306,7 +30306,7 @@ mod tests {
         .swap_remove(0)
     }
 
-    // Word for Mac 16.114 page rows: a line keeps what follows when it would
+    // Word for Mac 16.118 page rows: a line keeps what follows when it would
     // otherwise be left with the room of a whole number or of a run of marks
     // set in the Western face, and the spaces it starts with do not count as
     // room to spread.
@@ -30332,7 +30332,7 @@ mod tests {
         assert_eq!((line.clusters[0].width, line.clusters[1].width), (7.0, 7.0));
     }
 
-    // Word for Mac 16.114, 10.5pt MS Mincho (5.25pt space). Mode 15: spaces
+    // Word for Mac 16.118, 10.5pt MS Mincho (5.25pt space). Mode 15: spaces
     // take the room up to one and a half times their width, the rest goes to
     // the gaps between East Asian characters and before a space. Mode 12: a
     // half-em space is past 0.4 em, so every gap takes the same.
@@ -30352,7 +30352,7 @@ mod tests {
         assert_eq!(shares(12, 4.0), Some(vec![1.0, 1.0, 1.0, 1.0]));
     }
 
-    // Word for Mac 16.114: `w:balanceSingleByteDoubleByteWidth` sets a lone
+    // Word for Mac 16.118: `w:balanceSingleByteDoubleByteWidth` sets a lone
     // space between East Asian characters as one of them in mode 15.
     #[test]
     fn mac_balanced_lone_space_widens_like_a_character() {
@@ -30366,7 +30366,7 @@ mod tests {
         );
     }
 
-    // Word for Mac 16.114: a space narrows by a quarter in mode 15, down to a
+    // Word for Mac 16.118: a space narrows by a quarter in mode 15, down to a
     // quarter em before, ahead of the punctuation; beside East Asian text not
     // at all with `w:balanceSingleByteDoubleByteWidth`.
     #[test]
@@ -31890,7 +31890,7 @@ mod tests {
         let mac_lines =
             wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &mac_paragraph, 0, 50.0)
                 .unwrap();
-        // Word for Mac 16.114 ends the line after the hyphen as well.
+        // Word for Mac 16.118 ends the line after the hyphen as well.
         assert_eq!(line_text(&mac_lines[0]), "AB -");
     }
 
@@ -33077,7 +33077,7 @@ mod tests {
         }
     }
 
-    /// Word for Mac 16.114 keeps a tab on its line when the first word after it
+    /// Word for Mac 16.118 keeps a tab on its line when the first word after it
     /// fits there, and otherwise starts the next line with the tab.
     #[test]
     fn mac_tab_stays_with_a_first_word_that_fits() {
@@ -37050,7 +37050,7 @@ mod tests {
         assert_eq!(infos.get(1).map(|line| line.text.as_str()), Some("あ。"));
     }
 
-    /// Word for Mac 16.114 sets `】` past the edge like `」`, but takes `〉` and
+    /// Word for Mac 16.118 sets `】` past the edge like `」`, but takes `〉` and
     /// the character before it to the next line.
     #[test]
     fn mac_hangs_a_lenticular_bracket_and_no_angle_bracket() {
@@ -37593,7 +37593,7 @@ mod tests {
         assert!(!has_preceding_latin_break_opportunity(&lines[0]));
     }
 
-    /// Word for Mac 16.114 ends a line after a hyphen between digits or at the
+    /// Word for Mac 16.118 ends a line after a hyphen between digits or at the
     /// start of a word as after one between letters, and starts none with it.
     #[test]
     fn mac_line_ends_after_any_hyphen_or_dash() {
@@ -41279,7 +41279,7 @@ mod tests {
     /// spacing of its last character: a run of `n`, a space and `rho` condensed
     /// by 0.5pt or 1pt stay on one line until the edge is 0.5pt or 1pt inside
     /// the end of the `o`, and expanded they need as much past it. Word for Mac
-    /// 16.114 does the same.
+    /// 16.118 does the same.
     #[test]
     fn word_line_fit_counts_the_last_characters_spacing() {
         use crate::line_metrics::WordLayoutPlatform;

@@ -1,5 +1,5 @@
 //! A text box in a drawing group is laid out like a stand-alone one. Word for
-//! Mac 16.114 prints both at the same coordinates.
+//! Mac 16.118 prints both at the same coordinates.
 
 use super::recording_host::RecordingHost;
 use super::windows_layout_rule_tests::{package, Platform};

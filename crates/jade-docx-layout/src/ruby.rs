@@ -12,7 +12,7 @@ use jade_docx_reader::document::{RubyAnnotation, RunProperties};
 /// characters are spread over `slack` extra width by `w:rubyAlign`
 /// (§17.3.3.27). Word applies the same rule to whichever of the base and the
 /// guide is narrower. Unknown or missing alignments centre. `justify` is not
-/// a `w:rubyAlign` but an `EQ \o\ad` overstrike's: Word for Mac 16.114 sets a
+/// a `w:rubyAlign` but an `EQ \o\ad` overstrike's: Word for Mac 16.118 sets a
 /// single character of one at the left edge.
 pub fn ruby_distribution(align: Option<&str>, count: usize, slack: f64) -> (f64, f64) {
     if count == 0 || !slack.is_finite() || slack <= 0.0 {

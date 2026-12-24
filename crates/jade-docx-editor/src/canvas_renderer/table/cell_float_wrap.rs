@@ -1,7 +1,7 @@
 //! Text of a table cell wraps around the drawings and tables anchored in
 //! that cell.
 //!
-//! Word for Mac 16.114 does so alike in body, header and footer tables, and
+//! Word for Mac 16.118 does so alike in body, header and footer tables, and
 //! makes the row hold the drawings.
 
 use super::*;

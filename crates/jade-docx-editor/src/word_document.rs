@@ -3725,7 +3725,7 @@ impl WordDocument {
             })
     }
 
-    /// Word for Mac 16.114 moves a paragraph with a `w:divId` right by its
+    /// Word for Mac 16.118 moves a paragraph with a `w:divId` right by its
     /// `div`'s left margin, on top of the paragraph's own indent.
     fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
         for element in elements {
@@ -5702,7 +5702,7 @@ impl WordDocument {
         }
     }
 
-    /// Under a list level without a `w:ind` Word for Mac 16.114 keeps the
+    /// Under a list level without a `w:ind` Word for Mac 16.118 keeps the
     /// style's left and first-line indent. A direct `w:leftChars="0"` only takes the character
     /// indent away, not the one in twips.
     fn inherit_style_indent_under_numbering(

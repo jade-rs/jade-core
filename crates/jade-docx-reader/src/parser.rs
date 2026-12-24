@@ -14715,7 +14715,7 @@ mod tests {
         assert_eq!(mirror_of(2), None);
     }
 
-    // Word for Mac 16.114: 100.9 twips before a paragraph set it as 100 do.
+    // Word for Mac 16.118: 100.9 twips before a paragraph set it as 100 do.
     #[test]
     fn direct_paragraph_lengths_drop_the_fraction_of_a_twip() {
         let document = parse_document_from_body(

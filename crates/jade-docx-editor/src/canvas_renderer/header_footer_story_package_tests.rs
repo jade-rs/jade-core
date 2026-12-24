@@ -1170,7 +1170,7 @@ fn windows_body_ends_above_a_footer_paragraphs_space_before() {
 }
 
 /// A page background adds an empty paragraph to every header of Word for Mac
-/// 16.114, so a tall header pushes the body one line further down.
+/// 16.118, so a tall header pushes the body one line further down.
 #[test]
 fn mac_page_background_adds_a_line_to_the_header() {
     use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};

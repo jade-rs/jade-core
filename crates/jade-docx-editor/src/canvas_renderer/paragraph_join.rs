@@ -538,7 +538,7 @@ where
     }
 
     /// Whether neither the text nor the mark of `paragraph` is shown. Word for
-    /// Mac 16.114 paints no label for such a list item.
+    /// Mac 16.118 paints no label for such a list item.
     pub(super) fn paragraph_is_wholly_hidden(&self, paragraph: &Paragraph) -> bool {
         mark_may_be_hidden_text(paragraph)
             && jade_docx_layout::line_metrics::word_layout_platform()

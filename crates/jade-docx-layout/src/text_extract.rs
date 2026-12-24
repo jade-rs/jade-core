@@ -444,7 +444,7 @@ pub fn paragraph_indent_char_unit_pt_with_grid(
     base
 }
 
-/// The units of a paragraph's character indents. Word for Mac 16.114 counts
+/// The units of a paragraph's character indents. Word for Mac 16.118 counts
 /// the left and right indents in characters of the default paragraph style and
 /// the first line's in those of the paragraph's first text: with a 9pt Normal
 /// style and 10pt text, 100 units are 9pt and 10pt. The first line's character

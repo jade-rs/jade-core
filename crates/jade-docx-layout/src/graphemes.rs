@@ -41,7 +41,7 @@ fn stands_alone(ch: char) -> bool {
 }
 
 /// `text`'s extended grapheme clusters with their byte offsets, as
-/// `text.grapheme_indices(true)` yields them. Word for Mac 16.114 sets a
+/// `text.grapheme_indices(true)` yields them. Word for Mac 16.118 sets a
 /// half-width voicing mark (`ﾞ`, `ﾟ`) as a character of its own, half a cell
 /// wide, so there it stands apart from its kana.
 pub fn grapheme_indices(text: &str) -> Clusters<'_> {

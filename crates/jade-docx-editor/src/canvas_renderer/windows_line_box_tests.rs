@@ -178,7 +178,7 @@ fn windows_positioned_text_grows_the_line_outside_the_multiple() {
 }
 
 /// The raised text adds its shift to the line, less the descent its own box
-/// frees: Word for Mac 16.114 sets the next line 23pt lower.
+/// frees: Word for Mac 16.118 sets the next line 23pt lower.
 #[test]
 fn raised_text_takes_the_same_room_on_both_platforms() {
     let raised = r#"<w:position w:val="24"/>"#;

@@ -1,4 +1,4 @@
-//! Where Word for Mac 16.114 puts list labels, their text and indents.
+//! Where Word for Mac 16.118 puts list labels, their text and indents.
 mod common;
 
 use common::repo_path;

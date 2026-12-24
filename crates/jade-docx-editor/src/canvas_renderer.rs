@@ -1124,7 +1124,7 @@ struct TrackedListItem {
 }
 
 impl TrackedListItem {
-    /// Word for Mac 16.114 numbers the original and the current list apart: a
+    /// Word for Mac 16.118 numbers the original and the current list apart: a
     /// paragraph is an item of the original unless its mark is inserted, with
     /// the numbering `w:pPrChange` records, and of the current list unless its
     /// mark is deleted.
@@ -1198,7 +1198,7 @@ fn text_alignment_top_leading_share(token: Option<&str>) -> f64 {
 }
 
 /// The `w:textAlignment` that places a line's text in its spare height, or
-/// `None` for the default. Word for Mac 16.114 lines characters of different
+/// `None` for the default. Word for Mac 16.118 lines characters of different
 /// sizes up by it but keeps the spare height where it is, on a line grid and
 /// at proportional spacing, in the body and in table cells.
 fn line_leading_alignment(token: Option<&str>) -> Option<&str> {
@@ -1279,7 +1279,7 @@ fn is_empty_section_mark(paragraph: &Paragraph) -> bool {
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
     no_content
         && paragraph.properties.as_ref().is_some_and(|props| {
-            // Word for Mac 16.114 neither draws nor counts the number of a
+            // Word for Mac 16.118 neither draws nor counts the number of a
             // section mark in a list.
             props.section.is_some() && (mac || props.numbering.is_none())
         })
@@ -5644,7 +5644,7 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
 
 /// Whether nothing gives `paragraph` a height: its lines have none
 /// ([`jade_docx_layout::line_metrics::word_lines_have_no_height`]) and it keeps
-/// no space before or after, no border and no object. Word for Mac 16.114 draws
+/// no space before or after, no border and no object. Word for Mac 16.118 draws
 /// neither its text nor its list label, however many lines it has.
 fn paragraph_takes_no_height(
     paragraph: &Paragraph,
@@ -5718,7 +5718,7 @@ struct PageFloatExclusion {
     bounds: FloatExclusion,
 }
 
-/// Word for Mac 16.114 places a paragraph whose first line, or the space before
+/// Word for Mac 16.118 places a paragraph whose first line, or the space before
 /// it, meets a top-and-bottom drawing below the drawing with that space again.
 fn keep_space_before_below_drawings(
     exclusions: &mut Vec<FloatExclusion>,
@@ -21213,7 +21213,7 @@ where
         }
         self.document_no_tab_hanging_indent = document.no_tab_hanging_indent;
         self.document_expands_shift_return = !document.compat.do_not_expand_shift_return();
-        // Word for Mac 16.114 heeds the option in modes 11, 12 and 14 only.
+        // Word for Mac 16.118 heeds the option in modes 11, 12 and 14 only.
         self.document_numbering_tab_ignores_indent = word_layout_platform()
             == WordLayoutPlatform::Mac
             && document
@@ -25291,7 +25291,7 @@ where
             item.original
                 .as_ref()
                 // The label an inserted paragraph had on the list it was taken
-                // off is empty, but Word for Mac 16.114 still sets its tab.
+                // off is empty, but Word for Mac 16.118 still sets its tab.
                 .or_else(|| {
                     paragraph
                         .properties
@@ -27525,7 +27525,7 @@ where
                                 if paragraph_style.word_platform
                                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                                 {
-                                    // Word for Mac 16.114 sets a deleted
+                                    // Word for Mac 16.118 sets a deleted
                                     // paragraph's label and suffix as any
                                     // other, and a tab after the label of a
                                     // paragraph taken off its list.
@@ -28575,7 +28575,7 @@ where
         if paragraph_style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && layout_text.ends_with('\n')
         {
-            // Word for Mac 16.114 gives it the height of an empty paragraph.
+            // Word for Mac 16.118 gives it the height of an empty paragraph.
             let empty = Paragraph {
                 runs: Vec::new(),
                 ..paragraph.clone()
@@ -29411,7 +29411,7 @@ where
             // The inherited Latin font can supply the final line's mark
             // metrics when the text uses a different script. A differently
             // formatted last run establishes its own line metrics instead, also
-            // with blanks in the mark's font after it: Word for Mac 16.114 keeps
+            // with blanks in the mark's font after it: Word for Mac 16.118 keeps
             // 10.5pt Arial's 12.1pt line before 12pt Times New Roman spaces.
             let last_run = run_styles
                 .iter()
@@ -29446,7 +29446,7 @@ where
             let mark_box = (object_only || mark_shares_last_run_font)
                 .then(|| jade_docx_layout::line_metrics::word_font_vertical_metrics_px(descriptor))
                 .flatten();
-            // Word for Mac 16.114 sets a line of nothing but objects on its
+            // Word for Mac 16.118 sets a line of nothing but objects on its
             // bottom edge. The mark's line height is its least height, and on a
             // line grid the mark does not count at all.
             let mark_box = if mac && object_only {
@@ -31633,7 +31633,7 @@ where
 
     /// Whether a list item does not count because its text is deleted. Word
     /// for Windows counts it in the view of the original document, which
-    /// still shows it. Word for Mac 16.114, with the changes marked up, goes by
+    /// still shows it. Word for Mac 16.118, with the changes marked up, goes by
     /// the paragraph's mark: an item keeps its number while the mark stands,
     /// however much of its text is deleted, and loses it with the mark.
     fn paragraph_loses_its_number(paragraph: &Paragraph, options: &Options) -> bool {
@@ -31768,7 +31768,7 @@ where
 
     /// The positioned `w:framePr` frame of a body, header or footer paragraph.
     /// Drop caps, notes, vertical sections and, in Word for Windows, headers
-    /// and footers keep the in-flow path. Word for Mac 16.114 centres a framed
+    /// and footers keep the in-flow path. Word for Mac 16.118 centres a framed
     /// page number on the footer line after it, which then has one line.
     fn body_paragraph_frame(
         &self,
@@ -32352,7 +32352,7 @@ where
     /// run's when it holds only tabs and ASCII spaces, which Word sets in the
     /// Latin face (Word for Mac 16.113 gives a tab-only 10.5pt Century/MS
     /// Mincho paragraph Century's 12.6pt line, not MS Mincho's 13.65pt).
-    /// Word for Mac 16.114 sizes a paragraph of nothing but blanks by its mark:
+    /// Word for Mac 16.118 sizes a paragraph of nothing but blanks by its mark:
     /// ideographic spaces in 10.5pt MS Mincho over a Century mark make a 12.6pt
     /// line, and 10.5pt spaces over a 10pt Calibri mark a 12.2pt one.
     /// `None` when a run draws a visible character or another space.
@@ -36889,7 +36889,7 @@ where
                                 .get(&cluster.start)
                                 .is_some_and(|(_, image)| uses_word_raster_alignment(image))
                     }));
-            // Word for Mac 16.114 aligns text on an exact line as Word for
+            // Word for Mac 16.118 aligns text on an exact line as Word for
             // Windows does.
             let exact_text_alignment = alignment_share.is_some()
                 && (windows_exact_text_or_raster
@@ -37030,7 +37030,7 @@ where
                             || !has_inline_object
                     })
                 };
-            // Word for Mac 16.114 shrinks the text's box with the line below
+            // Word for Mac 16.118 shrinks the text's box with the line below
             // single spacing: at 0.75 lines a 10pt MS PMincho baseline is
             // 7.56pt below the line top, not 10.08pt.
             let shrunk_line = auto_line_multiple.filter(|multiple| {
@@ -37128,7 +37128,7 @@ where
                         self.ensure_space(skipped_float_height)?;
                     }
                     // A drawing at the foot of the page left behind takes no
-                    // room on this one (Word for Mac 16.114).
+                    // room on this one (Word for Mac 16.118).
                     let left_behind = self.current_page_number != page
                         && paragraph_style.word_platform
                             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
@@ -37657,7 +37657,7 @@ where
                     } else {
                         numbering
                     };
-                    // Word for Mac 16.114 centres the label with its text.
+                    // Word for Mac 16.118 centres the label with its text.
                     if paragraph_style.word_platform
                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                         && matches!(
@@ -38520,7 +38520,7 @@ where
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
                 // Word leaves a line without a gap it may widen at its natural
                 // width, whatever runs it is made of: every line on the Mac
-                // (16.114), a Western one on Windows.
+                // (16.118), a Western one on Windows.
                 let keeps_natural_width = paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                     && !!paragraph_style.enable_line_break_rules;
@@ -43974,7 +43974,7 @@ where
                     format.spacing,
                 )
             });
-        // Word for Mac 16.114 spaces and breaks a text box's lines like the
+        // Word for Mac 16.118 spaces and breaks a text box's lines like the
         // body's, and sets them and their characters on its section's grid.
         if format.style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac {
             format.style.east_asian_rules =
@@ -49656,7 +49656,7 @@ where
     }
 
     /// The ascent and descent, in px, of an empty paragraph's line whose list
-    /// label stands taller than its mark: Word for Mac 16.114 sizes the line
+    /// label stands taller than its mark: Word for Mac 16.118 sizes the line
     /// like one with text in the mark's face beside the label.
     fn mac_empty_line_box_with_tall_label(
         &self,
@@ -50084,7 +50084,7 @@ where
     }
 
     /// The number a tracked deletion above has superseded, as it stands before
-    /// the new one: Word for Mac 16.114 gives it no suffix of its own.
+    /// the new one: Word for Mac 16.118 gives it no suffix of its own.
     fn superseded_numbering_label(
         mut label: String,
         suffix: Option<&str>,
@@ -54249,7 +54249,7 @@ where
         }
     }
 
-    /// Whether Word for Mac 16.114 keeps a drawing that text wraps, placed
+    /// Whether Word for Mac 16.118 keeps a drawing that text wraps, placed
     /// from its paragraph, inside the body in compatibility mode 15.
     fn keeps_drawing_below_body_top(&self, layout: &RunImageLayout) -> bool {
         jade_docx_layout::line_metrics::word_layout_platform()
@@ -54393,7 +54393,7 @@ where
         let box_right = center_x + reach(right, half_width, wrap_width / 2.0);
         let box_bottom = center_y + reach(bottom, half_height, wrap_height / 2.0);
         if layout.wrap == WrapMode::TopAndBottom {
-            // Word for Mac 16.114 moves no text for a drawing beside the column.
+            // Word for Mac 16.118 moves no text for a drawing beside the column.
             if jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                 && self.column_layout.count() <= 1
@@ -55653,7 +55653,7 @@ where
     }
 
     /// The height Word for Mac adds to a page's header when the document has a
-    /// page background. Word 16.114 gives every header an empty paragraph of
+    /// page background. Word 16.118 gives every header an empty paragraph of
     /// the default style for it, and a page without a header gets one of an
     /// empty "header" paragraph first; the body starts below them.
     fn background_header_height(&mut self, has_header: bool, start_y: f64) -> Result<f64, JsValue> {
@@ -59781,7 +59781,7 @@ fn html_auto_spacing_suppression(upper: &Paragraph, lower: &Paragraph) -> (bool,
 /// 16.0.19127.20936 starts a document or a header whose first paragraph has
 /// `w:beforeAutospacing` right at the top of its area, 14pt above where the
 /// same paragraph with an explicit 14pt `w:before` starts, and Word for Mac
-/// 16.114 does the same in the body. A paragraph that follows an empty one, or
+/// 16.118 does the same in the body. A paragraph that follows an empty one, or
 /// that begins a later next-page section, keeps it.
 fn story_opens_without_auto_space_before(
     elements: &[BodyElement],
@@ -67779,7 +67779,7 @@ mod tests {
         }
     }
 
-    /// Word for Mac 16.114: a generated label gets no auto-space between its
+    /// Word for Mac 16.118: a generated label gets no auto-space between its
     /// East Asian text and digits.
     #[test]
     fn mac_generated_numbering_label_is_not_auto_spaced() {
@@ -72964,7 +72964,7 @@ mod tests {
         );
     }
 
-    /// Word for Mac 16.114 sizes an empty paragraph of a text box as in the
+    /// Word for Mac 16.118 sizes an empty paragraph of a text box as in the
     /// body and measures `w:beforeLines` in the section grid's pitches.
     #[test]
     fn mac_text_box_empty_lines_and_line_units_are_the_bodys() {
@@ -84395,7 +84395,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&document).unwrap(), original);
     }
 
-    /// Word for Mac 16.114: a balanced space that opens a paragraph or stands
+    /// Word for Mac 16.118: a balanced space that opens a paragraph or stands
     /// beside a field is half an em although its neighbours are single-byte.
     #[test]
     fn mac_balanced_spaces_open_a_paragraph_and_flank_a_field_at_half_an_em() {
@@ -90830,7 +90830,7 @@ mod tests {
         assert!(renderer.auxiliary_story_debug_lines().is_empty());
     }
 
-    /// Word for Mac 16.114, `第%1条` at 10.5pt under a tracked deletion of the
+    /// Word for Mac 16.118, `第%1条` at 10.5pt under a tracked deletion of the
     /// numbered paragraph above: the superseded number runs straight into the
     /// new one, and the deleted paragraph's text stands where it would have.
     #[test]
@@ -90917,7 +90917,7 @@ mod tests {
         }
     }
 
-    /// Word for Mac 16.114, all markup: an item whose mark is deleted stops
+    /// Word for Mac 16.118, all markup: an item whose mark is deleted stops
     /// counting even with text left in it, and one whose text alone is deleted
     /// keeps its number.
     #[test]
@@ -91320,7 +91320,7 @@ mod tests {
         document
     }
 
-    /// Word for Mac 16.114 centres a page number framed as its フッター command
+    /// Word for Mac 16.118 centres a page number framed as its フッター command
     /// writes it on the line of the paragraph after it, so the footer is one
     /// line tall.
     #[test]

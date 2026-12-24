@@ -2535,7 +2535,7 @@ impl LayoutConfig {
         if enabled
             && jade_docx_layout::line_metrics::doc_grid_has_active_char_grid(self.doc_grid.as_ref())
         {
-            // Word for Mac 16.114 only adds `w:charSpace` to each character on
+            // Word for Mac 16.118 only adds `w:charSpace` to each character on
             // a `linesAndChars` grid here, as it does outside a table.
             style.doc_grid_snap_to_chars = style.word_platform
                 != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
@@ -4746,7 +4746,7 @@ where
                 bottom: requested_y + table_height,
                 prevents_overlap,
             };
-            // With no text above it on the page, Word for Mac 16.114 keeps the
+            // With no text above it on the page, Word for Mac 16.118 keeps the
             // table where it is anchored, even above the body.
             let nothing_above = self.column_index == 0
                 && at_table_frame_top(self)
@@ -11062,7 +11062,7 @@ where
         }
     }
 
-    /// Word for Mac 16.114 starts a table that would run into a wrapped
+    /// Word for Mac 16.118 starts a table that would run into a wrapped
     /// drawing below it. Where not even the first row fits there, the rows
     /// stop above the drawing and go on on the next page.
     fn clear_drawings_for_table(
@@ -17595,7 +17595,7 @@ fn mac_bottom_border_with_vertical_merges(cells: &[PreparedCell], edges: &[Optio
 /// without `w:tcMar` makes each row it passes 1.25pt shorter, and 8pt of
 /// continuation bottom margin makes each row 4pt taller. A row every cell of
 /// which goes on below still holds its declared bottom border: Word for Mac
-/// 16.114 sets such an 18pt row with 0.5pt borders 18.5pt tall.
+/// 16.118 sets such an 18pt row with 0.5pt borders 18.5pt tall.
 /// Returns the bordered row height and the bottom border drawn under it.
 fn mac_row_height_with_vertical_merges<'a>(
     cells: &[PreparedCell],
@@ -18723,7 +18723,7 @@ fn normalize_border_style(style: Option<&String>) -> String {
         .unwrap_or_else(|| "single".to_string())
 }
 
-/// The width a visible border reserves. Word for Mac 16.114 draws a single
+/// The width a visible border reserves. Word for Mac 16.118 draws a single
 /// border with `w:sz="0"` as a hairline that takes no room: 18pt rows with 5pt
 /// margins are 28pt apart.
 fn authored_border_width_px(kind: BorderKind, width_px: Option<f64>) -> f64 {
@@ -30092,7 +30092,7 @@ mod tests {
         assert_eq!(line.visual_width, 23.0);
         assert_eq!(line.glyphs[2].width, 3.0);
 
-        // Word for Mac 16.114 leaves them out of a paragraph's last line as
+        // Word for Mac 16.118 leaves them out of a paragraph's last line as
         // well, unless the paragraph turns `w:wordWrap` off.
         line.break_kind = LineBreakKind::ParagraphEnd;
         let mut paragraph = CellParagraph::default();

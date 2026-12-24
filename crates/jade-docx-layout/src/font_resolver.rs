@@ -1030,7 +1030,7 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
     }
 }
 
-/// The family Word for Mac 16.114 sets a missing face in, when it is not
+/// The family Word for Mac 16.118 sets a missing face in, when it is not
 /// `requested`: the font table's `w:altName`, for a name that lists several
 /// families (`Times New Roman;Times;serif`) the slot's default, or Yu Gothic for
 /// a Japanese name, whatever the font table says of the face. Neither

@@ -586,7 +586,7 @@ impl StylesPart {
     }
 
     /// The indent of the list level a style numbers its paragraphs with
-    /// replaces the one the style inherits: Word for Mac 16.114 sets a style
+    /// replaces the one the style inherits: Word for Mac 16.118 sets a style
     /// with `w:numPr`, based on one with a `w:left`, at the level's
     /// `w:left`. An indent the style or one based on it sets stays.
     pub fn drop_indent_the_style_numbering_replaces(&self, style_id: &str, indent: &mut Indent) {
@@ -3012,7 +3012,7 @@ pub(crate) fn parse_half_points(value: &str) -> Option<f32> {
     value.parse::<f32>().ok().map(|size| size.trunc() / 2.0)
 }
 
-/// A length in twips. Word for Mac 16.114 drops the fraction some producers
+/// A length in twips. Word for Mac 16.118 drops the fraction some producers
 /// write, as it does in a font size.
 pub(crate) fn parse_twips(value: &str) -> Option<f32> {
     value.parse::<f32>().ok().map(f32::trunc)
@@ -3582,7 +3582,7 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end_chars.is_some() {
         target.end_chars = source.end_chars;
     }
-    // Word for Mac 16.114 takes the character units as one property as well: a
+    // Word for Mac 16.118 takes the character units as one property as well: a
     // style with `w:firstLineChars` drops the `w:hangingChars` it inherits.
     let one_property = crate::word_platform::word_layout_platform()
         == crate::word_platform::WordLayoutPlatform::Mac;

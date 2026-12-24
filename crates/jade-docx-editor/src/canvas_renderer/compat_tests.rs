@@ -291,7 +291,7 @@ fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
     );
     let html = auto_spacing_baselines(&body, false, &["P", "Q", "Z"]);
     let fixed = auto_spacing_baselines(&body, true, &["P", "Q", "Z"]);
-    // Word for Mac 16.114 leaves only the 14pt between the two paragraphs.
+    // Word for Mac 16.118 leaves only the 14pt between the two paragraphs.
     // With doNotUseHTMLParagraphAutoSpacing the numbers count: 5pt above the
     // first, 10pt between the two and 5pt below the last.
     let shifts_pt = [0, 1, 2].map(|index| (fixed[index] - html[index]) * 72.0 / 96.0);
@@ -303,7 +303,7 @@ fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
 /// Word for Windows 16.0.19127.20936 with `doNotUseHTMLParagraphAutoSpacing`:
 /// the space after a paragraph and the space before the next one add up, and
 /// the auto flags give way to the numbers beside them, 0 when there are none.
-/// Word for Mac 16.114 does the same.
+/// Word for Mac 16.118 does the same.
 #[test]
 fn paragraph_spacing_adds_up_without_html_auto_spacing() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
@@ -647,7 +647,7 @@ fn times_12pt(text: &str, paragraph: &str) -> String {
 
 const GRIDLESS_SECTION: &str = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
 
-/// Word for Mac 16.114 starts a document whose first paragraph has
+/// Word for Mac 16.118 starts a document whose first paragraph has
 /// `w:beforeAutospacing` at the top of the body.
 #[test]
 fn mac_document_opens_without_auto_space_before() {
@@ -660,7 +660,7 @@ fn mac_document_opens_without_auto_space_before() {
     assert!((top(r#"<w:spacing w:before="280"/>"#) - top("") - 14.0).abs() < 0.1);
 }
 
-/// Word for Mac 16.114 sizes a paragraph of blanks by its mark.
+/// Word for Mac 16.118 sizes a paragraph of blanks by its mark.
 #[test]
 fn mac_blank_paragraph_takes_its_marks_line() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
@@ -688,7 +688,7 @@ fn mac_blank_paragraph_takes_its_marks_line() {
     assert!((gap_of - 12.2).abs() < 0.15, "{gap_of}");
 }
 
-/// Word for Mac 16.114 takes what a line below single spacing loses from above
+/// Word for Mac 16.118 takes what a line below single spacing loses from above
 /// its text.
 #[test]
 fn mac_line_below_single_spacing_raises_its_text() {
@@ -734,7 +734,7 @@ fn mac_table_cell_ignores_a_page_break() {
     assert_eq!(baseline(r#"<w:br w:type="page"/>"#), baseline(""));
 }
 
-/// Word for Mac 16.114 keeps a table anchored to the page above the body when
+/// Word for Mac 16.118 keeps a table anchored to the page above the body when
 /// no text comes before it.
 #[test]
 fn mac_page_anchored_table_may_start_above_the_body() {
@@ -776,7 +776,7 @@ fn table_row(cells: [(&str, &str); 2]) -> String {
     format!(r#"<w:tr><w:trPr><w:trHeight w:val="600" w:hRule="exact"/></w:trPr>{cells}</w:tr>"#)
 }
 
-/// Word for Mac 16.114 draws a `w:sz="0"` single border without giving it room:
+/// Word for Mac 16.118 draws a `w:sz="0"` single border without giving it room:
 /// a 1pt border starts the text 1pt lower. The rows stay 30pt apart either way.
 #[test]
 fn mac_zero_width_border_takes_no_room() {
@@ -796,7 +796,7 @@ fn mac_zero_width_border_takes_no_room() {
     }
 }
 
-/// A row Word for Mac 16.114 merges down in every cell keeps the height of its
+/// A row Word for Mac 16.118 merges down in every cell keeps the height of its
 /// bottom border.
 #[test]
 fn mac_row_merged_down_throughout_keeps_its_bottom_border() {
@@ -834,7 +834,7 @@ fn mac_row_of_continuations_adds_its_bottom_border_to_its_minimum() {
     assert!((merged - plain).abs() < 0.1, "{merged} {plain}");
 }
 
-/// Word for Mac 16.114 leaves a justified line without a space or an East
+/// Word for Mac 16.118 leaves a justified line without a space or an East
 /// Asian gap to widen at its natural width, even where two runs meet.
 #[test]
 fn mac_justification_leaves_the_seam_of_two_runs_alone() {
@@ -854,7 +854,7 @@ fn mac_justification_leaves_the_seam_of_two_runs_alone() {
     assert!(seam < 20.0, "{seam}");
 }
 
-/// Word for Mac 16.114 hangs the ideographic spaces at the end of a justified
+/// Word for Mac 16.118 hangs the ideographic spaces at the end of a justified
 /// line: the text before them fills the line, however many there are.
 #[test]
 fn mac_justification_hangs_trailing_ideographic_spaces() {
@@ -879,7 +879,7 @@ fn mac_justification_hangs_trailing_ideographic_spaces() {
     assert!((few - many).abs() < 0.1, "{few} {many}");
 }
 
-/// Word for Mac 16.114 keeps a line's spare height where it is whatever its
+/// Word for Mac 16.118 keeps a line's spare height where it is whatever its
 /// `w:textAlignment`.
 #[test]
 fn mac_text_alignment_leaves_uniform_text_in_place() {
@@ -903,7 +903,7 @@ fn mac_text_alignment_leaves_uniform_text_in_place() {
     }
 }
 
-/// Word for Mac 16.114 gives an empty list item whose label is taller than its
+/// Word for Mac 16.118 gives an empty list item whose label is taller than its
 /// mark the line that text in the mark's face would have.
 #[test]
 fn mac_empty_item_with_a_tall_label_is_as_tall_as_one_with_text() {
@@ -947,7 +947,7 @@ fn mac_empty_item_with_a_tall_label_is_as_tall_as_one_with_text() {
     assert!((empty - text).abs() < 0.1, "{empty} {text}");
 }
 
-/// Word for Mac 16.114 gives the ideographic space beside a picture no box, and
+/// Word for Mac 16.118 gives the ideographic space beside a picture no box, and
 /// sizes the line break before it by its own face.
 #[test]
 fn mac_ideographic_space_beside_a_picture_takes_no_height() {
@@ -984,7 +984,7 @@ fn mac_ideographic_space_beside_a_picture_takes_no_height() {
     assert!((gap - 2.0 * 13.8 - 40.0).abs() < 0.2, "{gap}");
 }
 
-/// Word for Mac 16.114 gives a last line that ends in blanks of the mark's font
+/// Word for Mac 16.118 gives a last line that ends in blanks of the mark's font
 /// the height of its text alone.
 #[test]
 fn mac_trailing_blanks_do_not_bring_the_mark_into_the_last_line() {
@@ -1039,7 +1039,7 @@ fn mac_ops_in_mode(
     renderer.host.painter().inner().ops()
 }
 
-/// Beside other text Word for Mac 16.114 sizes a line by a no-break space but
+/// Beside other text Word for Mac 16.118 sizes a line by a no-break space but
 /// not by a space, an em space or an ideographic one.
 #[test]
 fn mac_no_break_space_sizes_its_line() {
@@ -1072,7 +1072,7 @@ fn mac_no_break_space_sizes_its_line() {
     );
 }
 
-/// Word for Mac 16.114 sets a line of nothing but a picture on its bottom edge,
+/// Word for Mac 16.118 sets a line of nothing but a picture on its bottom edge,
 /// whatever the descent of the paragraph mark.
 #[test]
 fn mac_picture_only_line_has_no_descent() {
@@ -1107,7 +1107,7 @@ fn mac_picture_only_line_has_no_descent() {
     assert!((gap - 13.8 - 40.0).abs() < 0.2, "{gap}");
 }
 
-/// Word for Mac 16.114 neither draws nor counts the number of an empty
+/// Word for Mac 16.118 neither draws nor counts the number of an empty
 /// paragraph that only ends a section.
 #[test]
 fn mac_section_mark_in_a_list_takes_no_number() {
@@ -1139,7 +1139,7 @@ fn mac_section_mark_in_a_list_takes_no_number() {
     assert_eq!(labels, ["1", "2"]);
 }
 
-/// Word for Mac 16.114 places text on an exact line by `w:textAlignment`: the
+/// Word for Mac 16.118 places text on an exact line by `w:textAlignment`: the
 /// top alignment puts the ascent below the line's top.
 #[test]
 fn mac_exact_line_follows_text_alignment() {
@@ -1167,7 +1167,7 @@ fn mac_exact_line_follows_text_alignment() {
 }
 
 /// A multiple below one shrinks East Asian lines in a table cell of Word for
-/// Mac 16.114 as it does in the body.
+/// Mac 16.118 as it does in the body.
 #[test]
 fn mac_table_cell_line_below_single_spacing_matches_the_body() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
@@ -1205,7 +1205,7 @@ fn page_drawing(wrap: &str, (x, y): (f64, f64), (width, height): (f64, f64)) -> 
 }
 
 /// A drawing at the foot of a page that the next paragraph has no room below
-/// takes no room on the page Word for Mac 16.114 moves that paragraph to.
+/// takes no room on the page Word for Mac 16.118 moves that paragraph to.
 #[test]
 fn mac_paragraph_moved_past_a_page_foot_drawing_starts_the_next_page() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
@@ -1225,7 +1225,7 @@ fn mac_paragraph_moved_past_a_page_foot_drawing_starts_the_next_page() {
 }
 
 /// The first row of a merged cell is as tall as its other cells in a nested
-/// table of Word for Mac 16.114 too.
+/// table of Word for Mac 16.118 too.
 #[test]
 fn mac_nested_merged_cell_does_not_size_its_first_row() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
@@ -1265,7 +1265,7 @@ fn mac_nested_merged_cell_does_not_size_its_first_row() {
     assert!((y[2] - y[1] - 13.8).abs() < 0.2, "{y:?}");
 }
 
-/// Word for Mac 16.114 keeps the space before a paragraph below a
+/// Word for Mac 16.118 keeps the space before a paragraph below a
 /// top-and-bottom drawing that its line, or only that space, runs into.
 #[test]
 fn mac_space_before_is_kept_below_a_top_and_bottom_drawing() {
@@ -1288,7 +1288,7 @@ fn mac_space_before_is_kept_below_a_top_and_bottom_drawing() {
     }
 }
 
-/// Word for Mac 16.114 moves nothing for a top-and-bottom drawing beside the
+/// Word for Mac 16.118 moves nothing for a top-and-bottom drawing beside the
 /// column, and starts a table that would run into one in the column below it.
 #[test]
 fn mac_table_starts_below_a_drawing_it_would_run_into() {
@@ -1356,7 +1356,7 @@ fn beside_drawings(mode: u32, drawings: &[(f64, bool, f64)]) -> (f64, f64) {
     (glyph_x(&ops, "B") * 0.75, glyph_y(&ops, "B") * 0.75)
 }
 
-/// Compatibility mode 15 of Word for Mac 16.114 keeps a drawing that text
+/// Compatibility mode 15 of Word for Mac 16.118 keeps a drawing that text
 /// wraps on the page's body when its paragraph is too far up for its offset.
 #[test]
 fn mac_wrapped_drawing_does_not_rise_above_the_body() {
@@ -1366,7 +1366,7 @@ fn mac_wrapped_drawing_does_not_rise_above_the_body() {
     assert!((beside_drawings(14, &[(-400.0, true, 100.0)]).0 - free).abs() < 0.1);
 }
 
-/// Word for Mac 16.114 sets a drawing with `allowOverlap="0"` beside the one
+/// Word for Mac 16.118 sets a drawing with `allowOverlap="0"` beside the one
 /// it would cover.
 #[test]
 fn mac_drawing_that_may_not_overlap_moves_beside_the_other() {
@@ -1376,7 +1376,7 @@ fn mac_drawing_that_may_not_overlap_moves_beside_the_other() {
 }
 
 /// The line after a break that ends a paragraph is as tall as an empty
-/// paragraph in Word for Mac 16.114, whatever the font of the text.
+/// paragraph in Word for Mac 16.118, whatever the font of the text.
 #[test]
 fn mac_empty_line_after_a_final_break_is_sized_by_the_paragraph_mark() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
@@ -1395,7 +1395,7 @@ fn mac_empty_line_after_a_final_break_is_sized_by_the_paragraph_mark() {
     assert!((broken - empty).abs() < 0.1, "{broken} {empty}");
 }
 
-/// Word for Mac 16.114 sizes a line for the size a superscript run is set in,
+/// Word for Mac 16.118 sizes a line for the size a superscript run is set in,
 /// not for the reduced size it is drawn at.
 #[test]
 fn mac_script_run_sizes_its_line_at_its_own_size() {
@@ -1534,7 +1534,7 @@ fn mac_table_takes_the_mirrored_margins_of_its_next_page() {
     assert!((x("C") - x("A")).abs() < 0.1);
 }
 
-/// Word for Mac 16.114 gives an auto `w:line` of 0 no height. Text with space
+/// Word for Mac 16.118 gives an auto `w:line` of 0 no height. Text with space
 /// around it stands with its baseline at the top of that line. A height of
 /// `exact` 0 is single spacing.
 #[test]

@@ -199,7 +199,7 @@ impl WordGridLineSizing {
         // pitches still takes the whole pitches it needs and no more: a
         // 24pt line of the 1.5-spaced paragraph is 31.2pt, like a single
         // spaced one, and a multiple below one keeps the whole pitch.
-        // Word for Mac 16.114 does the same: 11pt MS Mincho at 1.15 lines is
+        // Word for Mac 16.118 does the same: 11pt MS Mincho at 1.15 lines is
         // 18.17pt apart on a 15.8pt grid and 20.7pt on an 18pt one.
         Some(word_grid_line_steps(single_px / pitch_px, self.multiple) * pitch_px)
     }
@@ -377,7 +377,7 @@ thread_local! {
 /// the one above it, and ignores `w:beforeAutospacing`/`w:afterAutospacing`
 /// for the numeric `w:before`/`w:after`, nothing when they are absent: in the
 /// body, in table cells and in headers, in compatibility modes 14 and 15.
-/// Word for Mac 16.114 does the same, in the body in modes 12, 14 and 15 and in
+/// Word for Mac 16.118 does the same, in the body in modes 12, 14 and 15 and in
 /// table cells.
 /// Returns whether it changed.
 pub fn set_document_fixed_paragraph_spacing(
@@ -1650,7 +1650,7 @@ pub(crate) fn is_proportional_japanese_face(font_descriptor: &str) -> bool {
 }
 
 /// The advance of a character of MS Mincho or MS Gothic at a character scale
-/// (`w:w`) in Word for Mac 16.114, which cuts the scale to a 128th: at 99% a
+/// (`w:w`) in Word for Mac 16.118, which cuts the scale to a 128th: at 99% a
 /// 10pt character advances 9.84pt. Yu Mincho and Meiryo UI keep the scale.
 pub(crate) fn word_mac_scaled_advance_px(
     descriptor: &str,
@@ -4171,7 +4171,7 @@ const MAC_SYNTHETIC_BOLD_EM: f64 = 0.02;
 /// 1/50 em for a bold run in a face without a bold style (Yu Mincho, MS
 /// Mincho, MS Gothic, SimSun, Yu Gothic Light, Century and Nova Mono, which Word
 /// for Mac has without one, and Arial Unicode MS, whose bold 12pt kanji Word for
-/// Mac 16.114 sets at 12.24pt).
+/// Mac 16.118 sets at 12.24pt).
 /// Word for Mac 16.113 sets bold 10.5pt `第1条（目的）` in either face at a
 /// 10.71pt pitch and the 16pt title at 16.32pt. Windows CJK uses the
 /// separate, smaller observed advance above; half cells retain their own policy.
@@ -4280,7 +4280,7 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         "Noto Sans JP" | "NotoSansJP" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1160.0, 288.0, 1000.0))
         }
-        // Word for Mac 16.114 sets text in this missing face in MS Mincho:
+        // Word for Mac 16.118 sets text in this missing face in MS Mincho:
         // 12pt lines are 15.6pt apart.
         "Noto Sans CJK JP" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((220.0, 36.0, 256.0))
@@ -4312,7 +4312,7 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         {
             Some((880.0, 120.0, 1000.0))
         }
-        // The hhea boxes of the faces embedded in Word for Mac 16.114 PDFs.
+        // The hhea boxes of the faces embedded in Word for Mac 16.118 PDFs.
         "メイリオ" | "Meiryo" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((2171.0, 901.0, 2048.0))
         }
@@ -4575,7 +4575,7 @@ fn word_latin_font_vertical_units(
             Some((2210.0, 514.0))
         }
         "Times New Roman" => Some((1825.0 + external_leading(87.0), 443.0)),
-        // Word for Mac 16.114 sets text in this missing face in Times New Roman.
+        // Word for Mac 16.118 sets text in this missing face in Times New Roman.
         "Liberation Serif" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1825.0 + external_leading(87.0), 443.0))
         }
@@ -4614,7 +4614,7 @@ fn word_latin_font_vertical_units(
         }
         "Tahoma" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2049.0, 423.0)),
         "Verdana" => Some((2059.0, 430.0)),
-        // Embedded in Word for Mac 16.114 PDFs; Lato has a 2000-unit em.
+        // Embedded in Word for Mac 16.118 PDFs; Lato has a 2000-unit em.
         "Lato" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0))
         }
@@ -4902,7 +4902,7 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
 
 /// The advance, in px, of a circled number in a run without the East Asian
 /// font hint whose high-ANSI face is Century, Times New Roman or Arial. Those
-/// have no such glyph and Word for Mac 16.114 sets it in Cambria Math,
+/// have no such glyph and Word for Mac 16.118 sets it in Cambria Math,
 /// 2459/2048 em wide.
 #[inline]
 pub(crate) fn word_mac_circled_number_advance_px(
@@ -5531,7 +5531,7 @@ pub fn apply_word_font_proportional_line_height(
     (single * multiple).max(least_auto_line_pt())
 }
 
-/// `w:lineRule` as it is laid out. Word for Mac 16.114 takes an exact height of
+/// `w:lineRule` as it is laid out. Word for Mac 16.118 takes an exact height of
 /// 0 for a minimum of 0: single spacing, off the line grid.
 pub fn word_line_rule(spacing: &Spacing) -> Option<&str> {
     match spacing.line_rule.as_deref() {
@@ -5549,14 +5549,14 @@ pub fn word_line_spacing_is_exact(spacing: Option<&Spacing>) -> bool {
     matches!(spacing.and_then(word_line_rule), Some("exact" | "exactly"))
 }
 
-/// Whether lines take no height: an auto `w:line` of 0 in Word for Mac 16.114,
+/// Whether lines take no height: an auto `w:line` of 0 in Word for Mac 16.118,
 /// on a line grid or off it, in compatibility modes 12, 14 and 15.
 pub fn word_lines_have_no_height(spacing: Option<&Spacing>) -> bool {
     word_auto_line_multiple(spacing) == Some(0.0)
         && word_layout_platform() == WordLayoutPlatform::Mac
 }
 
-/// The least height of an auto-spaced line. Word for Mac 16.114 has no floor
+/// The least height of an auto-spaced line. Word for Mac 16.118 has no floor
 /// (a 240th of a line is 0.05pt tall); a line's height stays positive here.
 fn least_auto_line_pt() -> f32 {
     match word_layout_platform() {
@@ -5589,7 +5589,7 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
 /// Both Word platforms size an unsnapped atLeast line from its fonts and only
 /// then apply w:line as a lower bound. Windows Word 16.0.19127.20936 minimum/auto
 /// controls independently retain the requested minimum and embedded font data.
-/// Word for Mac 16.114 does so for a zero minimum too: 11pt MS PMincho lines
+/// Word for Mac 16.118 does so for a zero minimum too: 11pt MS PMincho lines
 /// are 14.3pt apart.
 pub fn word_minimum_line_height_pt(spacing: Option<&Spacing>) -> Option<f32> {
     spacing
@@ -5627,7 +5627,7 @@ pub fn text_uses_east_asian_font(text: &str) -> bool {
 }
 
 /// Whether `text` is nothing but blanks that do not size a line beside other
-/// text. Word for Mac 16.114 leaves out only the space, the tab, the em, en,
+/// text. Word for Mac 16.118 leaves out only the space, the tab, the em, en,
 /// quarter-em and ideographic spaces and the zero-width space: a 20pt no-break,
 /// thin or hair space beside 10pt Times New Roman makes a 23pt line.
 #[inline]
@@ -5910,7 +5910,7 @@ fn effective_doc_grid_line_pitch_pt(
     let raw_pitch = doc_grid.and_then(|g| g.line_pitch)?;
     // A large run consumes multiple authored grid pitches; it does not
     // replace a valid pitch with a body-height-derived estimate. Word for Mac
-    // 16.114 sets 22pt Yu Mincho and 20pt Arial in two 18pt pitches.
+    // 16.118 sets 22pt Yu Mincho and 20pt Arial in two 18pt pitches.
     if raw_pitch.is_finite() && raw_pitch >= 8.0 {
         return Some(raw_pitch);
     }
@@ -5986,7 +5986,7 @@ pub fn resolve_effective_snap_to_grid(
 }
 
 /// [`resolve_effective_snap_to_grid`] for the lines of a paragraph. Word for
-/// Mac 16.114 takes one with `w:line="0" w:lineRule="atLeast"` off a line
+/// Mac 16.118 takes one with `w:line="0" w:lineRule="atLeast"` off a line
 /// grid: on an 18pt grid its 11pt MS PMincho lines are 14.3pt apart, as they
 /// are without a grid.
 pub fn resolve_paragraph_snap_to_grid(
@@ -7479,7 +7479,7 @@ mod tests {
         );
     }
 
-    /// Word for Mac 16.114, 10pt: 9.84pt at 99%, 8.4375pt at 85%, 10.078pt at
+    /// Word for Mac 16.118, 10pt: 9.84pt at 99%, 8.4375pt at 85%, 10.078pt at
     /// 101%. Yu Mincho and Meiryo UI take the scale as it is.
     #[test]
     fn mac_cuts_the_character_scale_of_a_fixed_face_to_a_128th() {
@@ -9254,7 +9254,7 @@ mod tests {
     #[test]
     fn mac_line_boxes_follow_the_faces_hhea_boxes() {
         set_word_layout_platform(WordLayoutPlatform::Mac);
-        // Word for Mac 16.114's single-line pitches: 1.3 times the face's box.
+        // Word for Mac 16.118's single-line pitches: 1.3 times the face's box.
         for (family, size, pitch) in [
             ("Meiryo UI", 10.0, 16.51),
             ("メイリオ", 10.0, 19.5),

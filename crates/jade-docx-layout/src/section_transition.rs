@@ -76,7 +76,7 @@ pub fn resolve_page_margins(
 /// halves the long side, the way the sheet folds; two pages to a sheet halve
 /// the sheet along its longer side too, so an upright sheet carries two pages
 /// one above the other.
-/// Word for Mac 16.114 takes `w:pgSz` as the page itself, one half of the
+/// Word for Mac 16.118 takes `w:pgSz` as the page itself, one half of the
 /// sheet, when it prints two pages to a sheet.
 pub fn folded_page_size(
     width_pt: f32,
@@ -251,7 +251,7 @@ mod tests {
         // A4 upright, two pages to a sheet: two A5 landscape halves.
         assert_eq!(folded_page_size(595.0, 842.0, true, false), (595.0, 421.0));
         assert_eq!(folded_page_size(595.0, 842.0, false, false), (595.0, 842.0));
-        // Word for Mac 16.114 sets `w:pgSz` as one of the two pages.
+        // Word for Mac 16.118 sets `w:pgSz` as one of the two pages.
         set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(folded_page_size(595.0, 842.0, true, false), (595.0, 842.0));
         set_word_layout_platform(WordLayoutPlatform::Windows);

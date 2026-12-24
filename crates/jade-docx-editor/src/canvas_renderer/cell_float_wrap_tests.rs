@@ -1,5 +1,5 @@
 //! Text in a table cell flows around the text boxes that cell anchors, at the
-//! coordinates Word for Mac 16.114 prints.
+//! coordinates Word for Mac 16.118 prints.
 
 use super::recording_host::RecordingHost;
 use super::windows_layout_rule_tests::{package, Platform};

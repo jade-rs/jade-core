@@ -1,4 +1,4 @@
-//! Where Word for Mac 16.114 starts text on facing pages, inside a bordered
+//! Where Word for Mac 16.118 starts text on facing pages, inside a bordered
 //! cell and in a paragraph whose numbering is taken off.
 
 use super::recording_host::RecordingHost;
@@ -92,7 +92,7 @@ fn mac_cell_text_starts_past_half_its_border() {
     assert!((past_margin(48, 100) - inset(5.0)).abs() < 1e-3);
 }
 
-/// A nested table fills the text extent of its cell: Word for Mac 16.114 adds
+/// A nested table fills the text extent of its cell: Word for Mac 16.118 adds
 /// nothing for the parent's border, in modes 12, 14 and 15.
 #[test]
 fn mac_nested_table_starts_where_its_cells_text_does() {

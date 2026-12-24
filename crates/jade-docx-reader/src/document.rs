@@ -2968,7 +2968,7 @@ pub enum EqOverstrikeAlign {
 
 impl RunFieldKind {
     /// Marks `properties` to spread an `EQ \o\ad` field's text over its guide.
-    /// Word for Mac 16.114 keeps the characters at their own size, as
+    /// Word for Mac 16.118 keeps the characters at their own size, as
     /// `w:fitText` does, and leaves text wider than its guide alone.
     pub fn fit_mac_eq_distributed(&self, properties: &mut RunProperties) {
         if let Self::EqDistributed { guide, .. } = self {
@@ -7313,7 +7313,7 @@ pub struct ParagraphSpacingValues {
 
 impl Spacing {
     /// Reads `w:line` under the `w:lineRule` already read. A negative value is
-    /// an exact height whatever the rule says: Word for Mac 16.114 sets
+    /// an exact height whatever the rule says: Word for Mac 16.118 sets
     /// `w:line="-362" w:lineRule="auto"` in 18.1pt lines.
     pub(crate) fn set_line_units(&mut self, raw: f32) {
         if raw < 0.0 {

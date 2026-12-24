@@ -29,7 +29,7 @@ pub fn format_number_value(format: &str, value: u32, language: Option<&str>) -> 
     jade_number_format::format_number_value(format, value, language)
 }
 
-/// The list label Word for Mac 16.114 writes for zero where it is not the
+/// The list label Word for Mac 16.118 writes for zero where it is not the
 /// format's ordinary decimal fallback.
 fn mac_word_zero_label(format: &str) -> Option<&'static str> {
     Some(match format {
@@ -2537,7 +2537,7 @@ mod tests {
         let state = counter.state_for("a", "0");
         counter.initialize_ancestor_levels(Some(&numbering), "a", 2);
         assert!(counter.matches_state("a", "0", &state));
-        // Word for Windows 16.0.19127 and Word for Mac 16.114: the overridden
+        // Word for Windows 16.0.19127 and Word for Mac 16.118: the overridden
         // level stays unused until the num numbers it, and then starts at the
         // override.
         use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
@@ -3219,7 +3219,7 @@ mod tests {
         assert_eq!(number("21", 2), "1");
     }
 
-    /// Word for Mac 16.114 numbers such a list 0, 1, 2; a Roman 0 is empty.
+    /// Word for Mac 16.118 numbers such a list 0, 1, 2; a Roman 0 is empty.
     #[test]
     fn a_level_without_a_start_counts_from_zero() {
         use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
@@ -3586,7 +3586,7 @@ mod tests {
             &[("1", 0), ("1", 0), ("2", 0), ("1", 0), ("2", 0)],
         );
         // Until it numbers the overridden level, its labels show the shared
-        // list there too (Word for Mac 16.114).
+        // list there too (Word for Mac 16.118).
         let unused_parent = labels(
             "%1.%2)",
             &over(2, 0, 1),
