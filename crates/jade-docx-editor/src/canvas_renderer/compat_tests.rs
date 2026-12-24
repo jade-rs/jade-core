@@ -80,6 +80,18 @@ fn a_justified_line_ending_in_a_manual_break_is_spread_unless_the_document_says_
     assert!(spread > kept + 100.0, "spread {spread} vs kept {kept}");
 }
 
+/// Word for Mac 16.118 does the same in a table cell.
+#[test]
+fn a_justified_cell_line_ending_in_a_manual_break_is_spread() {
+    let body = r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>P Q</w:t><w:br/><w:t>R</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#;
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        let _platform = RestorePlatform::after_setting(platform);
+        let x = |option| glyph_x(&legacy_option_ops(body, option, 14), "Q");
+        let (spread, kept) = (x("otherOption"), x("doNotExpandShiftReturn"));
+        assert!(spread > kept + 100.0, "spread {spread} vs kept {kept}");
+    }
+}
+
 /// The right end of the underline under `text`'s line.
 fn underline_end(ops: &[Op]) -> f64 {
     let mut stroking = false;
@@ -328,9 +340,8 @@ fn paragraph_spacing_adds_up_without_html_auto_spacing() {
     assert_eq!(gaps(&paragraphs, true), [22.5, 22.5, 0.0]);
 }
 
-/// The baselines, in points, of the glyphs drawn as `marks` when Word for
-/// Windows lays `body_xml` out with the legacy switch `option`.
-fn legacy_option_baselines(body_xml: &str, option: &str, mode: u32, marks: &[&str]) -> Vec<f64> {
+/// What is drawn for `body_xml` with the legacy switch `option`.
+fn legacy_option_ops(body_xml: &str, option: &str, mode: u32) -> Vec<Op> {
     let data = super::section_tests::build_docx_with_body(body_xml);
     let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
         &data,
@@ -345,7 +356,13 @@ fn legacy_option_baselines(body_xml: &str, option: &str, mode: u32, marks: &[&st
         .clone();
     document.compat.options.push((option.into(), true));
     document.east_asian_line_breaking.compatibility_mode = Some(mode);
-    let ops = ops(&document);
+    ops(&document)
+}
+
+/// The baselines, in points, of the glyphs drawn as `marks` when
+/// `body_xml` is laid out with the legacy switch `option`.
+fn legacy_option_baselines(body_xml: &str, option: &str, mode: u32, marks: &[&str]) -> Vec<f64> {
+    let ops = legacy_option_ops(body_xml, option, mode);
     marks
         .iter()
         .map(|mark| (glyph_y(&ops, mark) * 7.5).round() / 10.0)

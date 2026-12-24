@@ -2209,7 +2209,7 @@ struct LayoutConfig {
     word_modern_border_insets: bool,
     windows_legacy_spaced_text_margins: bool,
     word_mac_bidi_alignment: bool,
-    /// Word for Windows spreads a justified line that ends in a manual break
+    /// Word spreads a justified line that ends in a manual break
     /// (no `doNotExpandShiftReturn`).
     expands_shift_return: bool,
     /// Auto paragraph spacing collapses like HTML margins (no
@@ -3360,8 +3360,7 @@ where
             ),
             windows_legacy_spaced_text_margins: false,
             word_mac_bidi_alignment: platform == WordLayoutPlatform::Mac,
-            expands_shift_return: platform == WordLayoutPlatform::Windows
-                && self.document_expands_shift_return,
+            expands_shift_return: self.document_expands_shift_return,
             html_auto_spacing: self.document_html_auto_spacing,
             cell_contextual_spacing: if self.document_keeps_contextual_spacing_in_tables {
                 CellContextualSpacing::keeping_all()
@@ -3646,9 +3645,7 @@ where
             document_uses_east_asian_layout: self.document_east_asian_rules.use_east_asian_layout,
             word_mac_bidi_alignment: jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
-            expands_shift_return: jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                && self.document_expands_shift_return,
+            expands_shift_return: self.document_expands_shift_return,
             windows_legacy_spaced_text_margins: false,
             word_modern_border_insets: word_modern_nested_border_frame_enabled(
                 self.document_east_asian_rules.compatibility_mode,
