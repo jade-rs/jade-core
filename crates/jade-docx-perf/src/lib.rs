@@ -752,13 +752,12 @@ mod tests {
 
     #[test]
     fn band_workload_takes_a_band_on_every_measured_keystroke_but_a_wrap() {
-        // Yokohama's floating drawing rules out reusing completed pagination.
         // In the contract the fourth keystroke adds a line, so it repaints
         // the page and subsequent band redraws use the bounded layout.
-        for (name, reuses_pagination, wrapping_keystroke) in [
-            ("yokohama.docx", false, None),
-            ("nda.docx", true, None),
-            ("contract.docx", true, Some(4)),
+        for (name, wrapping_keystroke) in [
+            ("yokohama.docx", None),
+            ("nda.docx", None),
+            ("contract.docx", Some(4)),
         ] {
             let options = options("keystroke-band");
             let mut typing =
@@ -784,7 +783,7 @@ mod tests {
                 );
                 assert_eq!(
                     typing.renderer.last_completed_pagination_edit_preserved(),
-                    reuses_pagination && !wrapped,
+                    !wrapped,
                     "{name}: keystroke {keystroke} completed pagination reuse"
                 );
                 let lines = paragraph_extent(&typing.renderer, typing.paragraph)
