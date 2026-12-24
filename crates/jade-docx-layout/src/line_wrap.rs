@@ -7086,25 +7086,30 @@ impl WrappedLine {
         natural_advance: f64,
         paragraph_style: &ParagraphStyle,
     ) -> f64 {
-        let last_character_spacing =
-            self.clusters
-                .iter()
-                .rev()
-                .find(|cluster| !cluster.is_whitespace)
-                .and_then(|cluster| {
-                    let segment = self.segments.iter().rev().find(|segment| {
+        (natural_advance - trailing_whitespace_width(&self.clusters)
+            + self.last_character_spacing_px(paragraph_style))
+        .max(0.0)
+    }
+
+    /// The character spacing after the line's last character.
+    fn last_character_spacing_px(&self, paragraph_style: &ParagraphStyle) -> f64 {
+        self.clusters
+            .iter()
+            .rev()
+            .find(|cluster| !cluster.is_whitespace)
+            .and_then(|cluster| {
+                let segment =
+                    self.segments.iter().rev().find(|segment| {
                         segment.start <= cluster.start && cluster.end <= segment.end
                     })?;
-                    let spacing = segment.properties.as_deref()?.char_spacing?;
-                    let twice = paragraph_style.word_platform
-                        == crate::line_metrics::WordLayoutPlatform::Mac
-                        && paragraph_style.tracks_full_width_twice(true)
-                        && classify_script(&cluster.text) == ScriptCategory::EastAsia;
-                    Some(points_to_px(spacing) * if twice { 2.0 } else { 1.0 })
-                })
-                .unwrap_or(0.0);
-        (natural_advance - trailing_whitespace_width(&self.clusters) + last_character_spacing)
-            .max(0.0)
+                let spacing = segment.properties.as_deref()?.char_spacing?;
+                let twice = paragraph_style.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Mac
+                    && paragraph_style.tracks_full_width_twice(true)
+                    && classify_script(&cluster.text) == ScriptCategory::EastAsia;
+                Some(points_to_px(spacing) * if twice { 2.0 } else { 1.0 })
+            })
+            .unwrap_or(0.0)
     }
 
     /// Source offset from which Word for Windows justifies this line: the
@@ -12979,8 +12984,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 } else {
                     0.0
                 };
-                let candidate_fit_width =
-                    (candidate_width - computed.printer_fit_correction_px).max(0.0);
+                // Word for Mac 16.114 also counts the character spacing after
+                // the paragraph's last character.
+                let last_character_spacing = if paragraph_style.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Mac
+                    && grapheme_end_abs == base_offset + text.len()
+                    && !is_whitespace
+                {
+                    let twice = script == ScriptCategory::EastAsia
+                        && paragraph_style.tracks_full_width_twice(true);
+                    style.letter_spacing_px * if twice { 2.0 } else { 1.0 }
+                } else {
+                    0.0
+                };
+                let candidate_fit_width = (candidate_width - computed.printer_fit_correction_px
+                    + last_character_spacing)
+                    .max(0.0);
                 let candidate_overflow =
                     current_width + candidate_fit_width + remaining_word_width + trailing_overhang
                         - effective_available;
@@ -14737,7 +14756,13 @@ fn compress_mac_punctuation_on_completed_line(
     ) {
         return;
     }
-    let overflow = natural - trailing_whitespace_width(&line.clusters) - available;
+    let last_character_spacing = if line.break_kind == LineBreakKind::ParagraphEnd {
+        line.last_character_spacing_px(style)
+    } else {
+        0.0
+    };
+    let overflow =
+        natural - trailing_whitespace_width(&line.clusters) + last_character_spacing - available;
     if !overflow.is_finite() || overflow <= WRAP_FIT_TOLERANCE_PX {
         return;
     }
@@ -16917,6 +16942,12 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && line.break_kind == LineBreakKind::Soft
     {
         width += last_character_spacing;
+    }
+    // So does Word for Mac at the end of a paragraph.
+    if line.break_kind == LineBreakKind::ParagraphEnd
+        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+    {
+        width += line.last_character_spacing_px(paragraph_style);
     }
     Ok(width)
 }

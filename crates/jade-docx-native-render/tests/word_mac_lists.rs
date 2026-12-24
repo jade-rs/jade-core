@@ -683,6 +683,26 @@ fn roman_numeral_characters_take_no_auto_space() {
     assert_at(&lines[0], 2, 20.0);
 }
 
+/// The character spacing after a paragraph's last character counts when its
+/// line is fitted.
+#[test]
+fn tracking_after_the_last_character_has_to_fit() {
+    let fitted = |spacing: i32, points: f64| {
+        let text = "あ".repeat(20);
+        let lines = lines(Parts {
+            body: &format!(
+                r#"<w:p><w:pPr>{}</w:pPr><w:r><w:rPr><w:spacing w:val="{spacing}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#,
+                width(points)
+            ),
+            compat: &mode(15),
+            ..Parts::default()
+        });
+        lines[0].len()
+    };
+    assert_eq!((fitted(-20, 180.0), fitted(-20, 179.5)), (20, 19));
+    assert_eq!((fitted(20, 220.0), fitted(20, 219.0)), (20, 19));
+}
+
 #[test]
 fn text_box_characters_take_the_pitch_of_the_section_grid() {
     let lines = lines(Parts {
