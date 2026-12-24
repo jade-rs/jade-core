@@ -940,18 +940,14 @@ impl StylesPart {
         has_any.then_some(resolved)
     }
 
-    /// The document default of a toggle property is no level of its own for
-    /// Windows Word: a style that repeats it changes nothing, and one that
+    /// The document default of a toggle property is no level of its own: a style that repeats it changes nothing, and one that
     /// differs from it switches the text. [`merge_style_run_properties`] has
     /// just switched `resolved` by every toggle `style` turns on, so switch it
     /// once more for each toggle the defaults turn on.
     #[inline]
     fn keep_default_toggles(&self, resolved: &mut RunProperties, style: &RunProperties) {
         if let Some(defaults) = self.doc_default_run_properties() {
-            if run_toggles_any_on(defaults)
-                && crate::word_platform::word_layout_platform()
-                    == crate::word_platform::WordLayoutPlatform::Windows
-            {
+            if run_toggles_any_on(defaults) {
                 switch_default_toggles(resolved, style, defaults);
             }
         }
@@ -1015,15 +1011,8 @@ impl StylesPart {
             return None;
         }
 
-        // Windows Word takes a toggle property from the nearest style of the
-        // chain that sets it: a bold style based on a bold one is bold.
-        let merge = if crate::word_platform::word_layout_platform()
-            == crate::word_platform::WordLayoutPlatform::Windows
-        {
-            merge_run_properties_override
-        } else {
-            merge_style_run_properties
-        };
+        // Word takes a toggle property from the nearest style of the chain
+        // that sets it: a bold style based on a bold one is bold.
         let mut resolved = RunProperties::default();
         let mut has_any = false;
         for style in overflow_chain
@@ -1033,7 +1022,7 @@ impl StylesPart {
             .chain(inline_chain[..inline_len].iter().rev().flatten().copied())
         {
             if let Some(run_props) = style.run_properties.as_ref() {
-                merge(&mut resolved, run_props);
+                merge_run_properties_override(&mut resolved, run_props);
                 has_any = true;
             }
         }
@@ -4920,7 +4909,6 @@ mod tests {
     #[test]
     fn ruby_guide_character_styles_keep_chain_toggles_and_direct_overrides() {
         use crate::document::{RubyAnnotation, RubyGuideRun};
-        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
         let styles = StylesPart::from_xml(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="30"/></w:rPr></w:rPrDefault></w:docDefaults>
             <w:style w:type="character" w:styleId="Parent"><w:rPr><w:b/><w:i/><w:color w:val="FF0000"/><w:sz w:val="16"/></w:rPr></w:style>
@@ -4949,15 +4937,6 @@ mod tests {
             ..Default::default()
         };
         let original = direct.clone();
-        // Word for Mac switches the parent's bold off again; Windows Word
-        // takes the nearest style of the chain.
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        let mac = styles
-            .resolve_effective_run_properties(None, Some(&direct))
-            .unwrap();
-        set_word_layout_platform(WordLayoutPlatform::Windows);
-        let mac = mac.ruby.unwrap().guide_runs[0].properties.take().unwrap();
-        assert_eq!((mac.bold, mac.italic), (Some(false), Some(true)));
         let resolved = styles
             .resolve_effective_run_properties(None, Some(&direct))
             .unwrap();
