@@ -4,7 +4,7 @@ use super::paragraph_property_sync::{
 use super::raw_xml_undo::RawXmlUndo;
 use super::set_numbering::{tracked_change_supplies_numbering, NUMBERING_OFF};
 use super::text_edit::append_runs;
-use super::{Command, CommandContext, CommandError, CommandResult};
+use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Numbering, Paragraph};
 use crate::word_document::{keep_declared_paragraph_properties, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -218,6 +218,12 @@ impl InsertParagraphBreaksCommand {
 }
 
 impl Command for InsertParagraphBreakCommand {
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        HistoryRenderFootprint::ParagraphSplit {
+            index: self.range.focus.paragraph,
+        }
+    }
+
     fn name(&self) -> &'static str {
         "insert_paragraph_break"
     }
@@ -506,6 +512,12 @@ const CHARACTER_FORMATTING_TAGS: &[&str] = &[
 ];
 
 impl Command for InsertParagraphBreaksCommand {
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        HistoryRenderFootprint::ParagraphSplit {
+            index: self.range.focus.paragraph,
+        }
+    }
+
     fn name(&self) -> &'static str {
         "insert_paragraph_breaks"
     }

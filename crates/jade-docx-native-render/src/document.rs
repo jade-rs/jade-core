@@ -3902,8 +3902,13 @@ impl NativeDocument {
         // Their executor footprint requires a full render, just like history
         // replay; a seek from the caret can retain stale earlier table pixels.
         if self.executor.history_revision() != recorded
-            && self.executor.next_undo_render_footprint()
-                == Some(HistoryRenderFootprint::Structural)
+            && matches!(
+                self.executor.next_undo_render_footprint(),
+                Some(
+                    HistoryRenderFootprint::Structural
+                        | HistoryRenderFootprint::ParagraphSplit { .. }
+                )
+            )
         {
             return self.repaint_all();
         }

@@ -9624,6 +9624,12 @@ impl OffscreenDocumentView {
                             footprint = HistoryRenderFootprint::Structural;
                         }
                     }
+                    if let HistoryRenderFootprint::ParagraphSplit { index } = footprint {
+                        // A cell's row and a note's page can change above it.
+                        if !state_mut.lazy_mode || !word_doc.is_body_paragraph_surface(index) {
+                            footprint = HistoryRenderFootprint::Structural;
+                        }
+                    }
                     if let Some(selection) = restore_selection {
                         state_mut.selection = Some(selection);
                     }
@@ -9803,6 +9809,23 @@ impl OffscreenDocumentView {
                 // shifted lines below it, so it must stay off for this render.
                 renderer.set_band_redraw_suppressed_for_structural_edit(true);
                 renderer.mark_paragraph_dirty(dirty_from);
+                if matches!(footprint, HistoryRenderFootprint::ParagraphSplit { index } if index == dirty_from)
+                {
+                    // Nothing before the split paragraph changed: resume at
+                    // the first visible page, as Enter itself does.
+                    if let Some(anchor_page) = renderer.cached_paragraph_start_page(dirty_from) {
+                        Self::ensure_visible_page_range_for_edit(
+                            &mut renderer,
+                            lazy_mode,
+                            anchor_page,
+                        );
+                        renderer.invalidate_layout_from(dirty_from);
+                        renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+                        let end_page = Self::lazy_visible_end(&renderer, anchor_page);
+                        renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
+                        renderer.prefer_visible_window_seek_once();
+                    }
+                }
             }
         }
 
