@@ -258,10 +258,10 @@ fn html_auto_spacing_leaves_no_space_between_list_items() {
     // …but the list keeps it above and below, as other paragraphs do.
     assert!((html[1] - html[0] - line - auto_px).abs() < 0.5, "{html:?}");
     assert!((html[3] - html[2] - line - auto_px).abs() < 0.5, "{html:?}");
-    // doNotUseHTMLParagraphAutoSpacing keeps a fixed 14pt everywhere and adds
+    // doNotUseHTMLParagraphAutoSpacing takes the 5pt beside the flags and adds
     // the space after one paragraph to the space before the next.
     assert!(
-        (fixed[2] - fixed[1] - line - 2.0 * auto_px).abs() < 0.5,
+        (fixed[2] - fixed[1] - line - 10.0 * 96.0 / 72.0).abs() < 0.5,
         "{fixed:?}"
     );
 }
@@ -279,25 +279,19 @@ fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
     );
     let html = auto_spacing_baselines(&body, false, &["P", "Q", "Z"]);
     let fixed = auto_spacing_baselines(&body, true, &["P", "Q", "Z"]);
-    let auto_px = 14.0 * 96.0 / 72.0;
-    // The first paragraph rises to the cell top and what follows the table
-    // comes up by both the first paragraph's space before and the last one's
-    // space after; the 14pt between the two paragraphs stays.
-    assert!(
-        (fixed[0] - html[0] - auto_px).abs() < 0.5,
-        "{html:?} vs {fixed:?}"
-    );
-    assert!(((fixed[1] - fixed[0]) - (html[1] - html[0])).abs() < 0.5);
-    assert!(
-        (fixed[2] - html[2] - 2.0 * auto_px).abs() < 0.5,
-        "{html:?} vs {fixed:?}"
-    );
+    // Word for Mac 16.114 leaves only the 14pt between the two paragraphs.
+    // With doNotUseHTMLParagraphAutoSpacing the numbers count: 5pt above the
+    // first, 10pt between the two and 5pt below the last.
+    let shifts_pt = [0, 1, 2].map(|index| (fixed[index] - html[index]) * 72.0 / 96.0);
+    for (shift, expected) in shifts_pt.into_iter().zip([5.0, 1.0, 6.0]) {
+        assert!((shift - expected).abs() < 0.3, "{html:?} vs {fixed:?}");
+    }
 }
 
 /// Word for Windows 16.0.19127.20936 with `doNotUseHTMLParagraphAutoSpacing`:
 /// the space after a paragraph and the space before the next one add up, and
 /// the auto flags give way to the numbers beside them, 0 when there are none.
-/// Word for Mac 16.114 adds the two spaces up as well.
+/// Word for Mac 16.114 does the same.
 #[test]
 fn paragraph_spacing_adds_up_without_html_auto_spacing() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
@@ -331,7 +325,7 @@ fn paragraph_spacing_adds_up_without_html_auto_spacing() {
     }
     set_word_layout_platform(WordLayoutPlatform::Mac);
     assert_eq!(gaps(&paragraphs, false), [15.0, 14.0, 14.0]);
-    assert_eq!(gaps(&paragraphs, true), [22.5, 14.0, 28.0]);
+    assert_eq!(gaps(&paragraphs, true), [22.5, 22.5, 0.0]);
 }
 
 /// The baselines, in points, of the glyphs drawn as `marks` when Word for

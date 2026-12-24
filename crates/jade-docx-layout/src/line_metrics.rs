@@ -372,8 +372,8 @@ thread_local! {
 /// the one above it, and ignores `w:beforeAutospacing`/`w:afterAutospacing`
 /// for the numeric `w:before`/`w:after`, nothing when they are absent: in the
 /// body, in table cells and in headers, in compatibility modes 14 and 15.
-/// Word for Mac 16.114 adds the two spaces up as well: 9pt after over 9pt
-/// before leave 18pt. What it does with the auto flags is not known.
+/// Word for Mac 16.114 does the same, in the body in modes 12, 14 and 15 and in
+/// table cells.
 /// Returns whether it changed.
 pub fn set_document_fixed_paragraph_spacing(
     compat: &jade_docx_reader::settings::CompatOptions,
@@ -438,12 +438,6 @@ fn external_leading<T: Default>(units: T) -> T {
 /// See [`set_document_fixed_paragraph_spacing`].
 pub fn document_fixed_paragraph_spacing() -> bool {
     DOCUMENT_FIXED_PARAGRAPH_SPACING.with(std::cell::Cell::get)
-}
-
-/// Whether numeric spacing replaces the auto flags in this document. See
-/// [`set_document_fixed_paragraph_spacing`].
-pub(crate) fn document_ignores_auto_spacing() -> bool {
-    document_fixed_paragraph_spacing() && word_layout_platform() == WordLayoutPlatform::Windows
 }
 
 /// Windows Word keeps legacy paragraph spacing collapse across pageBreakBefore.

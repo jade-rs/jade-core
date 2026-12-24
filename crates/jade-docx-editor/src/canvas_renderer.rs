@@ -93206,7 +93206,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_story_opening_paragraph_drops_its_auto_space_before() {
+    fn story_opening_paragraph_drops_its_auto_space_before() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
