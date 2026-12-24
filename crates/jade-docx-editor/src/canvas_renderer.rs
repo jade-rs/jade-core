@@ -35399,11 +35399,12 @@ where
 
         let distribute_justification_to_whitespace =
             |prepared_segments: &mut [PreparedSegment<'_, '_>],
+             wrapped_line: &WrappedLine,
              extra_total: f64,
              soft_break: bool,
              from_offset: usize|
              -> f64 {
-                if extra_total <= 0.0 {
+                if extra_total <= 0.0 || wrapped_line.mac_justification(paragraph_style).is_some() {
                     return 0.0;
                 }
 
@@ -35857,12 +35858,18 @@ where
                 }
                 // Ragged lines that hang a full mark use the measured line
                 // plan. Justified/tabbed lines retain their squeeze allocation.
-                if paragraph_style.word_platform
+                let plan = if paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                     && !is_justified_alignment(&paragraph_style.alignment)
                     && wrapped_line.tab_stops.is_empty()
                 {
-                    let plan = wrapped_line.mac_hung_line_advances_px(paragraph_style, extra_total);
+                    Some(wrapped_line.mac_hung_line_advances_px(paragraph_style, extra_total))
+                } else {
+                    wrapped_line
+                        .mac_justification(paragraph_style)
+                        .map(|mixed| mixed.advances_px(extra_total))
+                };
+                if let Some(plan) = plan {
                     let mut distributed = 0.0;
                     for prepared in prepared_segments.iter_mut() {
                         let mut accumulated = 0.0;
@@ -38174,6 +38181,7 @@ where
                     mixed.unwrap_or_else(|| {
                         distribute_justification_to_whitespace(
                             prepared_segments.as_mut_slice(),
+                            wrapped_line,
                             extra_total,
                             matches!(break_kind, LineBreakKind::Soft),
                             justification_start,

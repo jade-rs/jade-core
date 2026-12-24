@@ -3723,6 +3723,88 @@ pub fn distribute_east_asian_justification(
     shares
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MacJustifiedGap {
+    /// Inside a Latin word, or after a leading space.
+    Fixed,
+    /// After an East Asian character.
+    Character,
+    /// A word space, with the growth it takes before anything else does.
+    WordSpace { room: f64 },
+    /// An auto-space boundary, with the growth it takes after the word spaces.
+    AutoSpace { room: f64 },
+}
+
+/// How Word for Mac 16.114 justifies a line of East Asian text: each word
+/// space first grows by up to half the space of its face, then each auto space
+/// by up to its own width. The rest is shared by the gaps after East Asian
+/// characters, the word spaces and the auto spaces. From Word 2013 layout on
+/// the last two grow by 1/64 em less.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacJustification {
+    gaps: Vec<MacJustifiedGap>,
+    /// How much less than a character gap a word space and an auto space grow
+    /// in the end.
+    behind: f64,
+}
+
+impl MacJustification {
+    /// The extra advance after each cluster of the line up to its last text.
+    pub fn advances_px(&self, extra: f64) -> Vec<f64> {
+        let total = |room: fn(&MacJustifiedGap) -> f64| self.gaps.iter().map(room).sum::<f64>();
+        let word_room = |gap: &MacJustifiedGap| match gap {
+            MacJustifiedGap::WordSpace { room } => *room,
+            _ => 0.0,
+        };
+        let auto_room = |gap: &MacJustifiedGap| match gap {
+            MacJustifiedGap::AutoSpace { room } => *room,
+            _ => 0.0,
+        };
+        let mut left = extra.max(0.0);
+        let mut fill = |room: f64| {
+            let used = left.min(room);
+            left -= used;
+            if room > 0.0 {
+                used / room
+            } else {
+                0.0
+            }
+        };
+        let word_share = fill(total(word_room));
+        let auto_share = fill(total(auto_room));
+        let characters = self
+            .gaps
+            .iter()
+            .filter(|gap| matches!(gap, MacJustifiedGap::Character))
+            .count() as f64;
+        let spaces = self
+            .gaps
+            .iter()
+            .filter(|gap| {
+                matches!(
+                    gap,
+                    MacJustifiedGap::WordSpace { .. } | MacJustifiedGap::AutoSpace { .. }
+                )
+            })
+            .count() as f64;
+        let behind = self.behind;
+        let mut common = left / characters;
+        if common > behind {
+            common = (left + spaces * behind) / (characters + spaces);
+        }
+        let space_common = (common - behind).max(0.0);
+        self.gaps
+            .iter()
+            .map(|gap| match gap {
+                MacJustifiedGap::Fixed => 0.0,
+                MacJustifiedGap::Character => common,
+                MacJustifiedGap::WordSpace { room } => room * word_share + space_common,
+                MacJustifiedGap::AutoSpace { room } => room * auto_share + space_common,
+            })
+            .collect()
+    }
+}
+
 /// Ideographic-classed space expansion starts from its unpaired advance. Recover any kerning
 /// reduction before allowing the existing half-space expansion. Both inputs
 /// include the run's authored tracking and horizontal scale.
@@ -6389,8 +6471,8 @@ impl WrappedLine {
         self.expand_interior_word_spaces(available_width, windows);
     }
 
-    /// Spreads a Word for Mac line of East Asian text without word spaces over
-    /// the gaps between its characters. Returns whether it was such a line.
+    /// Spreads a Word for Mac line of East Asian text over the gaps between
+    /// its characters and its word spaces. Returns whether it was such a line.
     fn spread_mac_east_asian_line(&mut self, available_width: f64, style: &ParagraphStyle) -> bool {
         use crate::line_metrics::WordLayoutPlatform::Mac;
         let content = self
@@ -6398,11 +6480,13 @@ impl WrappedLine {
             .iter()
             .rposition(|cluster| !cluster.is_whitespace)
             .map_or(0, |last| last + 1);
+        let mixed = self.mac_justification(style);
         if style.word_platform != Mac
             || !style.enable_line_break_rules
-            || self.clusters[..content]
-                .iter()
-                .any(|cluster| is_justification_space(&cluster.text, Mac))
+            || mixed.is_none()
+                && self.clusters[..content]
+                    .iter()
+                    .any(|cluster| is_justification_space(&cluster.text, Mac))
         {
             return false;
         }
@@ -6411,7 +6495,10 @@ impl WrappedLine {
         if !extra.is_finite() {
             return false;
         }
-        let shares = self.mac_east_asian_justification_advances_px(extra);
+        let shares = match mixed {
+            Some(mixed) => mixed.advances_px(extra),
+            None => self.mac_east_asian_justification_advances_px(extra),
+        };
         let spreads = shares.iter().any(|&share| share > 0.0);
         for (cluster, share) in self.clusters.iter_mut().zip(shares) {
             cluster.width += share;
@@ -6852,6 +6939,77 @@ impl WrappedLine {
             return vec![extra.max(0.0) / gaps.max(1) as f64; gaps];
         }
         self.mac_east_asian_justification_advances_px(extra)
+    }
+
+    /// The plan for a justified line with East Asian text or widened spaces, or
+    /// `None` when the line is spread by the other rules. Before Word 2013 layout the word
+    /// spaces of a line grow by another measure, which is not covered here.
+    pub fn mac_justification(&self, style: &ParagraphStyle) -> Option<MacJustification> {
+        use crate::line_metrics::WordLayoutPlatform::Mac;
+        let rules = &style.east_asian_rules;
+        if style.word_platform != Mac
+            || !style.enable_line_break_rules
+            || style.bidi
+            || !self.tab_stops.is_empty()
+            || self
+                .clusters
+                .iter()
+                .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
+        {
+            return None;
+        }
+        // An ideographic space that starts the line grows like any character.
+        let first = justified_space_start(&self.clusters, style);
+        let last = self.clusters.iter().rposition(|c| !c.is_whitespace)?;
+        let line = self.clusters.get(first..=last)?;
+        let texts: Vec<&str> = line.iter().map(|cluster| cluster.text.as_str()).collect();
+        let balanced = rules.balance_single_byte_double_byte_width;
+        let mut em = 0.0_f64;
+        let (mut word_space, mut widened_space, mut character_gap) = (false, false, false);
+        let mut gaps = vec![MacJustifiedGap::Fixed; first];
+        for (index, pair) in line.windows(2).enumerate() {
+            let (cluster, next) = (&pair[0], &pair[1]);
+            let measured = cluster
+                .layout
+                .as_ref()
+                .map_or(cluster.width, |layout| layout.measured_glyph_width);
+            if is_justification_space(&cluster.text, Mac) {
+                if balanced && is_space_between_east_asian(&texts, index) {
+                    gaps.push(MacJustifiedGap::Character);
+                } else {
+                    word_space = true;
+                    widened_space |= is_widened_space(cluster);
+                    gaps.push(MacJustifiedGap::WordSpace {
+                        room: (1.5 * measured - measured.max(cluster.width)).max(0.0),
+                    });
+                }
+                continue;
+            }
+            let east_asian = is_non_whitespace_east_asian_grapheme(&cluster.text);
+            if east_asian {
+                em = em.max(measured);
+            }
+            gaps.push(match justification_gap(style, &cluster.text, &next.text) {
+                Some(EastAsianJustificationGap::AutoSpace { .. }) => MacJustifiedGap::AutoSpace {
+                    room: (cluster.auto_space_trailing + next.auto_space_leading).max(0.0),
+                },
+                Some(EastAsianJustificationGap::InterCharacter) => {
+                    character_gap = true;
+                    MacJustifiedGap::Character
+                }
+                None if east_asian && is_justification_space(&next.text, Mac) => {
+                    MacJustifiedGap::Character
+                }
+                None => MacJustifiedGap::Fixed,
+            });
+        }
+        let since_2013 = rules.compatibility_mode.is_some_and(|mode| mode >= 15);
+        ((character_gap || widened_space) && (since_2013 || !word_space)).then_some(
+            MacJustification {
+                gaps,
+                behind: if since_2013 { em / 64.0 } else { 0.0 },
+            },
+        )
     }
 
     /// Extra advance after each boundary on a ragged Word for Mac line
@@ -26975,6 +27133,136 @@ mod tests {
         )
         .unwrap();
         collect_line_infos(&lines)[0].text.clone()
+    }
+
+    // Word for Mac 16.114, 10pt MS Mincho and Times New Roman, balanced and
+    // not, right indent swept. `ああ ab cdああ` in advances of the test font.
+    #[test]
+    fn mac_mixed_line_fills_word_spaces_and_auto_spaces_before_the_character_gaps() {
+        let line = |balanced: bool, extra: f64| {
+            let style = ParagraphStyle {
+                alignment: "both".into(),
+                enable_line_break_rules: true,
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    compatibility_mode: Some(15),
+                    balance_single_byte_double_byte_width: balanced,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let text = "ああ ab cdああ";
+            let mut line = wrap_text_into_lines(
+                &TestContext::new(64.0),
+                text,
+                &[make_run(text)],
+                0.0,
+                &style,
+                0,
+                2000.0,
+            )
+            .unwrap()
+            .remove(0);
+            for cluster in &mut line.clusters {
+                cluster.layout.as_mut().unwrap().measured_glyph_width =
+                    if cluster.text == " " { 16.0 } else { 64.0 };
+                if cluster.text == " " {
+                    cluster.width = 16.0;
+                }
+            }
+            if balanced {
+                line.clusters[2].width = 32.0;
+            }
+            line.clusters[7].auto_space_trailing = 12.0;
+            line.clusters[8].auto_space_leading = 0.0;
+            let plan = line.mac_justification(&style).unwrap();
+            plan.advances_px(extra)
+        };
+        let close = |shares: Vec<f64>, expected: [f64; 9]| {
+            for (share, expected) in shares.iter().zip(expected) {
+                assert!((share - expected).abs() < 1e-9, "{shares:?}");
+            }
+        };
+        let g = 0.5;
+        close(
+            line(false, 8.0),
+            [0.0, 0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0],
+        );
+        close(
+            line(false, 22.0),
+            [0.0, 0.0, 8.0, 0.0, 0.0, 8.0, 0.0, 6.0, 0.0],
+        );
+        close(
+            line(false, 28.0 + 3.0 * g),
+            [g, g, 8.0, 0.0, 0.0, 8.0, 0.0, 12.0, g],
+        );
+        // Past 1/64 em the spaces grow with the characters.
+        close(
+            line(false, 28.0 + 3.0 * 4.0 + 3.0 * 3.0),
+            [4.0, 4.0, 11.0, 0.0, 0.0, 11.0, 0.0, 15.0, 4.0],
+        );
+        // A space balanced to half an em beside East Asian text stays.
+        close(
+            line(true, 8.0),
+            [0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0],
+        );
+    }
+
+    /// Measured in Word for Mac 16.114: the widened spaces of `ab  cd` keep
+    /// their half em while the others grow by up to half their own width, and
+    /// when those narrow.
+    #[test]
+    fn mac_widened_spaces_of_a_justified_line_are_the_last_to_change() {
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            enable_line_break_rules: true,
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                balance_single_byte_double_byte_width: true,
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        // 12pt text: a widened space is 8px, the others 4px.
+        let ctx = TestContext::new(4.0);
+        let text = "ab  cd ef gh ijk";
+        let wrap = |right_edge: f64| {
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, right_edge).unwrap()
+        };
+        let line = wrap(1000.0).remove(0);
+        let shares = |extra| line.mac_justification(&style).unwrap().advances_px(extra);
+        let spaces = |shares: Vec<f64>| [2, 3, 6, 9].map(|index| shares[index]);
+        assert_eq!(spaces(shares(3.0)), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(spaces(shares(10.0)), [0.8, 0.8, 2.8, 2.8]);
+
+        let narrowed = &wrap(71.0)[0].clusters;
+        assert_eq!((narrowed[2].width, narrowed[3].width), (8.0, 8.0));
+        assert!(narrowed[6].width < 4.0, "{narrowed:?}");
+    }
+
+    /// Word for Mac 16.114 keeps the ASCII spaces that start a justified line and
+    /// widens everything after them, an ideographic space first of all.
+    #[test]
+    fn mac_justified_line_widens_the_ideographic_space_that_starts_it() {
+        let text = "  　いうえおかきく";
+        let style = mac_punctuation_test_style();
+        let mut lines = wrap_text_into_lines(
+            &TestContext::new(10.0),
+            text,
+            &[make_run(text)],
+            0.0,
+            &style,
+            0,
+            86.0,
+        )
+        .unwrap();
+        lines[0].justify_word_spaces_to_width_with(86.0, &style);
+        let widths: Vec<f64> = lines[0].clusters.iter().map(|c| c.width).collect();
+        assert_eq!(widths[..2], [10.0; 2]);
+        for width in &widths[2..widths.len() - 1] {
+            assert!((width - 11.2).abs() < 0.1, "{widths:?}");
+        }
     }
 
     /// The spaces that start a justified line keep their width when it narrows.
