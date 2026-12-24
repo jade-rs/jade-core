@@ -64,23 +64,29 @@ fn mac_page_break_ending_a_section_shares_the_next_sections_page() {
     assert_eq!(mac_pages(&body, true), 3);
 }
 
+/// 36 lines of 18pt fit on a page of this section.
+const GRID: &str = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701" w:header="851" w:footer="992" w:gutter="0"/><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
+
 #[test]
-fn mac_page_break_without_room_at_the_page_foot_adds_one_page() {
+fn mac_page_break_without_room_moves_to_the_next_page_and_breaks_there() {
     let lines_per_page = (1..200)
         .find(|&count| mac_pages(&text("A").repeat(count + 1), false) == 2)
         .expect("a full page");
-    for count in [lines_per_page - 1, lines_per_page] {
+    for (count, pages) in [(lines_per_page - 1, 2), (lines_per_page, 3)] {
         let body = format!("{}{PAGE_BREAK}{}", text("A").repeat(count), text("B"));
-        assert_eq!(mac_pages(&body, false), 2, "{count} lines before the break");
+        assert_eq!(mac_pages(&body, false), pages, "{count} lines before");
+    }
+    for (count, pages) in [(33, 2), (34, 2), (35, 2), (36, 3)] {
+        let body = format!("{}{PAGE_BREAK}{}{GRID}", "<w:p/>".repeat(count), text("B"));
+        assert_eq!(mac_pages(&body, false), pages, "{count} grid lines before");
     }
 }
 
 #[test]
-fn mac_page_break_on_the_last_line_of_a_page_adds_one_page() {
-    let grid = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701" w:header="851" w:footer="992" w:gutter="0"/><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
-    // 36 lines of 18pt fit; the break takes lines 34 to 36.
-    for count in 33..36 {
-        let body = format!("{}{PAGE_BREAK}{}{grid}", "<w:p/>".repeat(count), text("B"));
-        assert_eq!(mac_pages(&body, false), 2, "{count} lines before the break");
+fn mac_page_break_before_text_breaks_once_at_the_page_foot() {
+    let broken = r#"<w:p><w:r><w:br w:type="page"/><w:t>B</w:t></w:r></w:p>"#;
+    for count in 33..=36 {
+        let body = format!("{}{broken}{GRID}", "<w:p/>".repeat(count));
+        assert_eq!(mac_pages(&body, false), 2, "{count} lines before");
     }
 }

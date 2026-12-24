@@ -34685,12 +34685,12 @@ where
                 heights[start..end].iter().copied().fold(0.0, f64::max)
             })
         };
-        // Word for Mac 16 sets the mark of a paragraph that is only a page
-        // break on the break's own line, so there is no second line to keep.
-        let mac_break_only_paragraph = text == jade_docx_reader::PAGE_BREAK_STR
+        // Word for Mac 16 keeps no line with a page break that opens a
+        // paragraph: the break stays on the last line of a page.
+        let mac_opening_break = text.starts_with(jade_docx_reader::PAGE_BREAK_CHAR)
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-        let widow_band_count = if mac_break_only_paragraph {
+        let widow_band_count = if mac_opening_break {
             1
         } else if split_widow_at_authored_breaks || authored_picture_break || fixed_bordered_break {
             lines
@@ -37164,7 +37164,12 @@ where
                 && !has_inline_object
                 && paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+            // Word for Mac 16 moves a paragraph of only a page break to the next
+            // page when it does not fit, and breaks again there.
+            let mac_moves_and_breaks =
+                mac_opening_break && text == jade_docx_reader::PAGE_BREAK_STR;
             if (line_index < leading_page_breaks || mac_break_only_line)
+                && !mac_moves_and_breaks
                 && self.current_page_number != page_before_space
             {
                 // A leading break's line box can fail to fit at the foot of
