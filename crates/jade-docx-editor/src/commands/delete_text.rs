@@ -1085,8 +1085,17 @@ impl DeleteTextCommand {
             self.previous_runs = previous_runs;
             self.keep_anchored_undo(ctx, anchored.take());
             self.previous_selection = previous_selection;
+            // Text deleted right after a picture leaves the caret after it.
+            let rendered_caret = if rendered_span || self.direction == DeleteDirection::Forward {
+                rendered_start.offset
+            } else {
+                rendered_start
+                    .offset
+                    .saturating_sub(delete_end - delete_start)
+            };
             *ctx.selection = Some(SelectionRange::collapsed(
-                ctx.document.model_to_rendered_text_position(new_focus),
+                ctx.document
+                    .model_to_rendered_text_position_beside_objects(new_focus, rendered_caret),
             ));
             return Ok(());
         }
@@ -5305,6 +5314,42 @@ mod tests {
             .unwrap();
         assert_eq!(text, "Herld");
         assert_eq!(selection.unwrap().focus, TextPosition::new(0, 2));
+    }
+
+    /// "Hello ", a picture, "World": the picture is one object character of
+    /// three bytes in rendered offsets.
+    #[test]
+    fn deleting_text_after_a_picture_keeps_the_caret_after_it() {
+        let data = std::fs::read(fixture_path("image-inline.docx")).unwrap();
+        let at = |offset| TextPosition::new(0, offset);
+        let caret = |offset| SelectionRange::collapsed(at(offset));
+        for (range, direction, expected, text) in [
+            (caret(10), DeleteDirection::Backward, 9, "Hello orld"),
+            (caret(9), DeleteDirection::Forward, 9, "Hello orld"),
+            (
+                SelectionRange::new(at(9), at(14)),
+                DeleteDirection::Backward,
+                9,
+                "Hello ",
+            ),
+            (caret(6), DeleteDirection::Backward, 5, "HelloWorld"),
+        ] {
+            let mut document =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            let mut selection = Some(range);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(DeleteTextCommand::new(range, direction)),
+                    &mut CommandContext::new(&mut document, &mut selection),
+                )
+                .unwrap();
+            let runs = &document.paragraph(0).unwrap().runs;
+            assert_eq!(
+                runs.iter().map(|run| run.text.as_str()).collect::<String>(),
+                text
+            );
+            assert_eq!(selection.unwrap().focus, at(expected), "{range:?}");
+        }
     }
 
     #[test]
