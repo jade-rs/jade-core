@@ -2188,7 +2188,8 @@ pub struct GraphemeAdvance {
     pub glyph_box_width: f64,
     pub total_advance: f64,
     /// Auto-spacing metrics a digit leaves for the East Asian text right after
-    /// it (`line_metrics::WordAutoSpace`); `None` anywhere else.
+    /// it (`line_metrics::WordAutoSpace`), or a kana on Mac for a letter or
+    /// digit; `None` anywhere else.
     pub trailing_auto_space: Option<crate::line_metrics::WordAutoSpace>,
 }
 
@@ -3080,8 +3081,15 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
 
     // Only a digit right before East Asian text needs its face's metrics, so
     // the descriptor is parsed at those boundaries alone.
-    let trailing_auto_space = (is_ascii_digit_grapheme(grapheme)
-        && next_grapheme.is_some_and(is_auto_space_east_asian_text))
+    let kana_before_latin = is_full_width_kana(grapheme)
+        && next_grapheme
+            .is_some_and(|next| next.starts_with(|ch: char| ch.is_ascii_alphanumeric()))
+        && paragraph_style.is_some_and(|paragraph| {
+            paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+        });
+    let trailing_auto_space = (kana_before_latin
+        || is_ascii_digit_grapheme(grapheme)
+            && next_grapheme.is_some_and(is_auto_space_east_asian_text))
     .then(|| {
         font_descriptor.and_then(|descriptor| {
             let paragraph = paragraph_style?;
@@ -3728,10 +3736,13 @@ pub fn mac_justification_text(text: &str, width_px: f64, em_px: f64) -> &str {
         && classify_script(text) == ScriptCategory::Latin
         && em_px > 0.0
         && width_px >= em_px - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX;
-    if symbol {
-        "、"
-    } else {
+    if !symbol {
         text
+    } else if text.chars().next().and_then(mac_symbol_auto_space) == Some(true) {
+        // `㎡` takes auto space, which widens like that of an ideograph.
+        "字"
+    } else {
+        "、"
     }
 }
 
@@ -4264,6 +4275,10 @@ fn mac_symbol_auto_space(ch: char) -> Option<bool> {
         .then_some(takes_auto_space)
 }
 
+fn is_full_width_kana(grapheme: &str) -> bool {
+    grapheme.starts_with(|ch| matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}'))
+}
+
 fn is_non_whitespace_east_asian_grapheme(grapheme: &str) -> bool {
     classify_script(grapheme) == ScriptCategory::EastAsia
         && !grapheme
@@ -4705,7 +4720,7 @@ pub fn digit_auto_space_with_balance(
     font_descriptor: &str,
     balance_single_byte_double_byte_width: bool,
 ) -> Option<crate::line_metrics::WordAutoSpace> {
-    is_ascii_digit_grapheme(grapheme)
+    (is_ascii_digit_grapheme(grapheme) || is_full_width_kana(grapheme))
         .then(|| {
             crate::line_metrics::word_auto_space_metrics_with_balance(
                 font_descriptor,
@@ -5563,9 +5578,19 @@ fn adjust_mac_leading_auto_space(
     }) else {
         return;
     };
-    let Some(width) = state.prev_adjusted_glyph_width.filter(|width| *width > 0.0) else {
+    let Some(mut width) = state.prev_adjusted_glyph_width.filter(|width| *width > 0.0) else {
         return;
     };
+    // A kana that a proportional face sets narrower still leaves 1/4 em.
+    if let (Some(metrics), Some(glyph)) = (state.prev_auto_space, state.prev_raw_glyph_width) {
+        if state
+            .prev_grapheme
+            .as_deref()
+            .is_some_and(is_full_width_kana)
+        {
+            width += (metrics.em_px - glyph).max(0.0);
+        }
+    }
     let different_font = state.prev_font_descriptor_hash != Some(font_descriptor_hash);
     let grid_gap = paragraph.mac_grid_auto_space(style.snap_to_grid, style.letter_spacing_px);
     let new_latin_gap = if advance.implicit_latin_gap > 0.0 {
@@ -7323,7 +7348,7 @@ impl WrappedLine {
     }
 
     /// The character spacing after the line's last character.
-    fn last_character_spacing_px(&self, paragraph_style: &ParagraphStyle) -> f64 {
+    pub fn last_character_spacing_px(&self, paragraph_style: &ParagraphStyle) -> f64 {
         self.clusters
             .iter()
             .rev()
@@ -28928,6 +28953,62 @@ mod tests {
         set_word_layout_platform(previous);
         assert_eq!(after, [true, true, false, false, false]);
         assert_eq!(before, after);
+    }
+
+    /// Word for Mac 16.118, 10pt Meiryo UI in a justified line: the auto spaces
+    /// before and after a number grow alike, beside `㎡` as beside kana.
+    #[test]
+    fn mac_justified_line_widens_the_auto_space_beside_a_squared_unit() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let shares = |text: &str| {
+            let style = mac_punctuation_test_style();
+            let context = TestContext::new(10.0);
+            let mut line =
+                wrap_text_into_lines(&context, text, &[make_run(text)], 0.0, &style, 0, 1000.0)
+                    .unwrap()
+                    .remove(0);
+            for cluster in &mut line.clusters {
+                cluster.layout.as_mut().unwrap().measured_glyph_width = 10.0;
+            }
+            line.mac_justification(&style).unwrap().advances_px(3.0)
+        };
+        let (unit, kana) = (shares("あい4㎡を"), shares("あい4かを"));
+        set_word_layout_platform(previous);
+        assert!(unit[2] > 1.0, "{unit:?}");
+        assert_eq!(unit, kana);
+    }
+
+    /// Word for Mac 16.118, 10pt Meiryo UI: `て3` stands 2.5pt apart although
+    /// the face sets `て` on 0.8 em.
+    #[test]
+    fn mac_auto_space_after_a_proportional_kana_is_a_quarter_em() {
+        let style = mac_punctuation_test_style();
+        let run = TestContext::new(10.0).resolve_run_style(None).unwrap();
+        let gap = |kana: bool| {
+            let mut advance = GraphemeAdvance {
+                implicit_latin_gap: 1.0,
+                ..GraphemeAdvance::default()
+            };
+            let state = TextAdvanceState {
+                prev_grapheme: Some(if kana { "て" } else { "ﾃ" }.into()),
+                prev_adjusted_glyph_width: Some(8.0),
+                prev_raw_glyph_width: Some(8.0),
+                prev_font_descriptor_hash: Some(1),
+                prev_auto_space: Some(crate::line_metrics::WordAutoSpace {
+                    em_px: 10.0,
+                    trailing_share: 1.0,
+                }),
+                ..TextAdvanceState::default()
+            };
+            adjust_mac_leading_auto_space(&mut advance, Some(&style), &run, &state, "a", "x", 2);
+            advance.implicit_latin_gap
+        };
+        assert!((gap(true) - 2.5).abs() < 1e-9, "{}", gap(true));
+        assert!((gap(false) - 2.0).abs() < 1e-9, "{}", gap(false));
     }
 
     #[test]
