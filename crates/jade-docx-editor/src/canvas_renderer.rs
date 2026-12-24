@@ -607,6 +607,8 @@ mod line_height_cache;
 #[cfg(test)]
 mod mac_page_break_tests;
 #[cfg(test)]
+mod mac_page_geometry_tests;
+#[cfg(test)]
 mod note_tests;
 mod numbering_snapshot;
 #[cfg(test)]
@@ -23828,20 +23830,26 @@ where
                     document.print_two_on_one,
                     document.book_fold_printing,
                 );
-                let margins = resolve_page_margins(
+                let (left, right, mirror_margins) = Self::facing_page_margins(
+                    settings,
+                    document,
                     settings
                         .and_then(|s| s.margin_left)
                         .unwrap_or(DEFAULT_MARGIN_PT),
                     settings
                         .and_then(|s| s.margin_right)
                         .unwrap_or(DEFAULT_MARGIN_PT),
+                );
+                let margins = resolve_page_margins(
+                    left,
+                    right,
                     settings
                         .and_then(|s| s.margin_top)
                         .unwrap_or(DEFAULT_MARGIN_PT)
                         .abs(),
                     settings.and_then(|s| s.gutter).unwrap_or(0.0),
                     document.gutter_at_top,
-                    document.mirror_margins || document.book_fold_printing,
+                    mirror_margins,
                     1,
                 );
                 let mut geometry = SectionSeekGeometry {
@@ -24177,13 +24185,20 @@ where
             document.book_fold_printing,
         );
 
+        let mirror_margins;
+        (margin_left_pt, margin_right_pt, mirror_margins) = Self::facing_page_margins(
+            document.page_settings.as_ref(),
+            document,
+            margin_left_pt,
+            margin_right_pt,
+        );
         let odd_page_margins = resolve_page_margins(
             margin_left_pt,
             margin_right_pt,
             margin_top_pt,
             gutter_pt,
             document.gutter_at_top,
-            document.mirror_margins || document.book_fold_printing,
+            mirror_margins,
             1,
         );
         let mut first_page_margins = odd_page_margins;
@@ -24224,9 +24239,8 @@ where
         let new_footer_distance = points_to_px(footer_distance_pt);
 
         // Clear wrap cache if layout-affecting settings have changed
-        let effective_mirror_margins = (document.mirror_margins || document.book_fold_printing)
-            && !self.pageless_mode
-            && self.view_geometry.is_none();
+        let effective_mirror_margins =
+            mirror_margins && !self.pageless_mode && self.view_geometry.is_none();
         let binding_layout_changed = !self.pageless_mode
             && (self.mirror_margins != effective_mirror_margins
                 || (self.odd_page_margin_left_pt - odd_page_margins.left).abs() > 0.01
@@ -24464,16 +24478,19 @@ where
             document.book_fold_printing,
         );
 
+        let mirror_margins;
+        (margin_left_pt, margin_right_pt, mirror_margins) =
+            Self::facing_page_margins(resolved, document, margin_left_pt, margin_right_pt);
         let odd_page_margins = resolve_page_margins(
             margin_left_pt,
             margin_right_pt,
             margin_top_pt,
             gutter_pt,
             document.gutter_at_top,
-            document.mirror_margins || document.book_fold_printing,
+            mirror_margins,
             1,
         );
-        let binding_page = if (document.mirror_margins || document.book_fold_printing)
+        let binding_page = if mirror_margins
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -24487,7 +24504,7 @@ where
             margin_top_pt,
             gutter_pt,
             document.gutter_at_top,
-            document.mirror_margins || document.book_fold_printing,
+            mirror_margins,
             binding_page,
         );
         margin_left_pt = current_page_margins.left;
@@ -24626,7 +24643,7 @@ where
                 self.current_text_direction = resolved_direction;
                 self.odd_page_margin_left_pt = odd_page_margins.left;
                 self.odd_page_margin_right_pt = odd_page_margins.right;
-                self.mirror_margins = document.mirror_margins || document.book_fold_printing;
+                self.mirror_margins = mirror_margins;
                 self.active_section_index = target_section_index;
                 self.record_mid_page_section_start(page_top_section);
                 return Ok(());
@@ -24651,7 +24668,7 @@ where
                 self.current_text_direction = resolved_direction;
                 self.odd_page_margin_left_pt = odd_page_margins.left;
                 self.odd_page_margin_right_pt = odd_page_margins.right;
-                self.mirror_margins = document.mirror_margins || document.book_fold_printing;
+                self.mirror_margins = mirror_margins;
                 self.record_mid_page_section_start(page_top_section);
                 return Ok(());
             }
@@ -24719,7 +24736,7 @@ where
         self.margin_top = new_margin_top;
         self.odd_page_margin_left_pt = odd_page_margins.left;
         self.odd_page_margin_right_pt = odd_page_margins.right;
-        self.mirror_margins = document.mirror_margins || document.book_fold_printing;
+        self.mirror_margins = mirror_margins;
         self.margin_bottom = new_margin_bottom;
         self.header_distance = new_header_distance;
         self.footer_distance = new_footer_distance;
@@ -24770,6 +24787,30 @@ where
                     .and_then(|s| s.page_settings.as_ref())
             })
             .or(document.page_settings.as_ref())
+    }
+
+    /// The left and right margins of an odd page, and whether even pages swap
+    /// them. Word for Mac prints two landscape-oriented pages to a sheet side
+    /// by side as facing pages, the first of which is the left one.
+    fn facing_page_margins(
+        settings: Option<&PageSettings>,
+        document: &Document,
+        left: f32,
+        right: f32,
+    ) -> (f32, f32, bool) {
+        let side_by_side = document.print_two_on_one
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && settings.and_then(|s| s.orientation.as_deref()) == Some("landscape");
+        if side_by_side {
+            (right, left, true)
+        } else {
+            (
+                left,
+                right,
+                document.mirror_margins || document.book_fold_printing,
+            )
+        }
     }
 
     fn resolve_section_columns<'a>(
