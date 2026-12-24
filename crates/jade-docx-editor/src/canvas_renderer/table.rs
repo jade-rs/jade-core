@@ -24297,10 +24297,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
             }
             line.left_inset = paragraph_style.line_indent(index);
             line.right_inset = paragraph_style.right_indent;
-            if !wrapped.leaders.is_empty()
-                && paragraph_style.word_platform
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            {
+            if !wrapped.leaders.is_empty() {
                 line.tab_leaders = Some(
                     wrapped
                         .leaders

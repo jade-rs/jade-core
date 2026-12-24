@@ -96,6 +96,9 @@ pub struct Document {
     /// carry the materialized style cascade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_font_size: Option<f32>,
+    /// `w:docDefaults/w:rPrDefault/w:rPr/w:lang/@w:val`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<Rc<str>>,
     #[serde(default)]
     pub east_asian_line_breaking: EastAsianLineBreakingSettings,
     /// Document-level `w:gutterAtTop` setting. When enabled, page gutters

@@ -637,6 +637,17 @@ fn positional_tab_target(
 }
 
 impl ParagraphStyle {
+    /// Whether character spacing follows each half of a full-width character.
+    fn tracks_full_width_twice(&self, snap_to_grid: bool) -> bool {
+        !self.doc_grid_snap_to_chars
+            && (self.east_asian_rules.balance_single_byte_double_byte_width
+                || self.doc_grid_balanced_numbering_marker
+                || (snap_to_grid
+                    && self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                    && self.east_asian_rules.use_east_asian_layout
+                    && self.doc_grid_char_space_px.is_some()))
+    }
+
     /// Windows treats an initial manual page break as a page advance before
     /// the paragraph's first line. Spaces, tabs and line breaks consume it.
     pub fn set_leading_page_breaks(&mut self, text: &str) {
@@ -1612,6 +1623,10 @@ pub struct EastAsianLineBreakingRules {
     pub balance_single_byte_double_byte_width: bool,
     pub auto_space_de: Option<bool>,
     pub auto_space_dn: Option<bool>,
+    /// Word for Mac 16 adds no auto spacing in a document whose default
+    /// `w:lang/@w:val` is Japanese or Chinese, not even where a paragraph
+    /// turns `w:autoSpaceDE` on. A style's or run's language changes nothing.
+    pub no_auto_space: bool,
     pub character_spacing_control: Option<String>,
     pub no_line_break_before: Vec<String>,
     pub no_line_break_after: Vec<String>,
@@ -1654,6 +1669,7 @@ impl EastAsianLineBreakingRules {
             balance_single_byte_double_byte_width: settings.balance_single_byte_double_byte_width,
             auto_space_de: settings.auto_space_de,
             auto_space_dn: settings.auto_space_dn,
+            no_auto_space: false,
             character_spacing_control: settings.character_spacing_control.clone(),
             no_line_break_before: settings.no_line_break_before.clone(),
             no_line_break_after: settings.no_line_break_after.clone(),
@@ -1663,6 +1679,26 @@ impl EastAsianLineBreakingRules {
             compatibility_mode: settings.compatibility_mode,
             space_for_underline: settings.space_for_underline,
         }
+    }
+}
+
+impl EastAsianLineBreakingRules {
+    pub fn from_document(document: &jade_docx_reader::document::Document) -> Self {
+        let mut rules = Self::from_settings(&document.east_asian_line_breaking);
+        rules.no_auto_space = document
+            .default_language
+            .as_deref()
+            .and_then(|language| language.get(..2))
+            .is_some_and(|language| {
+                matches!(language.to_ascii_lowercase().as_str(), "ja" | "zh")
+                    && crate::line_metrics::word_layout_platform()
+                        == crate::line_metrics::WordLayoutPlatform::Mac
+            });
+        if rules.no_auto_space {
+            rules.auto_space_de = Some(false);
+            rules.auto_space_dn = Some(false);
+        }
+        rules
     }
 }
 
@@ -1694,10 +1730,10 @@ pub fn merge_east_asian_rules(
     if settings.balance_single_byte_double_byte_width {
         merged.balance_single_byte_double_byte_width = true;
     }
-    if settings.auto_space_de.is_some() {
+    if settings.auto_space_de.is_some() && !merged.no_auto_space {
         merged.auto_space_de = settings.auto_space_de;
     }
-    if settings.auto_space_dn.is_some() {
+    if settings.auto_space_dn.is_some() && !merged.no_auto_space {
         merged.auto_space_dn = settings.auto_space_dn;
     }
     if settings.character_spacing_control.is_some() {
@@ -2601,15 +2637,19 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     } else {
         None
     };
+    // Word for Mac 16 also gives a whole cell to a circled number and to any
+    // glyph that is an em wide in a fixed East Asian face.
+    let mac_full_width_symbol = !grapheme.is_ascii()
+        && paragraph_style.is_some_and(|style| {
+            style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+        })
+        && (matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
+            || font_descriptor
+                .and_then(crate::line_metrics::word_fixed_east_asian_em_px)
+                .is_some_and(|em| measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX));
     let full_grid_cell = script == ScriptCategory::EastAsia
         || (observed_unicode_width.is_some() && grapheme == "…")
-        || !grapheme.is_ascii()
-            && paragraph_style.is_some_and(|style| {
-                style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-            })
-            && font_descriptor
-                .and_then(crate::line_metrics::word_fixed_east_asian_em_px)
-                .is_some_and(|em| measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX);
+        || mac_full_width_symbol;
     let glyph_width = if measured_width_is_oracle {
         measured_glyph_width
     } else {
@@ -2724,15 +2764,8 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // balanced 10.5pt kana tracked by -0.2pt are 10.1pt apart.
     let extra_spacing = if extra_spacing != 0.0
         && full_grid_cell
-        && paragraph_style.is_some_and(|style| {
-            !style.doc_grid_snap_to_chars
-                && (style.east_asian_rules.balance_single_byte_double_byte_width
-                    || style.doc_grid_balanced_numbering_marker
-                    || (SNAP_TO_GRID
-                        && style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                        && style.east_asian_rules.use_east_asian_layout
-                        && style.doc_grid_char_space_px.is_some()))
-        }) {
+        && paragraph_style.is_some_and(|style| style.tracks_full_width_twice(SNAP_TO_GRID))
+    {
         extra_spacing * 2.0
     } else {
         extra_spacing
@@ -5478,6 +5511,17 @@ pub struct TextSegment {
     pub leading_width: f64,
 }
 
+impl TextSegment {
+    /// How far `w:position` raises the text; negative when it lowers it.
+    fn text_position_px(&self) -> f64 {
+        self.properties
+            .as_deref()
+            .and_then(|properties| properties.text_position)
+            .filter(|position| position.is_finite())
+            .map_or(0.0, points_to_px)
+    }
+}
+
 /// Reason that a wrapped line stopped (soft break, paragraph boundary, etc.).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineBreakKind {
@@ -5595,8 +5639,8 @@ impl WrappedLine {
         mark_font_box: Option<(f64, f64)>,
     ) -> Option<(f64, f64)> {
         let (mut ascent, mut descent) = self.line_box_px(true)?;
-        if let Some((mark_ascent, mark_descent)) =
-            Self::valid_mac_mark_box(mark_font_box).filter(|_| self.is_nonempty_paragraph_end())
+        if let Some((mark_ascent, mark_descent)) = Self::valid_mac_mark_box(mark_font_box)
+            .filter(|_| self.is_nonempty_paragraph_end() && !self.has_mac_positioned_text())
         {
             ascent = ascent.max(mark_ascent);
             descent = descent.max(mark_descent);
@@ -5874,6 +5918,16 @@ impl WrappedLine {
         })
     }
 
+    /// Whether `w:position` moves text of a line laid out as Word for Mac
+    /// does.
+    fn has_mac_positioned_text(&self) -> bool {
+        crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac
+            && self
+                .segments
+                .iter()
+                .any(|segment| segment.text_position_px() != 0.0)
+    }
+
     fn line_box_px(&self, include_objects: bool) -> Option<(f64, f64)> {
         self.line_box_with_face_height_px::<false>(include_objects)
             .map(|(ascent, descent, _)| (ascent, descent))
@@ -5909,6 +5963,7 @@ impl WrappedLine {
         let mut extent: Option<(f64, f64)> = None;
         let mut previous_box = None;
         let mut tallest_face = 0.0_f64;
+        let positioned = self.has_mac_positioned_text();
         for cluster in &self.clusters {
             if skips(cluster) {
                 continue;
@@ -5920,7 +5975,25 @@ impl WrappedLine {
                 return None;
             } else {
                 let layout = cluster.layout.as_ref()?;
-                (layout.font_ascent?, layout.font_descent?)
+                let (ascent, descent) = (layout.font_ascent?, layout.font_descent?);
+                let raise = if positioned {
+                    self.segments
+                        .iter()
+                        .find(|segment| {
+                            segment.start <= cluster.start && cluster.end <= segment.end
+                        })
+                        .map_or(0.0, TextSegment::text_position_px)
+                } else {
+                    0.0
+                };
+                if raise == 0.0 {
+                    (ascent, descent)
+                } else {
+                    // Word for Mac 16 moves the font box with the text and
+                    // keeps the baseline inside the line: 10.5pt Yu Mincho
+                    // raised by 10pt takes a 21pt line, not 25pt.
+                    ((ascent + raise).max(0.0), (descent - raise).max(0.0))
+                }
             };
             // Repeated glyph boxes need no more validation or maxima. Keep
             // the actual previous pair: a mixed-font extent can combine one
@@ -6734,33 +6807,35 @@ impl WrappedLine {
         shares
     }
 
-    /// Word excludes trailing spaces even on the final line. Windows Word also
-    /// counts the character spacing (`w:spacing`) after the last character:
-    /// a right-aligned line expanded by 1pt ends 1pt before the edge and one
+    /// Word excludes trailing spaces even on the final line, and counts the
+    /// character spacing (`w:spacing`) after the last character: a
+    /// right-aligned line expanded by 1pt ends 1pt before the edge and one
     /// condensed by 1pt 1pt past it; a centred line moves by half of that.
-    /// `natural_advance` ends at the last character's own advance.
+    /// Word for Mac counts both intervals of a full-width character that is
+    /// tracked twice. `natural_advance` ends at the last character's own
+    /// advance.
     pub fn alignment_width_px(
         &self,
         natural_advance: f64,
-        platform: crate::line_metrics::WordLayoutPlatform,
+        paragraph_style: &ParagraphStyle,
     ) -> f64 {
-        let last_character_spacing = if platform == crate::line_metrics::WordLayoutPlatform::Windows
-        {
+        let last_character_spacing =
             self.clusters
                 .iter()
                 .rev()
                 .find(|cluster| !cluster.is_whitespace)
                 .and_then(|cluster| {
-                    self.segments.iter().rev().find(|segment| {
+                    let segment = self.segments.iter().rev().find(|segment| {
                         segment.start <= cluster.start && cluster.end <= segment.end
-                    })
+                    })?;
+                    let spacing = segment.properties.as_deref()?.char_spacing?;
+                    let twice = paragraph_style.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Mac
+                        && paragraph_style.tracks_full_width_twice(true)
+                        && classify_script(&cluster.text) == ScriptCategory::EastAsia;
+                    Some(points_to_px(spacing) * if twice { 2.0 } else { 1.0 })
                 })
-                .and_then(|segment| segment.properties.as_deref())
-                .and_then(|properties| properties.char_spacing)
-                .map_or(0.0, |spacing| f64::from(spacing) * 96.0 / 72.0)
-        } else {
-            0.0
-        };
+                .unwrap_or(0.0);
         (natural_advance - trailing_whitespace_width(&self.clusters) + last_character_spacing)
             .max(0.0)
     }
@@ -8627,9 +8702,22 @@ pub struct TabLeaderSegment {
     pub glyph_advance: f64,
     /// Repeated glyph origins resolved by shared layout, including advances.
     pub glyph_positions: Rc<[f64]>,
-    /// Where the last glyph must end when the glyphs stand on Word for
-    /// Windows's grid: whole multiples of the advance from the page edge.
-    pub page_grid_end_x: Option<f64>,
+    pub grid: LeaderGrid,
+}
+
+/// Where the glyphs of a tab leader stand. Word puts them at whole multiples
+/// of their advance from the page edge and draws those that end before the
+/// field after the tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LeaderGrid {
+    /// From the start of the gap, off the page grid.
+    Gap,
+    Mac,
+    /// Word for Windows lays out in printer dots and starts the field at
+    /// `field_start_x`.
+    Windows {
+        field_start_x: f64,
+    },
 }
 
 impl TabLeaderSegment {
@@ -8637,25 +8725,32 @@ impl TabLeaderSegment {
     /// on the page grid, so they do not move with the line.
     pub fn shifted(&self, offset: f64) -> Self {
         let start_x = self.start_x + offset;
-        let page_grid_end_x = self.page_grid_end_x.map(|end| end + offset);
+        let end_x = self.end_x + offset;
+        let grid = match self.grid {
+            LeaderGrid::Windows { field_start_x } => LeaderGrid::Windows {
+                field_start_x: field_start_x + offset,
+            },
+            grid => grid,
+        };
         Self {
             start_x,
-            end_x: self.end_x + offset,
+            end_x,
             leader: self.leader,
             properties: self.properties.clone(),
             glyph_advance: self.glyph_advance,
-            glyph_positions: match page_grid_end_x {
+            glyph_positions: match grid {
                 // Word for Windows moves the text before the gap by whole
                 // printer dots: the gap starts where it did, on its dot,
                 // plus the shift on its own dot.
-                Some(end) => page_grid_leader_positions(
+                LeaderGrid::Windows { field_start_x } => page_grid_leader_positions(
                     on_printer_dot(self.start_x) + on_printer_dot(offset),
-                    end,
+                    field_start_x,
                     self.glyph_advance,
                 ),
-                None => self.glyph_positions.iter().map(|x| x + offset).collect(),
+                LeaderGrid::Mac => mac_leader_positions(start_x, end_x, self.glyph_advance),
+                LeaderGrid::Gap => self.glyph_positions.iter().map(|x| x + offset).collect(),
             },
-            page_grid_end_x,
+            grid,
         }
     }
 }
@@ -8677,17 +8772,12 @@ fn page_grid_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64
     )
 }
 
-pub fn tab_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
-    tab_leader_positions_with_grid(start_x, end_x, advance, false)
+fn mac_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
+    tab_leader_positions_with_tolerance(start_x, end_x, advance, true, 1e-3)
 }
 
-fn tab_leader_positions_with_grid(
-    start_x: f64,
-    end_x: f64,
-    advance: f64,
-    on_grid: bool,
-) -> Rc<[f64]> {
-    tab_leader_positions_with_tolerance(start_x, end_x, advance, on_grid, 0.5)
+pub fn tab_leader_positions(start_x: f64, end_x: f64, advance: f64) -> Rc<[f64]> {
+    tab_leader_positions_with_tolerance(start_x, end_x, advance, false, 0.5)
 }
 
 fn tab_leader_positions_with_tolerance(
@@ -10142,13 +10232,12 @@ pub fn numbering_first_line_offset(
     } else if previous_offset <= 0.0
         && matches!(suffix, None | Some("tab"))
         && !paragraph_style.bidi
-        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
     {
         // Word for Windows 16.0.19127.20936 ends the suffix tab of a hanging
         // label at a declared stop between the label and the left indent: a
         // label ending 2.6pt before a 1600-twip stop under a 1782-twip indent
         // starts its text at the stop, and one ending 1pt after it at the
-        // indent.
+        // indent. Word for Mac 16 does the same in modes 12, 14 and 15.
         let tab_origin = tab_base_x + paragraph_style.tab_origin_offset;
         let declared = |position_pt: f32, bar: bool| {
             let position = tab_origin + points_to_px(position_pt);
@@ -11541,6 +11630,19 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 if stop_beyond_margin {
                     target_x = frame_right_edge;
                 }
+                // Word for Mac ends the field at the column or cell edge too.
+                let mac_stop_at_edge = paragraph_style.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Mac
+                    && positional.is_none()
+                    && paragraph_style.float_line_segments.is_empty()
+                    && matches!(
+                        alignment,
+                        TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                    )
+                    && target_x >= frame_right_edge - WRAP_FIT_TOLERANCE_PX;
+                if mac_stop_at_edge {
+                    target_x = frame_right_edge;
+                }
                 let mut margin_available =
                     tab_available(target_x, alignment, line_origin, current_available);
                 let line_available = margin_available.unwrap_or(current_available);
@@ -11943,6 +12045,12 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 // tab, to the next line.
                 if stop_beyond_margin {
                     authored_field_end_x = None;
+                }
+                if mac_stop_at_edge {
+                    let last_start = frame_right_edge - line_origin - aligned_width;
+                    desired_width = desired_width.min(last_start).max(current_width);
+                    authored_field_end_x =
+                        (last_start >= current_width).then_some(frame_right_edge);
                 }
                 // Word moves the tab with the word after it when that word
                 // has no room on this line.
@@ -15330,13 +15438,11 @@ fn measure_tab_leader<C: LineWrapContext>(
     } else {
         leader_kind
     };
-    let mac_dot = leader_kind == TabLeader::Dot
-        && crate::line_metrics::word_layout_platform()
-            == crate::line_metrics::WordLayoutPlatform::Mac;
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let descriptor = &style.font_descriptor_latin_ascii;
     let requested_advance = if windows {
         crate::line_metrics::word_windows_tab_leader_advance_px(descriptor, leader_kind.character())
-    } else if mac_dot {
+    } else if mac && leader_kind == TabLeader::Dot {
         crate::line_metrics::word_ascii_metrics(descriptor)
             .and_then(|metrics| metrics.advance_px(b'.'))
     } else {
@@ -15370,20 +15476,38 @@ fn measure_tab_leader<C: LineWrapContext>(
     } else {
         None
     };
-    let glyph_advance = windows_grid_advance.unwrap_or(natural_advance);
-    let page_grid_end_x = windows_grid_advance
-        .map(|_| windows_tab.map_or(gap_end, |stop| stop.printer_field_start(gap_end)));
+    let grid = if windows_grid_advance.is_some() {
+        LeaderGrid::Windows {
+            field_start_x: windows_tab.map_or(gap_end, |stop| stop.printer_field_start(gap_end)),
+        }
+    } else if mac {
+        LeaderGrid::Mac
+    } else {
+        LeaderGrid::Gap
+    };
+    let glyph_advance = windows_grid_advance.unwrap_or_else(|| {
+        // Leader glyphs are half-width: they take half of the document
+        // grid's extra character space, as Latin letters do.
+        let grid_space = paragraph_style
+            .doc_grid_char_space_px
+            .filter(|_| mac && !paragraph_style.doc_grid_snap_to_chars)
+            .map_or(0.0, |space| space * 0.5);
+        natural_advance + grid_space
+    });
     Ok(Some(TabLeaderSegment {
         start_x: gap_start,
         end_x: gap_end,
         leader: leader_kind,
         properties: properties.clone(),
         glyph_advance,
-        glyph_positions: match page_grid_end_x {
-            Some(end) => page_grid_leader_positions(gap_start, end, glyph_advance),
-            None => tab_leader_positions_with_grid(gap_start, gap_end, glyph_advance, mac_dot),
+        glyph_positions: match grid {
+            LeaderGrid::Windows { field_start_x } => {
+                page_grid_leader_positions(gap_start, field_start_x, glyph_advance)
+            }
+            LeaderGrid::Mac => mac_leader_positions(gap_start, gap_end, glyph_advance),
+            LeaderGrid::Gap => tab_leader_positions(gap_start, gap_end, glyph_advance),
         },
-        page_grid_end_x,
+        grid,
     }))
 }
 
@@ -18710,7 +18834,7 @@ mod float_exclusion_tests {
         }
         assert_eq!(offset(120.0, 3.0, Some("unknown"), &style), 20.0);
         // A declared stop between a hanging label and the indent ends the
-        // suffix tab on Windows.
+        // suffix tab.
         let mut stopped = style.clone();
         stopped.tab_stops = vec![
             ParagraphTabStop {
@@ -18724,12 +18848,16 @@ mod float_exclusion_tests {
                 leader: TabLeader::None,
             },
         ];
-        assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), -20.0);
-        assert_eq!(offset(85.0, 0.0, Some("tab"), &stopped), -10.0);
-        assert_eq!(offset(95.0, 0.0, Some("tab"), &stopped), 0.0);
-        assert_eq!(offset(70.0, 0.0, Some("space"), &stopped), -30.0);
-        stopped.word_platform = crate::line_metrics::WordLayoutPlatform::Mac;
-        assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), 0.0);
+        for word_platform in [
+            crate::line_metrics::WordLayoutPlatform::Windows,
+            crate::line_metrics::WordLayoutPlatform::Mac,
+        ] {
+            stopped.word_platform = word_platform;
+            assert_eq!(offset(70.0, 0.0, Some("tab"), &stopped), -20.0);
+            assert_eq!(offset(85.0, 0.0, Some("tab"), &stopped), -10.0);
+            assert_eq!(offset(95.0, 0.0, Some("tab"), &stopped), 0.0);
+            assert_eq!(offset(70.0, 0.0, Some("space"), &stopped), -30.0);
+        }
         style.bidi = true;
         assert_eq!(offset(120.0, 3.0, Some("tab"), &style), 20.0);
         style.bidi = false;
@@ -27575,6 +27703,55 @@ mod tests {
         .collect()
     }
 
+    /// Word for Mac 16 moves a run's font box with `w:position`: raising a
+    /// line grows it by less than the raise until its descent is used up.
+    #[test]
+    fn mac_positioned_text_moves_its_font_box() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let original = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let (ascent, descent) = (10.0 * 0.859, 10.0 * 0.141);
+        for (position, expected) in [
+            (0.0_f32, (ascent, descent)),
+            (1.0, (ascent + 1.0, descent - 1.0)),
+            (8.0, (ascent + 8.0, 0.0)),
+            (-1.0, (ascent - 1.0, descent + 1.0)),
+            (-12.0, (0.0, descent + 12.0)),
+        ] {
+            let text = "Moved";
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    font_size: Some(10.0),
+                    text_position: Some(position),
+                    ..RunProperties::default()
+                })),
+                ..make_run(text)
+            };
+            let lines = wrap_text_into_lines(
+                &EmWidthContext,
+                text,
+                &[run],
+                0.0,
+                &ParagraphStyle::default(),
+                0,
+                500.0,
+            )
+            .unwrap();
+            let expected = (expected.0 * 96.0 / 72.0, expected.1 * 96.0 / 72.0);
+            let mark = Some((ascent * 96.0 / 72.0, descent * 96.0 / 72.0));
+            for (up, down) in [
+                lines[0].font_box_px().unwrap(),
+                lines[0].content_box_px_with_paragraph_mark(mark).unwrap(),
+            ] {
+                assert!((up - expected.0).abs() < 1e-4, "{position}: {up}");
+                assert!((down - expected.1).abs() < 1e-4, "{position}: {down}");
+            }
+        }
+        set_word_layout_platform(original);
+    }
+
     #[test]
     fn ruby_guide_positions_do_not_change_line_bounds() {
         use jade_docx_reader::document::RubyGuideRun;
@@ -29604,6 +29781,35 @@ mod tests {
         assert!((lines[0].tab_stops[1].end_x - 170.0).abs() < 0.001);
     }
 
+    /// Word for Mac 16 ends "1" after a right or decimal stop at the edge of
+    /// the column or table cell, also when the stop lies beyond that edge.
+    #[test]
+    fn mac_aligned_tab_beyond_the_edge_ends_at_the_edge() {
+        let ctx = TestContext::new(10.0);
+        let wrap = |kind: &str, position: f32, text: &str| {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                tab_stops: resolve_tab_stops(&[TabStop {
+                    kind: Some(kind.into()),
+                    position: Some(position),
+                    leader: None,
+                }]),
+                ..ParagraphStyle::default()
+            };
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 200.0).unwrap()
+        };
+        // 150pt is the 200px edge.
+        for kind in ["right", "decimal"] {
+            for position in [150.0, 150.05, 180.0] {
+                let lines = wrap(kind, position, "Title\t1");
+                assert_eq!(lines.len(), 1, "{kind} at {position}pt");
+                assert!((lines[0].tab_stops[0].end_x - 190.0).abs() < 0.001);
+            }
+            let lines = wrap(kind, 120.0, "Title\t1");
+            assert!((lines[0].tab_stops[0].end_x - 150.0).abs() < 0.001);
+        }
+    }
+
     /// Word for Windows 16.0.19127, 12pt Times New Roman in a 468pt text
     /// width: "12.50" after a decimal stop at 468pt, 475pt or 490pt, and
     /// "centre" after a centre stop there, end at the margin (540pt on the
@@ -29903,9 +30109,10 @@ mod tests {
     }
 
     /// Word 16.0.19127.20936 for Windows: right-aligned text expanded by 1pt
-    /// ends 1pt before the edge, condensed by 1pt 1pt past it.
+    /// ends 1pt before the edge, condensed by 1pt 1pt past it. Word for Mac 16
+    /// ends right-aligned text expanded by 2pt 2pt before the edge.
     #[test]
-    fn windows_alignment_counts_the_last_characters_spacing() {
+    fn alignment_counts_the_last_characters_spacing() {
         use crate::line_metrics::WordLayoutPlatform;
         let ctx = TestContext::new(2.0);
         let text = "AB ";
@@ -29930,14 +30137,53 @@ mod tests {
             assert_eq!(lines.len(), 1);
             let trailing: f64 = lines[0].clusters[2].width;
             // The natural advance ends at the last character's own advance.
-            assert_eq!(
-                lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Windows),
-                expected
-            );
-            assert_eq!(
-                lines[0].alignment_width_px(4.0 + trailing, WordLayoutPlatform::Mac),
-                4.0
-            );
+            for word_platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+                let style = ParagraphStyle {
+                    word_platform,
+                    ..ParagraphStyle::default()
+                };
+                assert_eq!(
+                    lines[0].alignment_width_px(4.0 + trailing, &style),
+                    expected
+                );
+            }
+        }
+    }
+
+    /// Word for Mac 16 centres two balanced 10.5pt kanji tracked by 2pt as
+    /// 29pt of text: 14.5pt apart, with 4pt after the last one.
+    #[test]
+    fn mac_alignment_counts_both_intervals_of_a_balanced_kanji() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let ctx = TestContext::new(10.0);
+        let text = "目次";
+        let run = RunStyle {
+            properties: Some(Rc::new(RunProperties {
+                char_spacing: Some(0.75),
+                ..RunProperties::default()
+            })),
+            ..make_run(text)
+        };
+        let lines = wrap_text_into_lines(
+            &ctx,
+            text,
+            &[run],
+            0.0,
+            &ParagraphStyle::default(),
+            0,
+            500.0,
+        )
+        .unwrap();
+        for (balanced, expected) in [(false, 21.0), (true, 22.0)] {
+            let style = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Mac,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    balance_single_byte_double_byte_width: balanced,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            assert_eq!(lines[0].alignment_width_px(20.0, &style), expected);
         }
     }
 
@@ -29957,8 +30203,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lines.len(), 1);
-        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
-            assert_eq!(lines[0].alignment_width_px(8.0, platform), 4.0);
+        for word_platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            let style = ParagraphStyle {
+                word_platform,
+                ..ParagraphStyle::default()
+            };
+            assert_eq!(lines[0].alignment_width_px(8.0, &style), 4.0);
         }
     }
 
@@ -30595,29 +30845,20 @@ mod tests {
     fn mac_dot_leader_grid_keeps_original_word_counts_and_origins() {
         let aptos = 12.0 * 96.0 / 72.0 * 585.0 / 2048.0;
         for (start_pt, first_index, count) in [(92.68359375, 28, 127), (92.197265625, 27, 128)] {
-            let positions = tab_leader_positions_with_grid(
-                start_pt * 4.0 / 3.0,
-                533.08984375 * 4.0 / 3.0,
-                aptos,
-                true,
-            );
+            let positions =
+                mac_leader_positions(start_pt * 4.0 / 3.0, 533.08984375 * 4.0 / 3.0, aptos);
             assert_eq!(positions.len(), count);
             for (index, x) in positions.iter().enumerate() {
                 assert!((x - (first_index + index) as f64 * aptos).abs() < 1e-9);
             }
         }
         let yu_mincho = 10.5 * 96.0 / 72.0 * 559.0 / 2048.0;
-        let positions = tab_leader_positions_with_grid(
-            101.316 * 4.0 / 3.0,
-            440.679 * 4.0 / 3.0,
-            yu_mincho,
-            true,
-        );
+        let positions = mac_leader_positions(101.316 * 4.0 / 3.0, 440.679 * 4.0 / 3.0, yu_mincho);
         assert_eq!(positions.len(), 117);
         assert!((positions[0] * 0.75 - 103.175).abs() < 0.001);
         assert!((positions.last().unwrap() * 0.75 - 435.628).abs() < 0.002);
         assert_eq!(
-            &*tab_leader_positions_with_grid(11.5, 30.0, 4.0, false),
+            &*tab_leader_positions(11.5, 30.0, 4.0),
             &[11.5, 15.5, 19.5, 23.5]
         );
         for (start, end, advance) in [
@@ -30625,7 +30866,52 @@ mod tests {
             (0.0, f64::INFINITY, 4.0),
             (0.0, 30.0, 0.0),
         ] {
-            assert!(tab_leader_positions_with_grid(start, end, advance, true).is_empty());
+            assert!(mac_leader_positions(start, end, advance).is_empty());
+        }
+    }
+
+    /// Word for Mac 16: every leader glyph stands on the page grid and ends
+    /// before the field, and takes half of the character grid's extra space.
+    #[test]
+    fn mac_leaders_of_every_kind_stand_on_the_page_grid() {
+        let ctx = TestContext::new(10.0);
+        let leader = |kind: &str, char_space: Option<f64>, position: f32| {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                doc_grid_char_space_px: char_space,
+                tab_stops: resolve_tab_stops(&[TabStop {
+                    kind: Some("right".into()),
+                    position: Some(position),
+                    leader: Some(kind.into()),
+                }]),
+                ..ParagraphStyle::default()
+            };
+            let text = "A\t1";
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 3.0, &style, 0, 400.0).unwrap()[0]
+                .leaders[0]
+                .clone()
+        };
+        for kind in ["dot", "hyphen", "middleDot"] {
+            for (char_space, position) in [(None, 150.0), (None, 150.2), (Some(-1.0), 150.0)] {
+                let leader = leader(kind, char_space, position);
+                let advance = leader.glyph_advance;
+                for x in leader.glyph_positions.iter() {
+                    let cell = x / advance;
+                    assert!((cell - cell.round()).abs() < 1e-6, "{kind} at {x}");
+                }
+                let end = leader.glyph_positions.last().unwrap() + advance;
+                assert!(end <= leader.end_x + 0.001 && end + advance > leader.end_x);
+                let moved = leader.shifted(7.0);
+                assert!(
+                    (moved.glyph_positions[0] / advance)
+                        .fract()
+                        .min(1.0 - (moved.glyph_positions[0] / advance).fract())
+                        < 1e-6
+                );
+            }
+            let plain = leader(kind, None, 150.0).glyph_advance;
+            let tightened = leader(kind, Some(-1.0), 150.0).glyph_advance;
+            assert!((plain - tightened - 0.5).abs() < 1e-6);
         }
     }
 
@@ -31223,6 +31509,38 @@ mod tests {
         );
         assert!((leading - 3.5).abs() < 1e-9);
         assert!((trailing - 3.5 * constants::AUTO_SPACE_LATIN_TO_EAST_ASIAN_SHARE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mac_east_asian_default_language_turns_auto_spacing_off() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        let gap = |platform, language: &str| {
+            set_word_layout_platform(platform);
+            let document = jade_docx_reader::document::Document {
+                default_language: Some(language.into()),
+                ..Default::default()
+            };
+            let on = EastAsianLineBreakingSettings {
+                auto_space_de: Some(true),
+                auto_space_dn: Some(true),
+                ..EastAsianLineBreakingSettings::default()
+            };
+            let rules = merge_east_asian_rules(
+                &EastAsianLineBreakingRules::from_document(&document),
+                Some(&on),
+            );
+            (rules.auto_space_de, rules.auto_space_dn)
+        };
+        let mac = ["ja-JP", "zh-CN", "en-US"].map(|name| gap(WordLayoutPlatform::Mac, name));
+        let windows = gap(WordLayoutPlatform::Windows, "ja-JP");
+        set_word_layout_platform(previous);
+        let off = (Some(false), Some(false));
+        let on = (Some(true), Some(true));
+        assert_eq!(mac, [off, off, on]);
+        assert_eq!(windows, on);
     }
 
     #[test]
@@ -34018,7 +34336,9 @@ mod tests {
             properties: None,
             glyph_advance: 12.5 * dot,
             glyph_positions: Rc::from(Vec::new()),
-            page_grid_end_x: Some(200.0 * dot),
+            grid: LeaderGrid::Windows {
+                field_start_x: 200.0 * dot,
+            },
         };
         let moved = gap.shifted(1.4 * dot);
         assert!(

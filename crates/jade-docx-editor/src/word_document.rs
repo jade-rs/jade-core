@@ -3507,6 +3507,9 @@ impl WordDocument {
             Self::give_textless_shapes_an_inner_paragraph(&mut parsed_doc);
             if let Some(styles_part) = document.styles_part.as_ref() {
                 parsed_doc.default_font_size = styles_part.doc_default_font_size();
+                parsed_doc.default_language = styles_part
+                    .doc_default_run_properties()
+                    .and_then(|properties| properties.language.clone());
                 Self::apply_style_paragraph_defaults_to_document(
                     &mut parsed_doc,
                     styles_part,

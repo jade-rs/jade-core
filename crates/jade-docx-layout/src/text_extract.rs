@@ -1362,8 +1362,7 @@ fn build_paragraph_input<C: LineWrapContext>(
         paragraph_style.tab_stops = resolve_tab_stops(&props.tabs);
         paragraph_style.positional_tabs =
             crate::line_wrap::resolve_positional_tabs(props.positional_tabs.as_ref());
-        let defaults =
-            EastAsianLineBreakingRules::from_settings(&document.east_asian_line_breaking);
+        let defaults = EastAsianLineBreakingRules::from_document(document);
         paragraph_style.east_asian_rules =
             merge_east_asian_rules(&defaults, props.east_asian_settings.as_ref());
         paragraph_style.enable_line_break_rules =
@@ -1569,22 +1568,34 @@ pub fn manual_page_break_preserves_spacing_collapse(
     })
 }
 
-/// A final manual break on the section mark shares the incoming section's page
-/// advance. The section still decides whether to insert an odd/even filler.
-/// Not when the paragraph mark is split from the break
-/// ([`windows_splits_page_break_and_mark`]): it takes a page of its own.
-pub fn windows_section_consumes_final_manual_page_break(
+/// Whether a final manual break adds no page of its own. On Windows a break on
+/// the section mark shares the incoming section's page advance, and the section
+/// still decides whether to insert an odd/even filler. On Mac a break that ends
+/// the document keeps the last paragraph mark on its own page. Neither holds
+/// when `w:splitPgBreakAndParaMark` sends the mark to the next page.
+pub fn consumes_final_manual_page_break(
     document: &Document,
     element_index: usize,
     section_index: usize,
 ) -> bool {
-    crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Windows
-        && element_index.checked_add(1).is_some_and(|next_index| {
-            document
-                .sections
-                .get(section_index + 1)
-                .is_some_and(|next| next.start == next_index)
-        })
+    let Some(next_index) = element_index.checked_add(1) else {
+        return false;
+    };
+    if crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac {
+        return document
+            .body
+            .as_ref()
+            .is_some_and(|body| body.elements.len() == next_index)
+            && !(document
+                .east_asian_line_breaking
+                .compatibility_mode
+                .is_none_or(|mode| mode < 15)
+                && document.compat.option("splitPgBreakAndParaMark"));
+    }
+    document
+        .sections
+        .get(section_index + 1)
+        .is_some_and(|next| next.start == next_index)
         && !windows_splits_page_break_and_mark(document)
 }
 
@@ -2881,7 +2892,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 };
                 input.paragraph_index = paragraph_index;
                 let section_consumes_final_break = input.text.ends_with(PAGE_BREAK_CHAR)
-                    && windows_section_consumes_final_manual_page_break(
+                    && consumes_final_manual_page_break(
                         document,
                         element_index,
                         active_section_index,
@@ -3077,11 +3088,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 == crate::line_metrics::WordLayoutPlatform::Windows
                 && input.text.contains(PAGE_BREAK_CHAR);
             let section_consumes_final_break = input.text.ends_with(PAGE_BREAK_CHAR)
-                && windows_section_consumes_final_manual_page_break(
-                    document,
-                    element_index,
-                    active_section_index,
-                );
+                && consumes_final_manual_page_break(document, element_index, active_section_index);
             deferred_section_page_break |= section_consumes_final_break;
             let section_break_without_content =
                 section_consumes_final_break && input.text == jade_docx_reader::PAGE_BREAK_STR;
@@ -3489,7 +3496,13 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                         content_bottom_y,
                     );
                 }
-                if wrapped_line_index < leading_page_breaks && current_page_0 != page_before_line {
+                let mac_break_only_line = line.break_kind == crate::line_wrap::LineBreakKind::Page
+                    && line.segments.is_empty()
+                    && line.clusters.is_empty()
+                    && style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
+                if (wrapped_line_index < leading_page_breaks || mac_break_only_line)
+                    && current_page_0 != page_before_line
+                {
                     spacing_after_leading_breaks = spacing_before;
                     paragraph_ended_with_page_break = true;
                     continue;

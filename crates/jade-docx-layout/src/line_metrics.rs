@@ -1864,6 +1864,7 @@ pub fn word_fixed_ascii_advance_px(font_descriptor: &str) -> Option<f64> {
         WordAsciiMetrics::YuMincho(_, _)
         | WordAsciiMetrics::YuMinchoBold(_, _, _)
         | WordAsciiMetrics::YuGothicLight(_)
+        | WordAsciiMetrics::YuGothicLightBold(_)
         | WordAsciiMetrics::Century(_)
         | WordAsciiMetrics::CenturyBold(_)
         | WordAsciiMetrics::NotoSansJp(_)
@@ -1889,6 +1890,7 @@ pub(crate) enum WordAsciiMetrics {
     YuMincho(f64, bool),
     YuMinchoBold(f64, bool, f64),
     YuGothicLight(f64),
+    YuGothicLightBold(f64),
     Century(f64),
     CenturyBold(f64),
     NotoSansJp(f64),
@@ -2724,6 +2726,16 @@ const WORD_CAMBRIA_ASCII_UNITS: [u16; 95] = [
     847, 880, 693, 1131, 1032, 1586, 990, 1032, 931, 793, 648, 793, 1459,
 ];
 
+// Yu Gothic Light hmtx advances for printable ASCII, in 2048 units per em.
+const WORD_YU_GOTHIC_LIGHT_ASCII_UNITS: [u16; 95] = [
+    584, 610, 756, 1098, 1098, 1522, 1399, 379, 694, 694, 885, 1417, 451, 854, 451, 936, 1098,
+    1098, 1098, 1098, 1098, 1098, 1098, 1098, 1098, 1098, 500, 500, 1417, 1417, 1417, 975, 1733,
+    1251, 1323, 1325, 1466, 1196, 1176, 1419, 1468, 510, 737, 1356, 1153, 1835, 1475, 1432, 1290,
+    1432, 1298, 1219, 1214, 1450, 1251, 1753, 1251, 1251, 1190, 694, 1098, 694, 1024, 1024, 1024,
+    1067, 1106, 979, 1106, 1055, 608, 1047, 1106, 457, 535, 993, 457, 1686, 1106, 1061, 1106, 1106,
+    668, 969, 608, 1106, 899, 1475, 899, 899, 850, 694, 694, 694, 1417,
+];
+
 impl WordAsciiMetrics {
     /// Source-matched pair origins in the original Word PDFs. For example,
     /// Yu Mincho's 10.5pt W/o pitch is 2013 - 123 design units. Unobserved
@@ -2874,6 +2886,15 @@ impl WordAsciiMetrics {
                     _ => return None,
                 };
                 Some(unit_px * units)
+            }
+            Self::YuGothicLightBold(unit_px) => {
+                let units = WORD_YU_GOTHIC_LIGHT_ASCII_UNITS[usize::from(ascii - b' ')];
+                let bold_units = if ascii == b' ' {
+                    0.0
+                } else {
+                    2048.0 * MAC_SYNTHETIC_BOLD_EM
+                };
+                Some(unit_px * (f64::from(units) + bold_units))
             }
             Self::Aptos(unit_px, face) => {
                 let units = WORD_APTOS_ASCII_UNITS[face][usize::from(ascii - b' ')];
@@ -3492,6 +3513,11 @@ fn parse_word_ascii_metrics(
         "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light" if !bold && !italic => {
             Some(WordAsciiMetrics::YuGothicLight(em_px / 2048.0))
         }
+        "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light"
+            if bold && !italic && platform == WordLayoutPlatform::Mac =>
+        {
+            Some(WordAsciiMetrics::YuGothicLightBold(em_px / 2048.0))
+        }
         "Times New Roman" if platform == WordLayoutPlatform::Windows => Some(
             WordAsciiMetrics::TimesNewRoman(em_px / 2048.0, bold, italic),
         ),
@@ -4092,7 +4118,7 @@ const MAC_SYNTHETIC_BOLD_EM: f64 = 0.02;
 
 /// Extra advance, in px, that Word for Mac gives a glyph it emboldens itself:
 /// 1/50 em for a bold run in a face without a bold style (Yu Mincho, MS
-/// Mincho, MS Gothic, and Century, which Word for Mac ships without one, and
+/// Mincho, MS Gothic, Yu Gothic Light and Century, which Word for Mac ships without one, and
 /// Arial Unicode MS, whose bold 12pt kanji Word for Mac 16.114 sets at 12.24pt).
 /// Word for Mac 16.113 sets bold 10.5pt `第1条（目的）` in either face at a
 /// 10.71pt pitch and the 16pt title at 16.32pt. Windows CJK uses the
@@ -4144,6 +4170,9 @@ pub fn word_synthetic_bold_extra_advance_px(font_descriptor: &str) -> f64 {
             | "Century"
             | "Arial Unicode MS"
             | "ArialUnicodeMS"
+            | "游ゴシック Light"
+            | "Yu Gothic Light"
+            | "YuGothic-Light"
     );
     if synthesized {
         f64::from(size_pt) * 96.0 / 72.0 * MAC_SYNTHETIC_BOLD_EM
@@ -8511,6 +8540,12 @@ mod tests {
         }
         assert!(word_ascii_metrics("bold 11.00pt 'Yu Gothic Light'").is_none());
         assert!(word_ascii_metrics("italic 11.00pt 'Yu Gothic Light'").is_none());
+        // Word for Mac emboldens the light face: bold 14pt "H" is 10.32pt wide.
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let bold = word_ascii_metrics("bold 14.00pt 'Yu Gothic Light'").expect("bold light face");
+        assert!((bold.advance_px(b'H').unwrap() * 0.75 - 10.315).abs() < 0.001);
+        assert!((bold.advance_px(b'l').unwrap() * 0.75 - 3.404).abs() < 0.001);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
         assert!(word_ascii_metrics("11.00pt 'Yu Gothic Medium'").is_none());
         assert!(word_ascii_metrics("11.00pt 'Yu Gothic'").is_none());
     }

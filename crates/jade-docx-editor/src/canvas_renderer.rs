@@ -599,6 +599,8 @@ mod ink_tests;
 mod keep_next;
 mod line_height_cache;
 #[cfg(test)]
+mod mac_page_break_tests;
+#[cfg(test)]
 mod note_tests;
 mod numbering_snapshot;
 #[cfg(test)]
@@ -21110,8 +21112,7 @@ where
             self.clear_paragraph_layout_cache();
             self.clear_paragraph_render_cache();
         }
-        let mut new_east_asian_rules =
-            EastAsianLineBreakingRules::from_settings(&document.east_asian_line_breaking);
+        let mut new_east_asian_rules = EastAsianLineBreakingRules::from_document(document);
         new_east_asian_rules.space_for_underline |= document.compat.space_for_underline();
         if self.document_east_asian_rules != new_east_asian_rules {
             self.paragraph_wrap_cache.borrow_mut().clear();
@@ -28991,10 +28992,17 @@ where
             };
         let table_space_after =
             self.floating_table_space_after(paragraph, body_element_index, line_height_points);
+        // Word for Mac 16 lets an empty paragraph stand in a gap beside a table
+        // where its mark fits, and the mark hangs left of the indent.
+        let float_content_left = if mac && layout_text.is_empty() {
+            x + paragraph_style.first_line_indent.min(0.0)
+        } else {
+            x
+        };
         paragraph_style.float_line_segments = self.plan_paragraph_float_segments(
             self.current_y,
             line_height,
-            x,
+            float_content_left,
             column_right - paragraph_style.right_indent,
             &current_float_exclusions,
             contour_font_box,
@@ -29061,7 +29069,7 @@ where
             && !self.pageless_mode
             && !self.measuring_keep_next
             && self.last_document.as_deref().is_some_and(|document| {
-                jade_docx_layout::text_extract::windows_section_consumes_final_manual_page_break(
+                jade_docx_layout::text_extract::consumes_final_manual_page_break(
                     document,
                     body_element_index,
                     section_index,
@@ -36379,17 +36387,18 @@ where
                     line_has_positioned_text = true;
                 }
             }
-            // Word for Windows keeps the baseline inside a line whose text
-            // `w:position` moves: a line raised 12pt as a whole has no
-            // descent, one lowered 12pt no ascent (Times New Roman 12pt:
-            // 23.2pt and 14.6pt lines).
-            let windows_positioned_text = paragraph_style.word_platform
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                && !paragraph_style.exact_line_spacing
+            // Word keeps the baseline inside a line whose text `w:position`
+            // moves: a line raised 12pt as a whole has no descent, one
+            // lowered 12pt no ascent (Times New Roman 12pt on Windows: 23.2pt
+            // and 14.6pt lines).
+            let positioned_text = !paragraph_style.exact_line_spacing
                 && min_top_offset.is_finite()
                 && max_bottom_offset.is_finite()
                 && line_has_positioned_text;
-            if windows_positioned_text {
+            let windows_positioned_text = positioned_text
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            if positioned_text {
                 min_top_offset = min_top_offset.min(0.0);
                 max_bottom_offset = max_bottom_offset.max(0.0);
             }
@@ -37036,7 +37045,14 @@ where
                 // starting down the page keeps its before spacing there.
                 self.current_y += spacing_before;
             }
-            if line_index < leading_page_breaks && self.current_page_number != page_before_space {
+            let mac_break_only_line = break_kind == LineBreakKind::Page
+                && prepared_segments.is_empty()
+                && !has_inline_object
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+            if (line_index < leading_page_breaks || mac_break_only_line)
+                && self.current_page_number != page_before_space
+            {
                 // A leading break's line box can fail to fit at the foot of
                 // the page. The natural advance also satisfies the break.
                 spacing_after_leading_breaks = spacing_before;
@@ -37808,7 +37824,7 @@ where
             } else if paragraph_style.aligns_trailing_spaces() {
                 line_width
             } else {
-                wrapped_line.alignment_width_px(line_width, paragraph_style.word_platform)
+                wrapped_line.alignment_width_px(line_width, paragraph_style)
             };
             // A ragged line whose mark hangs starts at the left edge at most.
             let hanging_mark = line_width > available_for_line
@@ -56201,6 +56217,20 @@ where
                 relative_position: true,
                 ..
             } => field.cached_text.clone(),
+            // Word for Mac 16 lays out and prints a PAGEREF at its saved
+            // result: a contents table whose entries all say 1 keeps them
+            // over a 26-page document.
+            RunFieldKind::PageRef { .. }
+                if !self.rendering_header_footer_story
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && field
+                        .cached_text
+                        .as_deref()
+                        .is_some_and(|text| !text.is_empty()) =>
+            {
+                field.cached_text.clone()
+            }
             RunFieldKind::PageRef { name, .. } => {
                 // Resolve to the number the bookmark's first page displays:
                 // its section's `w:pgNumType` start and format applied, as a
@@ -72598,7 +72628,7 @@ mod tests {
             properties: None,
             glyph_advance: 4.0,
             glyph_positions: jade_docx_layout::line_wrap::tab_leader_positions(start_x, end_x, 4.0),
-            page_grid_end_x: None,
+            grid: jade_docx_layout::line_wrap::LeaderGrid::Gap,
         }
     }
 
@@ -74758,6 +74788,22 @@ mod tests {
             ),
         );
         assert_eq!(renderer.resolve_run_field(&field), Some("5".to_string()));
+
+        // Word for Mac keeps the saved result, and has none to keep for a
+        // field that was never updated.
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let original = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let saved = renderer.resolve_run_field(&field);
+        let unsaved = renderer.resolve_run_field(&RunField {
+            cached_text: None,
+            ..field.clone()
+        });
+        set_word_layout_platform(original);
+        assert_eq!(saved, Some("9".to_string()));
+        assert_eq!(unsaved, Some("5".to_string()));
 
         // An unknown bookmark still falls back to the cached result.
         let unknown = RunField {
@@ -94439,6 +94485,7 @@ mod tests {
             balance_single_byte_double_byte_width: false,
             auto_space_de: Some(false),
             auto_space_dn: Some(false),
+            no_auto_space: false,
             character_spacing_control: Some("compress".to_string()),
             no_line_break_before: vec!["「".into()],
             no_line_break_after: vec!["」".into()],
@@ -94498,6 +94545,7 @@ mod tests {
             balance_single_byte_double_byte_width: false,
             auto_space_de: Some(true),
             auto_space_dn: Some(false),
+            no_auto_space: false,
             character_spacing_control: None,
             no_line_break_before: vec!["、".into()],
             no_line_break_after: vec!["。".into()],
