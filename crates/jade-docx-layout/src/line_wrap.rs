@@ -4798,14 +4798,37 @@ fn fixed_punctuation_pair_adjustment(
     // trailing half and an opening mark's leading half, so 。）, ）、, 、「 and （「
     // each lose half an em. An opening mark followed by a closing one has no
     // blank between them.
-    let punctuation = |text: &str| punctuation_blank_after(text) || punctuation_blank_before(text);
+    // Word for Mac 16.114 counts a centred mark as touching the other's blank.
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
+    // It never kerns an ideographic space, though the face may.
+    if mac && (previous == "\u{3000}" || grapheme == "\u{3000}") {
+        return Some(0.0);
+    }
+    let punctuation = |text: &str| {
+        punctuation_blank_after(text)
+            || punctuation_blank_before(text)
+            || mac && matches!(text, "・" | "：" | "；")
+    };
     let touching_blank = punctuation(previous)
         && punctuation(grapheme)
         && (punctuation_blank_after(previous) || punctuation_blank_before(grapheme));
     if !touching_blank {
         return None;
     }
-    let em = crate::line_metrics::word_fixed_east_asian_em_px(font_descriptor)?;
+    let em = match crate::line_metrics::word_fixed_east_asian_em_px(font_descriptor) {
+        Some(em) => em,
+        // Word for Mac sets the pairs of any face so, unless the face sets a
+        // mark narrower than an em; such a pair keeps its advances.
+        None if mac => {
+            let em = crate::line_metrics::font_em_px(font_descriptor)?;
+            let narrow = |width: f64| width < em - fixed_cjk_metric_tolerance_px(em);
+            if narrow(measured_width) || state.prev_raw_glyph_width.is_some_and(narrow) {
+                return Some(0.0);
+            }
+            em
+        }
+        None => return None,
+    };
     let previous_width = state.prev_raw_glyph_width?;
     let tolerance = fixed_cjk_metric_tolerance_px(em);
     // Windows' printer-grid realization can move a fixed cell away from
@@ -4828,8 +4851,7 @@ fn fixed_punctuation_pair_adjustment(
     // `contract` keep full cells.
     // On a character grid the pair halves the whole cell, character space
     // included.
-    let grid = (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-        && !paragraph_style.doc_grid_snap_to_chars)
+    let grid = (mac && !paragraph_style.doc_grid_snap_to_chars)
         .then_some(paragraph_style.doc_grid_char_space_px)
         .flatten()
         .unwrap_or(0.0);
@@ -21864,6 +21886,55 @@ mod tests {
                     "{pair} kern={kerning}"
                 );
             }
+        }
+    }
+
+    /// Word for Mac 16.114 kerns the punctuation of every face alike, a centred
+    /// mark's blank included, and leaves marks narrower than an em alone.
+    #[test]
+    fn mac_kerned_punctuation_pairs_do_not_depend_on_the_face() {
+        // `CountingKerningContext` measures 6px glyphs: an em at 4.5pt.
+        for (descriptor, pair, expected) in [
+            ("4.50pt 'MS Mincho', serif", "・「", -3.0),
+            ("4.50pt 'MS Mincho', serif", "、・", -3.0),
+            ("4.50pt 'MS Mincho', serif", "」：", -3.0),
+            ("4.50pt 'MS Mincho', serif", "・、", 0.0),
+            ("4.50pt 'MS Mincho', serif", "・・", 0.0),
+            ("4.50pt 'Meiryo', sans-serif", "；「", -3.0),
+            ("4.50pt 'Meiryo', sans-serif", "、「", -3.0),
+            ("9.00pt 'MS PMincho', serif", "、「", 0.0),
+            ("9.00pt 'MS PMincho', serif", "」。", 0.0),
+            ("4.50pt 'Meiryo', sans-serif", "\u{3000}「", 0.0),
+        ] {
+            let mut ctx = CountingKerningContext::new(true);
+            ctx.pair_adjustment = if expected == 0.0 && !descriptor.contains("MS Mincho") {
+                -1.0
+            } else {
+                0.0
+            };
+            let style = ResolvedRunStyle::new(
+                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, true, None,
+            );
+            let paragraph = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                ..ParagraphStyle::default()
+            };
+            let mut kern = 0.0;
+            walk_text_advance_steps(
+                &ctx,
+                pair,
+                &style,
+                Some(&paragraph),
+                &TextAdvanceState::default(),
+                None,
+                &mut FxHashMap::default(),
+                |step| {
+                    kern += step.advance.kerning_adjustment;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(kern, expected, "{descriptor} {pair}");
         }
     }
 
