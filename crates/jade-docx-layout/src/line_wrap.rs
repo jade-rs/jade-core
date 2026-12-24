@@ -14810,6 +14810,23 @@ fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
     cluster.kind == InlineClusterKind::Grapheme && cluster.text.as_str() == " "
 }
 
+/// Whether `w:balanceSingleByteDoubleByteWidth` has widened this space.
+fn is_widened_space(cluster: &InlineCluster) -> bool {
+    is_shrinkable_word_space(cluster)
+        && cluster
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.adjusted_glyph_width > layout.measured_glyph_width + 0.05)
+}
+
+/// Whether a justified line may narrow this space. Word for Mac 16.114 leaves
+/// a widened one at its width.
+fn shrinks_in_justified_line(cluster: &InlineCluster, style: &ParagraphStyle) -> bool {
+    is_shrinkable_word_space(cluster)
+        && !(style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && is_widened_space(cluster))
+}
+
 /// Whether `segment` is a footnote or endnote reference, not text that only
 /// looks like one.
 pub fn is_note_reference(segment: &TextSegment) -> bool {
@@ -15055,7 +15072,7 @@ fn justified_word_space_shrink_capacity(
         .get(justified_space_start(clusters, paragraph_style)..interior_end)
         .unwrap_or_default()
         .iter()
-        .filter(|cluster| is_shrinkable_word_space(cluster))
+        .filter(|cluster| shrinks_in_justified_line(cluster, paragraph_style))
         .map(|cluster| cluster.width * shrink_ratio)
         .sum()
 }
@@ -15430,7 +15447,7 @@ fn compress_justified_word_spaces_to_available_width<
                 .map_or(0, |index| index + 1);
             let start = justified_space_start(&line.clusters, paragraph_style);
             for cluster in line.clusters.iter_mut().take(interior_end).skip(start) {
-                if !is_shrinkable_word_space(cluster)
+                if !shrinks_in_justified_line(cluster, paragraph_style)
                     || kept > 0.0 && touches_note_reference(cluster, &line.segments)
                 {
                     continue;
