@@ -3125,7 +3125,12 @@ pub fn implicit_latin_east_asian_gap_width(
     if paragraph_style.doc_grid_char_pitch_px.is_some() {
         return (0.0, 0.0);
     }
-    if !is_latin_letter_for_auto_spacing(grapheme, script) {
+    // Word for Mac 16.114 sets the Roman numeral characters without auto space,
+    // whichever face draws them.
+    if !is_latin_letter_for_auto_spacing(grapheme, script)
+        || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && grapheme.starts_with(|ch| matches!(ch, '\u{2160}'..='\u{217f}'))
+    {
         return (0.0, 0.0);
     }
 

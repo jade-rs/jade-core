@@ -674,6 +674,16 @@ fn text_box_text_is_spaced_as_the_body() {
 }
 
 #[test]
+fn roman_numeral_characters_take_no_auto_space() {
+    let lines = lines(Parts {
+        body: &paragraph("", "あⅣあ"),
+        ..Parts::default()
+    });
+    assert_at(&lines[0], 1, 10.0);
+    assert_at(&lines[0], 2, 20.0);
+}
+
+#[test]
 fn text_box_characters_take_the_pitch_of_the_section_grid() {
     let lines = lines(Parts {
         body: &text_box(&paragraph("", "ああああ")),
