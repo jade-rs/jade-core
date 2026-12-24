@@ -16724,17 +16724,25 @@ impl WordDocument {
         let mut lines = Vec::new();
         collect(elements, &mut lines);
         let mut text = lines.join("\n");
-        // The separator after the note's number: Word saves a space there
-        // as a run of its own, other tools start the text with a tab. A
-        // space the text itself starts with stays.
+        // The separator after the note's number: Word saves a space there,
+        // and text typed right after it joins that space's run. Other tools
+        // start the text with a tab.
         let separator_run = elements
             .iter()
             .find_map(|element| match element {
                 BodyElement::Paragraph(paragraph) => Some(paragraph),
                 _ => None,
             })
-            .and_then(|paragraph| paragraph.runs.iter().find(|run| !run.text.is_empty()))
-            .is_some_and(|run| run.text == " ");
+            .is_some_and(|paragraph| {
+                let Some(first) = paragraph.runs.iter().position(|run| !run.text.is_empty()) else {
+                    return false;
+                };
+                let follows_number = paragraph.runs[..=first]
+                    .iter()
+                    .any(|run| run.has_footnote_ref || run.has_endnote_ref);
+                let text = &paragraph.runs[first].text;
+                text == " " || (follows_number && text.starts_with(' '))
+            });
         if separator_run || text.starts_with('\t') {
             text.remove(0);
         }
@@ -80080,6 +80088,48 @@ mod tests {
                 .unwrap();
             check(&doc);
             assert_eq!(doc.export_docx().unwrap(), split_bytes);
+        }
+    }
+
+    #[test]
+    fn note_text_leaves_out_the_separator_after_typing_beside_the_number() {
+        use crate::commands::{insert_text::InsertTextCommand, CommandContext, CommandExecutor};
+        use jade_docx_layout::selection::{SelectionRange, TextPosition};
+
+        let bytes = std::fs::read(fixture_path("hello.docx")).unwrap();
+        let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        let endnote = doc.insert_endnote_at(0, 0, "earlier").unwrap();
+        let spaced = doc.insert_endnote_at(0, 1, " spaced").unwrap();
+        let surface = doc
+            .surface_index_for_story("endnote", 0, None, Some(&endnote))
+            .unwrap();
+        let range = SelectionRange::collapsed(TextPosition::new(surface, 2));
+        let mut selection = Some(range);
+        CommandExecutor::new()
+            .execute(
+                Box::new(InsertTextCommand::new(range, "Edited ".into(), None)),
+                &mut CommandContext::new(&mut doc, &mut selection),
+            )
+            .unwrap();
+
+        let reopened = executor::block_on(WordDocument::load(
+            &doc.export_docx().unwrap(),
+            &Options::default(),
+        ))
+        .unwrap();
+        for document in [&doc, &reopened] {
+            let texts: Vec<_> = document
+                .endnote_infos()
+                .into_iter()
+                .map(|note| (note.id, note.text))
+                .collect();
+            assert_eq!(
+                texts,
+                [
+                    (endnote.clone(), "Edited earlier".to_string()),
+                    (spaced.clone(), " spaced".to_string()),
+                ]
+            );
         }
     }
 
