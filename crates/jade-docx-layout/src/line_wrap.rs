@@ -6929,10 +6929,13 @@ impl WrappedLine {
                     .as_deref(),
             )
             && self.tab_stops.is_empty()
-            && self
-                .clusters
-                .last()
-                .is_some_and(|last| punctuation_blank_after(&last.text))
+            && self.clusters.last().is_some_and(|last| {
+                punctuation_blank_after(&last.text)
+                    && !last
+                        .layout
+                        .as_ref()
+                        .is_some_and(|layout| layout.proportional_mark)
+            })
     }
 
     /// Extra advance after each character of a ragged Word for Mac line whose
@@ -8203,6 +8206,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
         let script = classify_script(&cluster.text);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
+            proportional_mark: false,
             script,
             font_slot: style.font_slot_for_grapheme(&cluster.text, script),
             leading_advance: leading,
@@ -8416,6 +8420,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
             {
                 cluster.layout = Some(InlineClusterLayout {
                     character_border_edges: 0,
+                    proportional_mark: false,
                     script,
                     font_slot: style.font_slot_for_grapheme(grapheme, script),
                     leading_advance: 0.0,
@@ -8610,6 +8615,7 @@ pub fn layout_section_text_vertically_on_grid<C: LineWrapContext>(
                 );
                 cluster.layout = Some(InlineClusterLayout {
                     character_border_edges: 0,
+                    proportional_mark: false,
                     script,
                     font_slot: style.font_slot_for_grapheme(&cluster.text, script),
                     leading_advance: leading,
@@ -8865,6 +8871,7 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
             let glyph_width = cluster.width;
             cluster.layout.get_or_insert(InlineClusterLayout {
                 character_border_edges: 0,
+                proportional_mark: false,
                 script,
                 font_slot: style.font_slot_for_grapheme(&cluster.text, script),
                 leading_advance: 0.0,
@@ -9163,6 +9170,9 @@ pub struct InlineClusterLayout {
     /// Bit 0/1 mark the shared left/right character-border extent. This byte
     /// fits existing layout padding; repair can remove and reapply edge space.
     pub character_border_edges: u8,
+    /// A punctuation mark whose face sets it narrower than an ideograph.
+    /// Word for Mac 16.114 never compresses one.
+    pub proportional_mark: bool,
     pub script: ScriptCategory,
     pub font_slot: ResolvedFontSlot,
     pub leading_advance: f64,
@@ -10018,6 +10028,7 @@ impl InlineCluster {
             let raise = points_to_px(position);
             self.layout = Some(InlineClusterLayout {
                 character_border_edges: 0,
+                proportional_mark: false,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
                 leading_advance: 0.0,
@@ -11476,6 +11487,14 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.bidi
         && !paragraph_style.float_line_segments.is_empty();
+    let compresses_mac_punctuation = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Mac
+        && compresses_punctuation(
+            paragraph_style
+                .east_asian_rules
+                .character_spacing_control
+                .as_deref(),
+        );
     let preserve_punctuation_run_boundaries = mac_punctuation_compression_enabled(paragraph_style)
         && paragraph_style.east_asian_rules.compatibility_mode == Some(14);
 
@@ -13110,17 +13129,22 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                     );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
+                let proportional_mark = compresses_mac_punctuation
+                    && script == ScriptCategory::EastAsia
+                    && is_compressible_mark(grapheme)
+                    && computed.measured_glyph_width + 0.1 < ctx.measure_text("一", font_desc)?;
+                let candidate_side = (
+                    grapheme,
+                    compressed_mark_script(script, proportional_mark),
+                    computed.font_descriptor_hash,
+                    computed.advance.adjusted_glyph_width,
+                );
                 let fits_with_mac_punctuation_squeeze = candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && !fits_with_justified_space_shrink
                     && mac_squeeze_enabled(paragraph_style)
                     && mac_squeeze_admits(
                         &current_line_clusters,
-                        (
-                            grapheme,
-                            script,
-                            computed.font_descriptor_hash,
-                            computed.advance.adjusted_glyph_width,
-                        ),
+                        candidate_side,
                         candidate_width,
                         candidate_auto_space_leading,
                         candidate_overflow,
@@ -13198,12 +13222,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                         let squeeze = if mac_punctuation_compression_enabled(paragraph_style) {
                             mac_squeeze_budget_with(
                                 &current_line_clusters,
-                                (
-                                    grapheme,
-                                    script,
-                                    computed.font_descriptor_hash,
-                                    computed.advance.adjusted_glyph_width,
-                                ),
+                                candidate_side,
                                 candidate_width,
                                 candidate_auto_space_leading,
                                 true,
@@ -13456,6 +13475,7 @@ fn wrap_text_into_lines_with_terminal_candidate<C: LineWrapContext, const SHAPE_
                 );
                 break InlineClusterLayout {
                     character_border_edges: 0,
+                    proportional_mark,
                     script,
                     font_slot,
                     leading_advance: computed.advance.implicit_latin_gap
@@ -13927,27 +13947,27 @@ fn punctuation_blank_after(text: &str) -> bool {
     )
 }
 
+fn is_compressible_mark(text: &str) -> bool {
+    punctuation_blank_before(text)
+        || punctuation_blank_after(text)
+        || matches!(text, "・" | "：" | "；")
+}
+
+/// The script a glyph has for [`punctuation_pair_blank`], which takes no blank
+/// from a Latin one.
+fn compressed_mark_script(script: ScriptCategory, proportional_mark: bool) -> ScriptCategory {
+    if proportional_mark {
+        ScriptCategory::Latin
+    } else {
+        script
+    }
+}
+
 fn punctuation_pair_blank_width(left: &InlineCluster, right: &InlineCluster) -> f64 {
-    let (Some(a), Some(b)) = (left.layout.as_ref(), right.layout.as_ref()) else {
+    let (Some(a), Some(b)) = (punctuation_side(left), punctuation_side(right)) else {
         return 0.0;
     };
-    punctuation_pair_blank(
-        (
-            left.text.as_str(),
-            a.script,
-            a.font_descriptor_hash,
-            a.adjusted_glyph_width,
-        ),
-        (
-            right.text.as_str(),
-            b.script,
-            b.font_descriptor_hash,
-            b.adjusted_glyph_width,
-        ),
-        right.width,
-        right.starts_text_run,
-    )
-    .0
+    punctuation_pair_blank(a, b, right.width, right.starts_text_run).0
 }
 
 /// The blank two neighbouring East Asian glyphs can give up, and how many
@@ -14206,7 +14226,7 @@ fn punctuation_side(cluster: &InlineCluster) -> Option<(&str, ScriptCategory, u6
     cluster.layout.as_ref().map(|layout| {
         (
             cluster.text.as_str(),
-            layout.script,
+            compressed_mark_script(layout.script, layout.proportional_mark),
             layout.font_descriptor_hash,
             layout.adjusted_glyph_width,
         )
@@ -14798,13 +14818,27 @@ fn compress_mac_punctuation_on_completed_line(
     // spacing alone takes the overflow (trust page 14 keeps `…含む。）` inside
     // the edge by narrowing the gaps around `10` and `A`).
     let final_mark = line.clusters.last().map(|last| last.text.as_str());
-    if !punctuation && final_mark.is_some_and(is_hanging_comma_or_full_stop) {
+    let proportional = line
+        .clusters
+        .last()
+        .and_then(|last| last.layout.as_ref())
+        .is_some_and(|layout| layout.proportional_mark);
+    // From Word 2013 layout the mark stays inside when the auto spaces alone
+    // make room for all of it.
+    let since_2013 = style
+        .east_asian_rules
+        .compatibility_mode
+        .is_none_or(|mode| mode >= 15);
+    if (!punctuation || proportional)
+        && final_mark.is_some_and(is_hanging_comma_or_full_stop)
+        && !(since_2013 && overflow <= capacity + WRAP_FIT_TOLERANCE_PX)
+    {
         return;
     }
     let hang_unit = if punctuation && style.allows_hanging_punctuation_at(line.break_kind) {
         line.clusters
             .last()
-            .filter(|last| punctuation_blank_after(last.text.as_str()))
+            .filter(|last| !proportional && punctuation_blank_after(last.text.as_str()))
             .and_then(|last| last.layout.as_ref())
             .map_or(0.0, |layout| {
                 (layout.adjusted_glyph_width * 0.5).min(layout.glyph_box_width)
@@ -23577,6 +23611,7 @@ mod tests {
             let space = lines[0].clusters.iter_mut().find(|c| c.is_whitespace);
             space.expect("blank").layout = Some(InlineClusterLayout {
                 character_border_edges: 0,
+                proportional_mark: false,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
                 leading_advance: 0.0,
@@ -23697,6 +23732,7 @@ mod tests {
         let mut text_cluster = InlineCluster::grapheme(3, 4, 10.0, "A", false, false, false);
         text_cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
+            proportional_mark: false,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
             leading_advance: 0.0,
@@ -24717,6 +24753,7 @@ mod tests {
         let mut cluster = InlineCluster::grapheme(0, 1, 10.0, "A", false, false, false);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
+            proportional_mark: false,
             script: ScriptCategory::Latin,
             font_slot: crate::font_resolver::ResolvedFontSlot::LatinAscii,
             leading_advance: 0.0,
@@ -27394,6 +27431,41 @@ mod tests {
         assert_eq!(widths[..2], [10.0; 2]);
         for width in &widths[2..widths.len() - 1] {
             assert!((width - 11.2).abs() < 0.1, "{widths:?}");
+        }
+    }
+
+    /// Word for Mac 16.114 only narrows the marks a face sets on a full em.
+    #[test]
+    fn mac_marks_narrower_than_an_em_are_not_compressed() {
+        struct MarkWidth(TestContext, f64);
+        impl LineWrapContext for MarkWidth {
+            type Error = ();
+
+            fn resolve_run_style(
+                &self,
+                properties: Option<&RunProperties>,
+            ) -> Result<Rc<ResolvedRunStyle>, Self::Error> {
+                self.0.resolve_run_style(properties)
+            }
+
+            fn measure_text(&self, text: &str, descriptor: &str) -> Result<f64, Self::Error> {
+                let marks = text.matches('、').count() as f64;
+                Ok(self.0.measure_text(text, descriptor)? - marks * (10.0 - self.1))
+            }
+        }
+        let text = "ああ、いいいい、うえおかきく";
+        for (mark, expected) in [(10.0, 11), (6.0, 10)] {
+            let lines = wrap_text_into_lines(
+                &MarkWidth(TestContext::new(10.0), mark),
+                text,
+                &[make_run(text)],
+                0.0,
+                &mac_punctuation_test_style(),
+                0,
+                9.0 * 10.0 + 2.0 * mark - 3.0 + WRAP_SAFETY_PX,
+            )
+            .unwrap();
+            assert_eq!(lines[0].clusters.len(), expected, "{mark}");
         }
     }
 

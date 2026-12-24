@@ -748,6 +748,32 @@ fn punctuation_of_a_ragged_line_narrows_for_its_final_mark() {
     assert_at(&lines[0], 19, 182.0);
 }
 
+/// Without punctuation compression a final mark hangs whole, but from Word 2013
+/// layout it stays inside when half of the line's auto spaces make room for it.
+#[test]
+fn a_final_mark_stays_inside_when_the_auto_spaces_make_room() {
+    let text = format!("ああああ1ああ1あああああああ、{}", "い".repeat(20));
+    let end = |compatibility: u32, overflow: f64| {
+        let lines = lines(Parts {
+            body: &paragraph(
+                &(width(160.0 - overflow) + r#"<w:jc w:val="both"/>"#),
+                &text,
+            ),
+            settings: r#"<w:characterSpacingControl w:val="doNotCompress"/>"#,
+            normal: JAPANESE,
+            compat: &mode(compatibility),
+            ..Parts::default()
+        });
+        let (mark, x) = lines[0].last().unwrap();
+        assert_eq!(mark, "、");
+        (x - MARGIN).round()
+    };
+    assert_eq!(
+        (end(15, 4.0), end(15, 7.0), end(14, 4.0)),
+        (146.0, 153.0, 156.0)
+    );
+}
+
 #[test]
 fn text_box_characters_take_the_pitch_of_the_section_grid() {
     let lines = lines(Parts {

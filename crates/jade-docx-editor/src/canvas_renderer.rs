@@ -94827,6 +94827,7 @@ mod tests {
                 false,
                 InlineClusterLayout {
                     character_border_edges: 0,
+                    proportional_mark: false,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
                     leading_advance: 0.0,
@@ -94848,6 +94849,7 @@ mod tests {
                 false,
                 InlineClusterLayout {
                     character_border_edges: 0,
+                    proportional_mark: false,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
                     leading_advance: 0.0,
@@ -94925,6 +94927,7 @@ mod tests {
             false,
             InlineClusterLayout {
                 character_border_edges: 0,
+                proportional_mark: false,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
                 leading_advance: 0.0,
@@ -95053,6 +95056,7 @@ mod tests {
         };
         let latin_layout = InlineClusterLayout {
             character_border_edges: 0,
+            proportional_mark: false,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
             leading_advance: 0.0,
@@ -95065,6 +95069,7 @@ mod tests {
         };
         let east_asia_layout = InlineClusterLayout {
             character_border_edges: 0,
+            proportional_mark: false,
             script: ScriptCategory::EastAsia,
             font_slot: ResolvedFontSlot::EastAsia,
             font_descriptor_hash: resolved.font_descriptor_east_asia_hash,
