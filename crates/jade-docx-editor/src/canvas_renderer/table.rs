@@ -12113,10 +12113,8 @@ fn table_default_horizontal_padding_px(
     platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
 ) -> f64 {
     use jade_docx_layout::line_metrics::WordLayoutPlatform;
-    let authored = match platform {
-        WordLayoutPlatform::Mac => table.node_id.is_some(),
-        WordLayoutPlatform::Windows => table.style.contains_key("ooxml-table"),
-    };
+    let authored = table.style.contains_key("ooxml-table")
+        || platform == WordLayoutPlatform::Mac && table.node_id.is_some();
     if table.resolved_style.is_none() && authored {
         return points_to_px(UNSTYLED_CELL_HORIZONTAL_PADDING_PT);
     }

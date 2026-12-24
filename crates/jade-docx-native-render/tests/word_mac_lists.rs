@@ -624,6 +624,18 @@ fn latin_pairs_are_kerned_in_table_cells_as_in_the_body() {
     assert!((body - cell).abs() < 0.05, "{body} {cell}");
 }
 
+/// Without a table style or any declared cell margin, text starts half a point
+/// inside the cell.
+#[test]
+fn a_cell_without_declared_margins_is_inset_half_a_point() {
+    let lines = lines(Parts {
+        body: &(unstyled_table(&paragraph("", "あ")) + "<w:p/>"),
+        compat: &mode(15),
+        ..Parts::default()
+    });
+    assert_at(&lines[0], 0, 0.5);
+}
+
 const COMPRESSED: &str = r#"<w:characterSpacingControl w:val="compressPunctuation"/>"#;
 
 fn mode(mode: u32) -> String {
