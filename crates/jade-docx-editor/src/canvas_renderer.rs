@@ -32236,12 +32236,15 @@ where
             .properties
             .as_ref()
             .and_then(|props| props.spacing.as_ref());
-        let snap_to_grid =
-            resolve_paragraph_snap_to_grid(
-                paragraph.properties.as_ref(),
-                self.document_snap_to_grid_default,
-                current_doc_grid,
-            ) && !jade_docx_layout::line_metrics::word_lines_have_no_height(spacing_ref);
+        // A table cell's grid keeps its characters but not its lines.
+        let characters_only = word_layout_platform() == WordLayoutPlatform::Mac
+            && !doc_grid_has_active_line_grid(current_doc_grid);
+        let snap_to_grid = resolve_paragraph_snap_to_grid(
+            paragraph.properties.as_ref(),
+            self.document_snap_to_grid_default,
+            current_doc_grid,
+        ) && !characters_only
+            && !jade_docx_layout::line_metrics::word_lines_have_no_height(spacing_ref);
         let body_px = (self.page_height - self.margin_top - self.margin_bottom).max(0.0);
         // The horizontal body-height fallback does not apply to vertical columns.
         let section_content_height_pt = (!matches!(

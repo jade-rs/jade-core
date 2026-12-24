@@ -1409,6 +1409,26 @@ fn mac_cell_lines_take_their_own_heights() {
     assert!((y[2] - y[1] - 16.4).abs() < 0.2, "{y:?}");
 }
 
+/// Word for Mac 16.118: a character grid does not change the height of the
+/// lines of a table cell, 13pt for 10pt MS Mincho.
+#[test]
+fn mac_character_grid_leaves_cell_lines_alone() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let props = r#"<w:rPr><w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/><w:sz w:val="20"/></w:rPr>"#;
+    let run = |text: &str| format!("<w:r>{props}{text}</w:r>");
+    let text = run("<w:t>あ</w:t><w:br/>") + &run("<w:t>い</w:t>");
+    for grid in [
+        r#"w:type="lines""#,
+        r#"w:type="linesAndChars" w:charSpace="8192""#,
+    ] {
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:rPr><w:sz w:val="20"/></w:rPr></w:pPr>{text}</w:p></w:tc></w:tr></w:tbl><w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:docGrid {grid} w:linePitch="360"/></w:sectPr>"#
+        );
+        let y = mac_baselines(&body, &["あ", "い"]);
+        assert!((y[1] - y[0] - 12.97).abs() < 0.1, "{grid}: {y:?}");
+    }
+}
+
 /// Word for Mac 16.118 sets the arguments of an enclosure at their own sizes
 /// and positions, and the line holds both: a 15.5pt circle 2pt down round a
 /// 10.5pt character takes two lines of a 17.1pt grid.
