@@ -95118,6 +95118,7 @@ mod tests {
             strict_first_and_last_chars: false,
             compatibility_mode: None,
             space_for_underline: false,
+            word97_line_breaks: false,
         };
         let overrides = EastAsianLineBreakingSettings {
             use_east_asian_layout: true,
@@ -95178,6 +95179,7 @@ mod tests {
             strict_first_and_last_chars: false,
             compatibility_mode: None,
             space_for_underline: false,
+            word97_line_breaks: false,
         };
         let merged = merge_east_asian_rules(&base, None);
         assert!(merged.use_east_asian_layout);

@@ -1699,6 +1699,9 @@ pub struct EastAsianLineBreakingRules {
     /// `w:compat/w:spaceForUL`: underlined East Asian text deepens its line
     /// to hold the underline ([`crate::line_metrics::word_space_for_underline_depth_pt`]).
     pub space_for_underline: bool,
+    /// `w:compat/w:useWord97LineBreakRules`: Word for Mac leaves the advances
+    /// of a synthesized bold face at their plain width.
+    pub word97_line_breaks: bool,
 }
 
 impl EastAsianLineBreakingRules {
@@ -1735,6 +1738,7 @@ impl EastAsianLineBreakingRules {
             strict_first_and_last_chars: settings.strict_first_and_last_chars,
             compatibility_mode: settings.compatibility_mode,
             space_for_underline: settings.space_for_underline,
+            word97_line_breaks: false,
         }
     }
 }
@@ -1742,6 +1746,7 @@ impl EastAsianLineBreakingRules {
 impl EastAsianLineBreakingRules {
     pub fn from_document(document: &jade_docx_reader::document::Document) -> Self {
         let mut rules = Self::from_settings(&document.east_asian_line_breaking);
+        rules.word97_line_breaks = document.compat.option("useWord97LineBreakRules");
         rules.no_auto_space = document
             .default_language
             .as_deref()
@@ -2218,7 +2223,29 @@ fn compute_resolved_grapheme_advance(
             })
             == crate::line_metrics::WordLayoutPlatform::Mac
         {
-            style.ascii_advance_px(context.grapheme.as_bytes()[0])
+            let ascii = context.grapheme.as_bytes()[0];
+            // Word for Mac 16.114 widens no emboldened ASCII space in MS Mincho
+            // and MS Gothic, and nothing under `w:useWord97LineBreakRules`.
+            let plain = if ascii == b' ' {
+                matches!(
+                    style.ascii_metrics_for_descriptor(&style.font_descriptor_latin_ascii),
+                    Some(crate::line_metrics::WordAsciiMetrics::Fixed(_))
+                )
+            } else {
+                context
+                    .paragraph_style
+                    .is_some_and(|p| p.east_asian_rules.word97_line_breaks)
+            };
+            style.ascii_advance_px(ascii).map(|width| {
+                if plain {
+                    width
+                        - crate::line_metrics::word_synthetic_bold_extra_advance_px(
+                            &style.font_descriptor_latin_ascii,
+                        )
+                } else {
+                    width
+                }
+            })
         } else if context
             .paragraph_style
             .is_some_and(|p| p.oracle_advance_px_by_text_offset.is_some())
@@ -4800,7 +4827,12 @@ fn pair_has_fixed_cjk_advances(
         paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
             && paragraph.oracle_advance_px_by_text_offset.is_none()
     });
-    let full_extra = if windows {
+    let full_extra = if paragraph_style.is_some_and(|p| {
+        p.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && p.east_asian_rules.word97_line_breaks
+    }) {
+        0.0
+    } else if windows {
         style.windows_cjk_extra_px(&style.font_descriptor_east_asia, 0)
     } else {
         crate::line_metrics::word_synthetic_bold_extra_advance_px(&style.font_descriptor_east_asia)
@@ -5033,7 +5065,9 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         })
     {
         style.windows_cjk_realized_advance_px(font_descriptor, grapheme, known_cell)
-    } else if is_whitespace_text(grapheme) {
+    } else if is_whitespace_text(grapheme)
+        || paragraph_style.is_some_and(|p| p.east_asian_rules.word97_line_breaks)
+    {
         (0.0, 0.0)
     } else {
         (
@@ -22453,11 +22487,11 @@ mod tests {
         use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let ctx = CountingKerningContext::new(false);
-        let paragraph = ParagraphStyle {
+        let mut paragraph = ParagraphStyle {
             word_platform: WordLayoutPlatform::Mac,
             ..ParagraphStyle::default()
         };
-        let glyphs = |descriptor: &str| {
+        let glyphs = |descriptor: &str, paragraph: &ParagraphStyle| {
             let style = ResolvedRunStyle::new(
                 descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, false, None,
             );
@@ -22465,9 +22499,9 @@ mod tests {
             let mut glyphs = Vec::new();
             walk_text_advance_steps(
                 &ctx,
-                "A\u{3000}A",
+                "A\u{3000}A あ",
                 &style,
-                Some(&paragraph),
+                Some(paragraph),
                 &TextAdvanceState::default(),
                 None,
                 &mut cache,
@@ -22479,8 +22513,13 @@ mod tests {
             .unwrap();
             glyphs
         };
-        let bold = glyphs("bold 10.50pt 'MS Mincho', serif");
-        let regular = glyphs("10.50pt 'MS Mincho', serif");
+        let bold = glyphs("bold 10.50pt 'MS Mincho', serif", &paragraph);
+        let regular = glyphs("10.50pt 'MS Mincho', serif", &paragraph);
+        paragraph.east_asian_rules.word97_line_breaks = true;
+        assert_eq!(
+            glyphs("bold 10.50pt 'MS Mincho', serif", &paragraph),
+            regular
+        );
         set_word_layout_platform(WordLayoutPlatform::Windows);
         for ((grapheme, bold), (_, regular)) in bold.into_iter().zip(regular) {
             let extra = if grapheme.trim().is_empty() {
