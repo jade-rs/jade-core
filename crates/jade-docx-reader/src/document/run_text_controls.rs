@@ -38,6 +38,10 @@ pub struct RunTextControls {
     /// Source branch for a fragment that no longer owns the original run ID.
     #[serde(skip)]
     pub source_alternate: Option<XmlNodeId>,
+    /// The run lies in a field's result. Recorded only on request
+    /// ([`crate::parser::DocumentParser::marking_field_results`]), for layout.
+    #[serde(skip)]
+    pub in_field_result: bool,
 }
 
 /// A glyph whose Word symbol font and code are part of the source markup.
@@ -93,10 +97,35 @@ impl RunTextControls {
             && !self.trailing_floating_drawing
             && self.symbols.is_empty()
             && self.source_alternate.is_none()
+            && !self.in_field_result
+    }
+
+    /// Whether the controls hold only [`Self::in_field_result`], which says
+    /// nothing about the run's own markup.
+    pub fn only_mark_field_result(&self) -> bool {
+        self.in_field_result
+            && Self {
+                in_field_result: false,
+                ..self.clone()
+            }
+            .is_empty()
     }
 }
 
 impl Run {
+    /// See [`RunTextControls::in_field_result`].
+    pub fn is_in_field_result(&self) -> bool {
+        self.text_controls
+            .as_ref()
+            .is_some_and(|controls| controls.in_field_result)
+    }
+
+    pub(crate) fn mark_in_field_result(&mut self) {
+        self.text_controls
+            .get_or_insert_with(Default::default)
+            .in_field_result = true;
+    }
+
     pub fn source_alternate(&self) -> Option<XmlNodeId> {
         self.text_controls.as_ref()?.source_alternate
     }
@@ -407,6 +436,7 @@ impl Run {
                 trailing_floating_drawing: controls.trailing_floating_drawing,
                 symbols,
                 source_alternate: controls.source_alternate,
+                in_field_result: controls.in_field_result,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -513,6 +543,7 @@ impl Run {
                     })
                     .collect(),
                 source_alternate: controls.source_alternate,
+                in_field_result: controls.in_field_result,
             };
             (!controls.is_empty()).then(|| Box::new(controls))
         });

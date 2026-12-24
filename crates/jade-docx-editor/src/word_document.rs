@@ -2996,6 +2996,16 @@ impl WordDocument {
             .unwrap_or_default()
     }
 
+    /// The parser for stories that are laid out under `settings`.
+    fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        DocumentParser::new().marking_field_results(
+            jade_docx_layout::line_metrics::word_mac_field_results_omit_auto_space(
+                &settings.compat,
+                settings.compatibility_mode,
+            ),
+        )
+    }
+
     async fn load_with_roundtrip_xml(
         data: &[u8],
         options: &Options,
@@ -3091,7 +3101,7 @@ impl WordDocument {
                 reading_theme.as_ref(),
                 &reading_settings.color_scheme_mapping,
             );
-            let parser = DocumentParser::new();
+            let parser = Self::story_parser(&reading_settings);
             // When the raw tree is needed, one tokenization feeds both the
             // layout model and the lossless tree patched on save. Initial
             // rendering can defer building that tree until the first edit.
@@ -36426,7 +36436,7 @@ impl WordDocument {
         _variant: HeaderFooterVariant,
         part_path: &str,
     ) -> Result<(), String> {
-        let parser = DocumentParser::new();
+        let parser = Self::story_parser(&self.loaded_document_settings());
         let part = self
             .parts
             .get(part_path)
@@ -42366,7 +42376,10 @@ impl WordDocument {
             || offset != run.text.len()
             || run.node_id != Some(raw.id)
             || raw.name != "w:r"
-            || run.text_controls.is_some()
+            || run
+                .text_controls
+                .as_ref()
+                .is_some_and(|controls| !controls.only_mark_field_result())
             || run.image.is_some()
             || run.text_box.is_some()
             || run.math.is_some()
@@ -50362,6 +50375,7 @@ impl WordDocument {
                 trailing_floating_drawing: false,
                 symbols,
                 source_alternate: None,
+                in_field_result: false,
             })
         });
         Some((combined, pieces.len()))

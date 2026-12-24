@@ -581,6 +581,8 @@ mod control_mark_font_tests;
 #[cfg(test)]
 mod effect_extent_tests;
 #[cfg(test)]
+mod field_auto_space_tests;
+#[cfg(test)]
 mod float_anchor_tests;
 mod float_lookahead;
 mod floating_table_wrap;
@@ -5618,6 +5620,8 @@ struct TextBoxInlines<'p> {
     maths: InlineMaths,
     pictures: HashMap<usize, (usize, &'p RunImage)>,
     field_space_offsets: Vec<usize>,
+    /// See [`ParagraphStyle::unspaced_field_results`].
+    field_results: Vec<std::ops::Range<usize>>,
 }
 type AppliedRunStyleIdentityKey = (usize, Option<u64>);
 type AppliedRunStyleIdentityCache =
@@ -10900,6 +10904,7 @@ where
         inline_maths: &mut InlineMaths,
         neutral_ranges: &mut [(usize, usize)],
         separator_offsets: &mut [usize],
+        field_results: &mut [std::ops::Range<usize>],
         unplaced: &mut [UnplacedFootnoteRef],
     ) {
         let mut ordered: Vec<_> = splices.iter().collect();
@@ -10934,6 +10939,9 @@ where
             }
             for offset in separator_offsets.iter_mut() {
                 *offset = shift(*offset);
+            }
+            for range in field_results.iter_mut() {
+                *range = shift(range.start)..shift(range.end);
             }
             *inline_images = std::mem::take(inline_images)
                 .into_iter()
@@ -14569,6 +14577,11 @@ where
             paragraph_style
                 .windows_note_separator_uses_font_average
                 .hash(&mut hasher);
+        }
+
+        if !paragraph_style.unspaced_field_results.is_empty() {
+            3_u8.hash(&mut hasher);
+            paragraph_style.unspaced_field_results.hash(&mut hasher);
         }
 
         if !paragraph_style.inline_note_separator_offsets.is_empty() {
@@ -28294,6 +28307,17 @@ where
             }
         }
         let run_layout_end = layout_text.len();
+        for (run_index, run) in paragraph.runs.iter().enumerate() {
+            let end = run_layout_starts
+                .get(run_index + 1)
+                .copied()
+                .unwrap_or(run_layout_end);
+            ParagraphStyle::record_field_result(
+                &mut paragraph_style.unspaced_field_results,
+                run,
+                run_layout_starts[run_index]..end,
+            );
+        }
         if layout_text.contains('\n')
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -30388,6 +30412,7 @@ where
                     &mut inline_maths,
                     &mut line_height_neutral_ranges,
                     &mut paragraph_style.inline_note_separator_offsets,
+                    &mut paragraph_style.unspaced_field_results,
                     &mut self.unplaced_footnote_refs,
                 );
                 resume_from = restart.offset;
@@ -31616,6 +31641,7 @@ where
                 content_left,
                 &mut NumberingCounter::new(),
             )?;
+            format.style.unspaced_field_results = inlines.field_results;
             if jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             {
@@ -35909,7 +35935,17 @@ where
                                 {
                                     Some(EastAsianJustificationGap::InterCharacter)
                                 } else {
-                                    justification_gap(paragraph_style, prev_text, text)
+                                    justification_gap(paragraph_style, prev_text, text).map(|gap| {
+                                        // An edge without auto spacing takes
+                                        // its share like any other gap.
+                                        let start =
+                                            prepared.segment.start + step.text_start as usize;
+                                        if paragraph_style.omits_auto_space_at(start) {
+                                            EastAsianJustificationGap::InterCharacter
+                                        } else {
+                                            gap
+                                        }
+                                    })
                                 };
                                 gaps.push((gap, prev_em.max(em)));
                             }
@@ -43217,6 +43253,7 @@ where
         let mut inline_maths = InlineMaths::new();
         let mut pictures = HashMap::new();
         let mut field_space_offsets = Vec::new();
+        let mut field_results = Vec::new();
         let mut follows_field = false;
         let alone = paragraph
             .runs
@@ -43297,6 +43334,7 @@ where
                 }
                 None => text.push_str(&run.text),
             }
+            ParagraphStyle::record_field_result(&mut field_results, run, start..text.len());
             if text.len() > start {
                 let is_field = run.field.is_some();
                 record_balanced_field_spaces(
@@ -43333,6 +43371,7 @@ where
                 maths: inline_maths,
                 pictures,
                 field_space_offsets,
+                field_results,
             },
         ))
     }
@@ -43510,9 +43549,10 @@ where
         for element in blocks {
             match element {
                 BodyElement::Paragraph(paragraph) => {
-                    let (text, run_styles, _) = self.text_box_paragraph_layout(paragraph)?;
+                    let (text, run_styles, inlines) = self.text_box_paragraph_layout(paragraph)?;
                     let mut format =
                         self.text_box_paragraph_format(paragraph, content_left, numbering_counter)?;
+                    format.style.unspaced_field_results = inlines.field_results;
                     format.preceding_spacing_after_px = preceding_after;
                     let (paragraph_height, paragraph_lines, after) = self
                         .measure_text_box_paragraph_height(
@@ -43883,10 +43923,12 @@ where
             match element {
                 BodyElement::Paragraph(paragraph) => {
                     rendered = true;
-                    let (text, run_styles, inline_maths) =
+                    let (text, run_styles, mut inline_maths) =
                         self.text_box_paragraph_layout(paragraph)?;
                     let mut format =
                         self.text_box_paragraph_format(paragraph, content_left, numbering_counter)?;
+                    format.style.unspaced_field_results =
+                        std::mem::take(&mut inline_maths.field_results);
                     format.preceding_spacing_after_px = preceding_after;
                     preceding_after = self.render_text_box_paragraph(
                         &text,
@@ -83658,6 +83700,7 @@ mod tests {
         let mut text = "界9 A ii B".to_string();
         let mut debug = Some(text.clone());
         let mut offsets = vec![4, 9];
+        let mut field_results = vec![3..4, 5..6];
         <CanvasRenderer>::apply_mark_splices(
             &[(3, Some(3), 1, "10".into()), (7, Some(7), 2, "iii".into())],
             &mut text,
@@ -83668,8 +83711,10 @@ mod tests {
             &mut HashMap::new(),
             &mut [],
             &mut offsets,
+            &mut field_results,
             &mut [],
         );
+        assert_eq!(field_results, vec![3..5, 6..7]);
         assert_eq!(text, "界10 A iii B");
         assert_eq!(debug.as_deref(), Some(text.as_str()));
         assert_eq!(offsets, vec![5, 11]);

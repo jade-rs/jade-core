@@ -655,6 +655,7 @@ impl CellParagraphAnchors {
         let CollectedCellFloats {
             objects: floating,
             text_box_surfaces,
+            field_results: _,
         } = floats;
         (!notes.is_empty() || !floating.is_empty() || text_box_surfaces > 0).then(|| {
             Box::new(Self {
@@ -672,6 +673,8 @@ impl CellParagraphAnchors {
 struct CollectedCellFloats {
     objects: Vec<CellFloatingObject>,
     text_box_surfaces: usize,
+    /// See [`ParagraphStyle::unspaced_field_results`].
+    field_results: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -772,6 +775,7 @@ impl CellParagraph {
                     CollectedCellFloats {
                         objects: floating,
                         text_box_surfaces: anchors.text_box_surfaces,
+                        field_results: Vec::new(),
                     },
                 )
             }),
@@ -20990,7 +20994,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 .text_direction
                                 .is_some_and(direction_requires_vertical_stack)
                         });
-                        let (mut text, mut styled_runs, note_anchors, floats) =
+                        let (mut text, mut styled_runs, note_anchors, mut floats) =
                             collect_paragraph_text_and_floats(
                                 paragraph,
                                 config.render_changes,
@@ -21006,6 +21010,8 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             config.styles_part.as_deref(),
                             &text,
                         );
+                        paragraph_style.unspaced_field_results =
+                            std::mem::take(&mut floats.field_results);
                         paragraph_style.inline_note_separator_offsets = note_anchors
                             .iter()
                             .filter_map(|anchor| {
@@ -22743,6 +22749,7 @@ fn collect_paragraph_text_and_floats(
                 None => text.push_str(&run.text),
             }
             let end = text.len();
+            ParagraphStyle::record_field_result(&mut floats.field_results, run, start..end);
             let mut properties = run.properties.clone();
             if let Some(kind @ crate::document::RunFieldKind::EqDistributed { .. }) =
                 run.field.as_ref().map(|field| &field.kind)

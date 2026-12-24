@@ -359,6 +359,7 @@ impl XmlEventSource for RawTreeTeeReader<'_> {
 #[derive(Default)]
 pub struct DocumentParser {
     text_box_depth: usize,
+    marks_field_results: bool,
 }
 
 impl DocumentParser {
@@ -379,6 +380,14 @@ impl DocumentParser {
     /// is mainly a convenience constructor for callers that prefer fluent APIs.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether to mark the runs of field results and hyperlinks
+    /// ([`crate::document::RunTextControls::in_field_result`]). Few documents
+    /// are laid out by it, so it is off by default.
+    pub fn marking_field_results(mut self, marks: bool) -> Self {
+        self.marks_field_results = marks;
+        self
     }
 
     /// Parses the provided XML string representing `word/document.xml` and
@@ -4077,6 +4086,14 @@ impl DocumentParser {
                                     }
                                 }
                             }
+                            if self.marks_field_results
+                                && (!hyperlink_stack.is_empty()
+                                    || active_fields
+                                        .iter()
+                                        .any(|field| field.instruction.is_none()))
+                            {
+                                run.mark_in_field_result();
+                            }
                             if run.text.contains('\n')
                                 && !current_run_has_carriage_return
                                 && !current_run_has_attributed_soft_break
@@ -7521,6 +7538,7 @@ impl DocumentParser {
         let xml = format!("{DOC_PREFIX}{inner_xml}{DOC_SUFFIX}");
         let parser = DocumentParser {
             text_box_depth: self.text_box_depth + 1,
+            marks_field_results: self.marks_field_results,
         };
         let document = parser.parse_document_xml(&xml)?;
 
@@ -20549,6 +20567,44 @@ mod tests {
     }
 
     #[test]
+    fn field_results_are_marked_only_on_request() {
+        let mark = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        let run = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+        let xml = format!(
+            r#"{DOC_PREFIX}<w:p>{}{}<w:r><w:instrText> TOC \o </w:instrText></w:r>{}{}</w:p><w:p>{}</w:p><w:p>{}{}{}</w:p><w:p><w:hyperlink w:anchor="a">{}</w:hyperlink><w:fldSimple w:instr=" QUOTE x ">{}</w:fldSimple>{}</w:p>{DOC_SUFFIX}"#,
+            run("before"),
+            mark("begin"),
+            mark("separate"),
+            run("first"),
+            run("middle"),
+            run("last"),
+            mark("end"),
+            run("after"),
+            run("link"),
+            run("simple"),
+            run("plain"),
+        );
+        let marked = |parser: DocumentParser| -> Vec<String> {
+            let document = parser.parse_document_xml(&xml).unwrap();
+            document
+                .body
+                .unwrap()
+                .elements
+                .iter()
+                .filter_map(BodyElement::as_paragraph)
+                .flat_map(|paragraph| &paragraph.runs)
+                .filter(|run| run.is_in_field_result() && !run.cached_display_text().is_empty())
+                .map(|run| run.cached_display_text().to_string())
+                .collect()
+        };
+        assert_eq!(
+            marked(DocumentParser::new().marking_field_results(true)),
+            ["first", "middle", "last", "link", "simple"]
+        );
+        assert!(marked(DocumentParser::new()).is_empty());
+    }
+
+    #[test]
     fn empty_toc_entry_does_not_close_the_enclosing_simple_field() {
         let doc = parse_document_from_body(
             r#"<w:p><w:fldSimple w:instr=" IF 1 = 1 &quot;live&quot; &quot;other&quot; "><w:fldSimple w:instr=" TC &quot;entry&quot; "/><w:r><w:t>saved</w:t></w:r></w:fldSimple></w:p>"#,
@@ -22000,7 +22056,10 @@ mod tests {
 
     #[test]
     fn rejects_excessive_text_box_nesting_before_recursing() {
-        let parser = DocumentParser { text_box_depth: 64 };
+        let parser = DocumentParser {
+            text_box_depth: 64,
+            ..DocumentParser::new()
+        };
         let error = parser
             .parse_text_box_content("")
             .expect_err("depth limit must reject nested text boxes");

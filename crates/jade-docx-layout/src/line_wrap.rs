@@ -375,6 +375,9 @@ pub struct ParagraphStyle {
     /// and of those Word for Mac balances although no East Asian neighbour
     /// asks for it: a paragraph's first character and spaces beside a field.
     pub inline_note_separator_offsets: Vec<usize>,
+    /// Layout-text ranges, in order, whose characters take no auto spacing on
+    /// either side ([`crate::line_metrics::word_mac_field_results_omit_auto_space`]).
+    pub unspaced_field_results: Vec<std::ops::Range<usize>>,
     pub east_asian_advance_scale: f64,
     /// Whether glyphs set in a face Word's metrics are known for take Word's
     /// line box ascent/descent (`line_metrics::word_font_vertical_metrics_px`)
@@ -565,6 +568,7 @@ impl Default for ParagraphStyle {
             automatic_note_separator_offset: None,
             windows_note_separator_uses_font_average: false,
             inline_note_separator_offsets: Vec::new(),
+            unspaced_field_results: Vec::new(),
             east_asian_advance_scale: 1.0,
             word_east_asian_font_line_box: false,
             word_minimum_cell_line_height_px: None,
@@ -940,6 +944,33 @@ impl ParagraphStyle {
         }
     }
 
+    /// Records the layout-text range of a run in
+    /// [`Self::unspaced_field_results`] if it is marked as a field result.
+    pub fn record_field_result(
+        ranges: &mut Vec<std::ops::Range<usize>>,
+        run: &jade_docx_reader::Run,
+        range: std::ops::Range<usize>,
+    ) {
+        if range.is_empty() || !run.is_in_field_result() {
+            return;
+        }
+        match ranges.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => ranges.push(range),
+        }
+    }
+
+    /// Whether the characters on either side of layout offset `boundary` have
+    /// no auto spacing between them because one is in a field result.
+    pub fn omits_auto_space_at(&self, boundary: usize) -> bool {
+        let next = self
+            .unspaced_field_results
+            .partition_point(|range| range.end < boundary);
+        self.unspaced_field_results
+            .get(next)
+            .is_some_and(|range| range.start <= boundary)
+    }
+
     /// Rebase text-relative wrap inputs after some lines have been placed.
     /// Run offsets and output selection still use the paragraph's full origin.
     pub fn continuation_after_break(&self, consumed: &str) -> Self {
@@ -972,6 +1003,11 @@ impl ParagraphStyle {
             };
             *offset = local;
             true
+        });
+        style.unspaced_field_results.retain_mut(|range| {
+            range.start = range.start.saturating_sub(consumed_bytes);
+            range.end = range.end.saturating_sub(consumed_bytes);
+            range.start < range.end
         });
         style.break_clears.retain_mut(|(offset, _)| {
             let Some(local) = offset.checked_sub(consumed_bytes) else {
@@ -5190,6 +5226,12 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         .or(space_width)
         .or(requested_ascii_measure),
     );
+    if let (Some(paragraph), Some(offset)) = (
+        paragraph_style.filter(|paragraph| !paragraph.unspaced_field_results.is_empty()),
+        text_offset,
+    ) {
+        omit_field_result_auto_space(&mut advance, paragraph, offset, grapheme.len());
+    }
     if advance.implicit_latin_gap + advance.implicit_numeric_gap > 0.0 {
         adjust_mac_leading_auto_space(
             &mut advance,
@@ -5250,6 +5292,31 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         printer_fit_correction_px: printer_fit_extra * style.text_scale_x.max(0.01),
         advance,
     })
+}
+
+#[cold]
+#[inline(never)]
+fn omit_field_result_auto_space(
+    advance: &mut GraphemeAdvance,
+    paragraph: &ParagraphStyle,
+    offset: usize,
+    len: usize,
+) {
+    if paragraph.omits_auto_space_at(offset) {
+        advance.implicit_latin_gap = 0.0;
+        advance.implicit_numeric_gap = 0.0;
+    }
+    if paragraph.omits_auto_space_at(offset + len) {
+        advance.glyph_box_width -= advance.implicit_latin_trailing_gap;
+        advance.implicit_latin_trailing_gap = 0.0;
+        advance.trailing_auto_space = None;
+    }
+    advance.total_advance = (advance.implicit_latin_gap
+        + advance.implicit_numeric_gap
+        + advance.kerning_adjustment
+        + advance.snap_leading
+        + advance.glyph_box_width)
+        .max(0.0);
 }
 
 /// Correct Word's leading auto spacing once an actual boundary has been found.
@@ -23901,6 +23968,23 @@ mod tests {
                 LineBreakKind::ParagraphEnd,
             ]
         );
+    }
+
+    #[test]
+    fn field_results_keep_their_unspaced_ranges_through_continuations() {
+        let style = ParagraphStyle {
+            unspaced_field_results: vec![1..2, 4..9, 12..14],
+            ..ParagraphStyle::default()
+        };
+        let unspaced = |style: &ParagraphStyle| {
+            (0..16)
+                .filter(|&boundary| style.omits_auto_space_at(boundary))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unspaced(&style), [1, 2, 4, 5, 6, 7, 8, 9, 12, 13, 14]);
+        let rest = style.continuation_after_break("abc\nef");
+        assert_eq!(rest.unspaced_field_results, [0..3, 6..8]);
+        assert_eq!(unspaced(&rest), [0, 1, 2, 3, 6, 7, 8]);
     }
 
     #[test]
