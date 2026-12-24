@@ -748,6 +748,27 @@ fn punctuation_of_a_ragged_line_narrows_for_its_final_mark() {
     assert_at(&lines[0], 19, 182.0);
 }
 
+/// With balanced spaces the first space after a tab or a line break is half an
+/// em, as the one that opens a paragraph.
+#[test]
+fn a_space_after_a_tab_or_a_break_is_half_an_em() {
+    let run = |content: &str| {
+        format!(
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Century" w:hAnsi="Century"/></w:rPr>{content}</w:r></w:p>"#
+        )
+    };
+    let body = run(r#"<w:tab/><w:t xml:space="preserve"> あ</w:t>"#)
+        + &run(r#"<w:t>い</w:t><w:br/><w:t xml:space="preserve"> a</w:t>"#);
+    let lines = lines(Parts {
+        body: &body,
+        compat: BALANCED,
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["あ", "い", "a"]);
+    assert_at(&lines[0], 0, 41.0);
+    assert_at(&lines[2], 0, 5.0);
+}
+
 /// Without punctuation compression a final mark hangs whole, but from Word 2013
 /// layout it stays inside when half of the line's auto spaces make room for it.
 #[test]

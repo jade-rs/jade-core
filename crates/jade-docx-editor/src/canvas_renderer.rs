@@ -1052,8 +1052,8 @@ const MAX_FOOTNOTE_CONTINUATION_PAGES: usize = 64;
 const REVISION_INSERTED_COLOR: &str = "#1b5e20";
 const REVISION_DELETED_COLOR: &str = "#b71c1c";
 
-/// Whether Word for Mac sets the spaces that open a paragraph or flank a field
-/// at half an em.
+/// Whether Word for Mac sets the spaces that open a paragraph, follow a tab or
+/// a line break, or flank a field at half an em.
 fn balances_field_spaces(style: &ParagraphStyle) -> bool {
     style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
         && style.east_asian_rules.balance_single_byte_double_byte_width
@@ -1075,11 +1075,17 @@ fn record_balanced_field_spaces(
         }
     }
     if segment.starts_with(' ')
-        && (before.is_empty() || (follows_field && !is_field))
+        && (before.is_empty() || before.ends_with(['\t', '\n']) || (follows_field && !is_field))
         && offsets.last() != Some(&before.len())
     {
         offsets.push(before.len());
     }
+    let bytes = segment.as_bytes();
+    offsets.extend(
+        (1..bytes.len())
+            .filter(|&at| bytes[at] == b' ' && matches!(bytes[at - 1], b'\t' | b'\n'))
+            .map(|at| before.len() + at),
+    );
 }
 
 /// How many of the items a numbering level has counted the other version of a
