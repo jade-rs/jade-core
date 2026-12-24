@@ -1040,3 +1040,182 @@ fn linked_section_repaint_timing() {
         repaint[repaint.len() / 2]
     );
 }
+
+/// A package of `body` (which names `rIdHeader` and `rIdFooter` in its
+/// section properties) with one header and one footer part.
+fn story_package(body: &str, header: &str, footer: &str) -> Vec<u8> {
+    let part = |tag: &str, content: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:{tag} {NAMESPACES}>{content}</w:{tag}>"#
+        )
+    };
+    let files = [
+        (
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>"#,
+                r#"<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>"#,
+                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+                "</Types>"
+            )
+            .to_string(),
+        ),
+        (
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                "</Relationships>"
+            )
+            .to_string(),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rIdHeader" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+                r#"<Relationship Id="rIdFooter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>"#,
+                r#"<Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+                "</Relationships>"
+            )
+            .to_string(),
+        ),
+        ("word/document.xml", part("document", &format!("<w:body>{body}</w:body>"))),
+        ("word/header1.xml", part("hdr", header)),
+        ("word/footer1.xml", part("ftr", footer)),
+        (
+            "word/settings.xml",
+            part(
+                "settings",
+                r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#,
+            ),
+        ),
+    ];
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        for (path, content) in &files {
+            zip.start_file(*path, options).expect("start entry");
+            zip.write_all(content.as_bytes()).expect("write entry");
+        }
+        zip.finish().expect("finish package");
+    }
+    cursor.into_inner()
+}
+
+const STORY_REFERENCES: &str = r#"<w:headerReference w:type="default" r:id="rIdHeader"/><w:footerReference w:type="default" r:id="rIdFooter"/>"#;
+
+fn render_story_package(package: &[u8]) -> Recording {
+    let word_doc = futures::executor::block_on(WordDocument::load(package, &Options::default()))
+        .expect("load");
+    let mut recording = recording(true);
+    recording.renderer.set_auxiliary_story_capture_enabled(true);
+    rerender(&mut recording.renderer, &word_doc);
+    recording
+}
+
+/// Word for Windows ends the body above everything the footer story holds,
+/// a paragraph's space before included: with 30pt before a one-line footer
+/// 36pt above the page's end, the body stops short of its 72pt margin. Word
+/// for Mac keeps the per-line estimate, which leaves this body its margin.
+#[test]
+fn windows_body_ends_above_a_footer_paragraphs_space_before() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+    let paragraphs: String = (0..80)
+        .map(|index| format!("<w:p><w:r><w:t>Line {index}</w:t></w:r></w:p>"))
+        .collect();
+    let body = format!(
+        r#"{paragraphs}<w:sectPr>{STORY_REFERENCES}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#
+    );
+    let package = story_package(
+        &body,
+        "<w:p><w:r><w:t>Header</w:t></w:r></w:p>",
+        r#"<w:p><w:pPr><w:spacing w:before="600"/></w:pPr><w:r><w:t>Footer</w:t></w:r></w:p>"#,
+    );
+    let body_bottom = |platform| {
+        set_word_layout_platform(platform);
+        let recording = render_story_package(&package);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let renderer = &recording.renderer;
+        let bottom = renderer
+            .layout_debug_lines()
+            .iter()
+            .filter(|line| line.page == 0 && line.text.starts_with("Line"))
+            .map(|line| line.top + line.height)
+            .fold(0.0, f64::max);
+        let footer_height = renderer.header_footer_extent_for_page(0).1;
+        (bottom, footer_height, renderer.page_height)
+    };
+    let (windows_bottom, windows_footer, page_height) = body_bottom(WordLayoutPlatform::Windows);
+    let (mac_bottom, mac_footer, _) = body_bottom(WordLayoutPlatform::Mac);
+    let margin_edge = page_height - 96.0;
+    let footer_height = windows_footer.expect("the Windows footer is measured");
+    // 30pt before and one line.
+    assert!(footer_height > 40.0 + 12.0, "footer height {footer_height}");
+    let footer_top = page_height - 48.0 - footer_height;
+    assert!(footer_top < margin_edge);
+    assert!(
+        windows_bottom <= footer_top + 0.01,
+        "body ends at {windows_bottom}, footer story starts at {footer_top}"
+    );
+    assert!(windows_bottom > footer_top - 30.0);
+    assert_eq!(mac_footer, None);
+    assert!(mac_bottom > footer_top && mac_bottom <= margin_edge + 0.01);
+}
+
+/// A header linked from a section with narrower text ends its right tab at
+/// that section's right margin, as Word for Windows paints it: the stop the
+/// first section wrote (6.5in) lies beyond the second section's margin.
+#[test]
+fn windows_linked_header_right_tab_ends_at_the_painting_sections_margin() {
+    let margins = |left: u32, right: u32| {
+        format!(
+            r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="{right}" w:bottom="1440" w:left="{left}" w:header="720" w:footer="720" w:gutter="0"/>"#
+        )
+    };
+    let body = format!(
+        "<w:p><w:r><w:t>First</w:t></w:r></w:p><w:p><w:pPr><w:sectPr>{STORY_REFERENCES}{}</w:sectPr></w:pPr></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr>{}</w:sectPr>",
+        margins(1440, 1440),
+        margins(720, 2880),
+    );
+    let story = |label: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="4680"/><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr><w:r><w:t>{label}</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>mid</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>end</w:t></w:r></w:p>"#
+        )
+    };
+    let recording = render_story_package(&story_package(&body, &story("Head"), &story("Foot")));
+    let renderer = &recording.renderer;
+    let page_width = 12240.0 / 1440.0 * 96.0;
+    let mut centre_offsets = Vec::new();
+    for (page, left, right) in [(0, 96.0, 96.0), (1, 48.0, 192.0)] {
+        for story in ["header", "footer"] {
+            let line = &renderer
+                .auxiliary_story_debug_lines()
+                .iter()
+                .find(|entry| entry.story == story && entry.page == page)
+                .unwrap_or_else(|| panic!("{story} line on page {page}"))
+                .line;
+            assert!(!line.tab_stops.is_empty(), "{story} page {page}");
+            assert!(
+                (line.end_x - (page_width - right)).abs() < 0.01,
+                "{story} page {page}: the line ends at {}",
+                line.end_x
+            );
+            centre_offsets.push(line.tab_stops[0].end_x - left);
+        }
+    }
+    // The centre stop, 3.25in from the left margin, lies inside both
+    // sections' text and keeps its place.
+    for offset in &centre_offsets {
+        assert!(
+            (offset - centre_offsets[0]).abs() < 0.01,
+            "{centre_offsets:?}"
+        );
+    }
+}

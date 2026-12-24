@@ -173,7 +173,8 @@ def check_windows(executable, output, root=ROOT):
         models = []
         for label, extra in [('native', [str(native_pdf), '--unclipped-tables']), ('screen', [])]:
             path = target / (label + '.json')
-            subprocess.run([str(executable), str(source), str(path), 'windows', *extra,
+            subprocess.run([str(executable), str(source), str(path), 'windows',
+                            '--editable-controls', *extra,
                             '--fonts-directory', str(fonts)], check=True)
             model = read_json(path)
             require(model['input_sha256'] == case['source']['sha256'], 'Wrong control source rendered')

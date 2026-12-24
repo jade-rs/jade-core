@@ -3,6 +3,7 @@ use crate::document::{
     ParagraphBorders, ParagraphProperties, RunFitText, RunFonts, RunProperties, Spacing, TabStop,
     TableBorders, TableCellMargins, TableStyleCondition, TableStyleConditionalFormat,
     TableStyleDisplay, TableStyleFirstRow, TableStyleIndentation, TableStyleIndentationType,
+    TableStyleTextFormat,
 };
 use crate::numbering::NumberingPart;
 use crate::parser::{parse_character_spacing_points, parse_text_position_points, DocumentParser};
@@ -49,6 +50,8 @@ pub struct StylesPart {
     paragraph_style_order: Vec<String>,
     #[serde(skip)]
     default_paragraph_style_id_cache: std::sync::OnceLock<Option<String>>,
+    #[serde(skip)]
+    default_cell_runs_are_plain_cache: std::sync::OnceLock<bool>,
     character_styles: HashMap<String, StyleDefinition>,
     /// Table styles, for the paragraph properties they give cell paragraphs.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -125,6 +128,7 @@ impl PartialEq for StylesPart {
             paragraph_styles,
             paragraph_style_order,
             default_paragraph_style_id_cache: _,
+            default_cell_runs_are_plain_cache: _,
             character_styles,
             table_paragraph_styles,
             table_cell_margin_styles,
@@ -260,6 +264,7 @@ impl StylesPart {
     /// Parses style information and stores the result in `self`.
     pub fn parse(&mut self, xml: &str) -> ParseResult<()> {
         self.default_paragraph_style_id_cache.take();
+        self.default_cell_runs_are_plain_cache.take();
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(true);
 
@@ -816,6 +821,7 @@ impl StylesPart {
             paragraph_style_id.and_then(|style_id| self.resolve_run_properties(style_id))
         {
             merge_style_run_properties(&mut resolved, &paragraph_props);
+            self.keep_default_toggles(&mut resolved, &paragraph_props);
             has_any = true;
         }
 
@@ -824,6 +830,7 @@ impl StylesPart {
             .and_then(|style_id| self.resolve_character_run_properties(style_id))
         {
             merge_style_run_properties(&mut resolved, &character_props);
+            self.keep_default_toggles(&mut resolved, &character_props);
             has_any = true;
         }
 
@@ -854,6 +861,38 @@ impl StylesPart {
             }
         }
         has_any.then_some(resolved)
+    }
+
+    /// The document default of a toggle property is no level of its own for
+    /// Windows Word: a style that repeats it changes nothing, and one that
+    /// differs from it switches the text. [`merge_style_run_properties`] has
+    /// just switched `resolved` by every toggle `style` turns on, so switch it
+    /// once more for each toggle the defaults turn on.
+    #[inline]
+    fn keep_default_toggles(&self, resolved: &mut RunProperties, style: &RunProperties) {
+        if let Some(defaults) = self.doc_default_run_properties() {
+            if run_toggles_any_on(defaults)
+                && crate::word_platform::word_layout_platform()
+                    == crate::word_platform::WordLayoutPlatform::Windows
+            {
+                switch_default_toggles(resolved, style, defaults);
+            }
+        }
+    }
+
+    /// Whether neither the document defaults nor the default paragraph style
+    /// give a table cell's run anything but its font, size, kerning and
+    /// language, which loading writes into the run.
+    pub fn default_cell_runs_are_plain(&self) -> bool {
+        *self.default_cell_runs_are_plain_cache.get_or_init(|| {
+            let style = self
+                .default_paragraph_style_id()
+                .and_then(|id| self.resolve_run_properties(id));
+            style.as_ref().is_none_or(run_formatting_is_plain)
+                && self
+                    .doc_default_run_properties()
+                    .is_none_or(run_formatting_is_plain)
+        })
     }
 
     fn resolve_style_run_properties(
@@ -899,6 +938,15 @@ impl StylesPart {
             return None;
         }
 
+        // Windows Word takes a toggle property from the nearest style of the
+        // chain that sets it: a bold style based on a bold one is bold.
+        let merge = if crate::word_platform::word_layout_platform()
+            == crate::word_platform::WordLayoutPlatform::Windows
+        {
+            merge_run_properties_override
+        } else {
+            merge_style_run_properties
+        };
         let mut resolved = RunProperties::default();
         let mut has_any = false;
         for style in overflow_chain
@@ -908,7 +956,7 @@ impl StylesPart {
             .chain(inline_chain[..inline_len].iter().rev().flatten().copied())
         {
             if let Some(run_props) = style.run_properties.as_ref() {
-                merge_style_run_properties(&mut resolved, run_props);
+                merge(&mut resolved, run_props);
                 has_any = true;
             }
         }
@@ -2215,6 +2263,21 @@ fn initialize_table_style_metadata(
 }
 
 fn handle_table_style_start(element: &BytesStart, state: &mut TableStyleParseState) {
+    if state.condition.is_some()
+        && matches!(
+            state.path.last(),
+            Some(
+                TableStyleAncestor::TableProperties
+                    | TableStyleAncestor::CellProperties
+                    | TableStyleAncestor::ParagraphProperties
+                    | TableStyleAncestor::RunProperties
+            )
+        )
+    {
+        // Any property makes the region a defined one, which moves the bands
+        // (see `Table::table_style_cell_format`), even one Jade ignores.
+        active_conditional_format(state);
+    }
     match element.name().as_ref() {
         b"w:tblInd"
             if state.condition.is_none()
@@ -2464,6 +2527,28 @@ fn handle_table_style_start(element: &BytesStart, state: &mut TableStyleParseSta
                 format.italic = Some(italic);
             }
         }
+        b"w:caps" | b"w:smallCaps" | b"w:strike" | b"w:spacing"
+            if state.path.last() == Some(&TableStyleAncestor::RunProperties) =>
+        {
+            let mut text = TableStyleTextFormat::default();
+            let on = || Some(parse_on_off_attr(element, b"w:val"));
+            match element.name().as_ref() {
+                b"w:caps" => text.caps = on(),
+                b"w:smallCaps" => text.small_caps = on(),
+                b"w:strike" => text.strike = on(),
+                _ => {
+                    text.char_spacing = parse_character_spacing_points(element.attributes());
+                }
+            }
+            if state.condition.is_none() {
+                if let Some(style) = state.current.as_mut() {
+                    style.display.text = text.or(style.display.text);
+                }
+            }
+            if let Some(format) = active_conditional_format(state) {
+                format.text = text.or(format.text);
+            }
+        }
         b"w:color" if state.path.contains(&TableStyleAncestor::RunProperties) => {
             if let Some(color) = resolve_style_text_color(element) {
                 if state.condition.is_none() {
@@ -2600,6 +2685,7 @@ fn merge_table_style_display(
         font_size_complex: child.font_size_complex.or(parent.font_size_complex),
         bold: child.bold.or(parent.bold),
         italic: child.italic.or(parent.italic),
+        text: child.text.or(parent.text),
         color: child.color.or(parent.color),
         conditional,
         row_band_size: child.row_band_size.or(parent.row_band_size),
@@ -3156,6 +3242,73 @@ fn merge_style_run_properties(target: &mut RunProperties, source: &RunProperties
     target.vanish = toggles[11].or(target.vanish);
 }
 
+/// The twelve toggle properties of `$properties`, in one order.
+macro_rules! run_toggles {
+    ($properties:expr) => {
+        [
+            $properties.bold,
+            $properties.bold_complex,
+            $properties.italic,
+            $properties.italic_complex,
+            $properties.caps,
+            $properties.small_caps,
+            $properties.strike,
+            $properties.outline,
+            $properties.shadow,
+            $properties.emboss,
+            $properties.imprint,
+            $properties.vanish,
+        ]
+    };
+}
+
+fn run_toggles_any_on(properties: &RunProperties) -> bool {
+    run_toggles!(properties).contains(&Some(true))
+}
+
+#[cold]
+fn switch_default_toggles(
+    resolved: &mut RunProperties,
+    style: &RunProperties,
+    defaults: &RunProperties,
+) {
+    let style = run_toggles!(style);
+    let defaults = run_toggles!(defaults);
+    let toggles = [
+        &mut resolved.bold,
+        &mut resolved.bold_complex,
+        &mut resolved.italic,
+        &mut resolved.italic_complex,
+        &mut resolved.caps,
+        &mut resolved.small_caps,
+        &mut resolved.strike,
+        &mut resolved.outline,
+        &mut resolved.shadow,
+        &mut resolved.emboss,
+        &mut resolved.imprint,
+        &mut resolved.vanish,
+    ];
+    for (index, toggle) in toggles.into_iter().enumerate() {
+        if style[index].is_some() && defaults[index] == Some(true) {
+            *toggle = toggle.map(|value| !value);
+        }
+    }
+}
+
+/// Whether `properties` hold nothing that [`StylesPart::default_cell_runs_are_plain`]
+/// has to report.
+fn run_formatting_is_plain(properties: &RunProperties) -> bool {
+    run_toggles!(properties).iter().all(Option::is_none)
+        && properties.underline.is_none()
+        && properties.double_strike.is_none()
+        && properties.baseline.is_none()
+        && properties.text_position.is_none()
+        && properties.char_spacing.is_none()
+        && properties.text_scale.is_none()
+        && properties.snap_to_grid.is_none()
+        && properties.color.is_none()
+}
+
 /// Merges `source` run properties into `target`, with `source` values taking
 /// precedence over existing `target` values when both are present.
 pub fn merge_run_properties_override(target: &mut RunProperties, source: &RunProperties) {
@@ -3343,10 +3496,10 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end.is_some() {
         target.end = source.end;
     }
-    if source.first_line.is_some() {
+    // A first line and a hanging indent are one property with either sign: the
+    // nearest level that sets one, even to zero, replaces the other.
+    if source.first_line.is_some() || source.hanging.is_some() {
         target.first_line = source.first_line;
-    }
-    if source.hanging.is_some() {
         target.hanging = source.hanging;
     }
     if source.left_chars.is_some() {
@@ -4681,6 +4834,7 @@ mod tests {
     #[test]
     fn ruby_guide_character_styles_keep_chain_toggles_and_direct_overrides() {
         use crate::document::{RubyAnnotation, RubyGuideRun};
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
         let styles = StylesPart::from_xml(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="30"/></w:rPr></w:rPrDefault></w:docDefaults>
             <w:style w:type="character" w:styleId="Parent"><w:rPr><w:b/><w:i/><w:color w:val="FF0000"/><w:sz w:val="16"/></w:rPr></w:style>
@@ -4709,6 +4863,15 @@ mod tests {
             ..Default::default()
         };
         let original = direct.clone();
+        // Word for Mac switches the parent's bold off again; Windows Word
+        // takes the nearest style of the chain.
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = styles
+            .resolve_effective_run_properties(None, Some(&direct))
+            .unwrap();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mac = mac.ruby.unwrap().guide_runs[0].properties.take().unwrap();
+        assert_eq!((mac.bold, mac.italic), (Some(false), Some(true)));
         let resolved = styles
             .resolve_effective_run_properties(None, Some(&direct))
             .unwrap();
@@ -4721,7 +4884,7 @@ mod tests {
                 first.font_size,
                 first.color.as_deref()
             ),
-            (Some(false), Some(true), Some(8.0), Some("#FF0000"))
+            (Some(true), Some(true), Some(8.0), Some("#FF0000"))
         );
         assert_eq!(first.style.as_deref(), Some("Child"));
         let second = guide[1].properties.as_deref().unwrap();

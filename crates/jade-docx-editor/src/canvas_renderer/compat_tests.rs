@@ -2,6 +2,9 @@
 
 use super::recording_host::recording_renderer;
 use super::*;
+use jade_docx_layout::line_metrics::{
+    set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+};
 use jade_docx_reader::settings::CompatOptions;
 use jade_painter::recording::Op;
 
@@ -214,11 +217,29 @@ fn auto_spacing_baselines(body_xml: &str, fixed: bool, marks: &[&str]) -> Vec<f6
     marks.iter().map(|mark| glyph_y(&ops, mark)).collect()
 }
 
+/// Restores the thread's platform when a test that set another one ends.
+struct RestorePlatform(WordLayoutPlatform);
+
+impl RestorePlatform {
+    fn after_setting(platform: WordLayoutPlatform) -> Self {
+        let restore = Self(word_layout_platform());
+        set_word_layout_platform(platform);
+        restore
+    }
+}
+
+impl Drop for RestorePlatform {
+    fn drop(&mut self) {
+        set_word_layout_platform(self.0);
+    }
+}
+
 const AUTO_SPACING: &str =
     r#"<w:spacing w:before="100" w:beforeAutospacing="1" w:after="100" w:afterAutospacing="1"/>"#;
 
 #[test]
 fn html_auto_spacing_leaves_no_space_between_list_items() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
     let item = |text: &str| {
         format!(
             r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{AUTO_SPACING}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
@@ -246,6 +267,7 @@ fn html_auto_spacing_leaves_no_space_between_list_items() {
 
 #[test]
 fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
     let cell_paragraph = |text: &str| {
         format!(r#"<w:p><w:pPr>{AUTO_SPACING}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
     };
@@ -269,6 +291,280 @@ fn html_auto_spacing_drops_at_the_top_and_bottom_of_a_table_cell() {
         (fixed[2] - html[2] - 2.0 * auto_px).abs() < 0.5,
         "{html:?} vs {fixed:?}"
     );
+}
+
+/// Word for Windows 16.0.19127.20936 with `doNotUseHTMLParagraphAutoSpacing`:
+/// the space after a paragraph and the space before the next one add up, and
+/// the auto flags give way to the numbers beside them, 0 when there are none.
+#[test]
+fn windows_paragraph_spacing_adds_up_without_html_auto_spacing() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let paragraph = |text: &str, spacing: &str| {
+        format!(r#"<w:p><w:pPr><w:spacing {spacing}/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
+    };
+    let paragraphs = [
+        paragraph("P", r#"w:before="0" w:after="300""#),
+        paragraph("Q", r#"w:before="150" w:after="0""#),
+        paragraph(
+            "R",
+            r#"w:before="450" w:beforeAutospacing="1" w:after="0" w:afterAutospacing="1""#,
+        ),
+        paragraph("S", r#"w:beforeAutospacing="1" w:after="0""#),
+        paragraph("T", r#"w:before="0" w:after="0""#),
+    ]
+    .concat();
+    let cell = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>{paragraphs}</w:tc></w:tr></w:tbl><w:p/>"#
+    );
+    let gaps = |body: &str, fixed: bool| {
+        let y = auto_spacing_baselines(body, fixed, &["P", "Q", "R", "S", "T"]);
+        let line = y[4] - y[3];
+        [1, 2, 3]
+            .map(|index| ((y[index] - y[index - 1] - line) * 72.0 / 96.0 * 10.0).round() / 10.0)
+    };
+    for body in [&paragraphs, &cell] {
+        assert_eq!(gaps(body, false), [15.0, 14.0, 14.0]);
+        assert_eq!(gaps(body, true), [22.5, 22.5, 0.0]);
+        assert_eq!(gaps(body, false), [15.0, 14.0, 14.0]);
+    }
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    assert_eq!(gaps(&paragraphs, true), [15.0, 14.0, 14.0]);
+}
+
+/// The baselines, in points, of the glyphs drawn as `marks` when Word for
+/// Windows lays `body_xml` out with the legacy switch `option`.
+fn legacy_option_baselines(body_xml: &str, option: &str, mode: u32, marks: &[&str]) -> Vec<f64> {
+    let data = super::section_tests::build_docx_with_body(body_xml);
+    let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
+    let mut document = word_doc
+        .document
+        .as_ref()
+        .expect("document")
+        .as_ref()
+        .clone();
+    document.compat.options.push((option.into(), true));
+    document.east_asian_line_breaking.compatibility_mode = Some(mode);
+    let ops = ops(&document);
+    marks
+        .iter()
+        .map(|mark| (glyph_y(&ops, mark) * 7.5).round() / 10.0)
+        .collect()
+}
+
+/// Word for Windows 16.0.19127.20936 with `splitPgBreakAndParaMark`: the mark
+/// after a paragraph's last page break is an empty line of the new page.
+#[test]
+fn windows_split_page_break_leaves_the_paragraph_mark_on_the_new_page() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let spacing = r#"<w:pPr><w:spacing w:before="0" w:after="200"/></w:pPr>"#;
+    let body = format!(
+        r#"<w:p>{spacing}<w:r><w:t>P</w:t></w:r></w:p><w:p>{spacing}<w:r><w:t>Q</w:t><w:br w:type="page"/></w:r></w:p><w:p>{spacing}<w:r><w:t>R</w:t></w:r></w:p><w:p>{spacing}<w:r><w:br w:type="page"/><w:t>S</w:t></w:r></w:p>"#
+    );
+    let marks = ["P", "Q", "R", "S"];
+    let plain = legacy_option_baselines(&body, "otherOption", 14, &marks);
+    let split = legacy_option_baselines(&body, "splitPgBreakAndParaMark", 14, &marks);
+    let pitch = plain[1] - plain[0];
+    assert_eq!(split[..2], plain[..2]);
+    assert!(
+        (split[2] - plain[2] - pitch).abs() < 0.2,
+        "{plain:?} {split:?}"
+    );
+    // Text after the break is not a lone mark.
+    assert_eq!(split[3], plain[3]);
+    assert_eq!(
+        legacy_option_baselines(&body, "splitPgBreakAndParaMark", 15, &marks),
+        plain
+    );
+}
+
+/// Word for Windows 16.0.19127.20936 with `allowSpaceOfSameStyleInTable`:
+/// contextual spacing drops nothing in a table cell, only outside tables.
+#[test]
+fn windows_allowed_same_style_space_stays_in_table_cells() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let paragraph = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="200" w:after="200"/><w:contextualSpacing/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let body = format!(
+        r#"{}{}<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>{}{}</w:tc></w:tr></w:tbl><w:p/>"#,
+        paragraph("P"),
+        paragraph("Q"),
+        paragraph("R"),
+        paragraph("S")
+    );
+    let gaps = |option: &str, mode| {
+        let y = legacy_option_baselines(&body, option, mode, &["P", "Q", "R", "S"]);
+        let line = y[1] - y[0];
+        [y[2] - y[1] - line, y[3] - y[2] - line].map(f64::round)
+    };
+    assert_eq!(gaps("otherOption", 14), [0.0, 0.0]);
+    assert_eq!(gaps("allowSpaceOfSameStyleInTable", 14), [10.0, 10.0]);
+    assert_eq!(gaps("allowSpaceOfSameStyleInTable", 15), [0.0, 0.0]);
+}
+
+/// Where `marks` are painted, with tracked changes applied or, for `original`,
+/// undone. A list is `w:numId` 1.
+fn revision_view_positions(body_xml: &str, original: bool, marks: &[&str]) -> Vec<(f64, f64)> {
+    let data = super::section_tests::build_docx_with_body(body_xml);
+    let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
+    let mut renderer = recording_renderer();
+    let options = Options {
+        render_original: original,
+        render_changes: false,
+        ..Options::default()
+    };
+    renderer
+        .render(word_doc.document.as_ref().expect("document"), &options)
+        .expect("render");
+    let ops = renderer.host.painter().inner().ops();
+    marks
+        .iter()
+        .map(|mark| (glyph_x(&ops, mark).round(), glyph_y(&ops, mark)))
+        .collect()
+}
+
+/// Word for Windows 16.0.19127.20936 gives paragraphs joined by a removed
+/// mark the properties of the one whose mark remains.
+#[test]
+fn windows_paragraphs_joined_by_a_removed_mark_take_the_remaining_marks_properties() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let paragraph = |text: &str, properties: &str| {
+        format!("<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    };
+    let gone = |text: &str, mark: &str| {
+        paragraph(
+            text,
+            &format!(
+                r#"<w:spacing w:before="600" w:after="600"/><w:ind w:left="2880"/><w:rPr><w:{mark} w:id="1" w:author="A"/></w:rPr>"#
+            ),
+        )
+    };
+    let table = r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:ind w:left="1440"/></w:pPr><w:r><w:t>R</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let kept = r#"<w:spacing w:before="300" w:after="0"/><w:ind w:left="1440"/>"#;
+    let top = paragraph("P", "");
+    let left = revision_view_positions(&top, false, &["P"])[0].0;
+    for (mark, original) in [("del", false), ("ins", true)] {
+        let joined = format!("{top}{}{}", gone("Q", mark), paragraph("R", kept));
+        let alone = format!("{top}{}", paragraph("Q", kept));
+        assert_eq!(
+            revision_view_positions(&joined, original, &["Q"]),
+            revision_view_positions(&alone, original, &["Q"]),
+            "{mark}"
+        );
+        // Before a table, and before a paragraph that starts a page, the
+        // group stays apart with the properties of what follows.
+        for next in [
+            table.to_string(),
+            paragraph("R", r#"<w:pageBreakBefore/><w:ind w:left="1440"/>"#),
+        ] {
+            let body = format!("{top}{}{next}<w:p/>", gone("Q", mark));
+            let at = revision_view_positions(&body, original, &["P", "Q", "R"]);
+            let pitch = revision_view_positions(
+                &format!("{top}{}", paragraph("Q", "")),
+                original,
+                &["P", "Q"],
+            );
+            assert_eq!(at[1].0, left + 96.0, "{mark}");
+            assert_eq!(at[1].1, pitch[1].1, "{mark}");
+        }
+    }
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let joined = format!("{top}{}{}", gone("Q", "del"), paragraph("R", kept));
+    assert_eq!(
+        revision_view_positions(&joined, false, &["Q"])[0].0,
+        left + 192.0
+    );
+}
+
+/// Word for Windows 16.0.19127.20936 shows the original document with the
+/// formatting it had before its tracked formatting changes.
+#[test]
+fn windows_original_view_undoes_formatting_changes() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let body = r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="600"/><w:ind w:left="2880"/><w:pPrChange w:id="1" w:author="A"><w:pPr><w:ind w:left="1440"/></w:pPr></w:pPrChange></w:pPr><w:r><w:rPr><w:sz w:val="72"/><w:rPrChange w:id="2" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:t>Q</w:t></w:r><w:r><w:t>R</w:t></w:r></w:p>"#;
+    let plain = r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:ind w:left="1440"/></w:pPr><w:r><w:t>Q</w:t></w:r><w:r><w:t>R</w:t></w:r></w:p>"#;
+    let marks = ["P", "Q", "R"];
+    let expected = revision_view_positions(plain, true, &marks);
+    assert_eq!(revision_view_positions(body, true, &marks), expected);
+    assert_ne!(revision_view_positions(body, false, &marks), expected);
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    assert_eq!(
+        revision_view_positions(body, true, &marks),
+        revision_view_positions(body, false, &marks)
+    );
+}
+
+/// A list item whose text is deleted keeps its number in the original view of
+/// Word for Windows 16.0.19127.20936; applied, the deletion takes it away.
+#[test]
+fn windows_original_view_numbers_a_deleted_list_item() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Windows);
+    let item = |content: &str, mark: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>{mark}</w:pPr>{content}</w:p>"#
+        )
+    };
+    let body = [
+        item("<w:r><w:t>P</w:t></w:r>", ""),
+        item(
+            r#"<w:del w:id="1" w:author="A"><w:r><w:delText>Q</w:delText></w:r></w:del>"#,
+            r#"<w:rPr><w:del w:id="2" w:author="A"/></w:rPr>"#,
+        ),
+        item("<w:r><w:t>R</w:t></w:r>", ""),
+    ]
+    .concat();
+    let document = jade_docx_reader::DocumentParser::new()
+        .parse_document_xml(&format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        ))
+        .expect("document");
+    let numbering = NumberingPart::from_xml(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+    )
+    .expect("numbering");
+    let document = Rc::new(document);
+    let labels = |original: bool| {
+        let mut renderer = recording_renderer();
+        let options = Options {
+            render_original: original,
+            render_changes: false,
+            ..Options::default()
+        };
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(&document),
+                &options,
+                Some(&numbering),
+                None,
+                None,
+                None,
+            )
+            .expect("render");
+        renderer
+            .host
+            .painter()
+            .inner()
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::FillText(text, _, _) => Some(text),
+                _ => None,
+            })
+            .collect::<String>()
+            .replace(['\t', ' ', '\u{21b5}'], "")
+    };
+    assert_eq!(labels(true), "1.P2.Q3.R");
+    assert_eq!(labels(false), "1.P2.R");
 }
 
 /// Character borders are drawn in table cells too, in their line style.

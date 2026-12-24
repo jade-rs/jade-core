@@ -24,7 +24,7 @@ pub use table::{
 pub use table_conditional::{
     table_style_condition_matches, TableLook, TableStyleBandSizes, TableStyleCellBorders,
     TableStyleCellFormat, TableStyleCellPosition, TableStyleCondition, TableStyleConditionMatch,
-    TableStyleConditionalFormat, TableStyleRegionEdges,
+    TableStyleConditionalFormat, TableStyleRegionEdges, TableStyleTextFormat,
 };
 
 mod run_text_controls;
@@ -4461,7 +4461,9 @@ mod tests {
         // foreground/background boxed theme references. 8 more: the border's
         // boxed theme reference. 8 more: optional, boxed source-control
         // annotations; their offset vectors are not stored inline in every run.
-        assert_eq!(std::mem::size_of::<Run>(), 3200);
+        // 8 more: the layout-only flag of the reduced letters of Windows small
+        // capitals (`RunProperties::small_caps_reduced`).
+        assert_eq!(std::mem::size_of::<Run>(), 3208);
         let kind = RunFieldKind::NumPages.with_lock(true);
         let clone = kind.clone();
         match (&kind, &clone) {
@@ -5221,6 +5223,14 @@ impl ParagraphFrame {
         {
             return None;
         }
+        Self::geometry_from_attributes(attribute)
+    }
+
+    /// Parses the geometry attributes of a `w:framePr` element, whether or
+    /// not it is a drop cap. Returns `None` for an element without any.
+    pub fn geometry_from_attributes<'a>(
+        attribute: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<Self> {
         let twips = |name: &str| {
             attribute(name).and_then(|value| {
                 let value = value.trim();
@@ -5425,10 +5435,18 @@ pub struct ParagraphProperties {
     /// list marker in review without applying historical paragraph properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbering_before_change: Option<Numbering>,
+    /// The direct formatting before the tracked change (`w:pPrChange`), for
+    /// the view of the original document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties_before_change: Option<Box<ParagraphProperties>>,
     pub section: Option<SectionProperties>,
     /// First-letter drop cap (`w:framePr w:dropCap="drop|margin"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drop_cap: Option<DropCap>,
+    /// The frame geometry written beside a drop cap (`w:hSpace`, the anchors,
+    /// the wrap mode). Word lays its own drop caps out as text frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_cap_frame: Option<ParagraphFrame>,
     /// Positioned text frame (`w:framePr` without a drop cap).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<ParagraphFrame>,
@@ -6626,6 +6644,15 @@ pub struct RunProperties {
     /// Source identity lives on `Run::text_controls`, not inherited formatting.
     #[serde(skip)]
     pub literal_soft_hyphen: bool,
+    /// Layout-only flag on a derived style slice: the lowercase letters of a
+    /// `w:smallCaps` run as Word for Windows sets them, reduced capitals in a
+    /// run that keeps its own `font_size`.
+    #[serde(skip)]
+    pub small_caps_reduced: bool,
+    /// Layout-only flag on a derived style slice: the mark of a footnote or
+    /// endnote reference.
+    #[serde(skip)]
+    pub note_reference: bool,
     /// Unmodeled `w:rPr` children preserved verbatim (see [`PreservedRunProps`]).
     /// Not serialized: this is an in-memory preservation bridge, reconstructed at
     /// load and consulted only by the export writer.

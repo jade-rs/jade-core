@@ -14,7 +14,7 @@ use crate::line_wrap::{
     ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use crate::section_transition::{
-    parity_page_advances, resolve_page_margins, resolve_section_transition,
+    parity_page_advances, resolve_page_margins, resolve_section_transition, section_start_number,
     word_section_text_direction, SectionBreakType, SectionTransition,
 };
 use crate::units::points_to_px;
@@ -270,9 +270,11 @@ impl SectionLayoutGeometry {
             page_settings
                 .and_then(|settings| settings.margin_right)
                 .unwrap_or(DEFAULT_MARGIN_PT),
+            // A negative top or bottom margin is that distance, fixed.
             page_settings
                 .and_then(|settings| settings.margin_top)
-                .unwrap_or(DEFAULT_MARGIN_PT),
+                .unwrap_or(DEFAULT_MARGIN_PT)
+                .abs(),
             page_settings
                 .and_then(|settings| settings.gutter)
                 .unwrap_or(0.0),
@@ -282,7 +284,8 @@ impl SectionLayoutGeometry {
         );
         let margin_bottom_pt = page_settings
             .and_then(|settings| settings.margin_bottom)
-            .unwrap_or(DEFAULT_MARGIN_PT);
+            .unwrap_or(DEFAULT_MARGIN_PT)
+            .abs();
         let page_width = points_to_px(width_pt);
         let page_height = points_to_px(height_pt);
         let content_left_x = points_to_px(margins.left);
@@ -556,6 +559,11 @@ fn apply_document_settings(document: &mut Document, settings: &DocumentSettings)
     document.no_tab_hanging_indent = settings.no_tab_hanging_indent;
     document.adjust_line_height_in_table = settings.adjust_line_height_in_table;
     document.compat = settings.compat.clone();
+    crate::line_metrics::set_document_fixed_paragraph_spacing(&settings.compat);
+    crate::line_metrics::set_document_external_leading(
+        &settings.compat,
+        settings.compatibility_mode,
+    );
     crate::font_resolver::set_document_opentype_features_enabled(
         crate::font_resolver::word_document_opentype_features_apply(
             settings.compatibility_mode,
@@ -671,6 +679,10 @@ impl ParagraphSpacingAmount {
 pub fn paragraph_spacing_before(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
+    if spacing.before_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+        let values = spacing.before_auto_fallback.unwrap_or_default();
+        return resolve_paragraph_spacing(values.points, values.lines);
+    }
     resolve_paragraph_spacing(spacing.before, spacing.before_lines)
 }
 
@@ -678,6 +690,10 @@ pub fn paragraph_spacing_before(
 pub fn paragraph_spacing_after(
     spacing: &jade_docx_reader::Spacing,
 ) -> Option<ParagraphSpacingAmount> {
+    if spacing.after_auto && crate::line_metrics::document_fixed_paragraph_spacing() {
+        let values = spacing.after_auto_fallback.unwrap_or_default();
+        return resolve_paragraph_spacing(values.points, values.lines);
+    }
     resolve_paragraph_spacing(spacing.after, spacing.after_lines)
 }
 
@@ -1233,8 +1249,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                 props
                     .numbering
                     .as_ref()
-                    .and_then(jade_docx_reader::document::Numbering::list_id)
-                    .is_some(),
+                    .is_some_and(crate::line_wrap::numbering_sets_first_line),
                 char_unit_pt,
             );
             let offsets = word_oracle_non_numbered_left_indent_report_offsets(document, paragraph);
@@ -1445,19 +1460,18 @@ fn preceding_spacing_after(
     )
 }
 
-/// A paragraph-final manual page break is distinct from pageBreakBefore and
-/// a section transition. Empty formatting runs after the break add no content.
-pub fn body_follows_manual_page_break(document: &Document, element_index: usize) -> bool {
-    element_index
-        .checked_sub(1)
-        .and_then(|index| document.body.as_ref()?.elements.get(index))
-        .and_then(BodyElement::as_paragraph)
-        .and_then(|paragraph| paragraph.runs.iter().rev().find(|run| !run.text.is_empty()))
-        .is_some_and(|run| run.text.ends_with(PAGE_BREAK_CHAR))
+/// The paragraph's content starts with a manual page break.
+pub fn paragraph_opens_with_page_break(paragraph: &jade_docx_reader::Paragraph) -> bool {
+    paragraph
+        .runs
+        .iter()
+        .find(|run| !run.text.is_empty())
+        .is_some_and(|run| run.text.starts_with(PAGE_BREAK_CHAR))
 }
 
 /// Windows Word collapses the preceding paragraph's authored after spacing
-/// against a following pageBreakBefore or section start after a manual break.
+/// against a following pageBreakBefore or section start after a manual break,
+/// and against a following paragraph that opens with a page break of its own.
 /// The after spacing takes no vertical space of its own.
 pub fn manual_page_break_preserves_spacing_collapse(
     document: &Document,
@@ -1478,21 +1492,24 @@ pub fn manual_page_break_preserves_spacing_collapse(
             .and_then(BodyElement::as_paragraph)
             .is_some_and(|next| {
                 next.properties.as_ref().is_none_or(|p| p.frame.is_none())
-                    && (document
-                        .sections
-                        .get(section_index + 1)
-                        .is_some_and(|section| section.start == index)
-                        || paragraph_page_break_before(next, styles))
-                    && !next
-                        .runs
-                        .iter()
-                        .any(|run| run.text.contains(PAGE_BREAK_CHAR))
+                    && (paragraph_opens_with_page_break(next)
+                        || ((document
+                            .sections
+                            .get(section_index + 1)
+                            .is_some_and(|section| section.start == index)
+                            || paragraph_page_break_before(next, styles))
+                            && !next
+                                .runs
+                                .iter()
+                                .any(|run| run.text.contains(PAGE_BREAK_CHAR))))
             })
     })
 }
 
 /// A final manual break on the section mark shares the incoming section's page
 /// advance. The section still decides whether to insert an odd/even filler.
+/// Not when the paragraph mark is split from the break
+/// ([`windows_splits_page_break_and_mark`]): it takes a page of its own.
 pub fn windows_section_consumes_final_manual_page_break(
     document: &Document,
     element_index: usize,
@@ -1505,6 +1522,19 @@ pub fn windows_section_consumes_final_manual_page_break(
                 .get(section_index + 1)
                 .is_some_and(|next| next.start == next_index)
         })
+        && !windows_splits_page_break_and_mark(document)
+}
+
+/// Whether the mark of a paragraph ending in a page break follows the break:
+/// `w:splitPgBreakAndParaMark` before compatibility mode 15. Word for Windows
+/// 16.0.19127.20936 then sets it as an empty line, with the paragraph's
+/// spacing after below, at the top of the new page.
+pub fn windows_splits_page_break_and_mark(document: &Document) -> bool {
+    crate::line_metrics::windows_legacy_compat_option(
+        &document.compat,
+        document.east_asian_line_breaking.compatibility_mode,
+        "splitPgBreakAndParaMark",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1517,32 +1547,35 @@ fn advance_paragraph_spacing_before(
     preceding_after: f64,
     section_start: bool,
     contains_inline_page_break: bool,
-    follows_manual_page_break: bool,
+    windows_retained_at_flow_start: bool,
     content_top: f64,
     content_bottom: f64,
 ) {
     if before <= 0.0 {
         return;
     }
-    let at_flow_start = (*current_y - content_top).abs() <= EPS;
-    let spacing = if crate::line_metrics::word_layout_platform()
-        == crate::line_metrics::WordLayoutPlatform::Windows
-        && at_flow_start
-        && !section_start
-        && !contains_inline_page_break
-        && follows_manual_page_break
-    {
-        0.0
-    } else {
-        crate::line_metrics::resolve_body_paragraph_spacing_before(
-            before,
-            preceding_after,
-            at_flow_start,
-            section_start,
-            contains_inline_page_break,
-        )
+    let windows = crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows;
+    let resolve = |preceding_after: f64, at_flow_start: bool| {
+        if windows {
+            crate::line_metrics::resolve_windows_body_paragraph_spacing_before(
+                before,
+                preceding_after,
+                at_flow_start,
+                windows_retained_at_flow_start,
+            )
+        } else {
+            crate::line_metrics::resolve_body_paragraph_spacing_before(
+                before,
+                preceding_after,
+                at_flow_start,
+                section_start,
+                contains_inline_page_break,
+            )
+        }
     };
-    if crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac {
+    let spacing = resolve(preceding_after, (*current_y - content_top).abs() <= EPS);
+    if windows && windows_retained_at_flow_start {
         advance_vertical_in_columns(
             current_y,
             current_page_0,
@@ -1569,13 +1602,7 @@ fn advance_paragraph_spacing_before(
     let spacing = if previous_container == (*current_page_0, *current_column) {
         spacing
     } else {
-        crate::line_metrics::resolve_body_paragraph_spacing_before(
-            before,
-            0.0,
-            (*current_y - content_top).abs() <= EPS,
-            section_start,
-            contains_inline_page_break,
-        )
+        resolve(0.0, (*current_y - content_top).abs() <= EPS)
     };
     *current_y += spacing;
 }
@@ -2516,7 +2543,8 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
             .unwrap_or(DEFAULT_MARGIN_PT),
         page_settings
             .and_then(|s| s.margin_top)
-            .unwrap_or(DEFAULT_MARGIN_PT),
+            .unwrap_or(DEFAULT_MARGIN_PT)
+            .abs(),
         page_settings.and_then(|s| s.gutter).unwrap_or(0.0),
         document.gutter_at_top,
         document.mirror_margins,
@@ -2580,18 +2608,20 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     target_section.properties.as_ref(),
                     current_page_0 + 1,
                 );
-                let section_type = SectionBreakType::from_word_value(
+                let section_type = SectionBreakType::for_document(
                     target_section
                         .properties
                         .as_ref()
                         .and_then(|properties| properties.section_type.as_deref()),
+                    document,
                 );
                 let section_type = if std::mem::take(&mut deferred_section_page_break) {
                     section_type.after_manual_page_break()
                 } else {
                     section_type
                 };
-                let target_restart = restart(target_section.properties.as_ref());
+                let target_restart = restart(target_section.properties.as_ref())
+                    .map(|start| section_start_number(section_type, start));
                 let displayed = (current_page_0 as i64 + page_number_offset).max(0) as usize;
                 let transition = match resolve_section_transition(
                     section_type,
@@ -2613,6 +2643,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                                 section_type,
                                 displayed,
                                 target_restart,
+                                document.mirror_margins || document.book_fold_printing,
                             ),
                         }
                     }
@@ -2818,15 +2849,13 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     .is_none_or(|p| p.frame.is_none());
             let windows_page_break_before =
                 windows_body_flow && paragraph_page_break_before(paragraph, styles);
-            let manual_break_suppresses_before = |before| {
-                windows_body_flow
-                    && before > 0.0
-                    && !windows_page_break_before
-                    && !section_start
-                    && body_follows_manual_page_break(document, element_index)
-            };
             let legacy_page_break_spacing = windows_page_break_before
                 && crate::line_metrics::preserves_spacing_at_page_break_before(document);
+            // See `line_metrics::resolve_windows_body_paragraph_spacing_before`.
+            let windows_retains_before_at_flow_start = !windows_body_flow
+                || section_start
+                || legacy_page_break_spacing
+                || paragraph_opens_with_page_break(paragraph);
             if windows_page_break_before && current_y > content_top_y + EPS {
                 let previous_after = preceding_spacing_after(
                     &mut trailing_spacing_after,
@@ -2893,7 +2922,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                         preceding_spacing_after,
                         section_start,
                         input.spacing_before_px > 0.0 && input.text.contains(PAGE_BREAK_CHAR),
-                        manual_break_suppresses_before(input.spacing_before_px),
+                        windows_retains_before_at_flow_start,
                         content_top_y,
                         content_bottom_y,
                     );
@@ -2975,7 +3004,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 preceding_spacing_after,
                 section_start,
                 input.spacing_before_px > 0.0 && input.text.contains(PAGE_BREAK_CHAR),
-                manual_break_suppresses_before(input.spacing_before_px),
+                windows_retains_before_at_flow_start,
                 content_top_y,
                 content_bottom_y,
             );
@@ -3236,6 +3265,15 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 preceding_spacing_after,
             );
             let mut spacing_after_leading_breaks = if section_start { spacing_before } else { 0.0 };
+            // Word for Windows gives the text after a paragraph's leading
+            // column breaks its before spacing in the column it lands in.
+            let mut spacing_after_leading_column_breaks = if input.paragraph_style.word_platform
+                == crate::line_metrics::WordLayoutPlatform::Windows
+            {
+                spacing_before
+            } else {
+                0.0
+            };
             let mut continuation = None;
             let mut consumed = 0;
             let mut next_line = 0;
@@ -3478,6 +3516,11 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                     current_y += line_height_px;
                 }
 
+                if line.break_kind != crate::line_wrap::LineBreakKind::Column
+                    || line.segments.iter().any(|segment| !segment.text.is_empty())
+                {
+                    spacing_after_leading_column_breaks = 0.0;
+                }
                 match line.break_kind {
                     crate::line_wrap::LineBreakKind::Page => {
                         if !section_advances {
@@ -3494,7 +3537,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                             current_page_0 += 1;
                             paragraph_ended_with_page_break = true;
                         }
-                        current_y = content_top_y;
+                        current_y = content_top_y + spacing_after_leading_column_breaks;
                     }
                     _ => {}
                 }
@@ -5936,6 +5979,50 @@ mod tests {
         }
     }
 
+    /// Word for Windows 16.0.19127 sets the text after a paragraph's leading
+    /// column break 24pt below the top of the next column when the paragraph
+    /// has 24pt before it; a break after text takes no spacing along.
+    #[test]
+    fn windows_leading_column_break_keeps_spacing_before_in_the_next_column() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        let document = jade_docx_reader::DocumentParser::new()
+            .parse_document_xml(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                 <w:p><w:r><w:t>ab</w:t></w:r></w:p>
+                 <w:p><w:pPr><w:spacing w:before="480"/></w:pPr><w:r><w:br w:type="column"/><w:t>cd</w:t></w:r></w:p>
+                 <w:p><w:pPr><w:spacing w:before="480"/></w:pPr><w:r><w:t>ef</w:t><w:br w:type="column"/><w:t>gh</w:t></w:r></w:p>
+                 <w:sectPr><w:pgSz w:w="6000" w:h="8000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/>
+                  <w:cols w:num="2" w:space="400"/>
+                 </w:sectPr>
+                </w:body></w:document>"#,
+            )
+            .unwrap();
+        let context = FixedWidthContext::new(10.0);
+        let tops = |platform| {
+            set_word_layout_platform(platform);
+            let layout = layout_document_lines(&document, &context).unwrap();
+            let lines: Vec<_> = layout
+                .get_lines()
+                .map(|line| (line.text.clone(), line.page, line.y))
+                .collect();
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            lines
+        };
+        let windows = tops(WordLayoutPlatform::Windows);
+        let top = windows[0].2;
+        assert_eq!(windows[1].0, "cd");
+        assert!(
+            (windows[1].2 - top - points_to_px(24.0)).abs() < 0.01,
+            "{windows:?}"
+        );
+        // "gh" follows its paragraph's text into the first column of page 2.
+        assert_eq!((windows[3].0.as_str(), windows[3].1), ("gh", 2));
+        assert!((windows[3].2 - top).abs() < 0.01, "{windows:?}");
+        let mac = tops(WordLayoutPlatform::Mac);
+        assert!((mac[1].2 - top).abs() < 0.01, "{mac:?}");
+    }
+
     #[test]
     fn extracted_amount_after_automatic_and_explicit_column_breaks_uses_actual_width() {
         let before = (0..5)
@@ -6460,7 +6547,11 @@ mod tests {
             (WordLayoutPlatform::Mac, false, false, 0.0),
             (WordLayoutPlatform::Mac, true, false, 32.0),
             (WordLayoutPlatform::Mac, false, true, 32.0),
-            (WordLayoutPlatform::Windows, false, false, 8.0),
+            // Windows omits the gap at the next page's top unless the
+            // paragraph starts a section or opens with its own page break.
+            (WordLayoutPlatform::Windows, false, false, 0.0),
+            (WordLayoutPlatform::Windows, true, false, 8.0),
+            (WordLayoutPlatform::Windows, false, true, 8.0),
         ] {
             set_word_layout_platform(platform);
             let (mut y, mut page, mut column) = (80.0, 0, 0);
@@ -6473,7 +6564,7 @@ mod tests {
                 4.0,
                 section_start,
                 inline,
-                false,
+                section_start || inline,
                 0.0,
                 100.0,
             );

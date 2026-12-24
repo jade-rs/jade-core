@@ -17,6 +17,32 @@
 //! `SelectionManager::split_joined_paragraph`) and layout cache entry, and an
 //! edit of any member lays the whole group out again from its first member.
 //! The markup view shows every mark and never joins.
+//!
+//! Word 16.0.19127.20936 for Windows instead gives the joined paragraph all
+//! the properties of the last member, the one whose mark remains: style,
+//! alignment, indents, spacing, borders and numbering. The other members'
+//! numbers neither show nor count. A paragraph that starts a page, and the
+//! first paragraph of a table, stay where they are, but the group before
+//! them still has their properties (with no space after before a table); its
+//! number repeats the one they get. A group that shows no text there leaves
+//! nothing.
+//!
+//! A paragraph mark formatted as hidden text (`w:pPr/w:rPr/w:vanish`, which a
+//! style separator carries too) joins its paragraph to the next one the same
+//! way while hidden text is not shown. Word 16.0.19127.20936 for Windows sets
+//! such a group with the properties of its last paragraph, whose mark shows:
+//! alignment, indents, tab stops, numbering, borders, line spacing and the
+//! space after. Only the space before and `w:pageBreakBefore` come from the
+//! first paragraph that shows text; a paragraph hidden with its mark leaves
+//! nothing. A next paragraph that starts a page keeps its own line. Every
+//! numbered paragraph of the group counts in its list, though only the last
+//! one's number shows. Before a table the group ends with its last hidden
+//! mark and has no space after; one that shows no text leaves nothing. Every
+//! line that starts before the last paragraph's text has the first-line
+//! indent and that space before, and a line has the line spacing of the
+//! paragraph it ends in. That is not followed for a numbered group, for
+//! earlier paragraphs that differ in line spacing or set an exact or minimum
+//! one, or past a page break.
 
 use super::*;
 
@@ -31,6 +57,19 @@ pub(super) struct ParagraphJoin {
     /// Content hash of each member, as `find_first_changed_paragraph` reads
     /// the layout cache.
     member_hashes: Vec<ContentHash>,
+    /// List and level of the members whose numbers count without showing.
+    counted_numbering: Vec<(String, u32)>,
+    /// A group that shows no text before a table: Word for Windows leaves
+    /// neither a line nor spacing for it.
+    leaves_nothing: bool,
+    /// The group borrows the number of the paragraph after it, which counts
+    /// it again.
+    borrows_number: bool,
+    /// Joined by hidden marks, and not numbered.
+    repeats_first_lines: bool,
+    /// Line spacing multiple of the members before the last, when they
+    /// agree on an automatic line spacing that is not the last member's.
+    earlier_line: Option<Option<f32>>,
 }
 
 /// The joined paragraph being rendered.
@@ -40,9 +79,31 @@ pub(super) struct JoinedRender {
     member_offsets: Vec<Option<usize>>,
     /// Content hash of the first member, keyed by the layout cache.
     pub(super) head_hash: ContentHash,
+    /// The members are joined by hidden marks: every line that starts
+    /// before the last member is a first line.
+    repeats_first_lines: bool,
+    /// Line height (pt) of the joined paragraph at the automatic line
+    /// spacing of the members before the last, when that differs.
+    earlier_line_height_pt: Option<f32>,
 }
 
 impl JoinedRender {
+    /// What a line that ends before the last member adds (px) to the
+    /// joined paragraph's `line_height`.
+    pub(super) fn earlier_line_advance_px(&self, line_height: f64) -> f64 {
+        self.earlier_line_height_pt
+            .map_or(0.0, |height| points_to_px(height) - line_height)
+    }
+
+    /// Layout text offset before which a line is a first line.
+    pub(super) fn first_lines_end(&self) -> Option<usize> {
+        self.member_offsets
+            .last()
+            .copied()
+            .flatten()
+            .filter(|offset| self.repeats_first_lines && *offset > 0)
+    }
+
     /// Called for every run of the joined paragraph as its layout text is
     /// built.
     pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) {
@@ -83,6 +144,15 @@ fn paragraph_mark_hidden(paragraph: &Paragraph, options: &Options) -> bool {
     }
 }
 
+/// Whether the mark carries hidden-text formatting of its own.
+fn mark_may_be_hidden_text(paragraph: &Paragraph) -> bool {
+    paragraph
+        .properties
+        .as_ref()
+        .and_then(|props| props.mark_run_properties.as_ref())
+        .is_some_and(|mark| mark.vanish.is_some() || mark.style.is_some())
+}
+
 /// Content the joined layout does not carry over: objects and notes keep
 /// per-paragraph state keyed by run index or by surface, frames and drop caps
 /// lay a paragraph out on their own.
@@ -101,6 +171,19 @@ fn joinable(paragraph: &Paragraph) -> bool {
                 && run.footnote_reference_ids.is_empty()
                 && run.endnote_reference_ids.is_empty()
         })
+}
+
+/// The line spacing multiple of a paragraph with automatic line spacing;
+/// `Some(None)` when it sets none.
+fn automatic_line(paragraph: &Paragraph) -> Option<Option<f32>> {
+    let spacing = paragraph
+        .properties
+        .as_ref()
+        .and_then(|props| props.spacing.as_ref());
+    match spacing.and_then(|spacing| spacing.line_rule.as_deref()) {
+        None | Some("auto") => Some(spacing.and_then(|spacing| spacing.line)),
+        Some(_) => None,
+    }
 }
 
 fn shows_text(paragraph: &Paragraph, options: &Options) -> bool {
@@ -137,8 +220,13 @@ where
             && elements
                 .get(index)
                 .and_then(BodyElement::as_paragraph)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .is_none_or(|props| props.mark_revision.is_none())
+                .is_none_or(|paragraph| {
+                    paragraph
+                        .properties
+                        .as_ref()
+                        .is_none_or(|props| props.mark_revision.is_none())
+                        && !mark_may_be_hidden_text(paragraph)
+                })
         {
             return;
         }
@@ -168,12 +256,20 @@ where
         let Some(first) = elements.get(index).and_then(BodyElement::as_paragraph) else {
             return;
         };
-        if !paragraph_mark_hidden(first, options) {
+        let mut hidden_text_mark = self.paragraph_mark_is_hidden_text(first);
+        if !hidden_text_mark && !paragraph_mark_hidden(first, options) {
             return;
         }
         let mut members = vec![first];
         let mut last = index;
-        while paragraph_mark_hidden(members[members.len() - 1], options) {
+        let mut joined_by_hidden_text = false;
+        let mut before_table = false;
+        // The paragraph after the group whose properties Word for Windows
+        // gives it, when a tracked change removes the mark before that one.
+        let mut borrowed = None;
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        while hidden_text_mark || paragraph_mark_hidden(members[members.len() - 1], options) {
             last += 1;
             // A hidden mark before a table or the section end has nothing to
             // join.
@@ -181,27 +277,125 @@ where
                 .then(|| elements.get(last).and_then(BodyElement::as_paragraph))
                 .flatten()
             else {
+                // Word for Windows still sets a hidden-text mark before a
+                // table apart: the group ends there.
+                if hidden_text_mark
+                    && last < section_end
+                    && matches!(elements.get(last), Some(BodyElement::Table(_)))
+                {
+                    before_table = true;
+                    joined_by_hidden_text = true;
+                    last -= 1;
+                    break;
+                }
+                if windows && last < section_end {
+                    if let Some(BodyElement::Table(table)) = elements.get(last) {
+                        before_table = true;
+                        borrowed = table_first_paragraph(table);
+                        last -= 1;
+                        break;
+                    }
+                }
                 return;
             };
+            // Word starts the page with the next paragraph's own line.
+            if (hidden_text_mark || windows)
+                && next
+                    .properties
+                    .as_ref()
+                    .is_some_and(|props| props.page_break_before == Some(true))
+            {
+                if hidden_text_mark {
+                    return;
+                }
+                borrowed = Some(next);
+                last -= 1;
+                break;
+            }
+            joined_by_hidden_text |= hidden_text_mark;
             members.push(next);
+            hidden_text_mark = self.paragraph_mark_is_hidden_text(next);
         }
         if !members.iter().all(|member| joinable(member)) {
             return;
         }
-        let formatting = members
+        let first_shown = members
             .iter()
-            .find(|member| shows_text(member, options))
+            .find(|member| {
+                shows_text(member, options)
+                    && (!joined_by_hidden_text || self.shows_unhidden_text(member))
+            })
             .or(members.last())
             .copied()
             .unwrap_or(first);
+        let formatting = if joined_by_hidden_text {
+            members.last().copied().unwrap_or(first)
+        } else if let Some(next) = borrowed {
+            next
+        } else if windows {
+            members.last().copied().unwrap_or(first)
+        } else {
+            first_shown
+        };
+        let leaves_nothing = (before_table || borrowed.is_some())
+            && !members
+                .iter()
+                .any(|member| shows_text(member, options) && self.shows_unhidden_text(member));
+        // The last member's number shows with the joined paragraph.
+        let counted = if leaves_nothing {
+            members.len()
+        } else {
+            members.len() - 1
+        };
+        let counted_numbering = members[..counted]
+            .iter()
+            .filter(|member| joined_by_hidden_text && !Self::paragraph_is_entirely_deleted(member))
+            .filter_map(|member| {
+                let numbering = member.properties.as_ref()?.numbering.as_ref()?;
+                Some((numbering.id.clone()?, numbering.level?))
+            })
+            .collect();
         let mut properties = formatting.properties.clone();
+        if before_table {
+            // 15pt after a paragraph with a hidden mark leaves the table
+            // where no space after would.
+            let spacing = properties
+                .get_or_insert_with(Default::default)
+                .spacing
+                .get_or_insert_with(Default::default);
+            spacing.after = Some(0.0);
+            spacing.after_lines = None;
+            spacing.after_auto = false;
+            spacing.after_auto_setting = Some(false);
+        }
         if let Some(props) = properties.as_mut() {
+            if !joined_by_hidden_text && borrowed.is_some() {
+                props.page_break_before = None;
+                props.section = None;
+            }
             props.mark_revision = None;
             props.mark_run_properties = members
                 .last()
                 .and_then(|member| member.properties.as_ref())
                 .and_then(|props| props.mark_run_properties.clone());
         }
+        if joined_by_hidden_text && !std::ptr::eq(first_shown, formatting) {
+            let opening = first_shown.properties.as_ref();
+            let before = opening.and_then(|props| props.spacing.as_ref());
+            let page_break_before = opening.and_then(|props| props.page_break_before);
+            let props = properties.get_or_insert_with(Default::default);
+            props.page_break_before = page_break_before;
+            if before.is_some() || props.spacing.is_some() {
+                let spacing = props.spacing.get_or_insert_with(Default::default);
+                spacing.before = before.and_then(|spacing| spacing.before);
+                spacing.before_lines = before.and_then(|spacing| spacing.before_lines);
+                spacing.before_auto = before.is_some_and(|spacing| spacing.before_auto);
+            }
+        }
+        let formatting_style = formatting
+            .properties
+            .as_ref()
+            .and_then(|props| props.style.as_deref());
         let mut merged = Paragraph {
             runs: Vec::new(),
             properties,
@@ -229,8 +423,36 @@ where
                     position: marker.position + text_offset,
                 }));
             text_offset += member.runs.iter().map(|run| run.text.len()).sum::<usize>();
-            merged.runs.extend(member.runs.iter().cloned());
+            let member_style = member
+                .properties
+                .as_ref()
+                .and_then(|props| props.style.as_deref());
+            if joined_by_hidden_text && member_style != formatting_style {
+                // The runs keep the character formatting of their own
+                // paragraph style under the joined paragraph's.
+                merged.runs.extend(member.runs.iter().map(|run| {
+                    let mut run = run.clone();
+                    run.properties = self.effective_run_properties(member, run.properties.as_ref());
+                    run
+                }));
+            } else {
+                merged.runs.extend(member.runs.iter().cloned());
+            }
         }
+        let repeats_first_lines = joined_by_hidden_text
+            && merged
+                .properties
+                .as_ref()
+                .is_none_or(|props| props.numbering.is_none());
+        let earlier_line = repeats_first_lines
+            .then(|| automatic_line(members[0]))
+            .flatten()
+            .filter(|line| {
+                members[..members.len() - 1]
+                    .iter()
+                    .all(|member| automatic_line(member) == Some(*line))
+                    && automatic_line(formatting).is_some_and(|last| last != *line)
+            });
         let member_hashes = members
             .iter()
             .map(|member| self.paragraph_content_hash_cached(member))
@@ -241,7 +463,45 @@ where
             merged,
             member_runs,
             member_hashes,
+            counted_numbering,
+            leaves_nothing,
+            borrows_number: !joined_by_hidden_text && borrowed.is_some(),
+            repeats_first_lines,
+            earlier_line,
         });
+    }
+
+    /// Whether Word for Windows lays `paragraph` out without its mark: the
+    /// mark is hidden text and hidden text is not shown. A style separator
+    /// (`w:specVanish`) stays joined when it is.
+    fn paragraph_mark_is_hidden_text(&self, paragraph: &Paragraph) -> bool {
+        if !mark_may_be_hidden_text(paragraph)
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return false;
+        }
+        let mark = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.mark_run_properties.as_ref());
+        self.effective_run_properties_rc(paragraph, mark)
+            .is_some_and(|mark| {
+                mark.vanish == Some(true)
+                    && (!self.mark_kinds.hidden_text || mark.spec_vanish == Some(true))
+            })
+    }
+
+    /// Whether `paragraph` has text that hidden-text formatting leaves shown.
+    fn shows_unhidden_text(&self, paragraph: &Paragraph) -> bool {
+        paragraph.runs.iter().any(|run| {
+            !run.text.is_empty()
+                && (self.mark_kinds.hidden_text
+                    || !run_properties_are_hidden(
+                        self.effective_run_properties_rc(paragraph, run.properties.as_ref())
+                            .as_deref(),
+                    ))
+        })
     }
 
     /// Renders the join that starts at `body_element_index`, or skips a
@@ -274,11 +534,52 @@ where
         }
         let join = self.paragraph_join.take()?;
         let members = join.member_hashes.len();
+        if let Some(numbering_part) = numbering_part {
+            for (num_id, level) in &join.counted_numbering {
+                let Some(abstract_num_id) = numbering_part.abstract_num_id(num_id) else {
+                    continue;
+                };
+                numbering_counter.initialize_ancestor_levels(Some(numbering_part), num_id, *level);
+                numbering_counter.increment_with(
+                    Some(numbering_part),
+                    num_id,
+                    abstract_num_id,
+                    *level,
+                    numbering_part.start_value(num_id, *level),
+                    numbering_part.has_start_override(num_id, *level),
+                );
+            }
+        }
+        if join.leaves_nothing {
+            self.selection.reset_paragraph_registration(paragraph_index);
+            for member in paragraph_index..paragraph_index + members {
+                self.selection.set_paragraph_selectable(member, false);
+            }
+            if !self.measuring_keep_next {
+                self.paragraph_join_surfaces
+                    .insert(paragraph_index, paragraph_index + members - 1);
+            }
+            return Some(Ok(()));
+        }
         self.joined_render = Some(JoinedRender {
             member_offsets: vec![None; join.member_runs.len()],
             member_runs: join.member_runs,
             head_hash: join.member_hashes[0],
+            repeats_first_lines: join.repeats_first_lines,
+            earlier_line_height_pt: join.earlier_line.and_then(|line| {
+                let mut earlier = join.merged.clone();
+                earlier
+                    .properties
+                    .get_or_insert_with(Default::default)
+                    .spacing
+                    .get_or_insert_with(Default::default)
+                    .line = line;
+                self.resolve_paragraph_line_height_plan(&earlier)
+                    .ok()
+                    .map(|(height, _)| height)
+            }),
         });
+        let counted_by_next = join.borrows_number.then(|| numbering_counter.clone());
         let result = self.render_paragraph_with_numbering(
             &join.merged,
             options,
@@ -289,6 +590,9 @@ where
             body_element_index,
             section_index,
         );
+        if let Some(counter) = counted_by_next {
+            *numbering_counter = counter;
+        }
         let joined = self.joined_render.take();
         if let Err(error) = result {
             return Some(Err(error));
@@ -591,5 +895,372 @@ mod tests {
             .map(|(text, _)| text)
             .collect();
         assert_eq!(texts, ["Helloorld", "Next"]);
+    }
+
+    fn with_platform<T>(
+        platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let saved = jade_docx_layout::line_metrics::word_layout_platform();
+        jade_docx_layout::line_metrics::set_word_layout_platform(platform);
+        let result = body();
+        jade_docx_layout::line_metrics::set_word_layout_platform(saved);
+        result
+    }
+
+    /// Text and first-line top (px) and left edge of every paragraph surface
+    /// that has a line.
+    fn rendered(body: &str) -> Vec<(String, i64, i64)> {
+        let doc = load(body);
+        let mut renderer = recording_renderer();
+        // Hidden text is not shown.
+        let options = Options {
+            show_formatting_marks: false,
+            ..options(false)
+        };
+        renderer
+            .render(doc.document.as_ref().expect("document"), &options)
+            .expect("render");
+        registrations(&renderer)
+            .into_iter()
+            .filter_map(|(text, lines)| {
+                let (top, fragments) = lines.first()?.clone();
+                Some((
+                    text,
+                    top,
+                    fragments.first().map_or(0, |fragment| fragment.2),
+                ))
+            })
+            .collect()
+    }
+
+    const HIDDEN_MARK: &str = r#"<w:rPr><w:vanish/></w:rPr>"#;
+
+    fn spaced(properties: &str, mark: &str, runs: &str) -> String {
+        format!(r#"<w:p><w:pPr>{properties}{mark}</w:pPr>{runs}</w:p>"#)
+    }
+
+    fn text_run(text: &str) -> String {
+        format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+    }
+
+    /// Word 16.0.19127.20936 for Windows sets a paragraph whose mark is
+    /// hidden text on the line of the next paragraph
+    /// (`word-windows-feature-hidden-paragraph-mark`), with the next
+    /// paragraph's indent and the first paragraph's space before.
+    #[test]
+    fn windows_hidden_text_mark_joins_the_next_paragraph() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let body = format!(
+            "{}{}{}{}",
+            spaced("", "", &text_run("Top")),
+            spaced(
+                r#"<w:spacing w:before="200" w:after="600"/><w:ind w:left="1440"/>"#,
+                HIDDEN_MARK,
+                &text_run("First. ")
+            ),
+            spaced(
+                r#"<w:spacing w:before="800" w:after="0"/><w:ind w:left="720"/>"#,
+                "",
+                &text_run("Second.")
+            ),
+            spaced("", "", &text_run("Next")),
+        );
+        let windows = with_platform(WordLayoutPlatform::Windows, || rendered(&body));
+        // `First. ` at 10pt before from its own paragraph and the 36pt
+        // indent of `Second.`, which follows it on the line.
+        let plain = with_platform(WordLayoutPlatform::Windows, || {
+            rendered(&format!(
+                "{}{}{}",
+                spaced("", "", &text_run("Top")),
+                spaced(
+                    r#"<w:spacing w:before="200" w:after="0"/><w:ind w:left="720"/>"#,
+                    "",
+                    &text_run("First. Second.")
+                ),
+                spaced("", "", &text_run("Next")),
+            ))
+        });
+        let texts: Vec<&str> = windows.iter().map(|line| line.0.as_str()).collect();
+        assert_eq!(texts, ["Top", "First. ", "Second.", "Next"]);
+        assert_eq!(windows[0], plain[0]);
+        assert_eq!(windows[1].1, plain[1].1, "{windows:?} {plain:?}");
+        assert_eq!(windows[1].2, plain[1].2, "{windows:?} {plain:?}");
+        assert_eq!(windows[2].1, plain[1].1, "{windows:?} {plain:?}");
+        assert!(windows[2].2 > windows[1].2, "{windows:?}");
+        assert_eq!(windows[3], plain[2], "{windows:?} {plain:?}");
+
+        // Word for Mac output is not changed here.
+        let mac = with_platform(WordLayoutPlatform::Mac, || rendered(&body));
+        assert!(mac[1].1 < mac[2].1 && mac[1].2 > mac[2].2, "{mac:?}");
+    }
+
+    /// A paragraph hidden with its mark leaves no line and no spacing
+    /// (`word-windows-feature-hidden-whole-paragraph`); `w:specVanish` alone
+    /// and a next paragraph that starts a page keep the mark.
+    #[test]
+    fn windows_hidden_paragraph_with_hidden_mark_takes_no_space() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let hidden_run = r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r>"#;
+        let document = |middle: &str| {
+            format!(
+                "{}{middle}{}",
+                spaced("", "", &text_run("Top")),
+                spaced("", "", &text_run("Next")),
+            )
+        };
+        let rendered_on_windows = |middle: &str| {
+            with_platform(WordLayoutPlatform::Windows, || rendered(&document(middle)))
+        };
+        let without = rendered_on_windows("");
+        let hidden = rendered_on_windows(&spaced(
+            r#"<w:spacing w:before="480" w:after="480"/>"#,
+            HIDDEN_MARK,
+            hidden_run,
+        ));
+        assert_eq!(hidden.first(), without.first(), "{hidden:?}");
+        assert_eq!(hidden.last(), without.last(), "{hidden:?}");
+
+        let spec_vanish = rendered_on_windows(&spaced(
+            "",
+            r#"<w:rPr><w:specVanish/></w:rPr>"#,
+            &text_run("Kept"),
+        ));
+        assert!(spec_vanish[1].1 < spec_vanish[2].1, "{spec_vanish:?}");
+
+        let page_start = with_platform(WordLayoutPlatform::Windows, || {
+            rendered(&format!(
+                "{}{}",
+                spaced("", HIDDEN_MARK, &text_run("First")),
+                spaced("<w:pageBreakBefore/>", "", &text_run("Second")),
+            ))
+        });
+        assert_ne!(page_start[0].1, page_start[1].1, "{page_start:?}");
+    }
+
+    /// Word 16.0.19127.20936 for Windows ends a paragraph whose mark is
+    /// hidden text before a table, without its space after: with 5pt before
+    /// and 15pt after the table's first line is 13.8pt below the
+    /// paragraph's, where a shown mark leaves 28.8pt. A paragraph hidden
+    /// with its mark leaves nothing there (the table follows the lead
+    /// paragraph at 13.8pt whatever spacing the hidden one has).
+    #[test]
+    fn windows_hidden_mark_before_a_table_ends_its_paragraph_without_space_after() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        const TABLE: &str = r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let document = |before_table: &str| {
+            format!(
+                "{}{before_table}{TABLE}{}",
+                spaced("", "", &text_run("Top")),
+                spaced("", "", &text_run("Next")),
+            )
+        };
+        let on_windows = |before_table: &str| {
+            with_platform(WordLayoutPlatform::Windows, || {
+                rendered(&document(before_table))
+            })
+        };
+        let hidden_mark = on_windows(&spaced(
+            r#"<w:spacing w:before="100" w:after="300"/>"#,
+            HIDDEN_MARK,
+            &text_run("Text"),
+        ));
+        let no_space_after = on_windows(&spaced(
+            r#"<w:spacing w:before="100" w:after="0"/>"#,
+            "",
+            &text_run("Text"),
+        ));
+        assert_eq!(hidden_mark, no_space_after);
+        let shown_mark = on_windows(&spaced(
+            r#"<w:spacing w:before="100" w:after="300"/>"#,
+            "",
+            &text_run("Text"),
+        ));
+        assert_eq!(shown_mark[2].1 - hidden_mark[2].1, 20, "{shown_mark:?}");
+
+        // Two paragraphs with hidden marks join; the table still follows.
+        let two = on_windows(&format!(
+            "{}{}",
+            spaced(
+                r#"<w:spacing w:before="100" w:after="300"/>"#,
+                HIDDEN_MARK,
+                &text_run("Te")
+            ),
+            spaced(
+                r#"<w:spacing w:before="500" w:after="200"/>"#,
+                HIDDEN_MARK,
+                &text_run("xt")
+            ),
+        ));
+        assert_eq!(two[1].1, hidden_mark[1].1, "{two:?}");
+        assert_eq!(two[2].1, two[1].1, "{two:?}");
+        assert_eq!(two[3..], hidden_mark[2..], "{two:?}");
+
+        let hidden_run = r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r>"#;
+        let hidden = on_windows(&spaced(
+            r#"<w:spacing w:before="480" w:after="480"/>"#,
+            HIDDEN_MARK,
+            hidden_run,
+        ));
+        assert_eq!(hidden, on_windows(""));
+
+        // Word for Mac output is not changed here.
+        let body = document(&spaced(
+            r#"<w:spacing w:before="100" w:after="300"/>"#,
+            HIDDEN_MARK,
+            &text_run("Text"),
+        ));
+        let mac = with_platform(WordLayoutPlatform::Mac, || rendered(&body));
+        let mac_shown = with_platform(WordLayoutPlatform::Mac, || {
+            rendered(&document(&spaced(
+                r#"<w:spacing w:before="100" w:after="300"/>"#,
+                "",
+                &text_run("Text"),
+            )))
+        });
+        assert_eq!(mac, mac_shown);
+    }
+
+    /// Top and left edge (px) of every line of every paragraph surface.
+    fn surface_lines(body: &str) -> Vec<Vec<(i64, i64)>> {
+        let doc = load(body);
+        let mut renderer = recording_renderer();
+        let options = Options {
+            show_formatting_marks: false,
+            ..options(false)
+        };
+        renderer
+            .render(doc.document.as_ref().expect("document"), &options)
+            .expect("render");
+        registrations(&renderer)
+            .into_iter()
+            .map(|(_, lines)| {
+                lines
+                    .into_iter()
+                    .filter_map(|(top, fragments)| Some((top, fragments.first()?.2)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Word 16.0.19127.20936 for Windows sets every line that starts before
+    /// the last joined paragraph as a first line: at the first-line position
+    /// of the last paragraph's indent and with the space before again (7pt
+    /// before: the first paragraph's second line 20.7pt below its first at a
+    /// 13.8pt pitch).
+    #[test]
+    fn windows_lines_before_the_last_joined_paragraph_are_first_lines() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        let words = "alpha theta omicron chi epsilon mu tau beta iota pi psi zeta nu ".repeat(4);
+        let document = |first: &str, second: &str| {
+            format!(
+                "{}{}{}{}",
+                spaced("", "", &text_run("Top")),
+                spaced(first, HIDDEN_MARK, &text_run(&words)),
+                spaced(second, "", &text_run(&words)),
+                spaced("", "", &text_run("Next")),
+            )
+        };
+        let indented = document(
+            r#"<w:spacing w:before="140" w:after="260"/><w:ind w:left="600" w:firstLine="300"/>"#,
+            r#"<w:spacing w:before="460" w:after="340"/><w:ind w:left="1500" w:hanging="400"/>"#,
+        );
+        let windows = with_platform(WordLayoutPlatform::Windows, || surface_lines(&indented));
+        let (first, second) = (&windows[1], &windows[2]);
+        assert!(first.len() >= 3 && second.len() >= 3, "{windows:?}");
+        // 1500 - 400 twips from the 1in margin, and 1500 twips after.
+        let first_line_left = first[0].1;
+        assert!(
+            first.iter().all(|line| line.1 == first_line_left),
+            "{windows:?}"
+        );
+        let last = second[second.len() - 1];
+        assert!(
+            (26..=27).contains(&(last.1 - first_line_left)),
+            "{windows:?}"
+        );
+        let pitch = last.0 - second[second.len() - 2].0;
+        for lines in first.windows(2) {
+            // 7pt before: 9.33px.
+            let step = lines[1].0 - lines[0].0 - pitch;
+            assert!((8..=10).contains(&step), "{windows:?}");
+        }
+
+        // Word for Mac output is not changed here.
+        let mac = with_platform(WordLayoutPlatform::Mac, || surface_lines(&indented));
+        assert_ne!(mac[1][0].1, mac[1][1].1, "{mac:?}");
+    }
+
+    /// Word 16.0.19127.20936 for Windows shows the number of the last
+    /// paragraph a hidden mark joins and counts every numbered one: the
+    /// first of three list items joined to the second is numbered 2 and the
+    /// third 3; joined to an unnumbered paragraph it shows no number and the
+    /// next item is 2.
+    #[test]
+    fn windows_numbered_paragraphs_joined_by_a_hidden_mark_all_count() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        const NUMBERED: &str = r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>"#;
+        let numbering = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+                <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+                <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+              </w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+            </w:numbering>"#,
+        )
+        .expect("numbering");
+        let numbers = |platform, body: &str| {
+            with_platform(platform, || {
+                let doc = load(body);
+                let mut renderer = recording_renderer();
+                renderer.set_auxiliary_story_capture_enabled(true);
+                let options = Options {
+                    show_formatting_marks: false,
+                    ..options(false)
+                };
+                renderer
+                    .render_with_numbering(
+                        doc.document.as_ref().expect("document"),
+                        &options,
+                        Some(&numbering),
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("render");
+                renderer
+                    .auxiliary_story_debug_lines()
+                    .iter()
+                    .filter(|line| line.story == "numbering")
+                    .map(|line| line.line.text.trim().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let all_numbered = format!(
+            "{}{}{}",
+            spaced(NUMBERED, HIDDEN_MARK, &text_run("First. ")),
+            spaced(NUMBERED, "", &text_run("Second.")),
+            spaced(NUMBERED, "", &text_run("Third.")),
+        );
+        assert_eq!(
+            numbers(WordLayoutPlatform::Windows, &all_numbered),
+            ["2.", "3."]
+        );
+        let first_numbered = format!(
+            "{}{}{}",
+            spaced(NUMBERED, HIDDEN_MARK, &text_run("First. ")),
+            spaced("", "", &text_run("Second.")),
+            spaced(NUMBERED, "", &text_run("Third.")),
+        );
+        assert_eq!(
+            numbers(WordLayoutPlatform::Windows, &first_numbered),
+            ["2."]
+        );
+
+        // Word for Mac output is not changed here.
+        assert_eq!(
+            numbers(WordLayoutPlatform::Mac, &all_numbered),
+            ["1.", "2.", "3."]
+        );
     }
 }

@@ -521,10 +521,21 @@ fn last_line_bottom_on_page(renderer: &CanvasRenderer<RecordingPainter>, page: i
 
 /// Collapsed paragraph spacing (before = after = 240) still collapses after
 /// the gaps: the shifted pending space-after moves with the text, so a full
-/// page stays one page and its last line (not its space-after) reaches the
-/// bottom margin.
+/// page stays one page. In Word for Mac its last line reaches the bottom
+/// margin, in Word for Windows the space after that line does.
 #[test]
-fn justified_spacing_collapse_keeps_pagination_and_drops_final_space_after() {
+fn justified_spacing_collapse_keeps_pagination_and_places_final_space_after() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+    for (platform, space) in [
+        (WordLayoutPlatform::Mac, 0.0),
+        (WordLayoutPlatform::Windows, 16.0),
+    ] {
+        set_word_layout_platform(platform);
+        justified_collapse_places_final_space_after(space);
+    }
+}
+
+fn justified_collapse_places_final_space_after(space: f64) {
     let mut body = String::new();
     for index in 0..30 {
         body.push_str(&format!(
@@ -544,11 +555,11 @@ fn justified_spacing_collapse_keeps_pagination_and_drops_final_space_after() {
     assert_eq!(top.current_page_number, 2, "the fixture spans two pages");
     assert_eq!(flow_signature(&both), flow_signature(&top));
     assert!(both.valign_flow_fallback_pages.is_empty());
-    let bottom = body_bottom(&both);
+    let bottom = body_bottom(&both) - space;
     let last = last_line_bottom_on_page(&both, 1);
     assert!(
         (last - bottom).abs() <= 1.0,
-        "page 1's last line ends at {last}, body bottom {bottom}"
+        "page 1's last line ends at {last}, expected {bottom}"
     );
 }
 

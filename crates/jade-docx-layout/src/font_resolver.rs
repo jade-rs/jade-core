@@ -661,6 +661,10 @@ fn hash_run_properties(properties: Option<&RunProperties>, hasher: &mut CacheKey
             .hash(hasher);
         props.font_size.map(f32::to_bits).hash(hasher);
         props.font_size_complex.map(f32::to_bits).hash(hasher);
+        if props.small_caps_reduced {
+            // Ordinary style keys stay unchanged.
+            0x534d_414c_4c43_4150_u64.hash(hasher);
+        }
         props.bold_complex.hash(hasher);
         props.italic_complex.hash(hasher);
         props.font_family.hash(hasher);
@@ -1233,6 +1237,13 @@ fn resolve_run_style_for_wrap_uncached(
             font_size_complex_pt = font_size_complex_pt
                 .map(|size| crate::line_metrics::word_shifted_script_size_pt(size, stack));
         }
+
+        // Windows small capitals are reduced from the script size.
+        if props.small_caps_reduced {
+            font_size_pt = crate::line_metrics::word_windows_small_caps_size_pt(font_size_pt);
+            font_size_complex_pt =
+                font_size_complex_pt.map(crate::line_metrics::word_windows_small_caps_size_pt);
+        }
     }
 
     if properties
@@ -1410,6 +1421,9 @@ pub struct ResolvedRunStyle {
     requested_east_asia_font_is_distinct: bool,
     requested_east_asia_uses_latin_fallback: bool,
     requested_same_times_east_asia: bool,
+    /// `text_scale_x` fits the run to a `w:fitText` width: it is applied as
+    /// it is, where a `w:w` scale selects a face of a whole average width.
+    pub fits_text_width: bool,
     windows_hangul_font: Option<Rc<ScriptFallbackFont>>,
     /// Whether the descriptors ask for ligatures or contextual alternates
     /// (see [`descriptor_joins_characters`]): letter pairs are then measured
@@ -1435,6 +1449,7 @@ struct ScriptFallbackFont {
 impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
+        self.fits_text_width = properties.is_some_and(|props| props.fit_text.is_some());
         self.requested_east_asia_font_is_distinct = properties.is_some_and(|props| {
             let Some(fonts) = props.fonts.as_ref() else {
                 return false;
@@ -1589,6 +1604,7 @@ impl ResolvedRunStyle {
             requested_east_asia_font_is_distinct: false,
             requested_east_asia_uses_latin_fallback: false,
             requested_same_times_east_asia: false,
+            fits_text_width: false,
             windows_hangul_font: None,
             joins_characters,
             has_font_features,
@@ -2837,6 +2853,39 @@ mod tests {
         };
         let small_style = resolve_run_style_for_wrap(Some(&small_props), None);
         assert!(!small_style.enable_pair_kerning);
+    }
+
+    /// Word 16.0.19127.20936 for Windows: the small capitals of a 12pt run are
+    /// 9.5pt, and those of its 8pt Times New Roman superscript 6.5pt.
+    #[test]
+    fn windows_small_capitals_are_reduced_from_the_size_the_run_is_drawn_at() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let descriptor = |baseline: Option<&str>, reduced: bool| {
+            let props = RunProperties {
+                font_family: Some("Times New Roman".into()),
+                font_size: Some(12.0),
+                baseline: baseline.map(Into::into),
+                small_caps: Some(true),
+                small_caps_reduced: reduced,
+                ..RunProperties::default()
+            };
+            resolve_run_style_for_wrap(Some(&props), None)
+                .font_descriptor_latin_ascii
+                .to_string()
+        };
+        let plain = descriptor(None, false);
+        let reduced = descriptor(None, true);
+        let script = descriptor(Some("superscript"), false);
+        let reduced_script = descriptor(Some("superscript"), true);
+        set_word_layout_platform(saved);
+        assert!(plain.contains("12.00pt"), "{plain}");
+        assert!(reduced.contains("9.50pt"), "{reduced}");
+        assert!(script.contains("8.00pt"), "{script}");
+        assert!(reduced_script.contains("6.50pt"), "{reduced_script}");
     }
 
     #[test]

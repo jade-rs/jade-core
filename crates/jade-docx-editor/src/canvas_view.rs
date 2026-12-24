@@ -10101,7 +10101,7 @@ impl OffscreenDocumentView {
                     word_doc.loaded_theme_part().map(Rc::new),
                 );
             }
-            renderer.set_bookmark_paragraphs(word_doc.bookmark_render_map());
+            renderer.set_document_bookmarks(word_doc, word_doc.bookmark_render_map());
             renderer.set_bookmark_note_targets(word_doc.bookmark_note_targets());
         }
         let lazy_mode = self.state.borrow().lazy_mode;
@@ -11336,7 +11336,8 @@ impl OffscreenDocumentView {
                         renderer_mut.set_section_header_footers(word_doc.section_header_footers());
                         // Map bookmark names to their owning paragraph so that
                         // PAGEREF fields can resolve to the bookmark's page.
-                        renderer_mut.set_bookmark_paragraphs(word_doc.bookmark_render_map());
+                        renderer_mut
+                            .set_document_bookmarks(&word_doc, word_doc.bookmark_render_map());
                         renderer_mut.set_bookmark_note_targets(word_doc.bookmark_note_targets());
                         // Snapshot the host clock so DATE/TIME fields resolve.
                         renderer_mut.set_current_datetime(Some(current_field_datetime()));
@@ -11475,7 +11476,8 @@ impl OffscreenDocumentView {
                         renderer_mut.set_section_header_footers(word_doc.section_header_footers());
                         // Map bookmark names to their owning paragraph so that
                         // PAGEREF fields can resolve to the bookmark's page.
-                        renderer_mut.set_bookmark_paragraphs(word_doc.bookmark_render_map());
+                        renderer_mut
+                            .set_document_bookmarks(&word_doc, word_doc.bookmark_render_map());
                         renderer_mut.set_bookmark_note_targets(word_doc.bookmark_note_targets());
                         // Snapshot the host clock so DATE/TIME fields resolve.
                         renderer_mut.set_current_datetime(Some(current_field_datetime()));
@@ -11701,7 +11703,8 @@ impl OffscreenDocumentView {
                         renderer_mut.set_section_header_footers(word_doc.section_header_footers());
                         // Map bookmark names to their owning paragraph so that
                         // PAGEREF fields can resolve to the bookmark's page.
-                        renderer_mut.set_bookmark_paragraphs(word_doc.bookmark_render_map());
+                        renderer_mut
+                            .set_document_bookmarks(&word_doc, word_doc.bookmark_render_map());
                         renderer_mut.set_bookmark_note_targets(word_doc.bookmark_note_targets());
                         // Snapshot the host clock so DATE/TIME fields resolve.
                         renderer_mut.set_current_datetime(Some(current_field_datetime()));
@@ -13528,8 +13531,8 @@ impl OffscreenDocumentView {
             }
         }
         if let Some(map) = bookmark_map {
-            renderer.set_bookmark_paragraphs(map);
             if let Some(word_doc) = self.state.borrow().word_doc.as_ref() {
+                renderer.set_document_bookmarks(word_doc, map);
                 renderer.set_bookmark_note_targets(word_doc.bookmark_note_targets());
             }
         }

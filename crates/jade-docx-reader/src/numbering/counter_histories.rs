@@ -2,6 +2,7 @@ use super::{
     AbstractNum, LevelOverride, NumberingCounter, NumberingCounterState, NumberingInstance,
     NumberingLevel, NumberingPart,
 };
+use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
 use proptest::prelude::*;
 
 const NUMS: [&str; 5] = ["a", "b", "番号🧪", "", "missing"];
@@ -124,6 +125,8 @@ enum Edit {
 // map entries, or numbering lookup helpers, and retains unused versus zero.
 #[derive(Clone, Debug, Default)]
 struct Model {
+    /// Word for Windows: a used start override follows the shared list.
+    windows: bool,
     concrete: [Vec<Option<u32>>; 5],
     shared: [Vec<Option<u32>>; 3],
 }
@@ -140,7 +143,17 @@ impl Model {
         override_start: bool,
     ) -> u32 {
         let mut previous = self.concrete[num].get(level).copied().flatten();
-        if !override_start && level < self.shared[definition].len() {
+        let mut start = start;
+        if (!override_start || self.windows && previous.is_some())
+            && level < self.shared[definition].len()
+        {
+            // A used start override follows the shared list, and restarts
+            // with it from the definition's own start.
+            if override_start && self.shared[definition][level].is_none() {
+                if let Some(config) = config {
+                    start = config.level(num, level).and_then(|level| level.start);
+                }
+            }
             previous = self.shared[definition][level];
         }
         let value = match previous {
@@ -194,8 +207,12 @@ impl Model {
             if self.concrete[num][ancestor].is_some() {
                 continue;
             }
+            // In Word for Windows an overridden level is unused until the num
+            // numbers it itself.
             if let Some(start) = config.override_start(num, ancestor) {
-                self.concrete[num][ancestor] = Some(start);
+                if !self.windows {
+                    self.concrete[num][ancestor] = Some(start);
+                }
             } else {
                 let value = self.shared[definition][ancestor]
                     .unwrap_or_else(|| config.start(num, ancestor).unwrap_or(1));
@@ -214,9 +231,20 @@ impl Model {
 }
 
 fn check(config: Config, edits: &[Edit]) {
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        set_word_layout_platform(platform);
+        check_platform(&config, edits, platform == WordLayoutPlatform::Windows);
+    }
+}
+
+fn check_platform(config: &Config, edits: &[Edit], windows: bool) {
     let part = config.part();
     let mut counter = NumberingCounter::new();
-    let mut model = Model::default();
+    let new_model = || Model {
+        windows,
+        ..Model::default()
+    };
+    let mut model = new_model();
     let mut saved: Option<(NumberingCounter, Model)> = None;
     for (step, edit) in edits.iter().enumerate() {
         let before = model.clone();
@@ -224,7 +252,7 @@ fn check(config: Config, edits: &[Edit]) {
             Edit::Configured { num, level } => {
                 let definition = DEFINITION_FOR_NUM.get(num).copied().unwrap_or(2);
                 let expected = model.advance(
-                    Some(&config),
+                    Some(config),
                     num,
                     definition,
                     level,
@@ -250,7 +278,7 @@ fn check(config: Config, edits: &[Edit]) {
                 configured,
             } => {
                 let expected = model.advance(
-                    configured.then_some(&config),
+                    configured.then_some(config),
                     num,
                     definition,
                     level,
@@ -282,7 +310,7 @@ fn check(config: Config, edits: &[Edit]) {
                 level,
                 configured,
             } => {
-                model.seed(configured.then_some(&config), num, level);
+                model.seed(configured.then_some(config), num, level);
                 counter.initialize_ancestor_levels(
                     configured.then_some(&part),
                     NUMS[num],
@@ -298,7 +326,7 @@ fn check(config: Config, edits: &[Edit]) {
             }
             Edit::Reset => {
                 counter = NumberingCounter::new();
-                model = Model::default();
+                model = new_model();
             }
         }
         for (num, id) in NUMS.iter().enumerate() {

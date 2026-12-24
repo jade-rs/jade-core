@@ -1,3 +1,4 @@
+use jade_docx_reader::word_platform::{set_word_layout_platform, WordLayoutPlatform};
 use jade_docx_reader::{RunProperties, StylesPart};
 use std::rc::Rc;
 
@@ -16,16 +17,31 @@ fn hidden_styles_toggle_but_direct_formatting_sets_an_absolute_value() {
 </w:styles>"#
                     );
                     let styles = StylesPart::from_xml(&xml).unwrap();
-                    for direct in [None, Some(false), Some(true)] {
-                        let hint = RunProperties {
-                            style: Some(Rc::from("Hidden")),
-                            vanish: direct,
-                            ..Default::default()
-                        };
-                        let resolved = styles
-                            .resolve_effective_run_properties(Some("Child"), Some(&hint))
-                            .unwrap();
-                        assert_eq!(resolved.vanish, Some(direct.unwrap_or(default ^ paragraph ^ child ^ character)), "defaults={default}, paragraph={paragraph}, child={child}, character={character}, direct={direct:?}");
+                    // Word for Mac switches the property of every style in
+                    // the chain; Windows Word takes the chain's nearest one
+                    // and counts a level that differs from the default.
+                    for (platform, toggled) in [
+                        (
+                            WordLayoutPlatform::Mac,
+                            default ^ paragraph ^ child ^ character,
+                        ),
+                        (
+                            WordLayoutPlatform::Windows,
+                            default ^ (child ^ default) ^ (character ^ default),
+                        ),
+                    ] {
+                        set_word_layout_platform(platform);
+                        for direct in [None, Some(false), Some(true)] {
+                            let hint = RunProperties {
+                                style: Some(Rc::from("Hidden")),
+                                vanish: direct,
+                                ..Default::default()
+                            };
+                            let resolved = styles
+                                .resolve_effective_run_properties(Some("Child"), Some(&hint))
+                                .unwrap();
+                            assert_eq!(resolved.vanish, Some(direct.unwrap_or(toggled)), "{platform:?}: defaults={default}, paragraph={paragraph}, child={child}, character={character}, direct={direct:?}");
+                        }
                     }
                 }
             }

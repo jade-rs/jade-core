@@ -761,6 +761,9 @@ struct HfTextRun {
     start: usize,
     end: usize,
     text: String,
+    /// Offsets in `text` of the U+2011 written as `w:noBreakHyphen`; any
+    /// other U+2011 is typed text in a `w:t`.
+    hyphen_elements: Vec<usize>,
 }
 
 /// A footnote or endnote reference mark rendered inside a body paragraph.
@@ -19978,6 +19981,36 @@ impl WordDocument {
         targets
     }
 
+    /// Page breaks between the start of a bookmark's paragraph and the
+    /// bookmark, for the bookmarks that have any.
+    pub(crate) fn bookmark_page_breaks(&self) -> HashMap<String, usize> {
+        let Some(document) = self.document.as_ref() else {
+            return HashMap::new();
+        };
+        document
+            .bookmarks
+            .iter()
+            .filter(|bookmark| bookmark.start_offset > 0)
+            .filter_map(|bookmark| {
+                let index = self.bookmark_surface_index(bookmark.start_paragraph)?;
+                let mut left = bookmark.start_offset;
+                let mut breaks = 0;
+                // The break is one byte that never occurs inside another
+                // character, so the offset need not fall on a character edge.
+                let page_break = jade_docx_reader::PAGE_BREAK_CHAR as u8;
+                for run in &self.paragraph(index)?.runs {
+                    let text = &run.text.as_bytes()[..left.min(run.text.len())];
+                    breaks += text.iter().filter(|&&byte| byte == page_break).count();
+                    left -= text.len();
+                    if left == 0 {
+                        break;
+                    }
+                }
+                (breaks > 0).then(|| (bookmark.name.clone(), breaks))
+            })
+            .collect()
+    }
+
     pub fn cross_reference_targets(&self) -> Vec<CrossReferenceTarget> {
         let mut targets = Vec::new();
         if let Some(document) = self.document.as_ref() {
@@ -23687,6 +23720,7 @@ impl WordDocument {
                 &mut xml,
                 properties.as_ref(),
                 "",
+                &[],
             )));
         }
         prefix.extend(
@@ -23798,7 +23832,7 @@ impl WordDocument {
                 }
                 _ => None,
             });
-        let run = Self::hf_text_run_element(xml_doc, properties.as_ref(), "");
+        let run = Self::hf_text_run_element(xml_doc, properties.as_ref(), "", &[]);
         let id = run.id;
         xml_doc
             .element_mut(paragraph_id)
@@ -24158,7 +24192,7 @@ impl WordDocument {
                 )
                 .ok_or("missing caret run")?
                 + usize::from(after);
-            let run = Self::hf_text_run_element(&mut xml, template.as_ref(), "");
+            let run = Self::hf_text_run_element(&mut xml, template.as_ref(), "", &[]);
             xml.insert_node(parent, index, XmlNode::Element(run))
                 .map_err(|error| error.to_string())?
                 .ok_or("missing inserted caret run")?
@@ -25908,6 +25942,20 @@ impl WordDocument {
             {
                 let text = case.transform(&run.text);
                 transformed_len += text.len();
+                // Casing keeps every U+2011: the n-th stays what it was.
+                let elements: Vec<usize> = {
+                    let old: Vec<usize> = run
+                        .text
+                        .match_indices('\u{2011}')
+                        .map(|(at, _)| at)
+                        .collect();
+                    text.match_indices('\u{2011}')
+                        .map(|(at, _)| at)
+                        .zip(&old)
+                        .filter(|(_, was)| run.hyphen_elements.contains(was))
+                        .map(|(at, _)| at)
+                        .collect()
+                };
                 let properties = xml_doc.element(run.id).and_then(|element| {
                     element.children.iter().find_map(|child| match child {
                         XmlNode::Element(element) if element.name == "w:rPr" => {
@@ -25917,7 +25965,7 @@ impl WordDocument {
                     })
                 });
                 let replacement =
-                    Self::hf_text_run_element(&mut xml_doc, properties.as_ref(), &text);
+                    Self::hf_text_run_element(&mut xml_doc, properties.as_ref(), &text, &elements);
                 if let Some(element) = xml_doc.element_mut(run.id) {
                     element.children = replacement.children;
                 }
@@ -26101,13 +26149,14 @@ impl WordDocument {
         let mut offset = 0usize;
         for run_id in run_ids {
             let run = xml_doc.element(run_id)?;
-            let text = Self::hf_run_text(run)?;
+            let (text, hyphen_elements) = Self::hf_run_text_and_hyphens(run)?;
             let end = offset + text.len();
             runs.push(HfTextRun {
                 id: run_id,
                 start: offset,
                 end,
                 text,
+                hyphen_elements,
             });
             offset = end;
         }
@@ -26118,7 +26167,13 @@ impl WordDocument {
     /// anything else (a drawing, a break, a symbol), which the range editor
     /// does not model.
     fn hf_run_text(run: &XmlElement) -> Option<String> {
+        Self::hf_run_text_and_hyphens(run).map(|(text, _)| text)
+    }
+
+    /// [`Self::hf_run_text`] and the offsets of its `w:noBreakHyphen`s.
+    fn hf_run_text_and_hyphens(run: &XmlElement) -> Option<(String, Vec<usize>)> {
         let mut text = String::new();
+        let mut hyphen_elements = Vec::new();
         for child in &run.children {
             let XmlNode::Element(element) = child else {
                 continue;
@@ -26134,12 +26189,15 @@ impl WordDocument {
                     }
                 }
                 "w:tab" => text.push('\t'),
-                "w:noBreakHyphen" => text.push('\u{2011}'),
+                "w:noBreakHyphen" => {
+                    hyphen_elements.push(text.len());
+                    text.push('\u{2011}');
+                }
                 "w:softHyphen" => text.push('\u{00ad}'),
                 _ => return None,
             }
         }
-        Some(text)
+        Some((text, hyphen_elements))
     }
 
     fn element_contains_named(element: &XmlElement, names: &[&str]) -> bool {
@@ -26168,28 +26226,35 @@ impl WordDocument {
 
     /// A `w:r` showing `text`, retaining tabs and special hyphens as native
     /// WordprocessingML elements, with a copy of `rpr`.
+    /// A run showing `text`. A U+2011 at one of `hyphen_elements` is written
+    /// as `w:noBreakHyphen`; any other, typed as text, stays in its `w:t`,
+    /// as body runs keep it ([`Run::is_typed_no_break_hyphen`]).
     fn hf_text_run_element(
         xml_doc: &mut DocxXmlDocument,
         rpr: Option<&XmlElement>,
         text: &str,
+        hyphen_elements: &[usize],
     ) -> XmlElement {
         let mut children = Vec::new();
         if let Some(rpr) = rpr {
             children.push(XmlNode::Element(Self::clone_element_fresh(xml_doc, rpr)));
         }
-        for piece in text.split_inclusive(['\t', '\u{2011}', '\u{00ad}']) {
-            let (piece, special) = match piece.chars().next_back() {
-                Some('\t') => (&piece[..piece.len() - 1], Some("w:tab")),
-                Some('\u{2011}') => (
-                    &piece[..piece.len() - '\u{2011}'.len_utf8()],
-                    Some("w:noBreakHyphen"),
-                ),
-                Some('\u{00ad}') => (
-                    &piece[..piece.len() - '\u{00ad}'.len_utf8()],
-                    Some("w:softHyphen"),
-                ),
-                _ => (piece, None),
+        let mut piece_start = 0;
+        let mut pieces = Vec::new();
+        for (at, ch) in text.char_indices() {
+            let special = match ch {
+                '\t' => Some("w:tab"),
+                '\u{2011}' if hyphen_elements.contains(&at) => Some("w:noBreakHyphen"),
+                '\u{00ad}' => Some("w:softHyphen"),
+                _ => None,
             };
+            if let Some(special) = special {
+                pieces.push((&text[piece_start..at], Some(special)));
+                piece_start = at + ch.len_utf8();
+            }
+        }
+        pieces.push((&text[piece_start..], None));
+        for (piece, special) in pieces {
             if !piece.is_empty() {
                 let attributes = if piece.starts_with(' ') || piece.ends_with(' ') {
                     vec![XmlAttribute {
@@ -26270,8 +26335,13 @@ impl WordDocument {
             .element(run.id)
             .map(|run| run.attributes.clone())
             .unwrap_or_default();
-        let mut head = Self::hf_text_run_element(xml_doc, rpr.as_ref(), &run.text[..local]);
-        let mut tail = Self::hf_text_run_element(xml_doc, rpr.as_ref(), &run.text[local..]);
+        let (head_hyphens, tail_hyphens): (Vec<usize>, Vec<usize>) =
+            run.hyphen_elements.iter().partition(|&&at| at < local);
+        let tail_hyphens: Vec<usize> = tail_hyphens.iter().map(|at| at - local).collect();
+        let mut head =
+            Self::hf_text_run_element(xml_doc, rpr.as_ref(), &run.text[..local], &head_hyphens);
+        let mut tail =
+            Self::hf_text_run_element(xml_doc, rpr.as_ref(), &run.text[local..], &tail_hyphens);
         head.attributes = attributes.clone();
         tail.attributes = attributes;
         Self::replace_hf_run(xml_doc, run.id, vec![head, tail]);
@@ -26371,6 +26441,20 @@ impl WordDocument {
             if index == host {
                 text.push_str(insert);
             }
+            // Typed U+2011 in `insert` stays text.
+            let elements: Vec<usize> = run
+                .hyphen_elements
+                .iter()
+                .filter_map(|&at| {
+                    if at < head_end {
+                        Some(at)
+                    } else if at >= tail_start {
+                        Some(at - tail_start + text.len())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             text.push_str(&run.text[tail_start..]);
             let rpr = xml_doc
                 .element(run.id)
@@ -26379,7 +26463,8 @@ impl WordDocument {
             if text.is_empty() && runs.len() > 1 && index != host {
                 Self::replace_hf_run(xml_doc, run.id, Vec::new());
             } else {
-                let replacement = Self::hf_text_run_element(xml_doc, rpr.as_ref(), &text);
+                let replacement =
+                    Self::hf_text_run_element(xml_doc, rpr.as_ref(), &text, &elements);
                 if let Some(element) = xml_doc.element_mut(run.id) {
                     // Keep the run's identity, revision identifiers and extension attributes.
                     element.children = replacement.children;
@@ -35650,6 +35735,7 @@ impl WordDocument {
                     &mut xml_doc,
                     caret_properties.as_ref(),
                     "",
+                    &[],
                 )));
             }
         }
@@ -35671,6 +35757,7 @@ impl WordDocument {
                         &mut xml_doc,
                         caret_properties.as_ref(),
                         "",
+                        &[],
                     )),
                 );
             }
@@ -35692,6 +35779,7 @@ impl WordDocument {
                 &mut xml_doc,
                 caret_properties.as_ref(),
                 "",
+                &[],
             )));
             let blank =
                 xml_doc.create_element(paragraph_name.clone(), paragraph_attrs.clone(), children);
@@ -48266,7 +48354,7 @@ impl WordDocument {
                     nodes.push(XmlNode::Element(Self::create_soft_hyphen_element(doc)));
                     logical_offset += 1;
                 }
-                '\u{2011}' => {
+                '\u{2011}' if !run.is_typed_no_break_hyphen(byte_offset) => {
                     push_text_node(doc, nodes, &mut buffer, &mut first_text_id);
                     nodes.push(XmlNode::Element(Self::create_no_break_hyphen_element(doc)));
                     logical_offset += 1;
@@ -50146,13 +50234,16 @@ impl WordDocument {
         // break; cloning only the first piece changes later literal hyphens
         // into optional controls when the edited document is reopened.
         let mut literal_offsets = Vec::new();
+        let mut typed_no_break_hyphens = Vec::new();
         let mut break_clears = Vec::new();
         let mut symbols = Vec::new();
         let mut start = 0;
         for run in &runs[..pieces.len()] {
-            for (offset, _) in run.text.match_indices('\u{ad}') {
-                if run.is_literal_soft_hyphen(offset) {
+            for (offset, _) in run.text.match_indices(['\u{ad}', '\u{2011}']) {
+                if run.is_font_hyphen(offset) {
                     literal_offsets.push(start + offset);
+                } else if run.is_typed_no_break_hyphen(offset) {
+                    typed_no_break_hyphens.push(start + offset);
                 }
             }
             for (offset, _) in run.text.match_indices('\n') {
@@ -50172,11 +50263,13 @@ impl WordDocument {
             start += run.text.len();
         }
         combined.text_controls = (!literal_offsets.is_empty()
+            || !typed_no_break_hyphens.is_empty()
             || !break_clears.is_empty()
             || !symbols.is_empty())
         .then(|| {
             Box::new(crate::document::RunTextControls {
                 literal_soft_hyphens: literal_offsets,
+                typed_no_break_hyphens,
                 break_clears,
                 object_offsets: Vec::new(),
                 trailing_floating_drawing: false,
@@ -65476,6 +65569,33 @@ mod tests {
         }
     }
 
+    /// A U+2011 typed into a header or footer stays text in its `w:t`, as in
+    /// the body; a `w:noBreakHyphen` already there stays an element.
+    #[test]
+    fn header_footer_typing_keeps_a_typed_no_break_hyphen_as_text() {
+        let data = build_font_size_fallback_docx();
+        let (role, variant) = (HeaderFooterRole::Header, HeaderFooterVariant::Default);
+        let mut doc =
+            futures::executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+        doc.ensure_hf_part_for_edit(role, variant).unwrap();
+        let path = doc
+            .resolve_header_footer_part_path_for(role, variant)
+            .unwrap();
+        doc.upsert_xml_part_content(&path, r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>co</w:t><w:noBreakHyphen/><w:t>op</w:t></w:r></w:p></w:hdr>"#.to_string());
+        let end = "co\u{2011}op".len();
+        assert!(doc
+            .edit_hf_paragraph_range(role, variant, 0, end, end, " x\u{2011}y")
+            .unwrap());
+        // Typing before the element moves it along with the run text.
+        assert!(doc
+            .edit_hf_paragraph_range(role, variant, 0, 0, 0, "a")
+            .unwrap());
+        let xml = doc.read_xml_part_content(&path).unwrap();
+        assert_eq!(xml.matches("<w:noBreakHyphen/>").count(), 1, "{xml}");
+        assert!(xml.contains("<w:t>aco</w:t><w:noBreakHyphen/>"), "{xml}");
+        assert!(xml.contains("x\u{2011}y</w:t>"), "{xml}");
+    }
+
     #[test]
     fn header_footer_caret_dialog_matches_input_at_run_boundaries() {
         let data = build_font_size_fallback_docx();
@@ -67392,8 +67512,19 @@ mod tests {
             }
             writer.finish().unwrap().into_inner()
         }
-        for role in ["header", "footer"] {
-            for variant in ["default", "first", "even"] {
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, role, variant) in [
+            (WordLayoutPlatform::Mac, "header", "default"),
+            (WordLayoutPlatform::Mac, "footer", "even"),
+            (WordLayoutPlatform::Windows, "header", "default"),
+            (WordLayoutPlatform::Windows, "header", "first"),
+            (WordLayoutPlatform::Windows, "header", "even"),
+            (WordLayoutPlatform::Windows, "footer", "default"),
+            (WordLayoutPlatform::Windows, "footer", "first"),
+            (WordLayoutPlatform::Windows, "footer", "even"),
+        ] {
+            set_word_layout_platform(platform);
+            {
                 for (named, cycle) in [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)] {
                     for mode in [1, 2] {
                         let original = package(0, named, cycle);
@@ -67492,6 +67623,9 @@ mod tests {
                         let path = host.hf_part_path_for_reference(&reference).unwrap();
                         let xml = host.read_xml_part_content(&path).unwrap();
                         let ids = attribute_values_of(&xml, "pStyle", "val");
+                        // The import may keep the story's own form of a style.
+                        let strong = attribute_values_of(&xml, "rStyle", "val");
+                        assert_eq!(strong.len(), 1);
                         assert_eq!(ids.len(), if cycle == 2 { 3 } else { 2 });
                         for (index, id) in ids.iter().enumerate() {
                             for direct in [
@@ -67523,8 +67657,14 @@ mod tests {
                                         direct.as_ref(),
                                     )
                                     .unwrap();
+                                let imported = direct.clone().map(|mut direct| {
+                                    if direct.style.is_some() {
+                                        direct.style = Some(strong[0].as_str().into());
+                                    }
+                                    direct
+                                });
                                 let actual = styles
-                                    .resolve_effective_run_properties(Some(id), direct.as_ref())
+                                    .resolve_effective_run_properties(Some(id), imported.as_ref())
                                     .unwrap();
                                 assert_eq!(
                                     actual.bold.unwrap_or(false),
@@ -75223,6 +75363,40 @@ mod tests {
             }
             assert_eq!(text, "🦀日\u{ad}a\nb\u{ad}c", "{platform:?}");
             assert_eq!(literals, [7, 12], "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn typed_no_break_hyphens_stay_text_beside_the_element_after_an_edit() {
+        let xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>日\u{2011}a</w:t><w:noBreakHyphen/><w:t>b</w:t><w:br/><w:t>c\u{2011}d</w:t></w:r></w:p></w:body></w:document>";
+        for normalize in [false, true] {
+            let data = build_document_docx(xml);
+            let mut doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            let zero_width = doc.zero_width_runs(0);
+            let paragraph = doc.paragraph_mut(0).unwrap();
+            if normalize {
+                normalize_break_runs(&mut paragraph.runs);
+            }
+            // A hyphen the edit puts in becomes Word's element.
+            apply_text_edit(&mut paragraph.runs, 0, 0, "🦀\u{2011}", &zero_width);
+            doc.sync_paragraph_text(0);
+            let raw = doc.raw_document.as_ref().unwrap().to_string().unwrap();
+            assert_eq!(raw.matches("<w:noBreakHyphen/>").count(), 2, "{raw}");
+            for text in [">日\u{2011}a<", ">c\u{2011}d<"] {
+                assert!(raw.contains(text), "{text}: {raw}");
+            }
+            let exported = doc.export_docx().unwrap();
+            let reopened =
+                executor::block_on(WordDocument::load(&exported, &Options::default())).unwrap();
+            let text: String = reopened
+                .paragraph(0)
+                .unwrap()
+                .runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect();
+            assert_eq!(text, "🦀\u{2011}日\u{2011}a\u{2011}b\nc\u{2011}d");
         }
     }
 

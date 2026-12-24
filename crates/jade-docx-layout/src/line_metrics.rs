@@ -66,6 +66,43 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     Some(advance * 96.0 / 600.0)
 }
 
+/// The tab leader pitch of a face without measured advances above, from the
+/// natural advance of its leader glyph, on the same 600 dpi grid.
+pub(crate) fn word_windows_measured_tab_leader_advance_px(
+    font_descriptor: &str,
+    leader: &str,
+    natural_px: f64,
+) -> Option<f64> {
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    let size_pt = f64::from(size_pt);
+    if !size_pt.is_finite() || size_pt <= 0.0 || !natural_px.is_finite() || natural_px <= 0.0 {
+        return None;
+    }
+    let em = (size_pt * 600.0 / 72.0).round();
+    let dots = if leader == "-"
+        && em == 92.0
+        && family.trim_matches(['\'', '"']) == "Times New Roman"
+        && font_descriptor_style(font_descriptor) == (false, false)
+    {
+        // Word's 11 pt captures use 30 dots; the outline advance rounds to 31.
+        30.0
+    } else {
+        (natural_px / (size_pt * 96.0 / 72.0) * em).round()
+    };
+    (dots >= 1.0).then_some(dots * 96.0 / 600.0)
+}
+
+/// `w:w` and `w:spacing` of the tab's run, each rounded to the 600 dpi grid.
+pub(crate) fn word_windows_styled_tab_leader_advance_px(
+    advance_px: f64,
+    text_scale_x: f64,
+    letter_spacing_px: f64,
+) -> f64 {
+    let dot = 96.0 / 600.0;
+    let scaled = ((advance_px / dot).round() * text_scale_x).round();
+    (scaled + (letter_spacing_px / dot).round()).max(1.0) * dot
+}
+
 /// Advance to an explicit decimal anchor after an unformatted Arial digit run.
 pub(crate) fn word_windows_arial_decimal_prefix_dots(
     font_descriptor: &str,
@@ -157,6 +194,17 @@ impl WordGridLineSizing {
     fn grid_line_px(self, single_px: Option<f64>) -> Option<f64> {
         let single_px = single_px.filter(|px| px.is_finite() && *px > 0.0)?;
         let pitch_px = self.pitch_pt * 96.0 / 72.0;
+        if word_layout_platform() == WordLayoutPlatform::Windows {
+            // Word for Windows 16.0.19127.20936 multiplies the pitch, not the
+            // font box: 12pt Times New Roman (13.8pt) on a 15.6pt grid is
+            // 17.94pt apart at 1.15 lines and 23.4pt at 1.5, where 1.5 font
+            // boxes would round up to two pitches. Text taller than that many
+            // pitches still takes the whole pitches it needs and no more: a
+            // 24pt line of the 1.5-spaced paragraph is 31.2pt, like a single
+            // spaced one, and a multiple below one keeps the whole pitch.
+            let steps = (single_px / pitch_px).ceil().max(1.0).max(self.multiple);
+            return Some(steps * pitch_px);
+        }
         Some(((single_px * self.multiple / pitch_px).ceil().max(1.0)) * pitch_px)
     }
 }
@@ -299,8 +347,80 @@ pub fn word_east_asian_fe_font_size_floor(
 /// heading 12pt below the body; changing the after to 0pt leaves it there, 20pt
 /// moves it 8pt down, and after 20pt with before 30pt moves it 18pt — in both
 /// compatibility modes 12 and 15.
+///
+/// Word for Windows adds the two in a document that sets
+/// `w:doNotUseHTMLParagraphAutoSpacing`
+/// ([`set_document_fixed_paragraph_spacing`]).
 pub fn collapsed_spacing_before(before: f64, preceding_after: f64) -> f64 {
+    if document_fixed_paragraph_spacing() {
+        return before.max(0.0);
+    }
     (before - preceding_after.max(0.0)).max(0.0)
+}
+
+thread_local! {
+    /// See [`set_document_fixed_paragraph_spacing`].
+    static DOCUMENT_FIXED_PARAGRAPH_SPACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs, for this thread's layout, whether the current document spaces
+/// its paragraphs without HTML's margin rules. Word for Windows
+/// 16.0.19127.20936 then adds a paragraph's space before to the space after
+/// the one above it, and ignores `w:beforeAutospacing`/`w:afterAutospacing`
+/// for the numeric `w:before`/`w:after`, nothing when they are absent: in the
+/// body, in table cells and in headers, in compatibility modes 14 and 15.
+/// Returns whether it changed.
+pub fn set_document_fixed_paragraph_spacing(
+    compat: &jade_docx_reader::settings::CompatOptions,
+) -> bool {
+    let fixed = compat.do_not_use_html_paragraph_auto_spacing()
+        && word_layout_platform() == WordLayoutPlatform::Windows;
+    DOCUMENT_FIXED_PARAGRAPH_SPACING.with(|flag| flag.replace(fixed)) != fixed
+}
+
+/// Whether the legacy `w:compat` switch `name` applies: Word for Windows
+/// 16.0.19127.20936 ignores these switches from compatibility mode 15 on.
+pub fn windows_legacy_compat_option(
+    compat: &jade_docx_reader::settings::CompatOptions,
+    compatibility_mode: Option<u32>,
+    name: &str,
+) -> bool {
+    word_layout_platform() == WordLayoutPlatform::Windows
+        && compatibility_mode.is_none_or(|mode| mode < 15)
+        && compat.option(name)
+}
+
+thread_local! {
+    /// See [`set_document_external_leading`].
+    static DOCUMENT_DROPS_EXTERNAL_LEADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs, for this thread's layout, whether the current document's lines
+/// leave out their fonts' external leading: `w:noLeading` before
+/// compatibility mode 15. Word for Windows then sets 12pt Times New Roman
+/// 13.3pt apart instead of 13.8pt, the first baseline of a page 10.7pt below
+/// its top instead of 11.2pt. East Asian faces keep their lines.
+/// Returns whether it changed.
+pub fn set_document_external_leading(
+    compat: &jade_docx_reader::settings::CompatOptions,
+    compatibility_mode: Option<u32>,
+) -> bool {
+    let drops = windows_legacy_compat_option(compat, compatibility_mode, "noLeading");
+    DOCUMENT_DROPS_EXTERNAL_LEADING.with(|flag| flag.replace(drops)) != drops
+}
+
+/// A face's external leading in this document.
+fn external_leading<T: Default>(units: T) -> T {
+    if DOCUMENT_DROPS_EXTERNAL_LEADING.with(std::cell::Cell::get) {
+        T::default()
+    } else {
+        units
+    }
+}
+
+/// See [`set_document_fixed_paragraph_spacing`].
+pub fn document_fixed_paragraph_spacing() -> bool {
+    DOCUMENT_FIXED_PARAGRAPH_SPACING.with(std::cell::Cell::get)
 }
 
 /// Windows Word keeps legacy paragraph spacing collapse across pageBreakBefore.
@@ -348,6 +468,27 @@ pub fn resolve_body_paragraph_spacing_before(
         && !section_start
         && !contains_inline_page_break
     {
+        0.0
+    } else {
+        collapsed_spacing_before(before, preceding_after)
+    }
+}
+
+/// Windows Word omits a body paragraph's before spacing at the top of a
+/// page or column, whether a full page, keepNext, a table or a manual break
+/// ending an earlier paragraph put the paragraph there. The first block of
+/// a section retains it, and so does a paragraph that opens with its own
+/// manual break: the text after that break takes the spacing. Legacy
+/// compatibility modes also retain it for pageBreakBefore.
+///
+/// `retained_at_flow_start` names those three exceptions.
+pub fn resolve_windows_body_paragraph_spacing_before(
+    before: f64,
+    preceding_after: f64,
+    at_flow_start: bool,
+    retained_at_flow_start: bool,
+) -> f64 {
+    if at_flow_start && !retained_at_flow_start {
         0.0
     } else {
         collapsed_spacing_before(before, preceding_after)
@@ -565,7 +706,10 @@ const WINDOWS_ARIAL_SCRIPT_MOVES: [[[u8; 49]; 2]; 4] = [
 // Windows Word 16.0.19127.20936: independent 6–30pt sweeps, all four
 // weights/slants. Families: Century, Calibri, Yu Mincho, MS Mincho.
 // Sizes and moves are half points; never use these Windows traces on Mac.
-const WINDOWS_MEASURED_SCRIPT_SIZES: [[u8; 49]; 4] = [
+// Times New Roman and Courier New follow from the same build's 6–30pt
+// sweeps of ten capitals beside unshifted text: both draw at Century's
+// sizes, and 12pt Times New Roman rises 4.5pt and drops 1pt.
+const WINDOWS_MEASURED_SCRIPT_SIZES: [[u8; 49]; 6] = [
     [
         8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 21, 22,
         23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37,
@@ -585,9 +729,19 @@ const WINDOWS_MEASURED_SCRIPT_SIZES: [[u8; 49]; 4] = [
         7, 8, 8, 9, 10, 10, 11, 11, 12, 13, 13, 14, 14, 15, 16, 16, 17, 17, 18, 19, 19, 20, 20, 21,
         22, 22, 23, 23, 24, 25, 25, 26, 26, 27, 28, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35,
         35, 36,
+    ],
+    [
+        8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 21, 22,
+        23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37,
+        38, 38, 39,
+    ],
+    [
+        8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 21, 22,
+        23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37,
+        38, 38, 39,
     ],
 ];
-const WINDOWS_MEASURED_SCRIPT_MOVES: [[[[u8; 49]; 2]; 4]; 4] = [
+const WINDOWS_MEASURED_SCRIPT_MOVES: [[[[u8; 49]; 2]; 4]; 6] = [
     [
         [
             [
@@ -769,6 +923,98 @@ const WINDOWS_MEASURED_SCRIPT_MOVES: [[[[u8; 49]; 2]; 4]; 4] = [
             [
                 2, 2, 2, 1, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 2, 3, 3, 3, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4,
                 5, 5, 5, 5, 6, 5, 5, 6, 6, 6, 5, 6, 6, 6, 7, 6, 6, 7, 7, 7, 7,
+            ],
+        ],
+    ],
+    [
+        [
+            [
+                4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13,
+                13, 14, 15, 15, 14, 15, 15, 15, 16, 16, 16, 17, 17, 18, 18, 19, 20, 20, 20, 21, 21,
+                20, 21, 21,
+            ],
+            [
+                1, 1, 1, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 2, 3, 2, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 4, 4, 3, 3, 4, 4, 4, 4, 3, 4, 5, 4, 4, 4,
+            ],
+        ],
+        [
+            [
+                5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 11, 12, 12, 13, 12, 12, 13,
+                14, 13, 14, 14, 14, 15, 15, 16, 17, 17, 17, 18, 18, 19, 19, 19, 20, 20, 20, 21, 20,
+                20, 21, 21,
+            ],
+            [
+                1, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 4, 4, 4, 3, 3, 4, 4, 4, 4, 5, 4, 4, 4, 4, 5, 5, 5,
+            ],
+        ],
+        [
+            [
+                4, 5, 5, 5, 6, 6, 6, 7, 7, 8, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13,
+                13, 14, 15, 15, 14, 15, 15, 15, 16, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20,
+                20, 21, 21,
+            ],
+            [
+                1, 1, 1, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 2, 3, 2, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 4, 4, 3, 3, 5, 3, 4, 4,
+            ],
+        ],
+        [
+            [
+                5, 5, 4, 5, 6, 6, 6, 7, 7, 8, 9, 8, 8, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 12,
+                13, 13, 13, 14, 15, 15, 15, 16, 15, 17, 16, 16, 17, 17, 18, 18, 18, 19, 20, 20, 21,
+                21, 20, 22, 22,
+            ],
+            [
+                1, 1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 4, 4, 4, 3, 3, 4, 4, 4, 4, 5, 4, 4, 4, 4, 4, 5, 5,
+            ],
+        ],
+    ],
+    [
+        [
+            [
+                3, 5, 4, 4, 5, 5, 5, 6, 5, 6, 7, 6, 6, 7, 7, 7, 8, 8, 9, 9, 9, 9, 9, 10, 10, 11,
+                10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 13, 14, 15, 14, 15, 15, 16, 17, 16, 16,
+                17, 17,
+            ],
+            [
+                1, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 3, 3, 3, 2, 3, 3, 3, 4, 4, 4, 3, 4,
+                4, 4, 5, 4, 4, 4, 5, 5, 5, 4, 5, 5, 5, 6, 5, 5, 5, 6, 6, 6, 5,
+            ],
+        ],
+        [
+            [
+                4, 5, 3, 4, 4, 5, 5, 6, 5, 7, 7, 6, 7, 8, 8, 8, 9, 8, 9, 10, 8, 10, 11, 11, 11, 11,
+                11, 12, 12, 11, 12, 12, 12, 14, 14, 14, 14, 15, 16, 15, 15, 15, 15, 16, 17, 17, 17,
+                18, 17,
+            ],
+            [
+                2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 3, 3, 3, 4, 4, 3, 4, 4, 4, 4, 5,
+                4, 4, 5, 5, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 5, 6, 6, 6, 7, 7, 6,
+            ],
+        ],
+        [
+            [
+                4, 5, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7, 8, 7, 8, 8, 8, 8, 8, 9, 10, 10, 10, 10,
+                10, 11, 10, 11, 12, 12, 11, 13, 13, 13, 14, 14, 14, 14, 14, 15, 15, 15, 16, 16, 16,
+                17, 16,
+            ],
+            [
+                1, 2, 1, 1, 2, 2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 3, 4,
+                4, 4, 5, 4, 4, 4, 5, 5, 5, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 5,
+            ],
+        ],
+        [
+            [
+                3, 4, 4, 4, 5, 6, 5, 6, 6, 6, 7, 8, 6, 7, 7, 8, 9, 8, 9, 9, 9, 10, 10, 10, 10, 11,
+                11, 12, 12, 12, 13, 12, 13, 14, 14, 14, 15, 14, 15, 15, 15, 16, 16, 16, 17, 17, 17,
+                18, 18,
+            ],
+            [
+                2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 3, 3, 3, 4, 4, 3, 4, 4, 4, 4, 5,
+                4, 4, 5, 5, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 5, 6, 6, 6, 7, 7, 6,
             ],
         ],
     ],
@@ -787,6 +1033,8 @@ fn windows_measured_script_face(stack: &str) -> Option<usize> {
         "calibri" => Some(1),
         "yu mincho" | "yumincho" | "游明朝" => Some(2),
         "ms mincho" | "ＭＳ 明朝" | "ＭＳ明朝" | "ms 明朝" => Some(3),
+        "times new roman" => Some(4),
+        "courier new" => Some(5),
         _ => None,
     }
 }
@@ -821,7 +1069,8 @@ fn is_windows_arial_script(latin_ascii_stack: &str) -> bool {
 
 /// Windows Arial and the four-family 16.0.19127.20936 sweeps retain normal
 /// line pitch for raised/lowered text. All 1,568 script rows have exactly
-/// the same baseline/page as their controls. Explicit `w:position` still
+/// the same baseline/page as their controls. The Times New Roman and
+/// Courier New sweeps (784 more rows) agree. Explicit `w:position` still
 /// contributes to line height; the established Mac policy is unchanged.
 pub fn word_ignores_script_shift_for_line_height(latin_ascii_stack: &str) -> bool {
     word_layout_platform() == WordLayoutPlatform::Mac
@@ -989,6 +1238,15 @@ fn word_mac_clamped_script_move_half_points(
         .iter()
         .find(|(clamped, up, _)| *clamped == face && *up == superscript)
         .map(|(_, _, moves)| moves[half_points as usize - 12])
+}
+
+/// The size of the small capitals Word for Windows sets for the lowercase
+/// letters of a `w:smallCaps` run: four fifths of the run's size rounded to a
+/// half point (9.5pt in 12pt text, 5.5pt in 7pt, 21pt in 26pt). In a
+/// superscript or subscript run that is the script size: 6.5pt for the 8pt
+/// script of 12pt Times New Roman.
+pub fn word_windows_small_caps_size_pt(size_pt: f32) -> f32 {
+    ((size_pt * 1.6).round() / 2.0).max(0.5)
 }
 
 /// The source-matched script size. Windows Arial and the four captured
@@ -1282,6 +1540,73 @@ pub fn word_windows_legacy_justification_origin_px(
     (origin_px * DEVICE_PIXELS_PER_CSS_PIXEL).round() / DEVICE_PIXELS_PER_CSS_PIXEL
 }
 
+/// The OS/2 `xAvgCharWidth` of a face in its 2048-unit em, for the faces
+/// whose original font programs were read.
+fn word_windows_average_width_units(descriptor: &str) -> Option<f64> {
+    let (_, family) = split_font_descriptor(descriptor)?;
+    let family = family.split(',').next()?.trim().trim_matches(['\'', '"']);
+    let family = windows_metric_family(family);
+    if family.eq_ignore_ascii_case("Courier New") {
+        return Some(1229.0);
+    }
+    if !matches!(
+        family,
+        "Arial"
+            | "Calibri"
+            | "Times New Roman"
+            | "Aptos"
+            | "Aptos Display"
+            | "Century"
+            | "Bookman Old Style"
+    ) {
+        return None;
+    }
+    word_windows_latin_auto_space_metrics(descriptor, false)
+        .map(|metrics| metrics.trailing_share * 1024.0)
+}
+
+/// The OS/2 `xAvgCharWidth` of a face at its size (px), where known.
+pub(crate) fn word_windows_average_character_width_px(descriptor: &str) -> Option<f64> {
+    Some(word_windows_average_width_units(descriptor)? * font_em_px(descriptor)? / 2048.0)
+}
+
+/// The advance of a glyph in a run with a character scale (`w:w`) in Word
+/// for Windows, given its unscaled advance.
+///
+/// Word 16.0.19127.20936 requests the scaled face by its average character
+/// width, a whole number of font units: `floor(xAvgCharWidth * scale)`. Each
+/// advance is then the glyph's own advance times that width over the
+/// average, rounded to a whole unit. At 50% a Times New Roman (average 821)
+/// `n` of 1024 units is 511 units wide, not 512, and an `m` of 1593 units is
+/// 796; at 33% they are 337 and 524 (exact scaling gives 337.9 and 525.7).
+/// The widths are the same fraction of the em from 8pt to 20pt.
+///
+/// `None` for a face whose average is not known and for a scale that is not
+/// a whole percentage (a fitted width, not a `w:w` value).
+pub(crate) fn word_windows_scaled_advance_px(
+    descriptor: &str,
+    advance_px: f64,
+    scale: f64,
+) -> Option<f64> {
+    const UNITS_PER_EM: f64 = 2048.0;
+    let percent = (scale * 100.0).round();
+    if (scale * 100.0 - percent).abs() > 1e-4 || !advance_px.is_finite() {
+        return None;
+    }
+    let average = word_windows_average_width_units(descriptor)?;
+    let em_px = font_em_px(descriptor)?;
+    let width = (average * percent / 100.0 + 1e-9).floor();
+    if width < 1.0 {
+        return None;
+    }
+    let mut units = advance_px / em_px * UNITS_PER_EM;
+    // The measured advance is a whole number of units up to float error.
+    if (units - units.round()).abs() < 1e-3 {
+        units = units.round();
+    }
+    Some((units * width / average + 0.5 + 1e-9).floor() * em_px / UNITS_PER_EM)
+}
+
 /// The average width used by Windows Word's compatibility-mode-14 mixed
 /// justification. Reuse the original font-program metrics for known Latin
 /// faces; other faces and Mac retain their established allocation.
@@ -1336,6 +1661,16 @@ pub fn word_windows_legacy_justification_average_width_px(descriptor: &str) -> O
         .map(|metrics| 2.0 * metrics.trailing_gap_px(false))
 }
 
+/// Whether `descriptor` names Times New Roman or a face Word for Windows
+/// measures as it.
+pub(crate) fn is_times_new_roman_descriptor(descriptor: &str) -> bool {
+    split_font_descriptor(descriptor)
+        .and_then(|(_, family)| family.split(',').next())
+        .is_some_and(|family| {
+            windows_metric_family(family.trim().trim_matches(['\'', '"'])) == "Times New Roman"
+        })
+}
+
 /// Numeric boundaries independently observed beside a fixed Japanese face.
 /// The original Aptos metrics are shared with the independently captured
 /// Latin-letter boundaries. Mac policy remains separate.
@@ -1346,7 +1681,9 @@ pub(crate) fn word_windows_numeric_auto_space_metrics(descriptor: &str) -> Optio
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
     }
-    if matches!(family, "Arial" | "Calibri") {
+    // Times New Roman digits leave half their face's average width before
+    // MS Mincho kana, as its letters do: `1あ` at 12pt is 8.4pt apart.
+    if matches!(family, "Arial" | "Calibri" | "Times New Roman") {
         return word_windows_latin_auto_space_metrics(descriptor, false);
     }
     // Original Word 16.0.19127.20936 controls use the Aptos 2.01
@@ -4094,7 +4431,7 @@ fn word_latin_font_vertical_units(
         "Cambria Math" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1946.0, 455.0))
         }
-        "Arial" => Some((1921.0, 434.0)),
+        "Arial" => Some((1854.0 + external_leading(67.0), 434.0)),
         // Word for Mac includes Geeza Pro's 300 units of hhea leading in
         // the ascent. Normalize the 2212-unit em to the table's 2048 units.
         "Geeza Pro" if word_layout_platform() == WordLayoutPlatform::Mac => {
@@ -4141,12 +4478,13 @@ fn word_latin_font_vertical_units(
         "Thonburi" if word_layout_platform() == WordLayoutPlatform::Windows => {
             Some((2210.0, 514.0))
         }
-        "Times New Roman" => Some((1912.0, 443.0)),
+        "Times New Roman" => Some((1825.0 + external_leading(87.0), 443.0)),
         "Century" => Some((2019.0, 443.0)),
         // All four original Windows Word Bookman XPS faces retain this hhea
         // box. Keep Mac's existing host-measured line metrics unchanged.
         "Bookman Old Style" if word_layout_platform() == WordLayoutPlatform::Windows => {
-            Some((1929.0, 475.0))
+            // Its usWin box is 1831/473 with 100 units of external leading.
+            Some((1829.0 + external_leading(100.0), 475.0))
         }
         // Unchanged Word Mac Noto PDF: hhea 2189/-600, no gap, 2048 upem.
         "Noto Sans" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2189.0, 600.0)),
@@ -4226,10 +4564,10 @@ fn word_windows_alignment_font_units(family: &str) -> Option<(f64, f64, f64)> {
     let family = family.trim().trim_matches(['\'', '"']);
     // Windows ascent, descent, and external leading in 2048 font units.
     Some(match family.to_ascii_lowercase().as_str() {
-        "arial" => (1854.0, 434.0, 67.0),
+        "arial" => (1854.0, 434.0, external_leading(67.0)),
         "calibri" | "calibri light" => (1950.0, 550.0, 0.0),
         "cambria" => (1946.0, 455.0, 0.0),
-        "times new roman" => (1825.0, 443.0, 87.0),
+        "times new roman" => (1825.0, 443.0, external_leading(87.0)),
         _ => return None,
     })
 }
@@ -4680,17 +5018,50 @@ pub fn word_paragraph_invisible_border_padding_pt(edge: Option<&BorderEdge>) -> 
 
 /// Painted width of a paragraph border, excluding its spacing.
 pub fn word_paragraph_border_width_pt(edge: &BorderEdge) -> f32 {
-    if word_layout_platform() == WordLayoutPlatform::Windows
-        && edge
-            .val
-            .as_deref()
-            .is_some_and(|value| value.eq_ignore_ascii_case("double"))
-    {
-        // The authored width applies to each stroke and to the gap.
-        edge.size_eighths
-            .map_or(0.0, |size| 3.0 * size.max(2) as f32 / 8.0)
-    } else {
-        edge.size_eighths.unwrap_or(0) as f32 / 8.0
+    if word_layout_platform() != WordLayoutPlatform::Windows {
+        return edge.size_eighths.unwrap_or(0) as f32 / 8.0;
+    }
+    let Some(size) = edge.size_eighths else {
+        return 0.0;
+    };
+    let rule = size.max(2) as f32 / 8.0;
+    match edge.val.as_deref() {
+        None | Some("single") => rule,
+        Some(value) => crate::border_styles::BorderLineStyle::parse(value).map_or(rule, |style| {
+            word_windows_paragraph_border_band_pt(style, rule)
+        }),
+    }
+}
+
+/// How thick Word for Windows 16.0.19127 draws a paragraph border of authored
+/// width `rule` (pt), measured for every style at `w:sz` 2 to 48. The thin
+/// rules and gaps of the small- and large-gap families have fixed widths; the
+/// other families repeat the authored one.
+fn word_windows_paragraph_border_band_pt(
+    style: crate::border_styles::BorderLineStyle,
+    rule: f32,
+) -> f32 {
+    use crate::border_styles::BorderLineStyle::*;
+    match style {
+        Single | Thick | Dashed | DashSmallGap | Dotted | DotDash | DotDotDash | Outset | Inset => {
+            rule
+        }
+        Double | ThinThickThinMediumGap => 3.0 * rule,
+        Triple => 5.0 * rule,
+        ThinThickMediumGap | ThickThinMediumGap => 2.0 * rule,
+        ThinThickSmallGap | ThickThinSmallGap => rule + 1.5,
+        ThinThickThinSmallGap => rule + 3.0,
+        ThinThickLargeGap | ThickThinLargeGap => rule + 2.25,
+        ThinThickThinLargeGap => 2.0 * rule + 3.0,
+        // The edges of the 3-D styles double from 3pt on (3.75pt at 2.25pt,
+        // 6pt at 3pt).
+        ThreeDEmboss | ThreeDEngrave if rule < 3.0 => rule + 1.5,
+        ThreeDEmboss | ThreeDEngrave => rule + 3.0,
+        DashDotStroked => 3.0,
+        // Only the 1.5pt wave is drawn heavier.
+        Wave if rule == 1.5 => 3.75,
+        Wave => 3.0,
+        DoubleWave => 5.25,
     }
 }
 
@@ -5479,6 +5850,85 @@ mod monospace_tests;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn windows_tab_leader_pitch_matches_word_captures() {
+        // Printer dots between leader glyphs in Word's print layout.
+        let dots = |px: f64| (px / 0.16).round();
+        for (size, natural_em, expected) in [
+            (7.0, 0.25, 15.0),
+            (9.0, 0.25, 19.0),
+            (11.0, 0.25, 23.0),
+            (12.0, 0.5, 50.0),
+            (14.5, 0.25, 30.0),
+            (22.0, 0.5, 92.0),
+        ] {
+            let descriptor = format!("{size}pt 'Times New Roman'");
+            let natural = natural_em * size * 96.0 / 72.0;
+            let advance =
+                super::word_windows_measured_tab_leader_advance_px(&descriptor, ".", natural)
+                    .unwrap();
+            assert_eq!(dots(advance), expected, "{size}");
+        }
+        let hyphen = |descriptor: &str| {
+            let natural = 11.0 * 96.0 / 72.0 * 682.0 / 2048.0;
+            dots(
+                super::word_windows_measured_tab_leader_advance_px(descriptor, "-", natural)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(hyphen("11pt 'Times New Roman'"), 30.0);
+        assert_eq!(hyphen("bold 11pt 'Times New Roman'"), 31.0);
+        // `w:w` scales whole dots; `w:spacing` adds its own rounded advance.
+        for (base, scale, spacing_pt, expected) in [
+            (25.0, 1.5, 0.0, 38.0),
+            (33.0, 0.8, 0.0, 26.0),
+            (33.0, 1.5, 0.0, 50.0),
+            (25.0, 1.0, 1.0, 33.0),
+            (50.0, 1.0, -0.5, 46.0),
+            (33.0, 1.0, 0.35, 36.0),
+        ] {
+            let advance = super::word_windows_styled_tab_leader_advance_px(
+                base * 0.16,
+                scale,
+                spacing_pt * 96.0 / 72.0,
+            );
+            assert_eq!(dots(advance), expected);
+        }
+    }
+
+    /// Word for Windows 16.0.19127.20936: `noLeading` sets Times New Roman
+    /// 2268/2048 em apart instead of 2355/2048 and Arial 2288/2048, but only
+    /// before compatibility mode 15.
+    #[test]
+    fn windows_no_leading_drops_the_external_leading_of_latin_lines() {
+        use super::*;
+        let previous = word_layout_platform();
+        let switch = |name: &str| jade_docx_reader::settings::CompatOptions {
+            options: vec![(name.into(), true)],
+            ..Default::default()
+        };
+        let line = |face: &str, name: &str, mode| {
+            set_document_external_leading(&switch(name), mode);
+            let (ascent, descent) = word_latin_font_vertical_units(face, None).expect(face);
+            ascent + descent
+        };
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for (face, with, without) in [
+            ("Times New Roman", 2355.0, 2268.0),
+            ("Arial", 2355.0, 2288.0),
+            ("Bookman Old Style", 2404.0, 2304.0),
+            ("Courier New", 2320.0, 2320.0),
+        ] {
+            assert_eq!(line(face, "noLeading", Some(14)), without, "{face}");
+            assert_eq!(line(face, "noLeading", None), without, "{face}");
+            assert_eq!(line(face, "noLeading", Some(15)), with, "{face}");
+            assert_eq!(line(face, "otherOption", Some(14)), with, "{face}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(line("Times New Roman", "noLeading", Some(14)), 2355.0);
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
     fn windows_control_line_box_preserves_platform_and_regular_face_boundaries() {
         use super::*;
         let previous = word_layout_platform();
@@ -5944,6 +6394,52 @@ mod tests {
         set_word_layout_platform(previous);
     }
 
+    /// Word 16.0.19127.20936 for Windows, single-letter lines at 8pt to 20pt:
+    /// the advances of a `w:w` run in 2048ths of the em.
+    #[test]
+    fn windows_scaled_advance_is_a_whole_unit_of_the_scaled_average_width() {
+        use super::*;
+        let units = |descriptor: &str, advance: f64, percent: f64| {
+            let em = font_em_px(descriptor).unwrap();
+            word_windows_scaled_advance_px(descriptor, advance * em / 2048.0, percent / 100.0)
+                .map(|px| px / em * 2048.0)
+        };
+        let times = "12.00pt 'Times New Roman'";
+        // n, i and m of Times New Roman (average 821).
+        for (percent, expected) in [
+            (33.0, [337.0, 187.0, 524.0]),
+            (50.0, [511.0, 284.0, 796.0]),
+            (80.0, [818.0, 455.0, 1273.0]),
+            (150.0, [1535.0, 853.0, 2389.0]),
+        ] {
+            for (advance, expected) in [1024.0, 569.0, 1593.0].into_iter().zip(expected) {
+                let actual = units(times, advance, percent).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "{percent}% {advance}: {actual}"
+                );
+            }
+        }
+        // The same fraction of the em at every size.
+        let actual = units("8.00pt 'Times New Roman'", 1024.0, 50.0).unwrap();
+        assert!((actual - 511.0).abs() < 1e-6);
+        // Arial (average 904): half units round up.
+        for (advance, expected) in [(1139.0, 570.0), (455.0, 228.0), (1706.0, 853.0)] {
+            let actual = units("12.00pt Arial", advance, 50.0).unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{advance}: {actual}");
+        }
+        assert!((units("12.00pt Arial", 1139.0, 33.0).unwrap() - 375.0).abs() < 1e-6);
+        // Courier New: every advance is the average, 1229 units.
+        for (percent, expected) in [(33.0, 405.0), (50.0, 614.0), (80.0, 983.0)] {
+            let actual = units("12.00pt 'Courier New'", 1229.0, percent).unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{percent}%: {actual}");
+        }
+        // A fitted width is not a whole percentage; an unknown face keeps
+        // the exact scale.
+        assert_eq!(units(times, 1024.0, 49.995), None);
+        assert_eq!(units("12.00pt Unknown Face", 1024.0, 50.0), None);
+    }
+
     #[test]
     fn windows_latin_word_space_policy_preserves_mac_and_unknown_faces() {
         use super::*;
@@ -6015,6 +6511,75 @@ mod tests {
         assert_eq!(
             word_shifted_script_size_pt(20.0, "Unknown Test Face"),
             20.0 * 0.66
+        );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_times_and_courier_scripts_follow_their_word_sweeps() {
+        use super::*;
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // (family, size, bold, italic, script size, raise, drop) in points.
+        for (family, size, bold, italic, script, raise, drop) in [
+            (
+                "Times New Roman",
+                12.0_f32,
+                false,
+                false,
+                8.0_f32,
+                4.5_f32,
+                1.0_f32,
+            ),
+            (
+                "'Times New Roman', serif",
+                12.0,
+                false,
+                false,
+                8.0,
+                4.5,
+                1.0,
+            ),
+            ("Times New Roman", 6.0, false, false, 4.0, 2.0, 0.5),
+            ("Times New Roman", 10.0, false, false, 6.5, 3.5, 1.0),
+            ("Times New Roman", 12.0, true, false, 8.0, 4.0, 0.5),
+            ("Times New Roman", 11.0, false, true, 7.0, 4.5, 1.0),
+            ("Times New Roman", 30.0, true, true, 19.5, 11.0, 2.5),
+            ("Courier New", 12.0, false, false, 8.0, 3.0, 1.0),
+            ("Courier New", 10.0, true, false, 6.5, 2.5, 1.0),
+            ("Courier New", 30.0, false, true, 19.5, 8.0, 2.5),
+        ] {
+            assert_eq!(
+                word_shifted_script_size_pt(size, family),
+                script,
+                "{family} {size}"
+            );
+            for (superscript, expected) in [(true, raise), (false, drop)] {
+                assert_eq!(
+                    word_script_baseline_offset_for_style_pt(
+                        size,
+                        family,
+                        superscript,
+                        bold,
+                        italic
+                    ),
+                    expected,
+                    "{family} {size} bold {bold} italic {italic} superscript {superscript}"
+                );
+            }
+            assert!(word_ignores_script_shift_for_line_height(family));
+        }
+        // Outside the sweep the Windows fallback remains.
+        assert_eq!(
+            word_shifted_script_size_pt(40.0, "Times New Roman"),
+            40.0 * 0.66
+        );
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(word_shifted_script_size_pt(12.0, "Times New Roman"), 8.0);
+        assert_eq!(
+            word_script_baseline_offset_pt(12.0, "Times New Roman", true),
+            ((12.0_f64 * f64::from(WINDOWS_SUPERSCRIPT_RAISE_EM) * 2.0 + 1e-6).round() / 2.0)
+                as f32
         );
         set_word_layout_platform(previous);
     }
@@ -6864,6 +7429,27 @@ mod tests {
     }
 
     #[test]
+    fn windows_body_before_spacing_is_omitted_at_a_flow_start_unless_retained() {
+        // Word 16.0.19127.20936: a 24pt-before paragraph that a full page
+        // moves to page 2 sits at the top margin; the first paragraph of a
+        // section and the text after a paragraph's own leading page break
+        // sit 24pt below it.
+        assert_eq!(
+            resolve_windows_body_paragraph_spacing_before(32.0, 0.0, true, false),
+            0.0
+        );
+        assert_eq!(
+            resolve_windows_body_paragraph_spacing_before(32.0, 0.0, true, true),
+            32.0
+        );
+        // Below other content the gap collapses against the preceding after.
+        assert_eq!(
+            resolve_windows_body_paragraph_spacing_before(32.0, 8.0, false, false),
+            24.0
+        );
+    }
+
+    #[test]
     fn mac_body_before_spacing_preserves_section_and_inline_break_contracts() {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(
@@ -6887,6 +7473,42 @@ mod tests {
             resolve_body_paragraph_spacing_before(32.0, 8.0, true, false, false),
             24.0
         );
+    }
+
+    #[test]
+    fn windows_grid_multiplies_the_pitch_instead_of_the_font_box() {
+        let previous = word_layout_platform();
+        let grid = doc_grid("lines", Some(15.6), None);
+        let px = |pt: f64| pt * 96.0 / 72.0;
+        let sizing = |line: f32| {
+            let spacing = Spacing {
+                line: Some(line),
+                line_rule: Some("auto".into()),
+                ..Spacing::default()
+            };
+            WordGridLineSizing::new(Some(&spacing), true, Some(&grid), Some(648.0), 12.0).unwrap()
+        };
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // 12pt Times New Roman is 13.8pt and 24pt is 27.6pt.
+        for (line, single_pt, expected_pt) in [
+            (1.0, 13.8, 15.6),
+            (1.15, 13.8, 17.94),
+            (1.5, 13.8, 23.4),
+            (2.0, 13.8, 31.2),
+            (0.8, 13.8, 15.6),
+            (1.5, 27.6, 31.2),
+            (1.15, 27.6, 31.2),
+        ] {
+            let actual = sizing(line).line_height_px(Some(px(single_pt)), 40.0);
+            assert!(
+                (actual - px(expected_pt)).abs() < 1e-4,
+                "{line} x {single_pt}: {actual}"
+            );
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = sizing(1.5).line_height_px(Some(px(13.8)), 40.0);
+        assert!((mac - px(31.2)).abs() < 1e-4, "{mac}");
+        set_word_layout_platform(previous);
     }
 
     #[test]
@@ -8517,6 +9139,46 @@ mod tests {
             word_font_vertical_metrics_px("13pt 'Aptos Display'"),
             Some(canonical)
         );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_paragraph_borders_are_as_thick_as_their_compound_rules() {
+        use super::*;
+        let previous = word_layout_platform();
+        let width = |style: &str, size| {
+            word_paragraph_border_width_pt(&BorderEdge {
+                val: Some(style.into()),
+                size_eighths: Some(size),
+                ..Default::default()
+            })
+        };
+        // Thickness (pt) at w:sz 8 and 24 in Word 16.0.19127.
+        let styles = [
+            ("single", 1.0, 3.0),
+            ("dashed", 1.0, 3.0),
+            ("double", 3.0, 9.0),
+            ("triple", 5.0, 15.0),
+            ("thinThickSmallGap", 2.5, 4.5),
+            ("thickThinMediumGap", 2.0, 6.0),
+            ("thinThickLargeGap", 3.25, 5.25),
+            ("thinThickThinSmallGap", 4.0, 6.0),
+            ("thinThickThinLargeGap", 5.0, 9.0),
+            ("threeDEmboss", 2.5, 6.0),
+            ("wave", 3.0, 3.0),
+            ("doubleWave", 5.25, 5.25),
+            ("dashDotStroked", 3.0, 3.0),
+            ("inset", 1.0, 3.0),
+        ];
+        for (style, thin, wide) in styles {
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            assert_eq!((width(style, 8), width(style, 24)), (thin, wide), "{style}");
+            set_word_layout_platform(WordLayoutPlatform::Mac);
+            assert_eq!((width(style, 8), width(style, 24)), (1.0, 3.0), "{style}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(width("wave", 12), 3.75);
+        assert_eq!(width("single", 1), 0.25);
         set_word_layout_platform(previous);
     }
 }
