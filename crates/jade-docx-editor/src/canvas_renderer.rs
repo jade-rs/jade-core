@@ -571,6 +571,8 @@ mod border_styles;
 mod break_clear;
 #[cfg(test)]
 mod break_clear_tests;
+#[cfg(test)]
+mod cell_float_wrap_tests;
 mod column_balance;
 #[cfg(test)]
 mod compat_tests;

@@ -22,6 +22,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use wasm_bindgen::JsValue;
 
+mod cell_float_wrap;
+use cell_float_wrap::{place_lines_in_lanes, CellFloatWrap};
+
 /// Default font descriptor used while rendering table text onto the canvas.
 const TABLE_FONT: &str = "12pt 'Times New Roman', serif";
 thread_local! {
@@ -298,6 +301,10 @@ struct LineLayout {
     min_advance: f64,
     /// Positive when Word uses a shorter line box for an isolated join control.
     shorter_line_advance: f64,
+    /// How far the line starts below the end of the one before it: past a
+    /// drawing that leaves no room beside it, or back up (negative) when both
+    /// are parts of one line that a drawing interrupts.
+    offset_before: f64,
     /// Automatic hyphenation ended the line with a hyphen this wide, already
     /// part of its last glyph's advance (as in body paragraphs).
     hyphen: Option<f64>,
@@ -720,11 +727,20 @@ impl CellParagraph {
 
     /// The height of `lines` laid out in this paragraph.
     fn lines_height(&self, lines: &[LineLayout]) -> f64 {
-        lines.iter().map(|line| self.line_advance(line)).sum()
+        lines
+            .iter()
+            .map(|line| line.offset_before + self.line_advance(line))
+            .sum()
     }
 
     fn fragment(&self, range: Range<usize>, segment_start: usize) -> Self {
-        let lines = self.lines[range.clone()].to_vec();
+        let mut lines = self.lines[range.clone()].to_vec();
+        if segment_start > self.segment_start {
+            // The drawing it cleared stays with the earlier fragment.
+            if let Some(line) = lines.first_mut() {
+                line.offset_before = 0.0;
+            }
+        }
         let height = self.lines_height(&lines);
         Self {
             text: self.text.clone(),
@@ -2751,7 +2767,9 @@ fn align_table_wrapped_lines(lines: &mut [WrappedLine], max_width: f64, style: &
                 continue;
             }
             lines[index].justify_word_spaces_to_width_with(
-                (max_width - style.line_indent(index) - style.right_indent).max(1.0),
+                (style.line_base_width(max_width - style.right_indent, index)
+                    - style.line_indent(index))
+                .max(1.0),
                 style,
             );
         }
@@ -4986,7 +5004,9 @@ where
                             + match &block.kind {
                                 CellBlockKind::Paragraph(paragraph) => {
                                     paragraph.lines.first().map_or(block.height, |line| {
-                                        paragraph.spacing_before + paragraph.line_advance(line)
+                                        paragraph.spacing_before
+                                            + line.offset_before
+                                            + paragraph.line_advance(line)
                                     })
                                 }
                                 _ => block.height,
@@ -7050,7 +7070,7 @@ where
                     } else {
                         for (line_index, line) in paragraph.lines.iter().enumerate() {
                             let line_height = paragraph.line_advance(line);
-                            let line_top = text_y;
+                            let line_top = text_y + line.offset_before;
                             let text_x = paragraph.line_start_x(
                                 line,
                                 x_start + pad_left,
@@ -7238,7 +7258,7 @@ where
                             }
                             self.last_line_baseline = baseline;
 
-                            text_y += line_height;
+                            text_y = line_top + line_height;
                         }
                     }
 
@@ -8433,7 +8453,7 @@ where
                 let capture_paragraph = self.auxiliary_story_debug_lines.len();
                 for (line_index, line) in paragraph.lines.iter().enumerate() {
                     let line_height = paragraph.line_advance(line);
-                    let line_top = text_y;
+                    let line_top = text_y + line.offset_before;
                     let text_x = paragraph.line_start_x(
                         line,
                         x_start + pad_left,
@@ -8652,7 +8672,7 @@ where
                             }
                         }
                     }
-                    text_y += line_height;
+                    text_y = line_top + line_height;
                 }
             }
             block_top += block.height;
@@ -9638,6 +9658,7 @@ where
         for line in paragraph.lines.iter() {
             let height = paragraph.line_advance(line);
             let band_width = (width - line.left_inset - line.right_inset).max(0.0);
+            y += line.offset_before;
             painter.fill_rect(x + line.left_inset, y, band_width, height);
             y += height;
         }
@@ -10499,6 +10520,7 @@ where
                 tab_leaders: None,
                 min_advance: 0.0,
                 shorter_line_advance: 0.0,
+                offset_before: 0.0,
                 left_inset: 0.0,
                 right_inset: 0.0,
                 text: String::new(),
@@ -17846,7 +17868,7 @@ fn split_cell_paragraph(
         .iter()
         .enumerate()
         .take_while(|(index, line)| {
-            used += paragraph.line_advance(line);
+            used += line.offset_before + paragraph.line_advance(line);
             if keep_after_spacing && *index + 1 == paragraph.lines.len() {
                 used += paragraph.spacing_after;
             }
@@ -17894,6 +17916,15 @@ fn split_cell_paragraph(
             WidowOrphanDecision::BreakBeforeLine(line) => fits = line,
             WidowOrphanDecision::FlowNormally => {}
         }
+    }
+    // The parts of a line on both sides of a drawing stay together.
+    while fits > 0
+        && paragraph
+            .lines
+            .get(fits)
+            .is_some_and(|line| line.offset_before < 0.0)
+    {
+        fits -= 1;
     }
     if fits == 0 || fits >= paragraph.lines.len() {
         return None;
@@ -21003,6 +21034,8 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                 config.cell_contextual_spacing.keeps_all,
             );
             let mut previous_after = 0.0_f64;
+            let mut float_wrap =
+                CellFloatWrap::new(cell.text_direction.is_none(), available_width, &padding);
             for (block_index, block) in cell.blocks.iter().enumerate() {
                 if contains_only_hidden_end_marker && matches!(block, BodyElement::Paragraph(_)) {
                     continue;
@@ -21227,12 +21260,98 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 target_height,
                             );
                         }
+                        let line_height_points = (paragraph_line_height * 0.75) as f32;
+                        let horizontal = cell
+                            .text_direction
+                            .is_none_or(|direction| matches!(direction, TextDirection::LrTbV));
+                        let uses_paragraph_spacing = horizontal
+                            || cell
+                                .text_direction
+                                .is_some_and(direction_requires_vertical_stack);
+                        let before = if !uses_paragraph_spacing
+                            || suppress_before.contains(&block_index)
+                            || config.cell_contextual_spacing.drops_before(paragraph)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_before_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                config.spacing_grid_pitch_pt,
+                            )
+                        };
+                        let after = if !uses_paragraph_spacing
+                            || suppress_after.contains(&block_index)
+                            || config.cell_contextual_spacing.drops_after(paragraph)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                config.spacing_grid_pitch_pt,
+                            )
+                        };
+                        // Adjacent paragraph margins collapse to their maximum;
+                        // the preceding block has already reserved its after space.
+                        let mut spacing_before =
+                            jade_docx_layout::line_metrics::collapsed_spacing_before(
+                                before,
+                                previous_after,
+                            ) + numbering.map_or(0.0, |numbering| numbering.tall_label_extra);
+                        let mut spacing_after = after;
+                        if let Some(borders) = paragraph
+                            .properties
+                            .as_ref()
+                            .and_then(|properties| properties.borders.as_ref())
+                            .filter(|_| horizontal)
+                        {
+                            let shares_previous =
+                                block_index.checked_sub(1).is_some_and(|previous| {
+                                    super::paragraph_border_box_continues_at(&cell.blocks, previous)
+                                });
+                            if !shares_previous {
+                                spacing_before += points_to_px(
+                                    super::word_paragraph_border_extent_pt(borders.top.as_ref()),
+                                );
+                            }
+                            let shares_next =
+                                super::paragraph_border_box_continues_at(&cell.blocks, block_index);
+                            let bottom = if shares_next {
+                                super::word_paragraph_between_border_extent_pt(
+                                    borders.between.as_ref(),
+                                )
+                            } else {
+                                super::word_paragraph_border_extent_pt(borders.bottom.as_ref())
+                            };
+                            spacing_after += points_to_px(bottom);
+                        }
+                        previous_after = after;
+                        let lane_width =
+                            available_width - left_inset - paragraph_style.right_indent;
+                        if !fit_text {
+                            let text_top = blocks.iter().map(|block| block.height).sum::<f64>()
+                                + spacing_before;
+                            float_wrap.anchor(
+                                &floats.objects,
+                                text_top,
+                                paragraph_line_height,
+                                paragraph_style.east_asian_rules.compatibility_mode,
+                            );
+                            paragraph_style.float_line_segments = float_wrap.segments(
+                                text_top,
+                                paragraph_line_height,
+                                left_inset,
+                                left_inset + lane_width,
+                            );
+                        }
                         // Autofit measures with a plain `ParagraphStyle`; its
                         // layout is only reusable while the cell paragraph
                         // adds no East Asian rules (auto-spacing, kinsoku) or
                         // Word font line box of its own.
                         let reusable_natural_layout = (numbering.is_none()
                             && !fit_text
+                            && paragraph_style.float_line_segments.is_empty()
                             && cell.text_direction.is_none()
                             && !paragraph_style.doc_grid_snap_to_chars
                             && !paragraph_style.enable_line_break_rules
@@ -21320,6 +21439,11 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 line.left_inset += left_inset;
                             }
                         }
+                        place_lines_in_lanes(
+                            &mut cell_paragraph,
+                            &paragraph_style.float_line_segments,
+                            lane_width,
+                        );
                         cell_paragraph.background = paragraph
                             .properties
                             .as_ref()
@@ -21345,73 +21469,8 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             cell.text_direction,
                             config.word_mac_bidi_alignment,
                         );
-                        let line_height_points = (paragraph_line_height * 0.75) as f32;
-                        let horizontal = cell
-                            .text_direction
-                            .is_none_or(|direction| matches!(direction, TextDirection::LrTbV));
-                        let uses_paragraph_spacing = horizontal
-                            || cell
-                                .text_direction
-                                .is_some_and(direction_requires_vertical_stack);
-                        let before = if !uses_paragraph_spacing
-                            || suppress_before.contains(&block_index)
-                            || config.cell_contextual_spacing.drops_before(paragraph)
-                        {
-                            0.0
-                        } else {
-                            jade_docx_layout::text_extract::spacing_before_px_on_grid(
-                                paragraph,
-                                line_height_points,
-                                config.spacing_grid_pitch_pt,
-                            )
-                        };
-                        let after = if !uses_paragraph_spacing
-                            || suppress_after.contains(&block_index)
-                            || config.cell_contextual_spacing.drops_after(paragraph)
-                        {
-                            0.0
-                        } else {
-                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
-                                paragraph,
-                                line_height_points,
-                                config.spacing_grid_pitch_pt,
-                            )
-                        };
-                        // Adjacent paragraph margins collapse to their maximum;
-                        // the preceding block has already reserved its after space.
-                        cell_paragraph.spacing_before =
-                            jade_docx_layout::line_metrics::collapsed_spacing_before(
-                                before,
-                                previous_after,
-                            ) + numbering.map_or(0.0, |numbering| numbering.tall_label_extra);
-                        cell_paragraph.spacing_after = after;
-                        if let Some(borders) = paragraph
-                            .properties
-                            .as_ref()
-                            .and_then(|properties| properties.borders.as_ref())
-                            .filter(|_| horizontal)
-                        {
-                            let shares_previous =
-                                block_index.checked_sub(1).is_some_and(|previous| {
-                                    super::paragraph_border_box_continues_at(&cell.blocks, previous)
-                                });
-                            if !shares_previous {
-                                cell_paragraph.spacing_before += points_to_px(
-                                    super::word_paragraph_border_extent_pt(borders.top.as_ref()),
-                                );
-                            }
-                            let shares_next =
-                                super::paragraph_border_box_continues_at(&cell.blocks, block_index);
-                            let bottom = if shares_next {
-                                super::word_paragraph_between_border_extent_pt(
-                                    borders.between.as_ref(),
-                                )
-                            } else {
-                                super::word_paragraph_border_extent_pt(borders.bottom.as_ref())
-                            };
-                            cell_paragraph.spacing_after += points_to_px(bottom);
-                        }
-                        previous_after = after;
+                        cell_paragraph.spacing_before = spacing_before;
+                        cell_paragraph.spacing_after = spacing_after;
                         // Preserve the shared empty-line geometry and formatting
                         // for caret/selection, but do not grow the cell for its
                         // mandatory marker after a nested table.
@@ -21506,6 +21565,11 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         });
                     }
                 }
+            }
+
+            let text_bottom = blocks.iter().map(|block| block.height).sum::<f64>();
+            if let Some(last) = blocks.last_mut() {
+                last.height += (float_wrap.bottom() - text_bottom).max(0.0);
             }
 
             if blocks.is_empty() && !contains_only_hidden_end_marker {
@@ -23580,6 +23644,7 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
         text_alignment_shifts: Vec::new(),
         min_advance,
         shorter_line_advance: 0.0,
+        offset_before: 0.0,
     }
 }
 
@@ -24493,6 +24558,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            offset_before: 0.0,
             left_inset: paragraph_style.line_indent(0),
             right_inset: paragraph_style.right_indent,
             text: String::new(),
@@ -24563,6 +24629,7 @@ fn empty_cell_paragraph(line_height: f64) -> CellParagraph {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
             text: String::new(),
@@ -24728,7 +24795,7 @@ fn parse_length_to_px(value: &str) -> Option<f64> {
 /// coordinates: Word lays an object with `layoutInCell` out in its cell, so
 /// `page` is the cell, `margin`/`column` its content box, and `paragraph`/
 /// `line` the anchor paragraph and line in the cell.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CellAnchorFrame {
     cell_left: f64,
     cell_width: f64,
@@ -24905,7 +24972,9 @@ where
                 frame.line_top = text_top;
                 frame.line_height = paragraph.line_height;
                 if let Some(index) = cell_anchor_line_index(&paragraph.lines, object.offset) {
-                    frame.line_top = text_top + paragraph.lines_height(&paragraph.lines[..index]);
+                    frame.line_top = text_top
+                        + paragraph.lines_height(&paragraph.lines[..index])
+                        + paragraph.lines[index].offset_before;
                     frame.line_height = paragraph.line_advance(&paragraph.lines[index]);
                 }
                 CellFloatPlacement {
@@ -29563,6 +29632,7 @@ mod tests {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
             text: "ab".to_string(),
@@ -29605,6 +29675,7 @@ mod tests {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            offset_before: 0.0,
             text: "AB ".into(),
             visual_width: 23.0,
             left_inset: 0.0,
@@ -29680,6 +29751,7 @@ mod tests {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
             text: "ab".to_string(),
