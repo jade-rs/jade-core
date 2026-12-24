@@ -22174,6 +22174,13 @@ where
             )?;
         }
 
+        if self.pageless_mode {
+            // Paragraphs replayed from the cache advance the flow without
+            // asking for space, and the pass began with an empty canvas.
+            self.host
+                .ensure_pageless_height(self.current_y, self.margin_bottom)?;
+        }
+
         // Whether this walk reached the end of the document. The stable-edit
         // path below sets `last_layout_complete` back to what the pass before
         // it reached, which says nothing about this walk.
@@ -58706,6 +58713,7 @@ mod tests {
     mod note_seek_tests;
     mod numbering_snapshot_histories;
     mod numbering_width_histories;
+    mod pageless_height;
     mod paragraph_render_hash_tests;
     mod revision_snapshot_histories;
     mod run_flag_histories;
@@ -60177,6 +60185,8 @@ mod tests {
         cursor: usize,
         pages: Vec<jade_painter::recording::RecordingPainter>,
         device_pixel_ratio: f64,
+        /// The logical height a pageless pass asked for.
+        pageless_height: Option<f64>,
     }
 
     impl PerPageRecordingHost {
@@ -60189,6 +60199,7 @@ mod tests {
                     cursor: 0,
                     pages: pages.clone(),
                     device_pixel_ratio: 1.0,
+                    pageless_height: None,
                 },
                 pages,
             )
@@ -60219,15 +60230,17 @@ mod tests {
             &mut self,
             _width: f64,
             _height: f64,
-            _pageless: bool,
-            _margin_top: f64,
+            pageless: bool,
+            margin_top: f64,
         ) -> Result<(), JsValue> {
+            self.pageless_height = pageless.then_some(margin_top);
             Ok(())
         }
         fn clear(&mut self, _page_width: f64, _pageless: bool, _full: f64) -> Result<(), JsValue> {
             Ok(())
         }
-        fn ensure_pageless_height(&mut self, _h: f64, _mb: f64) -> Result<(), JsValue> {
+        fn ensure_pageless_height(&mut self, h: f64, mb: f64) -> Result<(), JsValue> {
+            self.pageless_height = self.pageless_height.map(|height| height.max(h + mb));
             Ok(())
         }
         fn start_new_page(&mut self, _w: f64, _h: f64, _mt: f64) -> Result<(), JsValue> {
@@ -60238,7 +60251,7 @@ mod tests {
             value
         }
         fn canvas_css_size(&self) -> (f64, f64) {
-            (600.0, 800.0)
+            (600.0, self.pageless_height.unwrap_or(800.0))
         }
         fn page_count(&self) -> usize {
             self.pages.len()
