@@ -2723,6 +2723,16 @@ impl DeleteTextRunCommand {
                 .model_to_rendered_text_position(TextPosition::new(paragraph, model))
                 .offset
         };
+        // A picture beside the caret shares its model offset: keep the side.
+        let beside = |model: usize, rendered: usize| {
+            ctx.document
+                .model_to_rendered_text_position_beside_objects(
+                    TextPosition::new(paragraph, model),
+                    rendered,
+                )
+                .offset
+        };
+        let caret = offset;
         let offset = ctx
             .document
             .rendered_to_model_text_position(TextPosition::new(paragraph, offset))
@@ -2741,7 +2751,11 @@ impl DeleteTextRunCommand {
                     start = at;
                     characters += 1;
                 }
-                (characters > 0).then_some((rendered(start), rendered(offset), characters))
+                (characters > 0).then_some((
+                    beside(start, caret.saturating_sub(offset - start)),
+                    beside(offset, caret),
+                    characters,
+                ))
             }
             DeleteDirection::Forward => {
                 let mut end = offset;
@@ -2756,7 +2770,7 @@ impl DeleteTextRunCommand {
                     end = offset + at + character.len_utf8();
                     characters += 1;
                 }
-                (characters > 0).then_some((rendered(offset), rendered(end), characters))
+                (characters > 0).then_some((beside(offset, caret), rendered(end), characters))
             }
         }
     }
@@ -5334,21 +5348,36 @@ mod tests {
             ),
             (caret(6), DeleteDirection::Backward, 5, "HelloWorld"),
         ] {
-            let mut document =
-                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
-            let mut selection = Some(range);
-            CommandExecutor::new()
-                .execute(
-                    Box::new(DeleteTextCommand::new(range, direction)),
-                    &mut CommandContext::new(&mut document, &mut selection),
-                )
-                .unwrap();
-            let runs = &document.paragraph(0).unwrap().runs;
-            assert_eq!(
-                runs.iter().map(|run| run.text.as_str()).collect::<String>(),
-                text
-            );
-            assert_eq!(selection.unwrap().focus, at(expected), "{range:?}");
+            // A key press reaches the document as a run of one character.
+            for as_run in [false, true] {
+                if as_run && !range.is_collapsed() {
+                    continue;
+                }
+                let mut document =
+                    executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+                let mut selection = Some(range);
+                let command: Box<dyn Command> = if as_run {
+                    Box::new(DeleteTextRunCommand::new(range, direction, 1))
+                } else {
+                    Box::new(DeleteTextCommand::new(range, direction))
+                };
+                CommandExecutor::new()
+                    .execute(
+                        command,
+                        &mut CommandContext::new(&mut document, &mut selection),
+                    )
+                    .unwrap();
+                let runs = &document.paragraph(0).unwrap().runs;
+                assert_eq!(
+                    runs.iter().map(|run| run.text.as_str()).collect::<String>(),
+                    text
+                );
+                assert_eq!(
+                    selection.unwrap().focus,
+                    at(expected),
+                    "{range:?}, as a run: {as_run}"
+                );
+            }
         }
     }
 
