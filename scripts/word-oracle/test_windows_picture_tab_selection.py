@@ -465,6 +465,22 @@ class PictureTabSelectionTests(unittest.TestCase):
                     )
                 capture.assert_not_called()
 
+    def test_parallel_shares_cover_each_capture_once(self):
+        fixtures = [30, 1, 8, 8, 1635, 9, 8, 102, 8]
+        shares = [oracle.CaptureShare(index, 4) for index in range(4)]
+        owners = [[share.index for share in shares if share.takes(size)] for size in fixtures]
+        self.assertTrue(all(len(owner) == 1 for owner in owners), owners)
+        reports = [{'seen': share.seen, 'taken': share.taken} for share in shares]
+        oracle.require_every_capture_checked(reports)
+        for wrong in (
+            reports[:-1],
+            [*reports, reports[0]],
+            [{**reports[0], 'seen': reports[0]['seen'] + 1}, *reports[1:]],
+            [{'seen': 0, 'taken': 0}] * 4,
+        ):
+            with self.assertRaises(ValueError):
+                oracle.require_every_capture_checked(wrong)
+
 
 if __name__ == '__main__':
     unittest.main()
