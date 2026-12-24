@@ -187,6 +187,87 @@ is next available.
 | `w:framePr` in a header or footer | Placed as in the body, so a framed page number shares the next paragraph's line |
 | Empty paragraph that only ends a section | No line of its own after another paragraph |
 
+### Rules added with Word for Mac 16.118
+
+Synthetic documents exported by Word for Mac 16.118 (26121439) established these
+rules; the unit tests hold the measured values. "Mode" is `w:compatibilityMode`.
+
+Lines and fonts:
+
+| Construct | Word for Mac 16.118 |
+| --- | --- |
+| Blanks beside other text | A space, tab, U+2002, U+2003, U+2005, U+200B or U+3000 does not size the line; a no-break, thin or hair space does |
+| Superscript or subscript run | Sizes its line at its own size, not at the reduced one it is drawn at |
+| Line of pictures only | No descent |
+| Auto `w:line="0"` | No height, on a grid or off it; a paragraph of no height at all is not drawn, but counts in its list. An exact 0 is single spacing |
+| `doNotUseHTMLParagraphAutoSpacing` | Uses the numbers beside the auto spacing flags |
+| Table cell on a character grid | Lines take the font's own height; tracking counts once beside `w:charSpace` |
+| `w:charSpace` on half-width characters | Added whole; half with `balanceSingleByteDoubleByteWidth` |
+| `w:w` on MS Mincho and MS Gothic | Applied in steps of 1/128 |
+| Missing face with a Japanese name | Yu Gothic, whatever the font table says of it |
+| Circled number in Times New Roman or Arial | Cambria Math |
+| Synthetic bold | Widens SimSun and Nova Mono by 1/50 em, and nothing under `useWord97LineBreakRules` |
+| Half-width voicing mark | A character of its own |
+| Fraction of a twip in a paragraph or page length | Dropped |
+
+Line breaking:
+
+| Construct | Word for Mac 16.118 |
+| --- | --- |
+| Hyphen-minus, en dash, em dash | A line may end after any of them |
+| Character spacing of a line's last character | Counts in the fit |
+| Marks that may hang | Include `】`, but not `〉`; another closing mark gives up only the part of its right blank the line needs |
+| Marks narrower than an em | Never narrowed; they hang whole |
+| Kerned punctuation pair | Closes by half an em in every face, except beside U+3000 or a narrower mark |
+| `compressPunctuation` below mode 15 | Lines of every alignment are squeezed. The character that crosses the edge stays while it passes it by at most half the advance of the one before it |
+| Bracket under `useAltKinsokuLineBreakRules`, and any mark in a cell | Hangs by no more than its blank half; the bracket rule holds below mode 15 |
+| Left tab | The line is filled after it. The tab moves down only when the first character or word after it has no room |
+| Centred, right or decimal tab without room | The text starts beside the text before it. A field without a number ends at a decimal stop |
+| Tab before a final mark | Gives up as much as half of the mark |
+
+Spacing and justification:
+
+| Construct | Word for Mac 16.118 |
+| --- | --- |
+| Auto space below mode 15 | Narrows only with `compressPunctuation` |
+| Justified spaces below mode 15 | Narrow only with `compressPunctuation`, to half the font's average character width |
+| Mixed Japanese and Latin line in mode 15 | Word spaces grow by half their width, then auto spaces by their own width, then every gap alike |
+| Justified line with tabs | Only the text after the last tab is spread or squeezed |
+| ASCII spaces that start a justified line | Keep their width; U+3000 grows like a character |
+| Balanced space after a tab or line break | Half an em |
+| Auto space | Stands beside squared units, not beside Roman numeral characters or kana marks |
+| `useWord97LineBreakRules` below mode 15 | No auto space at a character of a field result or hyperlink |
+
+Tables and drawings:
+
+| Construct | Word for Mac 16.118 |
+| --- | --- |
+| Cell without a table style or margins | Text starts 0.5pt inside |
+| Cell inset | The larger of the margin and half the border; a nested table starts where the cell's text does |
+| Paragraph with one decimal stop in a cell | Aligned on it without a tab; a character after an integer stands at the stop |
+| `w:vMerge` through whole rows | The merged row keeps its bottom border |
+| Drawing anchored in a cell | The cell's text wraps around it in lanes of 18pt or more, and the row holds it. Of two equal lanes `largest` takes the right one, the left one below mode 15 |
+| Text box in a drawing group | Laid out like a stand-alone one; the group scales the box, not its text or insets, and a flip never mirrors the text |
+| Wrapped drawing in mode 15 | Does not rise above the body |
+| Drawing that may not overlap | Moves beside the other one, or below it |
+
+Pages, lists and fields:
+
+| Construct | Word for Mac 16.118 |
+| --- | --- |
+| Paragraph of only a page break without room | Moves to the next page and breaks again there |
+| Paragraph that opens with page breaks | Its first-line or hanging indent is on the line after them |
+| Page background | Adds an empty paragraph to every header |
+| `printTwoOnOne` | `w:pgSz` is one page; landscape pages face each other |
+| Toggle property in a based-on chain | The nearest style decides |
+| `w:numStyleLink` | The levels are those of the definition whose `w:styleLink` names the style |
+| Omitted `w:start` | 0. The label for 0 is empty for letters and Roman numerals, and a kanji zero for the kanji formats |
+| `w:numId w:val="0"` on a paragraph | Takes away the style's left, first-line and hanging indent |
+| `w:firstLineChars="0"` alone | Leaves the list level's indent in place |
+| `w:divId` | Adds the left margin of the `div` to the paragraph's indent |
+| `EQ \o` with two strings | As wide as the wider one; `\ad` spreads both, the others align the narrower |
+| `EQ \o\ac` enclosure | Each argument keeps its own font, size and position, and the line holds both |
+
 ## Running and updating
 
 ```sh
