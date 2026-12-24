@@ -169,12 +169,12 @@ it does not prove that the other 25 probes match Word. Relevant follow-ups:
 
 ## Rules measured on documents outside this repository
 
-Word for Mac 16.114 PDFs of 326 private documents established the rules below.
+Word for Mac 16.118 PDFs of 326 private documents established the rules below.
 The documents cannot be published, so synthetic unit tests cover the rules and
 no reference PDF is stored here. Replace this gap with captured probes when Word
 is next available.
 
-| Construct | Word for Mac 16.114 |
+| Construct | Word for Mac 16.118 |
 | --- | --- |
 | Auto line on a line grid | The line multiple, or the whole pitches the single line needs, whichever is more |
 | `w:line="0" w:lineRule="atLeast"` on a line grid | Leaves the grid and takes the face's own line box |
@@ -209,6 +209,9 @@ Lines and fonts:
 | Synthetic bold | Widens SimSun and Nova Mono by 1/50 em, and nothing under `useWord97LineBreakRules` |
 | Half-width voicing mark | A character of its own |
 | Fraction of a twip in a paragraph or page length | Dropped |
+| Scaled text (`w:w` other than 100) in a Yu face | Sizes its line by the face's OS/2 usWin box, not by its `hhea` one |
+| East Asian character missing in a registered face | Takes the line box of the face that draws it |
+| Multiple line spacing beside a tall list label | Multiplies the text's own line, not what the label adds to it |
 
 Line breaking:
 
@@ -217,6 +220,7 @@ Line breaking:
 | Hyphen-minus, en dash, em dash | A line may end after any of them |
 | Character spacing of a line's last character | Counts in the fit |
 | Marks that may hang | Include `】`, but not `〉`; another closing mark gives up only the part of its right blank the line needs |
+| Marks of text without any language | Hang like Japanese ones. Inside a paragraph a mark before a digit does not (one line, no probe) |
 | Marks narrower than an em | Never narrowed; they hang whole |
 | Kerned punctuation pair | Closes by half an em in every face, except beside U+3000 or a narrower mark |
 | `compressPunctuation` below mode 15 | Lines of every alignment are squeezed. The character that crosses the edge stays while it passes it by at most half the advance of the one before it |
@@ -224,6 +228,9 @@ Line breaking:
 | Left tab | The line is filled after it. The tab moves down only when the first character or word after it has no room |
 | Centred, right or decimal tab without room | The text starts beside the text before it. A field without a number ends at a decimal stop |
 | Tab before a final mark | Gives up as much as half of the mark |
+| Automatic hyphen | The part of the word before it may narrow the justified spaces by a sixth. Word's US English points differ from the TeX ones for a few words |
+| Half-width `(` below mode 15 | Has to fit whole before a letter or digit, and by half before kana |
+| `lineWrapLikeWord6` | Applies in table cells too |
 
 Spacing and justification:
 
@@ -237,6 +244,10 @@ Spacing and justification:
 | Balanced space after a tab or line break | Half an em |
 | Auto space | Stands beside squared units, not beside Roman numeral characters or kana marks |
 | `useWord97LineBreakRules` below mode 15 | No auto space at a character of a field result or hyperlink |
+| Auto space after the last character that crosses the edge, mode 15 | Half of it counts as room |
+| Auto space of a justified line | Widens beside U+3300–33FF as elsewhere; it is a quarter em after proportional kana |
+| Two ASCII spaces with `balanceSingleByteDoubleByteWidth` and East Asian text in Calibri or Times New Roman | Each as wide as the average character of the run's face; in Times New Roman the one beside East Asian text keeps its own width |
+| Automatic number under `w:kern` | Not kerned |
 
 Tables and drawings:
 
@@ -250,6 +261,13 @@ Tables and drawings:
 | Text box in a drawing group | Laid out like a stand-alone one; the group scales the box, not its text or insets, and a flip never mirrors the text |
 | Wrapped drawing in mode 15 | Does not rise above the body |
 | Drawing that may not overlap | Moves beside the other one, or below it |
+| Table floating in a cell, mode 15 | Placed from the edges of the cell's text. The text runs beside it and the row holds it |
+| Text of a merged cell | Runs beside all its rows and over the page. Vertical text is as long as the rows are high together |
+| Autofit column narrower than East Asian characters that may not part | Grows to them, their indents and the margins, rounded up to a twip; the table grows with it |
+| Alignment in a cell | Counts the spacing of the last character |
+| Manual line break in a justified cell | The line before it is spread unless `doNotExpandShiftReturn` is set |
+| `w:tcFitText` | Fits the text to one point less than the cell's text width; the gaps replace the character spacing |
+| Vertical text in a cell | Keeps its character spacing, and `w:jc` places it along the height of the cell |
 
 Pages, lists and fields:
 
@@ -257,6 +275,9 @@ Pages, lists and fields:
 | --- | --- |
 | Paragraph of only a page break without room | Moves to the next page and breaks again there |
 | Paragraph that opens with page breaks | Its first-line or hanging indent is on the line after them |
+| Page break that opens a paragraph with text | Needs no room of its own, and space before and `w:keepNext` add none. The text keeps its space before on the new page below mode 15, and loses it in mode 15 |
+| `splitPgBreakAndParaMark` below mode 15 | The mark after a final page break is an empty line of the new page |
+| Hidden paragraph mark | Joins the paragraph to the next one. The joined paragraph has the properties of the last one; a style separator gives it the number and indents of the first. Hidden numbered paragraphs still count |
 | Page background | Adds an empty paragraph to every header |
 | `printTwoOnOne` | `w:pgSz` is one page; landscape pages face each other |
 | Toggle property in a based-on chain | The nearest style decides |
