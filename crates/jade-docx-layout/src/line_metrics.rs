@@ -227,7 +227,7 @@ impl WordProportionalLineSizing {
     }
 
     pub fn new(spacing: Option<&Spacing>, snap: bool, all_faces_known: bool) -> Option<Self> {
-        if (snap && !word_lines_have_no_height(spacing))
+        if snap
             || !all_faces_known
             || (word_layout_platform() != WordLayoutPlatform::Mac
                 && word_minimum_line_height_pt(spacing).is_none())
