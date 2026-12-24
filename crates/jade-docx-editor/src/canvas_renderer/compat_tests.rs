@@ -1265,6 +1265,48 @@ fn mac_nested_merged_cell_does_not_size_its_first_row() {
     assert!((y[2] - y[1] - 13.8).abs() < 0.2, "{y:?}");
 }
 
+/// Word for Mac 16.118 wraps a page around a drawing placed on it also when the
+/// drawing is anchored to a later paragraph of the page. If that paragraph no
+/// longer fits, it starts the next page and the drawing goes with it.
+#[test]
+fn mac_page_wraps_around_a_drawing_anchored_further_down() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let baselines = |wrap: &str, lines_before: usize, anchor_first: bool, marks: &[&str]| {
+        let drawing = page_drawing(wrap, (72.0, 150.0), (200.0, 60.0));
+        let anchored = |text: &str| {
+            times_12pt(text, "").replacen("</w:pPr>", &format!("</w:pPr>{drawing}"), 1)
+        };
+        let (first, last) = if anchor_first {
+            (anchored("A"), times_12pt("Z", ""))
+        } else {
+            (times_12pt("A", ""), anchored("Z"))
+        };
+        let body = format!(
+            "{first}{}{}{last}{GRIDLESS_SECTION}",
+            times_12pt("X", "").repeat(lines_before),
+            times_12pt("B", ""),
+        );
+        let ops = mac_ops(&body, None);
+        marks
+            .iter()
+            .map(|mark| glyph_y(&ops, mark) * 0.75)
+            .collect::<Vec<_>>()
+    };
+    let (around, none) = ("<wp:wrapTopAndBottom/>", "<wp:wrapNone/>");
+    let marks = ["A", "B", "Z"];
+    let free = baselines(none, 6, false, &marks);
+    let late = baselines(around, 6, false, &marks);
+    let early = baselines(around, 6, true, &marks);
+    assert!(late[1] - free[1] > 50.0, "{late:?} {free:?}");
+    for (late, early) in late.iter().zip(&early) {
+        assert!((late - early).abs() < 0.1, "{late} {early}");
+    }
+    let free = baselines(none, 43, false, &marks);
+    let moved = baselines(around, 43, false, &marks);
+    assert!((moved[1] - free[1]).abs() < 0.1, "{moved:?} {free:?}");
+    assert!(moved[2] < 90.0 || moved[2] > 800.0, "{moved:?} {free:?}");
+}
+
 /// Word for Mac 16.118 keeps the space before a paragraph below a
 /// top-and-bottom drawing that its line, or only that space, runs into.
 #[test]
@@ -1373,6 +1415,104 @@ fn mac_drawing_that_may_not_overlap_moves_beside_the_other() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
     let text_x = |allow: bool| beside_drawings(15, &[(0.0, allow, 100.0), (0.0, allow, 150.0)]).0;
     assert!((text_x(false) - text_x(true) - 100.0).abs() < 0.1);
+}
+
+/// Word for Mac 16.118 starts a new page with a paragraph whose drawing may
+/// not overlap another and would leave the page below it.
+#[test]
+fn mac_displaced_drawing_without_room_takes_its_paragraph_to_the_next_page() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let baselines = |height: f64, allow_overlap: u8| {
+        let drawing = |width: f64, height: f64| {
+            page_drawing(
+                r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+                (72.0, 20.0),
+                (width, height),
+            )
+            .replace(
+                r#"positionV relativeFrom="page""#,
+                r#"positionV relativeFrom="paragraph""#,
+            )
+        };
+        let second = drawing(460.0, height).replace(
+            r#"allowOverlap="1""#,
+            &format!(r#"allowOverlap="{allow_overlap}""#),
+        );
+        let body = format!(
+            "{}<w:p>{}{second}<w:r><w:t>B</w:t></w:r></w:p>{GRIDLESS_SECTION}",
+            times_12pt("A", r#"<w:spacing w:after="3000"/>"#),
+            drawing(400.0, 200.0),
+        );
+        let ops = mac_ops_in_mode(&body, None, Some(15));
+        (glyph_y(&ops, "A") * 0.75, glyph_y(&ops, "B") * 0.75)
+    };
+    let below = |(first, second): (f64, f64)| second - first;
+    assert!((below(baselines(450.0, 1)) - below(baselines(200.0, 0))).abs() < 0.1);
+    let (first, moved) = baselines(450.0, 0);
+    assert!(
+        (moved - first).abs() < 3.0 || moved > 792.0,
+        "{first} {moved}"
+    );
+}
+
+/// Rendering the unchanged document again keeps the pages found before.
+#[test]
+fn mac_repeated_render_keeps_a_page_wrapped_around_a_later_drawing() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let drawing = page_drawing("<wp:wrapTopAndBottom/>", (72.0, 150.0), (200.0, 60.0));
+    let anchor = times_12pt("Z", "").replacen("</w:pPr>", &format!("</w:pPr>{drawing}"), 1);
+    let document = jade_docx_reader::DocumentParser::new()
+        .parse_document_xml(&format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{}{anchor}{GRIDLESS_SECTION}</w:body></w:document>"#,
+            times_12pt("X", "").repeat(8),
+        ))
+        .expect("document");
+    let mut renderer = recording_renderer();
+    renderer
+        .render_with_numbering_rc(
+            Rc::new(document),
+            &Options::default(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("render");
+    let tops = |renderer: &CanvasRenderer<_>| {
+        renderer
+            .selection
+            .paragraphs()
+            .iter()
+            .flat_map(|paragraph| &paragraph.lines)
+            .map(|line| line.absolute_top)
+            .collect::<Vec<_>>()
+    };
+    let first = tops(&renderer);
+    assert!(first[8] - first[0] > 200.0, "{first:?}");
+    renderer.rerender_with_cached_state().expect("render again");
+    assert_eq!(tops(&renderer), first);
+}
+
+/// Word for Mac 16.118 sets a picture on its own line below a top-and-bottom
+/// drawing it would run into, also when the line starts above the drawing.
+#[test]
+fn mac_picture_line_clears_a_drawing_below_its_top() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let picture = r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="1270000" cy="2540000"/><wp:docPr id="9" name="Picture 9"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId10" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    let text_below = |wrap: &str| {
+        let body = format!(
+            "<w:p>{}</w:p>{picture}{}{GRIDLESS_SECTION}",
+            page_drawing(wrap, (72.0, 150.0), (200.0, 60.0)),
+            times_12pt("B", ""),
+        );
+        glyph_y(&mac_ops(&body, None), "B") * 0.75
+    };
+    let (below, free) = (
+        text_below("<wp:wrapTopAndBottom/>"),
+        text_below("<wp:wrapNone/>"),
+    );
+    assert!(free > 280.0 && free < 310.0, "{free}");
+    assert!((below - 210.0 - 200.0 - 11.0).abs() < 3.0, "{below} {free}");
 }
 
 /// The line after a break that ends a paragraph is as tall as an empty

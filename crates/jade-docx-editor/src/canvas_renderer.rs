@@ -613,6 +613,7 @@ mod note_tests;
 mod numbering_snapshot;
 #[cfg(test)]
 mod opentype_features_tests;
+mod page_drawing_wrap;
 mod page_layers;
 #[cfg(test)]
 mod page_number_table_tests;
@@ -5579,6 +5580,22 @@ fn inline_picture_size(image: &RunImage, fallback: f64) -> (f64, f64) {
     }
 }
 
+/// The picture of a paragraph that has nothing else in its text.
+fn sole_inline_picture(paragraph: &Paragraph) -> Option<&RunImage> {
+    let mut pictures = paragraph
+        .runs
+        .iter()
+        .filter_map(|run| run.image.as_ref())
+        .filter(|image| image.layout.kind == RunImageKind::Inline);
+    let picture = pictures.next()?;
+    (pictures.next().is_none()
+        && paragraph.runs.iter().all(|run| {
+            run.text_box.is_none()
+                && (run.image.is_some() || run.text.trim_matches([' ', '\u{FFFC}']).is_empty())
+        }))
+    .then_some(picture)
+}
+
 /// Where an inline picture that reserves the `width` by `height` box at
 /// `(x, y)` ([`inline_picture_size`]) draws its extent: inset by its effects
 /// and centred in the layout frame.
@@ -6601,6 +6618,7 @@ where
     /// `(page, top)` of a drawing that ends the current table's rows on a page.
     table_drawing_limit: Option<(usize, f64)>,
     floating_table_wrap: Option<floating_table_wrap::FloatingTableWrap>,
+    page_drawing_wrap: page_drawing_wrap::PageDrawingWrap,
     /// The `w:framePr` frame whose paragraphs are being placed, if any.
     paragraph_frame: Option<ActiveParagraphFrame>,
     /// `(left, width)` of the frame box while one of its paragraphs renders;
@@ -13200,6 +13218,7 @@ where
             float_space_before_px: 0.0,
             table_drawing_limit: None,
             floating_table_wrap: None,
+            page_drawing_wrap: page_drawing_wrap::PageDrawingWrap::default(),
             paragraph_frame: None,
             paragraph_frame_column: None,
             paragraph_frame_wrap_guard: None,
@@ -19180,6 +19199,7 @@ where
             last_render_wrapped: self.horizontal_float_wrap_cache.last_render_wrapped,
             ..HorizontalFloatWrapCache::default()
         };
+        self.page_drawing_wrap = page_drawing_wrap::PageDrawingWrap::default();
         self.auxiliary_story_base_cache = RefCell::new(AuxiliaryStoryBaseCache::default());
         self.unanchored_footnote_body_count = None;
         self.keep_next_measurer = None;
@@ -20612,6 +20632,40 @@ where
             // the offsets it just measured.
             self.force_full_repaint_once = true;
         }
+        let mut measure_page_drawings = if self.pageless_mode
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            self.page_drawing_wrap = page_drawing_wrap::PageDrawingWrap::default();
+            false
+        } else {
+            let relayout = self.needs_full_repaint() || self.force_full_repaint_once;
+            self.page_drawing_wrap
+                .start(&document_rc, self.layout_page_limit, relayout)
+        };
+        while measure_page_drawings {
+            let saved_skip_draw = std::mem::replace(&mut self.render_skip_draw, true);
+            self.force_full_repaint_once = true;
+            self.disable_seek_replay_once = true;
+            let measured = self.render_with_numbering_rc_once(
+                Rc::clone(&document_rc),
+                options,
+                numbering_part,
+                header_lines,
+                footer_lines,
+                comments,
+            );
+            self.render_skip_draw = saved_skip_draw;
+            if let Err(error) = measured {
+                self.page_drawing_wrap = page_drawing_wrap::PageDrawingWrap::default();
+                return Err(error);
+            }
+            self.clear_fast_replay();
+            self.preserve_completed_pagination_on_stable_edit = false;
+            self.disable_seek_replay_once = true;
+            self.force_full_repaint_once = true;
+            measure_page_drawings = self.page_drawing_wrap.finish_pass();
+        }
         if measure_first {
             self.valign_flow_fallback_pages.clear();
         }
@@ -21182,6 +21236,8 @@ where
         self.table_counter = 0;
         self.floating_table_frames.clear();
         self.active_float_exclusions.clear();
+        self.active_float_exclusions
+            .extend(self.page_drawing_wrap.exclusions());
         self.float_lookahead.clear();
         self.float_lookahead_pin = None;
         self.paragraph_join = None;
@@ -23137,6 +23193,17 @@ where
                     body_element_index,
                     section_index,
                 );
+                if self.page_drawing_wrap.is_measuring() && !self.measuring_keep_next {
+                    let page = self
+                        .selection
+                        .paragraphs()
+                        .get(paragraph_index)
+                        .and_then(|layout| layout.lines.first())
+                        .map(|line| self.page_for_y(line.absolute_top) + 1);
+                    if let Some(page) = page {
+                        self.page_drawing_wrap.landed(body_element_index, page);
+                    }
+                }
                 if self.floating_table_wrap.is_some()
                     && entry_page < self.current_page_number
                     && self.column_layout.count() == 1
@@ -25378,8 +25445,12 @@ where
             .as_ref()
             .and_then(|props| props.page_break_before)
             .unwrap_or(false);
+        let leaves_page = !self.measuring_keep_next
+            && self
+                .page_drawing_wrap
+                .leaves_page(body_element_index, self.current_page_number);
         if page_break_before_requires_advance(
-            page_break_before,
+            page_break_before || leaves_page,
             self.current_y,
             self.effective_body_top(),
         ) {
@@ -28971,10 +29042,17 @@ where
         };
         let mut before_break_exclusions = Vec::new();
         let mut paragraph_float_exclusions = Vec::new();
+        let mut page_drawings = Vec::new();
         let mut add_wrap_exclusion = |anchor_offset,
                                       layout: &RunImageLayout,
-                                      bounds,
+                                      size: (Option<f64>, Option<f64>),
+                                      bounds: FloatExclusion,
                                       grouped_square| {
+            let sized = size.0.is_some_and(|width| width > 0.0)
+                && size.1.is_some_and(|height| height > 0.0);
+            if sized && float_lookahead::page_top_bottom_drawing(layout) {
+                page_drawings.push(bounds.clone());
+            }
             if let Some(page_offset) = earlier_page_offset(anchor_offset, layout) {
                 before_break_exclusions.push((page_offset, bounds));
             } else {
@@ -29098,7 +29176,13 @@ where
                 let grouped_square = grouped_square_pictures
                     && collision_transforms.contains_key(run_index)
                     && float_lookahead::line_square_picture(image);
-                add_wrap_exclusion(*anchor_offset, &image.layout, bounds, grouped_square);
+                add_wrap_exclusion(
+                    *anchor_offset,
+                    &image.layout,
+                    (image.width_px, image.height_px),
+                    bounds,
+                    grouped_square,
+                );
             }
         }
         for (run_index, text_box, anchor_offset) in &floating_text_boxes {
@@ -29116,7 +29200,13 @@ where
                     transform,
                     drawing_column,
                 ) {
-                    add_wrap_exclusion(*anchor_offset, &text_box.layout, bounds, false);
+                    add_wrap_exclusion(
+                        *anchor_offset,
+                        &text_box.layout,
+                        (text_box.width_px, text_box.height_px),
+                        bounds,
+                        false,
+                    );
                 }
                 continue;
             }
@@ -29141,7 +29231,13 @@ where
                 drawing_column,
                 None,
             ) {
-                add_wrap_exclusion(*anchor_offset, &text_box.layout, bounds, false);
+                add_wrap_exclusion(
+                    *anchor_offset,
+                    &text_box.layout,
+                    (text_box.width_px, text_box.height_px),
+                    bounds,
+                    false,
+                );
             }
         }
         // An object placed from its anchor line does not move that line:
@@ -29278,9 +29374,17 @@ where
         } else {
             x
         };
+        // The line of a paragraph that is one picture clears a drawing whole.
+        let float_line_height = if mac {
+            sole_inline_picture(paragraph).map_or(line_height, |image| {
+                line_height.max(inline_picture_size(image, line_height).1)
+            })
+        } else {
+            line_height
+        };
         paragraph_style.float_line_segments = self.plan_paragraph_float_segments(
             self.current_y,
-            line_height,
+            float_line_height,
             float_content_left,
             column_right - paragraph_style.right_indent,
             &current_float_exclusions,
@@ -29906,6 +30010,33 @@ where
                     paragraph_style.word_grid_line_sizing.is_none(),
                     table_spacing,
                     float_line_bottom_leading,
+                );
+            }
+        }
+        if self.page_drawing_wrap.is_measuring()
+            && body_element_index != usize::MAX
+            && self.column_layout.count() == 1
+            && !self.measuring_keep_next
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+        {
+            let (page, body_top) = (self.current_page_number, self.effective_body_top());
+            let displaced_off_page = paragraph_top_y > body_top
+                && floating_paint_objects.iter().any(|drawing| {
+                    self.windows_floating_overlap_option(drawing) == Some(false)
+                        && collision_transforms
+                            .get(&drawing.run_index())
+                            .is_some_and(|moved| moved.y + moved.height > self.page_height)
+                });
+            if displaced_off_page {
+                self.page_drawing_wrap.leave(body_element_index, page);
+            } else {
+                self.page_drawing_wrap.reserve(
+                    body_element_index,
+                    page,
+                    body_top,
+                    paragraph_top_y,
+                    page_drawings,
                 );
             }
         }
