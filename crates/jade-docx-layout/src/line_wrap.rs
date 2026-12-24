@@ -10594,8 +10594,15 @@ pub fn numbered_paragraph_origin(
                 None => indent.hanging.map(f64::from),
             },
         );
-    let paragraph_first_line = paragraph
-        .is_some_and(|indent| indent.first_line.is_some() || indent.first_line_chars.is_some());
+    // Word for Mac 16.114 ignores a zero `w:firstLineChars` that stands alone.
+    let counts_zero_chars =
+        crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac;
+    let paragraph_first_line = paragraph.is_some_and(|indent| {
+        indent.first_line.is_some()
+            || indent
+                .first_line_chars
+                .is_some_and(|chars| chars != 0 || counts_zero_chars)
+    });
     let hanging_pt = paragraph_hanging.or_else(|| {
         (!paragraph_first_line)
             .then(|| level_hanging.map(f64::from))
@@ -28438,6 +28445,45 @@ mod tests {
         assert!(last[1].auto_space_leading > 0.0, "{last:?}");
     }
 
+
+    // Word for Mac 16.114: `w:firstLineChars="0"` alone leaves the level's
+    // hanging indent, `w:firstLine="0"` takes it away.
+    #[test]
+    fn mac_zero_first_line_chars_alone_keep_the_level_hanging_indent() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let origin = |paragraph: Indent| {
+            let left = points_to_px(40.0);
+            numbered_paragraph_origin(
+                left,
+                0.0,
+                Some(&paragraph),
+                Some(40.0),
+                Some(20.0),
+                false,
+                10.5,
+            )
+            .number_x
+        };
+        let bare = origin(Indent {
+            left: Some(40.0),
+            ..Indent::default()
+        });
+        let chars = origin(Indent {
+            left: Some(40.0),
+            first_line_chars: Some(0),
+            ..Indent::default()
+        });
+        let twips = origin(Indent {
+            left: Some(40.0),
+            first_line: Some(0.0),
+            ..Indent::default()
+        });
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert!((bare - points_to_px(20.0)).abs() < 1e-9, "{bare}");
+        assert_eq!(chars, bare);
+        assert!((twips - points_to_px(40.0)).abs() < 1e-9, "{twips}");
+    }
 
     // Word for Mac 16.114, modes 12, 14 and 15: a paragraph that opens with a
     // manual page break indents the line after it.
