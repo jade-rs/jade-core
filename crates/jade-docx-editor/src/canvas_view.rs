@@ -12342,6 +12342,8 @@ impl OffscreenDocumentView {
             })
             .map(|(band, _)| band);
         let paints_terminal_band = terminal_band.is_some();
+        let replaces_paragraphs =
+            selection_before.anchor.paragraph != selection_before.focus.paragraph;
 
         {
             let mut renderer = self.renderer.borrow_mut();
@@ -12354,6 +12356,20 @@ impl OffscreenDocumentView {
                     new_selection,
                 );
                 renderer.prefer_trailing_join_band_once(Some(band));
+            } else if replaces_paragraphs {
+                // The replaced paragraphs and the breaks can cancel out in the
+                // paragraph count, so neither the count nor the edited
+                // paragraph's geometry shows that later paragraphs moved or
+                // were renumbered. Typing over such a selection does the same.
+                renderer.set_band_redraw_suppressed_for_structural_edit(true);
+                renderer.set_incremental_dirty_from(dirty_from);
+                renderer.invalidate_layout_from(dirty_from);
+                renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+                if lazy_mode {
+                    renderer.prefer_visible_window_seek_once();
+                } else {
+                    renderer.disable_seek_replay_once();
+                }
             } else if edited_paragraph_numbered {
                 // Numbered paragraph breaks change the marker text of downstream list items.
                 // Cached render entries only know the resolved marker drawn during the previous
@@ -12499,6 +12515,7 @@ impl OffscreenDocumentView {
                         && use_single_break_optimizations
                         && !edited_paragraph_in_table
                         && !edited_paragraph_numbered
+                        && !replaces_paragraphs
                     {
                         // Setup lightweight rendering path for paragraph breaks,
                         // without its page cap: the walk would end at the cap,
