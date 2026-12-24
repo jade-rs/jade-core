@@ -2769,8 +2769,8 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // Courier New text, spaces included, and for MS Mincho kana all grow by
     // 0.5pt on average. With `w:balanceSingleByteDoubleByteWidth` a
     // half-width character takes half of it instead (3pt: Times New Roman
-    // and Arial letters, digits and spaces grow by 1.5pt, kana by 3pt), as
-    // every half-width character does in Word for Mac.
+    // and Arial letters, digits and spaces grow by 1.5pt, kana by 3pt). Word
+    // for Mac 16.114 does the same.
     let grid_spacing = if measured_width_is_oracle {
         0.0
     } else {
@@ -2778,8 +2778,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
             .and_then(|style| {
                 let share = if full_grid_cell
-                    || (style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-                        && !style.east_asian_rules.balance_single_byte_double_byte_width
+                    || (!style.east_asian_rules.balance_single_byte_double_byte_width
                         && !style.doc_grid_balanced_numbering_marker)
                 {
                     1.0
@@ -38081,6 +38080,7 @@ mod tests {
             doc_grid_char_space_px: Some(points_to_px(3.0)),
             east_asian_rules: EastAsianLineBreakingRules {
                 use_east_asian_layout: true,
+                balance_single_byte_double_byte_width: true,
                 ..EastAsianLineBreakingRules::default()
             },
             ..ParagraphStyle::default()
@@ -38133,10 +38133,13 @@ mod tests {
                 (advance(&style, descriptor, false, 0.5, -1.0).total_advance * 0.75 - 6.5).abs()
                     < 1e-9
             );
-            let no_grid = ParagraphStyle {
+            let mut no_grid = ParagraphStyle {
                 doc_grid_char_space_px: None,
                 ..style.clone()
             };
+            no_grid
+                .east_asian_rules
+                .balance_single_byte_double_byte_width = false;
             assert!(
                 (advance(&no_grid, descriptor, false, 1.0, -1.0).total_advance * 0.75 - 10.0).abs()
                     < 1e-9
@@ -38154,10 +38157,13 @@ mod tests {
                     < 1e-9
             );
         }
-        let windows = ParagraphStyle {
+        let mut windows = ParagraphStyle {
             word_platform: WordLayoutPlatform::Windows,
             ..style.clone()
         };
+        windows
+            .east_asian_rules
+            .balance_single_byte_double_byte_width = false;
         // Word for Windows gives the ellipsis one tracking interval, and two
         // only with `w:balanceSingleByteDoubleByteWidth`.
         assert!(
@@ -38212,8 +38218,12 @@ mod tests {
         assert!((lines[0].clusters[0].width * 0.75 - 12.0).abs() < 0.01);
         // The terminal character has no following tracking boundary.
         assert!((lines[0].clusters[1].width * 0.75 - 14.0).abs() < 0.01);
+        let mut balanced = style.clone();
+        balanced
+            .east_asian_rules
+            .balance_single_byte_double_byte_width = true;
         let latin =
-            wrap_text_into_lines(&ctx, "AB", &[make_run("AB")], 0.0, &style, 0, 400.0).unwrap();
+            wrap_text_into_lines(&ctx, "AB", &[make_run("AB")], 0.0, &balanced, 0, 400.0).unwrap();
         assert!((latin[0].clusters[0].width * 0.75 - 6.0).abs() < 0.01);
 
         for control in [
@@ -38255,15 +38265,10 @@ mod tests {
                 .expect("wrap grid text");
             let clusters = &lines[0].clusters;
             assert_eq!(clusters.len(), 4);
-            // Word for Windows gives a Latin character the whole character
-            // pitch, Word for Mac half of it.
-            let latin = if platform == WordLayoutPlatform::Windows {
-                7.5
-            } else {
-                6.5
-            };
-            assert!((clusters[0].width - latin).abs() < 0.01, "{platform:?}");
-            assert!((clusters[1].width - latin).abs() < 0.01, "{platform:?}");
+            // Without `balanceSingleByteDoubleByteWidth` a Latin character takes
+            // the whole character pitch too.
+            assert!((clusters[0].width - 7.5).abs() < 0.01, "{platform:?}");
+            assert!((clusters[1].width - 7.5).abs() < 0.01, "{platform:?}");
             assert!(
                 (clusters[2].width - (10.0 * EAST_ASIA_ADVANCE_SCALE + 1.5)).abs() < 0.01,
                 "{platform:?}: clusters={clusters:?}"
