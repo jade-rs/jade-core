@@ -8,10 +8,10 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
-    insert_after_inline_objects, insert_after_note_references, joined_spans, normalize_break_runs,
-    range_contains_deleted_revision, rebase_comment_anchors_for_edit,
-    record_cross_paragraph_deletion, split_runs_at_preserving_source, unprotected_spans,
-    CommentAnchors,
+    insert_after_inline_objects, insert_after_note_references, insert_before_leading_inline_object,
+    joined_spans, normalize_break_runs, range_contains_deleted_revision,
+    rebase_comment_anchors_for_edit, record_cross_paragraph_deletion,
+    split_runs_at_preserving_source, unprotected_spans, CommentAnchors,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Paragraph, RevisionKind, Run, RunProperties};
@@ -771,6 +771,17 @@ impl InsertTextCommand {
                     &self.text,
                     &zero_width,
                 );
+                let typed_before_object = !typed_behind_object
+                    && !after_mark
+                    && start_offset == 0
+                    && end_offset == 0
+                    && !rendered_span
+                    && insert_before_leading_inline_object(
+                        &mut paragraph.runs,
+                        equations_are_objects,
+                        &self.text,
+                        &zero_width,
+                    );
                 let typed_behind_mark = !typed_behind_object
                     && after_mark
                     && insert_after_note_references(
@@ -779,7 +790,7 @@ impl InsertTextCommand {
                         &self.text,
                         &zero_width,
                     );
-                if !typed_behind_mark && !typed_behind_object {
+                if !typed_behind_mark && !typed_behind_object && !typed_before_object {
                     if after_mark {
                         paragraph.runs = previous_runs.clone();
                     }
@@ -1515,6 +1526,66 @@ mod tests {
                 &mut ctx,
             )
             .expect("insert text");
+    }
+
+    /// The text after a picture that opens a paragraph shares the model
+    /// offset of the caret in front of it.
+    #[test]
+    fn typing_before_a_picture_that_opens_a_paragraph_stays_before_it() {
+        let data = std::fs::read(fixture_path("image-inline.docx")).unwrap();
+        for text_after in [true, false] {
+            for tracked in [false, true] {
+                let mut document =
+                    executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+                let mut selection = None;
+                let mut executor = CommandExecutor::new();
+                // "Hello ", the picture, "World"
+                let mut removed = vec![(0, 6)];
+                if !text_after {
+                    removed.insert(0, (9, 14));
+                }
+                for (from, to) in removed {
+                    executor
+                        .execute(
+                            Box::new(DeleteTextCommand::new(
+                                SelectionRange::new(
+                                    TextPosition::new(0, from),
+                                    TextPosition::new(0, to),
+                                ),
+                                DeleteDirection::Backward,
+                            )),
+                            &mut CommandContext::new(&mut document, &mut selection),
+                        )
+                        .unwrap();
+                }
+                if tracked {
+                    document.set_revision_session(Some(RevisionSession {
+                        author: Some("reviewer".into()),
+                        ..Default::default()
+                    }));
+                }
+                let caret = SelectionRange::collapsed(TextPosition::new(0, 0));
+                executor
+                    .execute(
+                        Box::new(InsertTextCommand::new(caret, "AB".into(), None)),
+                        &mut CommandContext::new(&mut document, &mut selection),
+                    )
+                    .unwrap();
+                let label = format!("text after: {text_after}, tracked: {tracked}");
+                assert_eq!(selection.unwrap().focus, TextPosition::new(0, 2), "{label}");
+                let saved = document.export_docx().unwrap();
+                let reopened =
+                    executor::block_on(WordDocument::load(&saved, &Options::default())).unwrap();
+                for (document, stage) in [(&document, "edited"), (&reopened, "reopened")] {
+                    let starts: Vec<usize> = document
+                        .inline_object_rendered_starts(0)
+                        .iter()
+                        .map(|(_, _, start)| *start)
+                        .collect();
+                    assert_eq!(starts, [2], "{label}, {stage}");
+                }
+            }
+        }
     }
 
     #[test]
