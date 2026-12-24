@@ -2895,6 +2895,10 @@ pub enum RunFieldKind {
         text: String,
         /// The enclosure: ○, □, △ or ◇.
         enclosure: String,
+        /// What the field code's runs give each argument; `None` for a field
+        /// that did not come from a field code of its own runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        formats: Option<Box<EqEnclosedFormats>>,
     },
     /// Ruby written as an `EQ` overstrike (`EQ \* jc2 \* hps11
     /// \o\ad(\s\up11(guide),text)`, §17.16.5.22): `text` is the base and
@@ -2926,6 +2930,26 @@ pub enum RunFieldKind {
     NonDisplay {
         instruction: String,
     },
+}
+
+/// `w:rFonts`, and `w:sz` and `w:position` in half-points, of the runs that spell the two
+/// arguments of an [`RunFieldKind::EqEnclosed`] field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqEnclosedFormats {
+    pub text: EqArgumentFormat,
+    pub enclosure: EqArgumentFormat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqArgumentFormat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fonts: Option<RunFonts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i32>,
 }
 
 /// How an `EQ \o` overstrike sets each string in its box.
@@ -2976,6 +3000,51 @@ impl RunFieldKind {
         })
     }
 
+    /// Word for Mac 16.118 sets both arguments of an enclosure at their own
+    /// size and position, centred in a box as wide as the wider one, and the
+    /// line holds them both.
+    pub fn set_mac_enclosure(&self, properties: &mut RunProperties) -> bool {
+        let Self::EqEnclosed {
+            enclosure,
+            formats: Some(formats),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let points = |half_points: u32| half_points as f32 / 2.0;
+        let field_size = properties.font_size.unwrap_or(12.0);
+        let field_position = properties.text_position.unwrap_or(0.0);
+        let position = |format: &EqArgumentFormat| {
+            format
+                .position
+                .map_or(field_position, |position| position as f32 / 2.0)
+        };
+        let text_position = position(&formats.text);
+        let mut enclosure_fonts = properties.fonts.clone().unwrap_or_default();
+        if let Some(fonts) = &formats.enclosure.fonts {
+            enclosure_fonts.merge_from(fonts);
+        }
+        if let Some(fonts) = &formats.text.fonts {
+            properties
+                .fonts
+                .get_or_insert_with(Default::default)
+                .merge_from(fonts);
+        }
+        properties.font_size = Some(formats.text.size.map_or(field_size, points));
+        properties.text_position = (text_position != 0.0).then_some(text_position);
+        properties.ruby = Some(Box::new(RubyAnnotation {
+            text: enclosure.clone(),
+            size_pt: Some(formats.enclosure.size.map_or(field_size, points)),
+            align: Some("center".into()),
+            raise_half_points: Some(0),
+            fonts: (!enclosure_fonts.is_empty()).then_some(enclosure_fonts),
+            overstrike: Some(((position(&formats.enclosure) - text_position) * 2.0).round() as i32),
+            ..RubyAnnotation::default()
+        }));
+        true
+    }
+
     /// The second string of an `EQ` overstrike, as a guide on the baseline of
     /// the first: Word sizes and aligns both as it does a ruby's.
     pub fn eq_overstrike_annotation(&self) -> Option<RubyAnnotation> {
@@ -2992,7 +3061,7 @@ impl RunFieldKind {
             text: over.clone(),
             align: Some(align.to_string()),
             raise_half_points: Some(0),
-            overstrike: true,
+            overstrike: Some(0),
             ..RubyAnnotation::default()
         })
     }
@@ -7174,9 +7243,9 @@ pub struct RubyAnnotation {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continuation: bool,
     /// Render-time only: the guide is the second string of an `EQ` overstrike,
-    /// in the base's own formatting.
+    /// in the base's own formatting, this many half-points above its baseline.
     #[serde(skip)]
-    pub overstrike: bool,
+    pub overstrike: Option<i32>,
 }
 
 /// Run-level fixed-width fit text property (`w:fitText`).

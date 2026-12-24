@@ -16748,7 +16748,12 @@ where
                         align.hash(&mut hasher);
                         46
                     }
-                    RunFieldKind::EqEnclosed { text, enclosure } => {
+                    RunFieldKind::EqEnclosed {
+                        text,
+                        enclosure,
+                        formats,
+                    } => {
+                        formats.hash(&mut hasher);
                         text.hash(&mut hasher);
                         enclosure.hash(&mut hasher);
                         45
@@ -28363,13 +28368,18 @@ where
                         ruby.map(Box::new);
                 }
                 // 囲い文字: the enclosure is drawn round the character.
-                if let Some(RunFieldKind::EqEnclosed { enclosure, .. }) =
+                if let Some(kind @ RunFieldKind::EqEnclosed { enclosure, .. }) =
                     run.field.as_ref().map(|field| field.kind.base_kind())
                 {
-                    Rc::make_mut(effective_props.get_or_insert_with(Rc::default))
-                        .text_effects
-                        .get_or_insert_with(Default::default)
-                        .enclosure = Some(Rc::from(enclosure.as_str()));
+                    let props = Rc::make_mut(effective_props.get_or_insert_with(Rc::default));
+                    let mac = paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+                    if !(mac && kind.set_mac_enclosure(props)) {
+                        props
+                            .text_effects
+                            .get_or_insert_with(Default::default)
+                            .enclosure = Some(Rc::from(enclosure.as_str()));
+                    }
                 }
                 // An `EQ` overstrike ruby lays out like `w:ruby` over its base.
                 if let Some(ruby) = run
@@ -36689,20 +36699,6 @@ where
                 };
                 let mut top = prepared.top_offset - script_shift;
                 let mut bottom = prepared.bottom_offset - script_shift;
-                if mac_line_ignores_script_shift && prepared.style.script_shift_px != 0.0 {
-                    // Word for Mac 16.114 sizes the line for the script run's
-                    // own size, not the reduced one it is drawn at.
-                    let run_size_pt = prepared
-                        .segment
-                        .properties
-                        .as_deref()
-                        .and_then(|props| props.font_size)
-                        .unwrap_or(12.0);
-                    let scale = f64::from(run_size_pt / prepared.style.font_size_pt).max(1.0);
-                    let position = prepared.style.baseline_shift_px - script_shift;
-                    top = (top - position) * scale + position;
-                    bottom = (bottom - position) * scale + position;
-                }
                 if prepared.style.small_caps_reduced
                     || (!mac_line_ignores_script_shift
                         && prepared.style.script_shift_px != 0.0
@@ -48444,10 +48440,8 @@ where
                             .filter_map(|run| run.properties.font_size)
                             .fold(1.0_f32, f32::max),
                         align: annotation.align.as_deref().map(Rc::from),
-                        raise_pt: annotation
-                            .raise_half_points
-                            .map(jade_docx_layout::ruby::ruby_raise_pt),
-                        overstrike: annotation.overstrike,
+                        raise_pt: jade_docx_layout::ruby::ruby_annotation_raise_pt(annotation),
+                        overstrike: annotation.overstrike.is_some(),
                         runs,
                     });
                 }
@@ -72515,6 +72509,7 @@ mod tests {
                             11 => RunFieldKind::EqEnclosed {
                                 text: "秘".into(),
                                 enclosure: "○".into(),
+                                formats: None,
                             },
                             12 => RunFieldKind::EqRuby {
                                 text: "漢字".into(),
@@ -72526,6 +72521,7 @@ mod tests {
                             _ => RunFieldKind::EqEnclosed {
                                 text: "秘".into(),
                                 enclosure: "○".into(),
+                                formats: None,
                             }
                             .with_lock(true),
                         },

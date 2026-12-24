@@ -1362,9 +1362,9 @@ fn mac_empty_line_after_a_final_break_is_sized_by_the_paragraph_mark() {
 #[test]
 fn mac_script_run_sizes_its_line_at_its_own_size() {
     let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
-    let pitch = |script: &str| {
+    let pitch = |script: &str, multiple: u32| {
         let line = format!(
-            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="40"/>{script}</w:rPr><w:t>Note</w:t></w:r></w:p>"#
+            r#"<w:p><w:pPr><w:spacing w:line="{multiple}" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="40"/>{script}</w:rPr><w:t>Note</w:t></w:r></w:p>"#
         );
         let body = format!(
             "{}{line}{}{GRIDLESS_SECTION}",
@@ -1374,11 +1374,79 @@ fn mac_script_run_sizes_its_line_at_its_own_size() {
         let y = mac_baselines(&body, &["A", "B"]);
         y[1] - y[0]
     };
-    let plain = pitch("");
-    for script in ["superscript", "subscript"] {
-        let shifted = pitch(&format!(r#"<w:vertAlign w:val="{script}"/>"#));
-        assert!((shifted - plain).abs() < 0.1, "{script}: {shifted} {plain}");
+    for multiple in [180, 240, 360] {
+        let plain = pitch("", multiple);
+        for script in ["superscript", "subscript"] {
+            let shifted = pitch(&format!(r#"<w:vertAlign w:val="{script}"/>"#), multiple);
+            assert!(
+                (shifted - plain).abs() < 0.1,
+                "{script} {multiple}: {shifted} {plain}"
+            );
+        }
     }
+}
+
+/// Word for Mac 16.118 sizes each line of a cell paragraph by its own text.
+#[test]
+fn mac_cell_lines_take_their_own_heights() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let run = |size: u32, content: &str| {
+        format!(
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="{size}"/></w:rPr>{content}</w:r>"#
+        )
+    };
+    let text = [
+        run(24, "<w:t>A</w:t><w:br/>"),
+        run(48, "<w:t>B</w:t><w:br/>"),
+        run(24, "<w:t>C</w:t>"),
+    ]
+    .concat();
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>{text}</w:p></w:tc></w:tr></w:tbl><w:p/>{GRIDLESS_SECTION}"#
+    );
+    let y = mac_baselines(&body, &["A", "B", "C"]);
+    assert!((y[1] - y[0] - 25.0).abs() < 0.2, "{y:?}");
+    assert!((y[2] - y[1] - 16.4).abs() < 0.2, "{y:?}");
+}
+
+/// Word for Mac 16.118 sets the arguments of an enclosure at their own sizes
+/// and positions, and the line holds both: a 15.5pt circle 2pt down round a
+/// 10.5pt character takes two lines of a 17.1pt grid.
+#[test]
+fn mac_enclosure_sizes_its_line() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let props = |size: u32, rest: &str| {
+        format!(
+            r#"<w:rPr><w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hint="eastAsia"/>{rest}<w:sz w:val="{size}"/></w:rPr>"#
+        )
+    };
+    let text = |text: &str| format!(r#"<w:r>{}<w:t>{text}</w:t></w:r>"#, props(21, ""));
+    let code = |size: u32, rest: &str, code: &str| {
+        format!(
+            r#"<w:r>{}<w:instrText xml:space="preserve">{code}</w:instrText></w:r>"#,
+            props(size, rest)
+        )
+    };
+    let paragraph = |runs: String| format!(r#"<w:p>{runs}</w:p>"#);
+    let field = [
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#.to_string(),
+        code(21, "", r" eq \o\ac("),
+        code(31, r#"<w:position w:val="-4"/>"#, "○"),
+        code(21, "", ","),
+        code(21, "", "印"),
+        code(21, "", ")"),
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#.to_string(),
+    ]
+    .concat();
+    let body = [
+        paragraph(text("あ")),
+        paragraph(text("い") + &field + &text("う")),
+        paragraph(text("え")),
+        r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:docGrid w:type="lines" w:linePitch="342"/></w:sectPr>"#.to_string(),
+    ]
+    .concat();
+    let y = mac_baselines(&body, &["あ", "い", "え"]);
+    assert!((y[2] - y[0] - 3.0 * 17.1).abs() < 0.2, "{y:?}");
 }
 
 /// A table that goes on over a page takes the next page's mirrored margins in

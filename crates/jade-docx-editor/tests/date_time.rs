@@ -91,6 +91,7 @@ fn an_enclosed_character_is_written_as_word_writes_it() {
                 == &RunFieldKind::EqEnclosed {
                     text: "秘".into(),
                     enclosure: "○".into(),
+                    formats: None,
                 }
         })
     }));

@@ -3819,6 +3819,7 @@ fn apply_headless_command(
                     Some(crate::document::RunFieldKind::EqEnclosed {
                         text: read_text,
                         enclosure: read_enclosure,
+                        ..
                     }) if read_text == *text && read_enclosure == *enclosure
                 );
                 if !readable {
@@ -3841,6 +3842,7 @@ fn apply_headless_command(
                             crate::document::RunFieldKind::EqEnclosed {
                                 text: text.clone(),
                                 enclosure: enclosure.clone(),
+                                formats: None,
                             },
                             text.clone(),
                         )),
@@ -10341,6 +10343,7 @@ mod tests {
             vec![crate::document::RunFieldKind::EqEnclosed {
                 text: "1".to_string(),
                 enclosure: "○".to_string(),
+                formats: None,
             }]
         );
     }

@@ -301,6 +301,8 @@ struct LineLayout {
     min_advance: f64,
     /// Positive when Word uses a shorter line box for an isolated join control.
     shorter_line_advance: f64,
+    /// Height of the text's font box in Word for Mac, 0.0 when unknown.
+    mac_font_box_height: f64,
     /// How far the line starts below the end of the one before it: past a
     /// drawing that leaves no room beside it, or back up (negative) when both
     /// are parts of one line that a drawing interrupts.
@@ -10525,6 +10527,7 @@ where
                 tab_leaders: None,
                 min_advance: 0.0,
                 shorter_line_advance: 0.0,
+                mac_font_box_height: 0.0,
                 offset_before: 0.0,
                 left_inset: 0.0,
                 right_inset: 0.0,
@@ -20400,6 +20403,12 @@ fn refresh_prepared_row_text<P: Painter<Error: PainterError>>(
                                 start,
                             )?;
                         if let Some(BodyElement::Paragraph(source)) = source {
+                            apply_mac_cell_line_heights(
+                                &mut reflowed,
+                                &style,
+                                source,
+                                config.styles_part.as_deref(),
+                            );
                             apply_mac_terminal_join_control_line_spacing(
                                 &mut reflowed,
                                 &style,
@@ -21480,6 +21489,12 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             )?
                         };
                         cell_paragraph.numbering = numbering.cloned();
+                        apply_mac_cell_line_heights(
+                            &mut cell_paragraph,
+                            &paragraph_style,
+                            paragraph,
+                            config.styles_part.as_deref(),
+                        );
                         apply_mac_terminal_join_control_line_spacing(
                             &mut cell_paragraph,
                             &paragraph_style,
@@ -22960,6 +22975,15 @@ fn collect_paragraph_text_and_floats(
             {
                 properties.get_or_insert_with(Default::default).ruby = Some(Box::new(ruby));
             }
+            if let Some(kind @ crate::document::RunFieldKind::EqEnclosed { .. }) =
+                run.field.as_ref().map(|field| field.kind.base_kind())
+            {
+                if jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                {
+                    kind.set_mac_enclosure(properties.get_or_insert_with(Default::default));
+                }
+            }
             if let Some(kind @ crate::document::RunFieldKind::EqDistributed { .. }) =
                 run.field.as_ref().map(|field| &field.kind)
             {
@@ -23763,6 +23787,7 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
         text_alignment_shifts: Vec::new(),
         min_advance,
         shorter_line_advance: 0.0,
+        mac_font_box_height: 0.0,
         offset_before: 0.0,
     }
 }
@@ -24330,6 +24355,89 @@ fn cell_paragraph_spacing(
     spacing
 }
 
+/// Word for Mac 16.118 sizes each line of a cell paragraph by its own text, as
+/// it does in the body, not by the paragraph's tallest run.
+fn apply_mac_cell_line_heights(
+    layout: &mut CellParagraph,
+    style: &ParagraphStyle,
+    paragraph: &Paragraph,
+    styles: Option<&StylesPart>,
+) {
+    if style.word_platform != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        || style.exact_line_spacing
+        || style.word_minimum_cell_line_height_px.is_some()
+        || !matches!(
+            style.text_alignment.as_deref(),
+            None | Some("auto" | "baseline")
+        )
+        || layout.vertical_layout.is_some()
+        || layout.lines.iter().any(|line| {
+            line.mac_font_box_height <= 0.0
+                || line.min_advance > 0.0
+                || line.shorter_line_advance > 0.0
+        })
+    {
+        return;
+    }
+    let paragraph_height = layout.line_height;
+    let grid = style.word_grid_line_sizing;
+    let height: Box<dyn Fn(f64) -> f64> = if let Some(grid) = grid {
+        Box::new(move |font_box| grid.line_height_px(Some(font_box), paragraph_height))
+    } else {
+        let spacing = cell_paragraph_spacing(paragraph, styles);
+        let Some(sizing) = jade_docx_layout::line_metrics::WordProportionalLineSizing::new(
+            spacing.as_ref(),
+            false,
+            true,
+        ) else {
+            return;
+        };
+        Box::new(move |font_box| sizing.line_height_px(Some(font_box), paragraph_height))
+    };
+    let heights: Vec<f64> = layout
+        .lines
+        .iter()
+        .map(|line| height(line.mac_font_box_height))
+        .collect();
+    // Where the lines do not explain the paragraph's height, something else
+    // sizes it.
+    let tallest = heights.iter().copied().fold(0.0, f64::max);
+    let has_script = paragraph.runs.iter().any(|run| {
+        matches!(
+            run.properties
+                .as_ref()
+                .and_then(|props| props.baseline.as_deref()),
+            Some("superscript" | "super" | "subscript" | "sub")
+        )
+    });
+    if tallest < paragraph_height - 0.1
+        || tallest > paragraph_height + 0.1 && !has_script
+        || heights
+            .iter()
+            .all(|height| (height - paragraph_height).abs() < 0.1)
+    {
+        return;
+    }
+    let labelled = usize::from(layout.numbering.is_some());
+    for (line, height) in Rc::make_mut(&mut layout.lines)
+        .iter_mut()
+        .zip(heights)
+        .skip(labelled)
+    {
+        if height > paragraph_height {
+            line.min_advance = height;
+        } else {
+            line.shorter_line_advance = height;
+        }
+        if grid.is_some() {
+            line.word_baseline_offset = line
+                .word_baseline_offset
+                .map(|baseline| baseline + (height - paragraph_height) * 0.5);
+        }
+    }
+    layout.height = layout.lines_height(&layout.lines);
+}
+
 fn apply_mac_terminal_join_control_line_spacing<P: Painter<Error: PainterError>>(
     layout: &mut CellParagraph,
     style: &ParagraphStyle,
@@ -24479,6 +24587,13 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
         .enumerate()
         .map(|(index, wrapped)| {
             let mut line = build_line_layout_from_wrapped_line(wrapped);
+            if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            {
+                line.mac_font_box_height = wrapped
+                    .font_box_px()
+                    .map_or(0.0, |(ascent, descent)| ascent + descent);
+            }
             let has_ruby = wrapped.segments.iter().any(|segment| {
                 segment
                     .properties
@@ -24677,6 +24792,7 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            mac_font_box_height: 0.0,
             offset_before: 0.0,
             left_inset: paragraph_style.line_indent(0),
             right_inset: paragraph_style.right_indent,
@@ -24748,6 +24864,7 @@ fn empty_cell_paragraph(line_height: f64) -> CellParagraph {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            mac_font_box_height: 0.0,
             offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
@@ -29753,6 +29870,7 @@ mod tests {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            mac_font_box_height: 0.0,
             offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,
@@ -29796,6 +29914,7 @@ mod tests {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            mac_font_box_height: 0.0,
             offset_before: 0.0,
             text: "AB ".into(),
             visual_width: 23.0,
@@ -29872,6 +29991,7 @@ mod tests {
             tab_leaders: None,
             min_advance: 0.0,
             shorter_line_advance: 0.0,
+            mac_font_box_height: 0.0,
             offset_before: 0.0,
             left_inset: 0.0,
             right_inset: 0.0,

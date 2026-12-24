@@ -50670,7 +50670,9 @@ impl WordDocument {
             RunFieldKind::Date {
                 format: Some(picture),
             } => format!(" DATE \\@ \"{picture}\" \\* MERGEFORMAT "),
-            RunFieldKind::EqEnclosed { text, enclosure } => {
+            RunFieldKind::EqEnclosed {
+                text, enclosure, ..
+            } => {
                 format!(" EQ \\o\\ac({enclosure},{text}) ")
             }
             RunFieldKind::Time {

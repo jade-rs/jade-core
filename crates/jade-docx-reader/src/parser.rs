@@ -91,6 +91,8 @@ struct ActiveField {
     // stack frame prevents an inner `begin` from overwriting its parent's IF
     // instruction before the outer `separate` marker is reached.
     instruction: Option<String>,
+    // Where each run of the instruction starts in it, and its formatting.
+    instruction_formats: Vec<(usize, crate::document::EqArgumentFormat)>,
     // A field opened while its parent is still reading instruction text is an
     // operand, not visible document content. Its cached result is substituted
     // into the parent instruction when this frame closes.
@@ -3953,6 +3955,20 @@ impl DocumentParser {
                             .find(|field| field.instruction.is_some())
                         {
                             if let Some(buffer) = field.instruction.as_mut() {
+                                let props = current_run_props.as_ref();
+                                let half_points = |points: f32| (points * 2.0).round();
+                                field.instruction_formats.push((
+                                    buffer.len(),
+                                    crate::document::EqArgumentFormat {
+                                        fonts: props.and_then(|props| props.fonts.clone()),
+                                        size: props
+                                            .and_then(|props| props.font_size)
+                                            .map(|size| half_points(size) as u32),
+                                        position: props
+                                            .and_then(|props| props.text_position)
+                                            .map(|position| half_points(position) as i32),
+                                    },
+                                ));
                                 buffer.push_str(&current_instr_text);
                             }
                             if let Some(buffer) = field.saved_instruction.as_mut() {
@@ -4137,7 +4153,7 @@ impl DocumentParser {
                                         fonts: pending.fonts.clone(),
                                         guide_runs: pending.guide_runs.clone(),
                                         continuation: index > 0,
-                                        overstrike: false,
+                                        overstrike: None,
                                     }));
                                 }
                             }
@@ -10177,6 +10193,7 @@ impl DocumentParser {
                     is_instruction_operand,
                     operand_result: String::new(),
                     saved_instruction: Some(String::new()),
+                    instruction_formats: Vec::new(),
                     word_mac_body_result: None,
                     paragraph_run_start: None,
                     sequence_result_run: None,
@@ -10201,7 +10218,10 @@ impl DocumentParser {
                         toc_entry_fields.push(entry);
                     }
                     if let Some(kind) = Self::parse_field_instruction(&instr) {
-                        active_fields[pos].kind = Some(kind.with_lock(active_fields[pos].locked));
+                        let field = &mut active_fields[pos];
+                        let kind =
+                            with_eq_argument_formats(kind, &instr, &field.instruction_formats);
+                        field.kind = Some(kind.with_lock(field.locked));
                     } else if field_instruction_is_toc(&instr) {
                         // `TOC` is not pushed as an active field: its result is
                         // generated body content (headings + PAGEREF page
@@ -10230,6 +10250,9 @@ impl DocumentParser {
                         // resolving nested operands or retaining a zero-width
                         // semantic closing run.
                         field.kind = Self::parse_field_instruction(&instr)
+                            .map(|kind| {
+                                with_eq_argument_formats(kind, &instr, &field.instruction_formats)
+                            })
                             .map(|kind| kind.with_lock(field.locked));
                     }
                     if !field.is_instruction_operand && field.kind.is_some() {
@@ -10302,6 +10325,7 @@ impl DocumentParser {
                         is_instruction_operand,
                         operand_result: String::new(),
                         saved_instruction: None,
+                        instruction_formats: Vec::new(),
                         word_mac_body_result: None,
                         paragraph_run_start: Some(paragraph_run_start),
                         sequence_result_run: None,
@@ -11926,7 +11950,43 @@ fn parse_eq_enclosed_field(instr: &str) -> Option<RunFieldKind> {
     } else {
         return None;
     };
-    Some(RunFieldKind::EqEnclosed { text, enclosure })
+    Some(RunFieldKind::EqEnclosed {
+        text,
+        enclosure,
+        formats: None,
+    })
+}
+
+/// Gives an enclosure field the formatting of the runs that spell its
+/// arguments. `formats` holds the offset in `instr` at which each run starts.
+fn with_eq_argument_formats(
+    mut kind: RunFieldKind,
+    instr: &str,
+    formats: &[(usize, crate::document::EqArgumentFormat)],
+) -> RunFieldKind {
+    if let RunFieldKind::EqEnclosed {
+        text,
+        enclosure,
+        formats: resolved,
+    } = &mut kind
+    {
+        let arguments = instr.find('(').map_or(0, |open| open + 1);
+        let format = |argument: &str| {
+            let at = arguments + instr[arguments..].find(argument)?;
+            formats
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= at)
+                .map(|(_, format)| format.clone())
+        };
+        if let (Some(text), Some(enclosure)) = (format(text), format(enclosure)) {
+            *resolved = Some(Box::new(crate::document::EqEnclosedFormats {
+                text,
+                enclosure,
+            }));
+        }
+    }
+    kind
 }
 
 /// Extracts an `EQ` overstrike of two plain strings:
@@ -23971,17 +24031,57 @@ mod tests {
             parse_eq_enclosed_field(r"EQ \o\ac(○,秘)"),
             Some(RunFieldKind::EqEnclosed {
                 text: "秘".into(),
-                enclosure: "○".into()
+                enclosure: "○".into(),
+                formats: None,
             })
         );
         assert_eq!(
             parse_eq_enclosed_field(r"eq \o(株,□)"),
             Some(RunFieldKind::EqEnclosed {
                 text: "株".into(),
-                enclosure: "□".into()
+                enclosure: "□".into(),
+                formats: None,
             })
         );
         assert_eq!(parse_eq_enclosed_field(r#"EQ \o\ad("契約","　　")"#), None);
+    }
+
+    #[test]
+    fn eq_enclosure_keeps_the_formatting_of_its_arguments() {
+        let run = |props: &str, code: &str| {
+            format!(r#"<w:r><w:rPr>{props}</w:rPr><w:instrText>{code}</w:instrText></w:r>"#)
+        };
+        let code = [
+            run("", r"eq \o\ac("),
+            run(r#"<w:position w:val="-4"/><w:sz w:val="31"/>"#, "○"),
+            run("", ","),
+            run(r#"<w:sz w:val="21"/>"#, "秘"),
+            run("", ")"),
+        ]
+        .concat();
+        let separate = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+        for separate in ["", separate] {
+            let document = parse_document_from_body(&format!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>{code}{separate}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+            ));
+            let formats = document
+                .body
+                .as_ref()
+                .and_then(|body| body.elements.first())
+                .and_then(BodyElement::as_paragraph)
+                .unwrap()
+                .runs
+                .iter()
+                .find_map(|run| match &run.field.as_ref()?.kind {
+                    RunFieldKind::EqEnclosed { formats, .. } => formats.clone(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(formats.enclosure.size, Some(31));
+            assert_eq!(formats.enclosure.position, Some(-4));
+            assert_eq!(formats.text.size, Some(21));
+            assert_eq!(formats.text.position, None);
+        }
     }
 
     #[test]

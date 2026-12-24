@@ -9502,6 +9502,30 @@ fn apply_character_border_inline_spacing(line: &mut WrappedLine) -> f64 {
     total
 }
 
+/// Word for Mac 16.118 sizes the line for the size a superscript or subscript
+/// run is set in, not for the reduced one it is drawn at: that size.
+fn mac_script_line_size_pt(properties: Option<&RunProperties>) -> Option<f32> {
+    let props = properties.filter(|_| {
+        crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac
+    })?;
+    matches!(
+        props.baseline.as_deref(),
+        Some("superscript" | "super" | "subscript" | "sub")
+    )
+    .then(|| props.font_size.unwrap_or(12.0))
+}
+
+/// `descriptor` (`bold 6.83pt Arial`) with another size.
+fn font_descriptor_at_size(descriptor: &str, size_pt: f32) -> Option<String> {
+    let end = descriptor.find("pt ")?;
+    let start = descriptor[..end].rfind(' ').map_or(0, |index| index + 1);
+    Some(format!(
+        "{}{size_pt:.2}{}",
+        &descriptor[..start],
+        &descriptor[end..]
+    ))
+}
+
 /// The tallest font ascent among a wrapped line's clusters, which is where
 /// Word puts the line's baseline below its top. Whitespace only counts on a
 /// line without visible text: Word for Mac 16.113 sets a line of 10.5pt
@@ -11373,9 +11397,8 @@ fn ruby_group_adjustment<C: LineWrapContext>(
         0.0
     };
 
-    let ascent_px = ruby.raise_half_points.and_then(|raise| {
-        guide_ascent.map(|ascent| points_to_px(crate::ruby::ruby_raise_pt(raise)) + ascent)
-    });
+    let raise_px = crate::ruby::ruby_annotation_raise_pt(ruby).map(points_to_px);
+    let ascent_px = raise_px.and_then(|raise| guide_ascent.map(|ascent| raise + ascent));
     let extra_ascent_px = ruby
         .raise_half_points
         .is_none()
@@ -11392,10 +11415,7 @@ fn ruby_group_adjustment<C: LineWrapContext>(
             trailing_px,
             ascent_px,
             extra_ascent_px,
-            descent_px: ruby.raise_half_points.and_then(|raise| {
-                guide_descent
-                    .map(|descent| descent - points_to_px(crate::ruby::ruby_raise_pt(raise)))
-            }),
+            descent_px: raise_px.and_then(|raise| guide_descent.map(|descent| descent - raise)),
             bottom_from_base_top_px: ruby
                 .raise_half_points
                 .is_none()
@@ -11771,6 +11791,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         } else {
             &run_style.properties
         };
+        let script_line_size = mac_script_line_size_pt(run_properties.as_deref());
         let run_overflow_punctuation_set = word_overflow_punctuation_set(run_properties.as_deref())
             .or(hangs_windows_marks.then_some(WORD_OVERFLOW_PUNCT_JAPANESE))
             .map(|set| {
@@ -12449,7 +12470,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 });
                 let aligned_tab_start =
                     |target, origin, prefix, available, alignment, width: f64| {
-                        // Windows Word keeps an aligned field next to the preceding
+                        // Word, for Mac too, keeps an aligned field next to the preceding
                         // text when honoring its stop would push it back over that text.
                         let windows_aligned = normal_windows_tabs
                             && matches!(
@@ -12458,6 +12479,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             )
                             && (positional.is_none()
                                 || fits_stop_in_frame(target, origin + available));
+                        let mac_aligned = paragraph_style.word_platform
+                            == crate::line_metrics::WordLayoutPlatform::Mac
+                            && positional.is_none()
+                            && matches!(
+                                alignment,
+                                TabAlignment::Right | TabAlignment::Center | TabAlignment::Decimal
+                            );
                         let visible_width = if windows_aligned
                             && width >= segment_width
                             && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
@@ -12490,7 +12518,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             visible_width,
                             decimal_anchor,
                             alignment,
-                            (!windows_aligned && !windows_position_tab)
+                            (!windows_aligned && !windows_position_tab && !mac_aligned)
                                 .then_some(paragraph_style.default_tab_width),
                         );
                         // An in-frame stop can shift left so the complete field
@@ -13703,18 +13731,26 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     crate::line_metrics::word_mac_emoji_vertical_metrics_px(grapheme, font_desc)
                 {
                     Some(metrics)
-                } else if let Some(cached) = font_vertical_metrics_cache.get(&font_desc_hash) {
+                } else if let Some(cached) = font_vertical_metrics_cache
+                    .get(&font_desc_hash)
+                    .filter(|_| script_line_size.is_none())
+                {
                     *cached
                 } else {
+                    let sized =
+                        script_line_size.and_then(|size| font_descriptor_at_size(font_desc, size));
+                    let line_desc = sized.as_deref().unwrap_or(font_desc);
                     let word_line_box = paragraph_style
                         .word_east_asian_font_line_box
-                        .then(|| crate::line_metrics::word_font_vertical_metrics_px(font_desc))
+                        .then(|| crate::line_metrics::word_font_vertical_metrics_px(line_desc))
                         .flatten();
                     let measured = match word_line_box {
                         Some(metrics) => Some(metrics),
-                        None => ctx.measure_font_vertical_metrics(font_desc)?,
+                        None => ctx.measure_font_vertical_metrics(line_desc)?,
                     };
-                    font_vertical_metrics_cache.insert(font_desc_hash, measured);
+                    if script_line_size.is_none() {
+                        font_vertical_metrics_cache.insert(font_desc_hash, measured);
+                    }
                     measured
                 };
                 // A character border pushes the line out by its width and
@@ -17340,7 +17376,8 @@ fn measure_tab_segment<C: LineWrapContext>(
                 let implicit_prefix = if windows {
                     Some(total)
                 } else {
-                    numeric_prefix_width
+                    // Word for Mac 16.118 ends a field without a number at the stop.
+                    numeric_prefix_width.or(Some(total))
                 };
                 return Ok((total, decimal_prefix_width.or(implicit_prefix)));
             }
@@ -17617,7 +17654,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     let implicit_prefix = if windows {
         Some(total)
     } else {
-        numeric_prefix_width
+        numeric_prefix_width.or(Some(total))
     };
     Ok((total, decimal_prefix_width.or(implicit_prefix)))
 }
@@ -32724,6 +32761,12 @@ mod tests {
                 // The text of a line leaves its tabs out.
                 assert_eq!(first("aaaa\tbb cc dd ee"), "aaaabb cc dd");
                 assert_eq!(first("aaaa\tbbbbbbbbbbbb cc"), "aaaa");
+                let kana = first("aaaa\tあああああああああああああああ");
+                assert!(kana.starts_with("aaaaあああ"), "{kana}");
+                assert_eq!(
+                    first("aaaa\tbb cc ああああああああああああ").find("bb cc "),
+                    Some(4)
+                );
             }
         }
     }
@@ -32766,6 +32809,36 @@ mod tests {
         let indented = style("decimal", 135.0, 40.0);
         assert!((start("A\t1.5", &indented) - 170.0).abs() < 0.001);
         assert!((start("A\t1234.5678", &indented) - 110.0).abs() < 0.001);
+    }
+
+    /// Word for Mac 16.118, 12pt Times New Roman: "Omega gamma" after "4.3 "
+    /// and a centre, right or decimal stop too near for it starts at the tab,
+    /// and after a decimal stop with room it ends at the stop.
+    #[test]
+    fn mac_aligned_field_without_room_starts_beside_the_text() {
+        let ctx = TestContext::new(10.0);
+        let start = |kind: &str, position: f32| {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                default_tab_width: 48.0,
+                tab_stops: resolve_tab_stops(&[TabStop {
+                    kind: Some(kind.into()),
+                    position: Some(position),
+                    leader: None,
+                }]),
+                ..ParagraphStyle::default()
+            };
+            let text = "43\tOmega";
+            let lines =
+                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 400.0).unwrap();
+            lines[0].tab_stops[0].end_x
+        };
+        for kind in ["center", "right", "decimal"] {
+            assert!((start(kind, 22.5) - 20.0).abs() < 0.001, "{kind}");
+        }
+        for (kind, expected) in [("center", 75.0), ("right", 50.0), ("decimal", 50.0)] {
+            assert!((start(kind, 75.0) - expected).abs() < 0.001, "{kind}");
+        }
     }
 
     #[test]
@@ -32888,7 +32961,7 @@ mod tests {
         for (text, windows_prefix, mac_prefix) in [
             ("\t12.34", 4.0, 4.0),
             ("\t1234", 8.0, 8.0),
-            ("\tAB CD", 10.0, 5.0),
+            ("\tAB CD", 10.0, 10.0),
             ("\t12 EUR", 4.0, 4.0),
             ("\t12 EUR 34", 4.0, 4.0),
             ("\t12%", 4.0, 4.0),
