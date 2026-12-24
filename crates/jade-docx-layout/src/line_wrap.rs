@@ -11896,9 +11896,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     set
                 }
             });
-        // Word for Mac hangs the mark that ends a justified paragraph of text
-        // without any language; its other marks stay inside the line.
-        let hangs_final_mark = paragraph_style.word_platform
+        // Word for Mac 16.118 hangs the marks of text without any language as
+        // it does Japanese ones, except inside the paragraph before a digit.
+        let hangs_without_language = paragraph_style.word_platform
             == crate::line_metrics::WordLayoutPlatform::Mac
             && run_properties.as_deref().is_none_or(|properties| {
                 properties.east_asia_language.is_none() && properties.language.is_none()
@@ -11922,9 +11922,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         {
             let grapheme_start_abs = base_offset + start_aligned + rel_offset;
             let grapheme_end_abs = grapheme_start_abs + grapheme.len();
-            let overflow_punctuation_set = run_overflow_punctuation_set.or((hangs_final_mark
-                && grapheme_end_abs >= base_offset + text.len())
-            .then_some(MAC_OVERFLOW_PUNCT_JAPANESE));
             // Fast path: peek the next grapheme from the same run iterator.
             // Only fall back to the expensive cross-run lookup for the last grapheme in a run.
             let next_grapheme =
@@ -11936,6 +11933,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             next_grapheme_at_absolute_offset(text, base_offset, grapheme_end_abs)
                         }
                     });
+            let overflow_punctuation_set = run_overflow_punctuation_set.or((hangs_without_language
+                && !next_grapheme.is_some_and(|next| {
+                    next.starts_with(|ch: char| matches!(ch, '0'..='9' | '０'..='９'))
+                }))
+            .then_some(MAC_OVERFLOW_PUNCT_JAPANESE));
 
             if grapheme == "\r" {
                 continue;
@@ -29258,12 +29260,13 @@ mod tests {
     }
 
     #[test]
-    fn mac_text_without_a_language_hangs_only_the_mark_that_ends_the_paragraph() {
+    fn mac_text_without_a_language_hangs_its_marks_except_before_a_digit() {
         let mut style = mac_punctuation_test_style();
         style.east_asian_rules.character_spacing_control = None;
         style.east_asian_rules.compatibility_mode = Some(15);
         assert_eq!(mac_first_line("あいうえ。", 40.0, &style), "あいうえ。");
-        assert_eq!(mac_first_line("あいうえ、お", 40.0, &style), "あいう");
+        assert_eq!(mac_first_line("あいうえ、お", 40.0, &style), "あいうえ、");
+        assert_eq!(mac_first_line("あいうえ、６", 40.0, &style), "あいう");
     }
 
     /// The auto space after `9` covers half of the overflow in Word 2013
@@ -29447,6 +29450,7 @@ mod tests {
     fn mac_line_lengthened_by_a_repair_ends_like_any_other() {
         let mut style = mac_punctuation_test_style();
         style.east_asian_rules.compatibility_mode = Some(15);
+        style.east_asian_rules.overflow_punctuation = Some(false);
         let tail = "）き）くけこさしすせそたちつ";
         let lines = |text: &str| {
             let lines = wrap_text_into_lines(
