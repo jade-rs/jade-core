@@ -225,3 +225,62 @@ fn word_for_mac_layout_keeps_its_in_flow_drop_cap() {
     assert!(lines[0].1 > plain[0].1 + 20.0);
     set_word_layout_platform(WordLayoutPlatform::Windows);
 }
+
+/// The command's own drop caps, reopened from the saved file: the letter's
+/// frame ends inside the last of its lines, whatever the text's size.
+#[test]
+fn a_cap_the_editor_sets_wraps_exactly_its_lines() {
+    use futures::executor::block_on;
+    use jade_docx_editor::headless_api::apply_headless_commands_to_document;
+    use jade_docx_editor::word_document::WordDocument;
+    use jade_docx_editor::Options;
+
+    let plain = plain_lines();
+    let words = "alpha theta omicron chi epsilon mu tau beta iota pi psi zeta nu upsilon gamma ";
+    for size in [21, 24, 28] {
+        let lead = format!(
+            r#"<w:p><w:r><w:rPr><w:sz w:val="{size}"/></w:rPr><w:t>A{}</w:t></w:r></w:p>"#,
+            words.repeat(14)
+        );
+        for lines in 1..=6 {
+            let mut word = block_on(WordDocument::load(&docx(&lead), &Options::default())).unwrap();
+            let request = serde_json::from_value(serde_json::json!({"commands": [
+                {"type": "set_drop_cap", "start_paragraph": 0, "end_paragraph": 0,
+                 "kind": "drop", "lines": lines}
+            ]}))
+            .unwrap();
+            apply_headless_commands_to_document(&mut word, &request).unwrap();
+            let mut document = open_bytes(&word.export_docx().unwrap());
+            let length = document.paragraph_text(1).unwrap().len();
+            let mut starts: Vec<(f64, f64)> = Vec::new();
+            for offset in 0..length {
+                let rect = document.position_rect(1, offset).unwrap();
+                if starts
+                    .last()
+                    .is_none_or(|last| rect.document_y > last.1 + 1.0)
+                {
+                    starts.push((rect.x, rect.document_y));
+                }
+            }
+            assert!(starts.len() > lines + 1, "{} lines of text", starts.len());
+            let beside = starts
+                .iter()
+                .take_while(|start| start.0 > plain[0].0 + 5.0)
+                .count();
+            assert_eq!(
+                beside, lines,
+                "{size} half-points, {lines} lines: {starts:?}"
+            );
+            for start in &starts[beside..] {
+                assert!((start.0 - plain[0].0).abs() < 0.01, "{starts:?}");
+            }
+            let letter = document.position_rect(0, 0).unwrap();
+            assert!((letter.x - plain[0].0).abs() < 0.01);
+            let after = document.position_rect(0, 1).unwrap();
+            assert!(
+                (starts[0].0 - after.x).abs() < 0.5,
+                "text starts after the letter"
+            );
+        }
+    }
+}

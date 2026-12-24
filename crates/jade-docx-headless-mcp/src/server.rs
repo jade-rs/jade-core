@@ -2263,7 +2263,7 @@ const COMMANDS: &[Variant] = &[
     ),
     paragraphs(
         "set_drop_cap",
-        "Apply a Word drop cap to the first letter of each paragraph in the range, or remove it.",
+        "Apply a Word drop cap to the first letter of each paragraph in the range, or remove it. As in Word, the letter becomes a paragraph of its own before its text, so each drop cap added shifts the following paragraph indices up by one and each one removed shifts them back; either paragraph addresses an existing drop cap. Refused while changes are being tracked.",
         &[
             opt(
                 "kind",

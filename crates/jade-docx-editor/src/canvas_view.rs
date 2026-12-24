@@ -9682,6 +9682,16 @@ impl OffscreenDocumentView {
                 dirty = dirty.min(after_start.paragraph);
             }
             if matches!(footprint, HistoryRenderFootprint::Structural) {
+                // With the caret in the text beside a drop cap, the letter's
+                // paragraph before it may be what changed.
+                let state = self.state.borrow();
+                if state
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|word_doc| word_doc.drop_cap_at(dirty).is_some())
+                {
+                    dirty = dirty.saturating_sub(1);
+                }
                 let renderer = self.renderer.borrow();
                 let table_id = renderer
                     .cell_id_for_paragraph(before_start.paragraph)
@@ -13345,6 +13355,14 @@ impl OffscreenDocumentView {
         if headless_edit_is_dirty_from_document_start(&commands) {
             dirty_from = 0;
         }
+        // From the text beside a drop cap, the command changes the letter's
+        // paragraph before it.
+        if commands
+            .iter()
+            .any(|command| matches!(command, HeadlessCommand::SetDropCap { .. }))
+        {
+            dirty_from = dirty_from.saturating_sub(1);
+        }
         // Structural inserts (e.g. InsertTable) add brand-new body elements
         // *after* the anchor paragraph without changing the anchor's own
         // content or height. That violates the fast-replay assumption — if we
@@ -13408,7 +13426,8 @@ impl OffscreenDocumentView {
             });
         // A TOC insert creates `_Toc…` bookmarks on headings; the renderer's
         // bookmark→paragraph map must be rebuilt so the entries' PAGEREF page
-        // numbers resolve.
+        // numbers resolve. A drop cap moves the bookmarks after it by a
+        // paragraph.
         let rebuild_bookmarks = commands.iter().any(|command| {
             matches!(
                 command,
@@ -13417,6 +13436,7 @@ impl OffscreenDocumentView {
                     | HeadlessCommand::InsertCoverPage { .. }
                     | HeadlessCommand::ConvertFootnoteToEndnote { .. }
                     | HeadlessCommand::ConvertEndnoteToFootnote { .. }
+                    | HeadlessCommand::SetDropCap { .. }
             )
         });
 

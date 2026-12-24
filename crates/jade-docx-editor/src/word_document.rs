@@ -905,6 +905,11 @@ impl BorderSide {
 
 #[path = "word_document/change_tracking.rs"]
 mod change_tracking;
+#[path = "word_document/drop_cap.rs"]
+mod drop_cap;
+#[path = "word_document/drop_cap_size.rs"]
+mod drop_cap_size;
+pub(crate) use drop_cap::{CaretShift, DropCapEdits, DropCapTarget};
 #[path = "word_document/protection.rs"]
 mod protection;
 #[path = "word_document/review_tools.rs"]
