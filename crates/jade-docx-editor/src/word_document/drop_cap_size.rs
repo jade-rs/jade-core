@@ -409,7 +409,7 @@ mod tests {
                         body.grid = Some(&grid);
                         let (pitch, _) = body_line_pt(&body);
                         let sizing =
-                            WordGridLineSizing::new(Some(&spacing), true, Some(&grid), None, 12.0)
+                            WordGridLineSizing::new(Some(&spacing), true, Some(&grid), None)
                                 .unwrap();
                         let expected = sizing.line_height_px(Some(single / 0.75), 0.0) * 0.75;
                         assert!((pitch - expected).abs() < 0.001, "{context}: {pitch}");
