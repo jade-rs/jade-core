@@ -18,8 +18,8 @@ use web_sys::{
 };
 
 use crate::canvas_renderer::{
-    CanvasRenderer, EditRenderKind, FieldDateTime, TableResizeHandleKind, TableResizeMetadata,
-    TableRowResizeHandleKind,
+    CanvasRenderer, EditRenderKind, FieldDateTime, LazyEditPaint, TableResizeHandleKind,
+    TableResizeMetadata, TableRowResizeHandleKind,
 };
 use crate::commands::apply_underline::ApplyUnderlineCommand;
 use crate::commands::bookmark::{
@@ -8909,6 +8909,9 @@ impl OffscreenDocumentView {
                             revision_before,
                         );
                     }
+                    if lazy_mode {
+                        renderer.paint_lazy_edit_once(LazyEditPaint::Page(anchor_page));
+                    }
                     // Use _rc variant to avoid cloning the document (Rc is already shared).
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     renderer.render_with_numbering_rc(
@@ -9786,7 +9789,11 @@ impl OffscreenDocumentView {
                 Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
                 if lazy_mode {
                     let end_page = Self::lazy_visible_end(&renderer, anchor_page);
-                    renderer.prepare_lazy_in_place_edit(dirty_from, end_page, retained_height);
+                    renderer.prepare_lazy_in_place_edit(
+                        dirty_from..=dirty_from,
+                        end_page,
+                        retained_height,
+                    );
                 } else {
                     if let Some((index, height)) = retained_height {
                         renderer.arm_fast_replay_for_complete_layout_edit(index, height);
@@ -9859,6 +9866,9 @@ impl OffscreenDocumentView {
                         renderer.restore_trailing_body_edit_cache(edit_cache, word_doc, index);
                     }
                     renderer.prepare_wrap_cache_capacity(word_doc);
+                    if lazy_mode {
+                        renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
+                    }
                     let prior_layout_page_limit = renderer.layout_page_limit();
                     if trailing_join.is_some() {
                         // An undo can recreate a trailing page beyond the
@@ -10414,7 +10424,8 @@ impl OffscreenDocumentView {
                 .filter(|_| is_body_paragraph)
                 .map(|height| (dirty_from, height));
             let end_page = Self::lazy_visible_end(&renderer, anchor_page);
-            renderer.prepare_lazy_in_place_edit(dirty_from, end_page, retained);
+            renderer.prepare_lazy_in_place_edit(dirty_from..=dirty_to, end_page, retained);
+            renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
         } else {
             // Render from the real dirty span rather than re-entering from a
             // cached seek boundary or relying on content-hash change detection.
@@ -12551,6 +12562,8 @@ impl OffscreenDocumentView {
             // 3. Otherwise: bound to current + 2 pages (conservative)
             let lazy_mode = self.state.borrow().lazy_mode;
             if lazy_mode && !paints_terminal_band {
+                // The lines below the split move, which a band leaves in place.
+                renderer.set_band_redraw_suppressed_for_structural_edit(true);
                 let visible_end = Self::lazy_visible_end(&renderer, anchor_page);
                 let dirty_page_bound = if split_at_end {
                     // Be conservative even when we *think* it fits: line-height estimates can be off,
@@ -12631,6 +12644,9 @@ impl OffscreenDocumentView {
                             word_doc,
                             edited_paragraph_index,
                         );
+                    }
+                    if lazy_mode {
+                        renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
                     }
                     // Use _rc variant to avoid cloning the document.
                     renderer.render_with_numbering_rc(
@@ -13629,7 +13645,8 @@ impl OffscreenDocumentView {
                 renderer.set_band_redraw_suppressed_for_structural_edit(true);
             }
             renderer.invalidate_paragraph_render_cache_range(dirty_from, end_para);
-            renderer.prepare_lazy_in_place_edit(dirty_from, end_page, retained);
+            renderer.prepare_lazy_in_place_edit(dirty_from..=end_para, end_page, retained);
+            renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
         } else {
             renderer.set_incremental_dirty_from(dirty_from);
             for pi in dirty_from..=overrides.dirty_to.unwrap_or(end_para).max(end_para) {
@@ -17577,6 +17594,9 @@ impl OffscreenDocumentView {
                     } else {
                         None
                     };
+                    if lazy_mode && (defer_snapshots || !merged_paragraphs || trailing_join) {
+                        renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
+                    }
                     // Use _rc variant to avoid cloning the document.
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     if let Some(cache) = tail_edit_cache.filter(|_| trailing_join) {

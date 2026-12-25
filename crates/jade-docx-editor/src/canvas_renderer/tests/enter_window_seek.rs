@@ -72,10 +72,21 @@ struct Editor {
     /// page as it was does not repeat.
     shown: Vec<Vec<Op>>,
     window: std::ops::RangeInclusive<usize>,
+    /// What the edits paint themselves; the rest is fetched page by page.
+    paint: Option<Paint>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Paint {
+    EditedPage,
+    Nothing,
+}
+
+/// Every way a lazy edit may split its painting with the host's page fetch.
+const PAINTS: [Option<Paint>; 3] = [None, Some(Paint::EditedPage), Some(Paint::Nothing)];
+
 impl Editor {
-    fn new(visible: usize) -> Self {
+    fn new(visible: usize, paint: Option<Paint>) -> Self {
         let options = Options {
             show_crop_marks: false,
             ..options_for_seek_tests()
@@ -99,6 +110,7 @@ impl Editor {
             pages,
             shown,
             window,
+            paint,
         }
     }
 
@@ -160,6 +172,36 @@ impl Editor {
         self.renderer.invalidate_paragraph_wrap_cache_from(edited);
     }
 
+    /// Repaints each visible page not in `current` on its own, as the worker
+    /// does for a bitmap fetch after an edit.
+    fn fetch_pages(&mut self, current: &[usize]) {
+        for page in self.window.clone() {
+            if current.contains(&page) {
+                continue;
+            }
+            self.pages[page - 1].clear();
+            self.renderer.set_visible_page_range(Some(page..=page));
+            self.renderer.set_layout_page_limit(Some(page));
+            self.renderer.prefer_visible_window_seek_once();
+            self.renderer
+                .mark_dirty_rect(jade_docx_layout::layout_cache::DirtyRect::new(
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    page - 1,
+                ));
+            self.renderer.freeze_selection_for_pixel_rerender();
+            self.renderer.skip_change_detection_once();
+            self.renderer.rerender_with_cached_state().unwrap();
+            self.renderer.clear_dirty_regions();
+        }
+        self.renderer
+            .set_visible_page_range(Some(self.window.clone()));
+        self.renderer
+            .set_layout_page_limit(Some(*self.window.end()));
+    }
+
     /// Renders the edit from the first visible page and compares the pages
     /// from the edited one on with a layout from the start.
     fn render_and_compare(&mut self, edited: usize, anchor: usize, label: &str) {
@@ -176,6 +218,12 @@ impl Editor {
         self.renderer
             .mark_dirty_from_paragraph_to_end_bounded(edited, end);
         self.renderer.set_layout_page_limit(Some(end));
+        if let Some(paint) = self.paint {
+            self.renderer.paint_lazy_edit_once(match paint {
+                Paint::EditedPage => LazyEditPaint::Page(anchor),
+                Paint::Nothing => LazyEditPaint::Nothing,
+            });
+        }
         self.renderer
             .render_with_numbering(
                 &self.document,
@@ -191,6 +239,20 @@ impl Editor {
             resumes(&self.renderer) > before,
             "{label}: walked from the start"
         );
+        if let Some(paint) = self.paint {
+            let edited_pages = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, page)| !painted(page).is_empty())
+                .map(|(index, _)| index + 1)
+                .collect::<Vec<_>>();
+            match paint {
+                Paint::Nothing => assert!(edited_pages.is_empty(), "{label}"),
+                Paint::EditedPage => assert!(edited_pages.len() <= 1, "{label}"),
+            }
+            self.fetch_pages(&edited_pages);
+        }
 
         let (host, expected) = PerPageRecordingHost::new(HOST_PAGES);
         let mut fresh = CanvasRenderer::with_host(Box::new(host), false).unwrap();
@@ -295,12 +357,12 @@ impl Editor {
             .map(|height| (from, height));
         let end = *self.window.end();
         self.renderer
-            .prepare_lazy_in_place_edit(from, end, retained);
+            .prepare_lazy_in_place_edit(from..=to, end, retained);
     }
 }
 
-fn check_formatting(visible: usize, history: &[Formatting]) {
-    let mut editor = Editor::new(visible);
+fn check_formatting(visible: usize, paint: Option<Paint>, history: &[Formatting]) {
+    let mut editor = Editor::new(visible, paint);
     for (step, formatting) in history.iter().enumerate() {
         let from = editor.first_visible_paragraph() + formatting.paragraph;
         let last = paragraphs(&mut editor.document).len() - 1;
@@ -329,13 +391,49 @@ fn formatting_one_or_several_paragraphs_matches_a_full_layout() {
                     kind,
                 }
             });
-            check_formatting(6, &history);
+            for paint in PAINTS {
+                check_formatting(6, paint, &history);
+            }
         }
     }
 }
 
-fn check(visible: usize, history: &[Enter]) {
-    let mut editor = Editor::new(visible);
+/// A band repaints one paragraph, so formatting several must not take it: the
+/// others would keep their old look.
+#[test]
+fn only_formatting_one_paragraph_repaints_a_band() {
+    let kind_after = |more: usize| {
+        let mut editor = Editor::new(6, None);
+        editor.renderer.set_band_redraw_enabled(true);
+        // The short paragraph after the first one that starts in the window.
+        let from = (editor.first_visible_paragraph()..)
+            .find(|index| index % 5 == 2 && index % 3 != 0)
+            .unwrap();
+        let anchor = editor.renderer.cached_paragraph_start_page(from).unwrap();
+        editor.format(from, from + more, FormattingKind::Bold);
+        editor
+            .renderer
+            .set_layout_page_limit(Some(*editor.window.end()));
+        editor
+            .renderer
+            .render_with_numbering(
+                &editor.document,
+                &editor.options,
+                Some(&editor.numbering),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(editor.window.contains(&anchor));
+        editor.renderer.band_redraw_taken.get()
+    };
+    assert_eq!(kind_after(0), 1);
+    assert_eq!(kind_after(1), 0);
+}
+
+fn check(visible: usize, paint: Option<Paint>, history: &[Enter]) {
+    let mut editor = Editor::new(visible, paint);
     for (step, enter) in history.iter().enumerate() {
         let edited = editor.first_visible_paragraph() + enter.paragraph;
         let page_of = |editor: &Editor| {
@@ -366,7 +464,9 @@ fn enter_at_the_start_middle_and_end_matches_a_full_layout() {
                 quarter,
                 then_undo,
             });
-            check(6, &history);
+            for paint in PAINTS {
+                check(6, paint, &history);
+            }
         }
     }
 }
@@ -376,6 +476,7 @@ proptest! {
     #[test]
     fn formatting_histories_match_a_full_layout(
         visible in 2usize..12,
+        paint in proptest::sample::select(&PAINTS[..]),
         history in proptest::collection::vec(
             (0usize..8, 0usize..4, prop_oneof![
                 Just(FormattingKind::Bold),
@@ -386,12 +487,13 @@ proptest! {
             1..6,
         ),
     ) {
-        check_formatting(visible, &history);
+        check_formatting(visible, paint, &history);
     }
 
     #[test]
     fn enter_histories_match_a_full_layout(
         visible in 2usize..12,
+        paint in proptest::sample::select(&PAINTS[..]),
         history in proptest::collection::vec(
             (0usize..8, 0usize..=4, any::<bool>()).prop_map(|(paragraph, quarter, then_undo)| Enter {
                 paragraph,
@@ -401,6 +503,6 @@ proptest! {
             1..6,
         ),
     ) {
-        check(visible, &history);
+        check(visible, paint, &history);
     }
 }
