@@ -1,0 +1,60 @@
+//! Where Word for Mac 16.118 puts rows, tables and drawings that share a page.
+
+use super::windows_layout_rule_tests::{filled, styled_origins};
+use jade_docx_reader::word_platform::WordLayoutPlatform::{self, Mac};
+
+fn paragraph(text: &str) -> String {
+    format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+fn table(properties: &str, row_properties: &str, content: &str) -> String {
+    format!(
+        r#"<w:tbl><w:tblPr>{properties}<w:tblW w:w="2000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:trPr>{row_properties}</w:trPr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{content}</w:tc></w:tr></w:tbl>"#
+    )
+}
+
+/// A `width` x `height` pt text box holding `mark`, `placement` its anchor.
+fn text_box(placement: &str, tag: &str, (width, height): (i64, i64), mark: &str) -> String {
+    let (name, _) = tag.split_once(' ').unwrap_or((tag, ""));
+    format!(
+        r#"<w:r><w:drawing><wp:{tag} xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" distT="0" distB="0" distL="0" distR="0">{placement}<wp:docPr id="1" name="Box"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/></wps:wsp></a:graphicData></a:graphic></wp:{name}></w:drawing></w:r>"#,
+        paragraph(mark),
+        cx = width * 12_700,
+        cy = height * 12_700,
+    )
+}
+
+/// A square-wrapped box `x` pt right of the column.
+fn floating_box(x: i64, size: (i64, i64), mark: &str) -> String {
+    let placement = format!(
+        r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="{}" cy="{}"/><wp:wrapSquare wrapText="bothSides"/>"#,
+        x * 12_700,
+        size.0 * 12_700,
+        size.1 * 12_700,
+    );
+    let tag = r#"anchor simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1""#;
+    text_box(&placement, tag, size, mark)
+}
+
+fn origins(platform: WordLayoutPlatform, body: &str, marks: &str) -> Vec<(f64, f64)> {
+    styled_origins(platform, body, "", "", Some(15), marks)
+}
+
+/// A drawing goes beside a floating table that may not be overlapped.
+#[test]
+fn a_drawing_moves_beside_a_table_that_forbids_overlap() {
+    let left = |overlap: &str| {
+        let position = format!(
+            r#"<w:tblpPr w:leftFromText="0" w:rightFromText="0" w:vertAnchor="text" w:horzAnchor="text" w:tblpX="1" w:tblpY="1"/>{overlap}"#
+        );
+        let body = format!(
+            "{}<w:p>{}<w:r><w:t>A</w:t></w:r></w:p>",
+            table(&position, "", &paragraph("T").repeat(4)),
+            floating_box(20, (60, 30), "Q"),
+        );
+        origins(Mac, &body, "Q")[0].0
+    };
+    assert!((left("") - 92.0).abs() < 1.0, "{}", left(""));
+    let moved = left(r#"<w:tblOverlap w:val="never"/>"#);
+    assert!(moved > 170.0, "{moved}");
+}

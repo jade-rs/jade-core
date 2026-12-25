@@ -109,7 +109,7 @@ fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -
 
 /// [`origins`] in a document that also defines `styles` and may declare a
 /// compatibility mode.
-fn styled_origins(
+pub(super) fn styled_origins(
     platform: WordLayoutPlatform,
     body: &str,
     level: &str,
@@ -553,7 +553,7 @@ fn mac_autofit_column_holds_bracketed_text_and_its_indent() {
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
 /// `count` lines of 20pt; 32 of them fill a page to its last 8pt.
-fn filled(count: usize) -> String {
+pub(super) fn filled(count: usize) -> String {
     paragraph(EXACT, "x").repeat(count)
 }
 
