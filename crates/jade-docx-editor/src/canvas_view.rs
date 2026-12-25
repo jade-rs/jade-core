@@ -157,9 +157,6 @@ fn headless_edit_is_dirty_from_document_start(commands: &[HeadlessCommand]) -> b
     })
 }
 
-/// Whether a body command reshapes layout beyond the edited paragraph's own
-/// height, so the edit drops the layout from its dirty paragraph and
-/// repaints fully instead of arming fast replay (see the call site).
 /// Whether the command only changes how its own paragraphs are laid out, so
 /// nothing before them moves and a lazy render may resume at the first visible
 /// page, as it does for typing.
@@ -173,6 +170,9 @@ fn headless_command_formats_in_place(command: &HeadlessCommand) -> bool {
     )
 }
 
+/// Whether a body command reshapes layout beyond the edited paragraph's own
+/// height, so the edit drops the layout from its dirty paragraph and
+/// repaints fully instead of arming fast replay (see the call site).
 fn headless_command_is_structural(command: &HeadlessCommand) -> bool {
     matches!(
         command,
@@ -10450,7 +10450,10 @@ impl OffscreenDocumentView {
         }
         let caret_metrics = renderer.caret_metrics();
         let selection_after = new_selection;
-        let (snapshots, dirty_regions) = self.capture_paged_images(&mut renderer)?;
+        // A lazy host fetches the pages it shows. Snapshotting them here would
+        // empty their canvases, so the fetch and the next edit repaint them.
+        let (snapshots, dirty_regions) =
+            self.capture_paged_images_with_policy(&mut renderer, lazy_mode)?;
         drop(renderer);
 
         self.store_paged_images(snapshots);
@@ -13468,6 +13471,17 @@ impl OffscreenDocumentView {
             && dirty_from == start_para
             && overrides.dirty_to.is_none()
             && commands.iter().all(headless_command_formats_in_place);
+        let aligns_one_body_paragraph = start_para == end_para
+            && edited_paragraph_index == start_para
+            && commands
+                .iter()
+                .all(|command| matches!(command, HeadlessCommand::SetParagraphAlignment { .. }))
+            && self
+                .state
+                .borrow()
+                .word_doc
+                .as_ref()
+                .is_some_and(|doc| doc.is_body_paragraph_surface(start_para));
         // A TOC insert creates `_Toc…` bookmarks on headings; the renderer's
         // bookmark→paragraph map must be rebuilt so the entries' PAGEREF page
         // numbers resolve. A drop cap moves the bookmarks after it by a
@@ -13604,17 +13618,25 @@ impl OffscreenDocumentView {
             None
         };
 
-        renderer.set_incremental_dirty_from(dirty_from);
-        for pi in dirty_from..=overrides.dirty_to.unwrap_or(end_para).max(end_para) {
-            renderer.mark_paragraph_dirty(pi);
-        }
         if formats_in_place {
-            // Shading and indents can also change how the paragraph above
-            // joins this one, which a band of this paragraph would miss.
-            renderer.set_band_redraw_suppressed_for_structural_edit(true);
             let end_page = Self::lazy_visible_end(&renderer, anchor_page);
-            renderer.prepare_lazy_in_place_edit(dirty_from, end_page, None);
-        } else if is_structural_insert {
+            let retained = old_height
+                .filter(|_| aligns_one_body_paragraph)
+                .map(|height| (dirty_from, height));
+            if retained.is_none() {
+                // Shading and indents can also change how the paragraph above
+                // joins this one, which a band of this paragraph would miss.
+                renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            }
+            renderer.invalidate_paragraph_render_cache_range(dirty_from, end_para);
+            renderer.prepare_lazy_in_place_edit(dirty_from, end_page, retained);
+        } else {
+            renderer.set_incremental_dirty_from(dirty_from);
+            for pi in dirty_from..=overrides.dirty_to.unwrap_or(end_para).max(end_para) {
+                renderer.mark_paragraph_dirty(pi);
+            }
+        }
+        if is_structural_insert {
             // The inserted table pushes all content after the anchor paragraph
             // downward and introduces fresh body elements that no cache entry
             // covers. Force a full repaint so every affected page is
@@ -13628,7 +13650,7 @@ impl OffscreenDocumentView {
             // equation), placing the caret before the inserted body element.
             renderer.invalidate_layout_from(dirty_from);
             renderer.mark_full_repaint();
-        } else if let Some(old_h) = old_height {
+        } else if let Some(old_h) = old_height.filter(|_| !formats_in_place) {
             if lazy_mode {
                 renderer.set_fast_replay_trigger(edited_paragraph_index, old_h);
             } else {
@@ -13670,7 +13692,10 @@ impl OffscreenDocumentView {
         }
         let caret_metrics = renderer.caret_metrics();
         let selection_after = new_selection;
-        let (snapshots, dirty_regions) = self.capture_paged_images(&mut renderer)?;
+        // A lazy host fetches the pages it shows. Snapshotting them here would
+        // empty their canvases, so the fetch and the next edit repaint them.
+        let (snapshots, dirty_regions) =
+            self.capture_paged_images_with_policy(&mut renderer, lazy_mode)?;
         drop(renderer);
 
         self.store_paged_images(snapshots);
@@ -13696,6 +13721,13 @@ impl OffscreenDocumentView {
         Reflect::set(&result, &JsValue::from_str("dirtyRegions"), &dirty_regions)?;
         {
             let renderer_ref = self.renderer.borrow();
+            if formats_in_place {
+                Self::write_edit_render_metadata(
+                    &result,
+                    &renderer_ref,
+                    caret_metrics.map(|caret| caret.absolute_top),
+                )?;
+            }
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
         Self::write_history_flags(&result, self.history_flags())?;
