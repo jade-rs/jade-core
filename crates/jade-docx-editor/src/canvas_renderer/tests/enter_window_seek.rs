@@ -1,6 +1,7 @@
 //! Enter, its undo and formatting in lazy mode resume at the first visible page. Every
 //! visible page must then look as it does when the document is laid out from its start.
 use super::*;
+use jade_docx_reader::document::{SectionProperties, SectionRange};
 use jade_painter::recording::{Op, RecordingPainter};
 use proptest::prelude::*;
 
@@ -87,12 +88,15 @@ const PAINTS: [Option<Paint>; 3] = [None, Some(Paint::EditedPage), Some(Paint::N
 
 impl Editor {
     fn new(visible: usize, paint: Option<Paint>) -> Self {
+        Self::with_document(document(), visible, paint)
+    }
+
+    fn with_document(document: Document, visible: usize, paint: Option<Paint>) -> Self {
         let options = Options {
             show_crop_marks: false,
             ..options_for_seek_tests()
         };
         let numbering = numbering();
-        let document = document();
         let (host, pages) = PerPageRecordingHost::new(HOST_PAGES);
         let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
         renderer
@@ -662,5 +666,70 @@ fn an_edited_table_that_starts_before_the_window_matches_a_full_layout() {
 
         paragraphs(&mut editor.document).remove(at);
         edit(&mut editor, at, &format!("{paint:?} table removed"));
+    }
+}
+
+/// A page or section break goes in at a paragraph on the visible pages, and
+/// comes out again.
+#[test]
+fn a_break_and_its_undo_match_a_full_layout() {
+    fn edit(editor: &mut Editor, at: usize, label: &str) {
+        let (start, end) = (*editor.window.start(), *editor.window.end());
+        editor
+            .renderer
+            .invalidate_paragraph_render_cache_range(at, at);
+        editor
+            .renderer
+            .set_band_redraw_suppressed_for_structural_edit(true);
+        editor
+            .renderer
+            .prepare_lazy_in_place_edit(at..=at, end, None);
+        editor.render_and_compare(at, start, label);
+    }
+    fn section(start: usize, end: usize, kind: &str) -> SectionRange {
+        SectionRange {
+            start,
+            end,
+            properties: Some(SectionProperties {
+                section_type: Some(kind.into()),
+                ..Default::default()
+            }),
+        }
+    }
+    let mut whole = document();
+    let count = paragraphs(&mut whole).len();
+    whole.sections = vec![section(0, count, "nextPage")];
+    for paint in PAINTS {
+        for more in [0, 1, 3] {
+            let mut editor = Editor::with_document(whole.clone(), 6, paint);
+            let at = editor.first_visible_paragraph() + more;
+            let text = paragraph(&mut editor.document, at).runs[0].text.clone();
+            let mut broken = text.clone();
+            broken.insert(text.len() / 2, '\u{000C}');
+            paragraph(&mut editor.document, at).runs[0].text = broken;
+            edit(&mut editor, at, &format!("{paint:?} page break at {more}"));
+            paragraph(&mut editor.document, at).runs[0].text = text;
+            edit(
+                &mut editor,
+                at,
+                &format!("{paint:?} page break undone at {more}"),
+            );
+
+            for kind in ["nextPage", "continuous", "evenPage", "oddPage"] {
+                editor.document.sections =
+                    vec![section(0, at + 1, "nextPage"), section(at + 1, count, kind)];
+                edit(
+                    &mut editor,
+                    at,
+                    &format!("{paint:?} {kind} break at {more}"),
+                );
+                editor.document.sections = whole.sections.clone();
+                edit(
+                    &mut editor,
+                    at,
+                    &format!("{paint:?} {kind} break undone at {more}"),
+                );
+            }
+        }
     }
 }

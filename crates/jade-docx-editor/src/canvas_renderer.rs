@@ -24165,11 +24165,29 @@ where
         let section_geometry_changed = self.section_seek_geometry != section_seek_geometry;
         if section_geometry_changed {
             // Earlier sections determine every later anchor's cumulative Y and
-            // page number. A changed section invalidates all recorded seeks.
-            self.page_start_seek_cache.borrow_mut().clear();
-            self.page_start_seek_cache_by_page.borrow_mut().clear();
-            self.page_column_seek_cache.borrow_mut().clear();
-            self.paragraph_seek_cache.borrow_mut().clear();
+            // page number, so an anchor holds only when the edit starts after
+            // it and its section and the ones before kept their geometry. A
+            // section break leaves the anchors before it.
+            let unchanged_sections = self
+                .section_seek_geometry
+                .iter()
+                .zip(&section_seek_geometry)
+                .take_while(|(old, new)| old == new)
+                .count();
+            let dirty_from = self.forced_dirty_from;
+            let holds = |anchor: &PageStartSeekSnapshot| {
+                anchor.section_index < unchanged_sections
+                    && dirty_from.is_some_and(|dirty| anchor.paragraph_index <= dirty)
+            };
+            for cache in [&self.page_start_seek_cache, &self.paragraph_seek_cache] {
+                cache.borrow_mut().retain(|_, anchor| holds(anchor));
+            }
+            self.page_start_seek_cache_by_page
+                .borrow_mut()
+                .retain(|_, anchor| holds(anchor));
+            self.page_column_seek_cache
+                .borrow_mut()
+                .retain(|_, anchor| holds(anchor));
             self.forced_seek_snapshot = None;
         }
         self.section_seek_geometry = section_seek_geometry;

@@ -903,6 +903,45 @@ mod tests {
         );
     }
 
+    /// Undo and redo exchange the document instead of running the edit again.
+    #[test]
+    fn an_edit_that_runs_once_undoes_and_redoes_exactly() {
+        let mut doc = load("contract.docx");
+        let k = text_paragraphs(&doc);
+        let insert = HeadlessCommand::InsertText {
+            paragraph: k,
+            offset: 0,
+            text: "once".into(),
+        };
+        let comment = add_comment(at(&doc, k + 1, 0), at(&doc, k + 1, 2));
+        let before = state(&doc);
+        let mut executor = CommandExecutor::new();
+        let mut selection = None;
+        let mut ctx = CommandContext::new(&mut doc, &mut selection);
+        let edit = RunOnceEditCommand::new("word_test", move |document| {
+            for command in [insert, comment] {
+                run(document, &mut CommandExecutor::new(), command);
+            }
+            Ok(())
+        });
+        executor.execute(Box::new(edit), &mut ctx).expect("edit");
+        let after = state(ctx.document);
+        assert!(after.0 != before.0);
+        for _ in 0..2 {
+            assert!(executor.undo(&mut ctx).expect("undo"));
+            assert!(state(ctx.document) == before);
+            assert!(executor.redo(&mut ctx).expect("redo"));
+            assert!(state(ctx.document) == after);
+        }
+
+        let failing = RunOnceEditCommand::new("word_test", |document| {
+            document.create_bookmark_at_paragraph(0, "left_behind")?;
+            Err("no".into())
+        });
+        assert!(executor.execute(Box::new(failing), &mut ctx).is_err());
+        assert!(state(ctx.document) == after);
+    }
+
     /// A table edit keeps its table rather than a copy of the whole document.
     #[test]
     fn table_edits_undo_exactly() {
