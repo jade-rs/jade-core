@@ -1221,8 +1221,8 @@ pub(crate) fn sync_paragraph_numbering_xml(
             paragraph_index,
             num_id.is_some_and(|id| {
                 id != "0"
-                    || jade_docx_layout::line_metrics::word_layout_platform()
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    || jade_docx_reader::word_platform::word_layout_platform()
+                        == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
             }),
             direct_indent,
         );

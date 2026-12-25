@@ -392,7 +392,7 @@ pub struct ParagraphStyle {
     /// asks for it: a paragraph's first character and spaces beside a field.
     pub inline_note_separator_offsets: Vec<usize>,
     /// Layout-text ranges, in order, whose characters take no auto spacing on
-    /// either side ([`crate::line_metrics::word_mac_field_results_omit_auto_space`]).
+    /// either side ([`jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space`]).
     pub unspaced_field_results: Vec<std::ops::Range<usize>>,
     pub east_asian_advance_scale: f64,
     /// Whether glyphs set in a face Word's metrics are known for take Word's

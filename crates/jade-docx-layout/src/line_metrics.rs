@@ -399,19 +399,6 @@ pub fn windows_legacy_compat_option(
         && compat.option(name)
 }
 
-/// Whether Word for Mac 16 leaves out the auto spacing around and inside field
-/// results: `w:useWord97LineBreakRules` before compatibility mode 15. Neither
-/// `w:autoSpaceDE` nor `w:autoSpaceDN` parts two characters when either of
-/// them is in the result of a field or in a `w:hyperlink`.
-pub fn word_mac_field_results_omit_auto_space(
-    compat: &jade_docx_reader::settings::CompatOptions,
-    compatibility_mode: Option<u32>,
-) -> bool {
-    word_layout_platform() == WordLayoutPlatform::Mac
-        && compatibility_mode.is_none_or(|mode| mode < 15)
-        && compat.option("useWord97LineBreakRules")
-}
-
 thread_local! {
     /// See [`set_document_external_leading`].
     static DOCUMENT_DROPS_EXTERNAL_LEADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

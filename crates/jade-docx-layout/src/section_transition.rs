@@ -89,8 +89,8 @@ pub fn folded_page_size(
         return (long / 2.0, short);
     }
     if print_two_on_one
-        && crate::line_metrics::word_layout_platform()
-            != crate::line_metrics::WordLayoutPlatform::Mac
+        && jade_docx_reader::word_platform::word_layout_platform()
+            != jade_docx_reader::word_platform::WordLayoutPlatform::Mac
     {
         return if width_pt > height_pt {
             (width_pt / 2.0, height_pt)

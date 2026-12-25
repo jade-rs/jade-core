@@ -2639,6 +2639,8 @@ struct MixedRunDrawing {
 }
 
 /// See [`WordDocument::background_header_stories`].
+// Read by the renderer, which the document core does not have.
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct BackgroundHeaderStories {
     /// Follows the header the page has.
@@ -3041,7 +3043,7 @@ impl WordDocument {
     /// The parser for stories that are laid out under `settings`.
     fn story_parser(settings: &DocumentSettings) -> DocumentParser {
         DocumentParser::new().marking_field_results(
-            jade_docx_layout::line_metrics::word_mac_field_results_omit_auto_space(
+            jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
                 &settings.compat,
                 settings.compatibility_mode,
             ),
@@ -3543,8 +3545,8 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
-            if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            if jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
             {
                 let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
                 if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
@@ -4968,8 +4970,8 @@ impl WordDocument {
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
             let mut keeps_style_indent = false;
-            if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            if jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
             {
                 let numbering = paragraph
                     .properties
