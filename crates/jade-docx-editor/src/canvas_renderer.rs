@@ -37207,6 +37207,9 @@ where
             // a drawing on one baseline: a picture in one makes both taller.
             let mut include_objects = |line: &WrappedLine| {
                 for cluster in &line.clusters {
+                    if cluster.inline_object.is_none() {
+                        continue;
+                    }
                     if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
                         has_inline_object = true;
                         object_top = object_top.min(top);

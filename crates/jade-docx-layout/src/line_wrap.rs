@@ -59,7 +59,15 @@ pub use crate::constants::EAST_ASIA_ADVANCE_SCALE;
 
 #[inline]
 fn is_whitespace_text(text: &str) -> bool {
-    text.chars().all(char::is_whitespace)
+    // Asked for every character: the first bytes settle nearly all of them.
+    match text.as_bytes() {
+        [byte] => matches!(byte, b' ' | 0x09..=0x0d),
+        // U+4000 and above has no white space, and U+3000 to U+3FFF only the
+        // ideographic space.
+        [0xe4..=0xff, ..] => false,
+        [0xe3, second, ..] if *second != 0x80 => false,
+        _ => text.chars().all(char::is_whitespace),
+    }
 }
 
 fn is_word_mac_join_control(text: &str) -> bool {
@@ -1613,7 +1621,9 @@ impl ParagraphStyle {
 
     /// 分割禁止: Word does not break between the two halves of `――` or `……`.
     pub fn forbids_break_between(&self, text: &str, next: Option<&str>) -> bool {
-        self.kinsoku_enabled()
+        // Each inseparable character starts with one of these bytes.
+        matches!(text.as_bytes(), [0xe2, ..] | [0xe3, 0x80, ..])
+            && self.kinsoku_enabled()
             && single_char(text).is_some_and(crate::word_kinsoku::is_inseparable)
             && next
                 .and_then(single_char)
@@ -4291,6 +4301,9 @@ mod windows_mixed_justification_tests {
 /// and `とA` get one (`system-dev-contract.docx` and `yokohama_page6` Word for
 /// Mac prints; `math` and `yokohama_page1` Word COM traces).
 fn is_auto_space_east_asian_text(grapheme: &str) -> bool {
+    if grapheme.as_bytes().first().is_none_or(u8::is_ascii) {
+        return false;
+    }
     if let Some(takes_auto_space) = grapheme.chars().next().and_then(mac_symbol_auto_space) {
         return takes_auto_space;
     }
@@ -9529,11 +9542,16 @@ pub struct InlineCluster {
 impl InlineCluster {
     /// Whether the cluster is a blank that leaves a line with other text its
     /// height ([`crate::line_metrics::blank_text_sizes_no_line`]).
-    #[inline]
+    #[inline(always)]
     fn sizes_no_line(&self, mac: bool) -> bool {
-        if !mac {
-            return self.is_whitespace;
+        if mac {
+            self.sizes_no_mac_line()
+        } else {
+            self.is_whitespace
         }
+    }
+
+    fn sizes_no_mac_line(&self) -> bool {
         (self.is_whitespace || self.text == "\u{200b}")
             && self.inline_object.is_none()
             && crate::line_metrics::blank_text_sizes_no_line(
@@ -19985,15 +20003,18 @@ fn append_cluster_to_line_end(
 /// complete Hiragana/Katakana blocks here keeps measurement, auto-spacing, and
 /// drawing on the same slot. `classify_script_fast_path_matches_slow_path` and
 /// the Japanese Common-script regression guard this behavior.
+#[inline]
 pub fn classify_script(grapheme: &str) -> ScriptCategory {
-    let bytes = grapheme.as_bytes();
-    if !bytes.is_empty() {
-        let first_byte = bytes[0];
-        if first_byte < 0x80 {
-            return ScriptCategory::Latin;
-        }
+    // The first bytes settle ASCII, the kana blocks (U+3040 to U+30FF) and
+    // U+5000 to U+9FFF, nearly all text.
+    match grapheme.as_bytes() {
+        [0..=0x7f, ..] => ScriptCategory::Latin,
+        [0xe5..=0xe9, ..] | [0xe3, 0x81..=0x83, ..] => ScriptCategory::EastAsia,
+        _ => classify_other_script(grapheme),
     }
+}
 
+fn classify_other_script(grapheme: &str) -> ScriptCategory {
     // Fast path for the most common East Asian letters (CJK ideographs + kana),
     // which dominate Japanese/Chinese text. These ranges are unambiguously
     // Han/Hiragana/Katakana per Unicode, so they always classify as East Asian
@@ -21344,6 +21365,35 @@ mod tests {
 
     /// Unambiguous script values handled by the fast path must agree with the
     /// general script-property lookup it bypasses.
+    #[test]
+    fn first_bytes_settle_white_space_and_script() {
+        let mut buffer = [0; 8];
+        for ch in '\0'..=char::MAX {
+            let text = &*ch.encode_utf8(&mut buffer);
+            assert_eq!(is_whitespace_text(text), ch.is_whitespace(), "{ch:?}");
+            if ch.is_ascii() {
+                assert!(!is_auto_space_east_asian_text(text), "{ch:?}");
+            }
+            assert_eq!(
+                classify_script(text),
+                if ch.is_ascii() {
+                    ScriptCategory::Latin
+                } else {
+                    classify_other_script(text)
+                },
+                "{ch:?}"
+            );
+            assert!(
+                !crate::word_kinsoku::is_inseparable(ch)
+                    || matches!(text.as_bytes(), [0xe2, ..] | [0xe3, 0x80, ..]),
+                "{ch:?}"
+            );
+        }
+        assert!(is_whitespace_text(""));
+        assert!(is_whitespace_text("\r\n"));
+        assert!(!is_whitespace_text("\u{3000}\u{3099}"));
+    }
+
     #[test]
     fn classify_script_fast_path_matches_slow_path() {
         let samples = [

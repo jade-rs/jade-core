@@ -1607,7 +1607,7 @@ impl ResolvedRunStyle {
         script: ScriptCategory,
     ) -> ResolvedFontSlot {
         match apply_hint_to_script(script, self.font_hint.as_ref(), grapheme) {
-            ScriptCategory::Latin if grapheme.is_ascii() => ResolvedFontSlot::LatinAscii,
+            ScriptCategory::Latin if is_ascii_grapheme(grapheme) => ResolvedFontSlot::LatinAscii,
             ScriptCategory::Latin => ResolvedFontSlot::LatinHansi,
             ScriptCategory::EastAsia => ResolvedFontSlot::EastAsia,
             ScriptCategory::Complex => ResolvedFontSlot::Complex,
@@ -2044,13 +2044,26 @@ pub fn apply_hint_to_script(
     hint: Option<&FontHint>,
     grapheme: &str,
 ) -> ScriptCategory {
-    if grapheme.is_ascii() {
-        return script;
-    }
-    match (script, hint) {
+    let hinted = match (script, hint) {
         (ScriptCategory::Latin, Some(FontHint::EastAsia)) => ScriptCategory::EastAsia,
         (ScriptCategory::Latin, Some(FontHint::Complex)) => ScriptCategory::Complex,
-        _ => script,
+        _ => return script,
+    };
+    if is_ascii_grapheme(grapheme) {
+        script
+    } else {
+        hinted
+    }
+}
+
+/// `str::is_ascii`, which is written for long text, for one character: the
+/// first byte settles nearly all of them.
+#[inline]
+fn is_ascii_grapheme(grapheme: &str) -> bool {
+    match grapheme.as_bytes() {
+        [byte] => byte.is_ascii(),
+        [first, ..] => first.is_ascii() && grapheme.is_ascii(),
+        [] => true,
     }
 }
 
