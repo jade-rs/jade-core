@@ -3906,7 +3906,7 @@ impl NativeDocument {
                 self.executor.next_undo_render_footprint(),
                 Some(
                     HistoryRenderFootprint::Structural
-                        | HistoryRenderFootprint::ParagraphSplit { .. }
+                        | HistoryRenderFootprint::FromParagraph { .. }
                 )
             )
         {
