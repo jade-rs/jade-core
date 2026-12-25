@@ -13416,6 +13416,12 @@ fn compute_floating_table_x_in_frames(
         // anchor paragraph. Body tables use the current margin text extent.
         Some("text") => (text_left, text_width),
         Some("margin") => (margin_left, margin_width),
+        // Word for Mac 16.118 measures from the text without a horzAnchor.
+        None if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac =>
+        {
+            (text_left, text_width)
+        }
         // ECMA-376 defines `page` as the omitted horzAnchor default.
         None => (0.0, page_width),
         Some(_) => return None,
@@ -36001,6 +36007,12 @@ mod tests {
             .expect("default page Y anchor");
         assert!((x - 96.0).abs() < 0.01);
         assert!((y - 96.0).abs() < 0.01);
+        // Word for Mac 16.118 measures from the text.
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let x = compute_floating_table_x(100.0, 400.0, 600.0, 240.0, &table, 1);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert!((x.expect("text X anchor") - 196.0).abs() < 0.01);
     }
 
     #[test]
