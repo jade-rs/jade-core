@@ -441,6 +441,36 @@ fn formatting_one_or_several_paragraphs_matches_a_full_layout() {
     }
 }
 
+/// The font size of one paragraph changes in a group that Word keeps on one
+/// page.
+#[test]
+fn resizing_a_paragraph_kept_with_the_next_matches_a_full_layout() {
+    for paint in PAINTS {
+        for (paragraph, more) in [(2, 3), (3, 3), (1, 2)] {
+            for resized in paragraph..=paragraph + more {
+                for size in [8.0, 20.0, 30.0] {
+                    check_formatting(
+                        6,
+                        paint,
+                        &[
+                            Formatting {
+                                paragraph,
+                                more,
+                                kind: FormattingKind::KeepNext,
+                            },
+                            Formatting {
+                                paragraph: resized,
+                                more: 0,
+                                kind: FormattingKind::Size(size),
+                            },
+                        ],
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A band repaints one paragraph, so formatting several must not take it: the
 /// others would keep their old look.
 #[test]

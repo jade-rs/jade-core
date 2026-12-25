@@ -9112,7 +9112,22 @@ where
             .borrow()
             .get_entry(paragraph_index)
         {
-            return Some(entry.start_page.saturating_add(1));
+            // The entry starts where the paragraph before ended. Keep with next
+            // or widow control can move all its lines to the next page.
+            let first_line_page = self
+                .selection
+                .paragraphs()
+                .get(paragraph_index)
+                .and_then(|layout| layout.lines.first())
+                .map(|line| line.absolute_top)
+                .filter(|top| (entry.start_y..entry.end_y).contains(top))
+                .map(|top| self.page_for_y(top));
+            return Some(
+                first_line_page
+                    .unwrap_or(entry.start_page)
+                    .max(entry.start_page)
+                    .saturating_add(1),
+            );
         }
         let rendered_page = self
             .paragraph_render_cache
