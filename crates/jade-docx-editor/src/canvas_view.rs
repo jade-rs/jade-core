@@ -174,7 +174,98 @@ fn headless_command_formats_in_place(command: &HeadlessCommand) -> bool {
             | HeadlessCommand::SetNumbering { .. }
             | HeadlessCommand::ApplyMultilevelList { .. }
             | HeadlessCommand::ApplyCustomMultilevelList { .. }
+            | HeadlessCommand::SetParagraphPagination { .. }
+            | HeadlessCommand::SetParagraphSnapToGrid { .. }
+            | HeadlessCommand::AddComment { .. }
     )
+}
+
+/// The table a command changes, when it changes nothing before that table: a
+/// lazy render may then resume at the first visible page, or at the page the
+/// table starts on if that comes first.
+fn headless_command_table(command: &HeadlessCommand) -> Option<usize> {
+    match command {
+        HeadlessCommand::InsertTableRow {
+            table_order_index, ..
+        }
+        | HeadlessCommand::DeleteTableRow {
+            table_order_index, ..
+        }
+        | HeadlessCommand::InsertTableColumn {
+            table_order_index, ..
+        }
+        | HeadlessCommand::DeleteTableColumn {
+            table_order_index, ..
+        }
+        | HeadlessCommand::InsertTableCell {
+            table_order_index, ..
+        }
+        | HeadlessCommand::DeleteTableCell {
+            table_order_index, ..
+        }
+        | HeadlessCommand::DeleteTable { table_order_index }
+        | HeadlessCommand::SplitTableCell {
+            table_order_index, ..
+        }
+        | HeadlessCommand::DistributeTableRows {
+            table_order_index, ..
+        }
+        | HeadlessCommand::DistributeTableColumns {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SortTable {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableWidth {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableFit {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableColumnWidths {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableAlignment {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableIndent {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableLook {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableBorders {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableCellBorders {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableCellShading {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableCellMargins {
+            table_order_index, ..
+        }
+        | HeadlessCommand::ResetTableCellMargins {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableCellSpacing {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableCellVerticalAlignment {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableCellTextDirection {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableRowProperties {
+            table_order_index, ..
+        }
+        | HeadlessCommand::SetTableRowHeightProperties {
+            table_order_index, ..
+        } => Some(*table_order_index),
+        _ => None,
+    }
 }
 
 /// Whether the command only adds content at or after `caret`'s paragraph, so a
@@ -9718,6 +9809,9 @@ impl OffscreenDocumentView {
                 let (after_start, _) = range.normalized();
                 dirty = dirty.min(after_start.paragraph);
             }
+            if let HistoryRenderFootprint::FromParagraph { index } = footprint {
+                dirty = dirty.min(index);
+            }
             if matches!(footprint, HistoryRenderFootprint::Structural) {
                 // With the caret in the text beside a drop cap, the letter's
                 // paragraph before it may be what changed.
@@ -9846,12 +9940,29 @@ impl OffscreenDocumentView {
                 // paragraph's own band and keep the pre-undo pixels for the
                 // shifted lines below it, so it must stay off for this render.
                 renderer.set_band_redraw_suppressed_for_structural_edit(true);
-                renderer.mark_paragraph_dirty(dirty_from);
-                if matches!(footprint, HistoryRenderFootprint::FromParagraph { index } if index == dirty_from)
-                {
-                    // Nothing before the split paragraph changed: resume at
-                    // the first visible page, as Enter itself does.
-                    if let Some(anchor_page) = renderer.cached_paragraph_start_page(dirty_from) {
+                // Nothing before a `FromParagraph` paragraph changed: resume at
+                // the first visible page, as Enter itself does. The caret names
+                // the page, since a table can start pages before the cell that
+                // was edited.
+                let anchor_page = matches!(footprint, HistoryRenderFootprint::FromParagraph { .. })
+                    .then(|| {
+                        let caret = selection_before.normalized().0.paragraph;
+                        // The cells of an added column have no place yet, but a
+                        // paragraph near them does.
+                        const NEARBY: usize = 32;
+                        (0..=NEARBY)
+                            .flat_map(|step| [caret.checked_sub(step), caret.checked_add(step)])
+                            .flatten()
+                            .find_map(|index| renderer.cached_paragraph_start_page(index))
+                            .or_else(|| renderer.cached_paragraph_start_page(dirty_from))
+                            .or_else(|| renderer.visible_page_range().map(|range| *range.start()))
+                    })
+                    .flatten();
+                match anchor_page {
+                    // Not `mark_paragraph_dirty` as well: for a paragraph with
+                    // no known place it asks for a full repaint, which drops
+                    // the pages marked here from the payload.
+                    Some(anchor_page) => {
                         Self::ensure_visible_page_range_for_edit(
                             &mut renderer,
                             lazy_mode,
@@ -9863,6 +9974,7 @@ impl OffscreenDocumentView {
                         renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
                         renderer.prefer_visible_window_seek_once();
                     }
+                    None => renderer.mark_paragraph_dirty(dirty_from),
                 }
             }
         }
@@ -10095,6 +10207,7 @@ impl OffscreenDocumentView {
         // model, as the typing and history paths do: while the renderer holds
         // it, the first `paragraph_mut` deep-clones the whole `Document`.
         let _document_cache = self.drop_renderer_document_cache();
+        let edits_in_place;
         let (
             mut options,
             numbering_part,
@@ -10113,10 +10226,20 @@ impl OffscreenDocumentView {
             let mut command_executor = std::mem::take(&mut state.command_executor);
             let command = command_factory(selection_before);
             let refresh_styles = command_mutates_style_definitions(command.name());
+            edits_in_place = state.lazy_mode
+                && matches!(scope, InlineEditScope::Selection)
+                && matches!(
+                    command.name(),
+                    "insert_hyperlink" | "remove_hyperlink" | "create_bookmark"
+                );
+            let history_before = command_executor.history_revision();
             let command_result = {
                 let mut ctx = CommandContext::new(&mut word_doc, &mut state.selection);
                 command_executor.execute(command, &mut ctx)
             };
+            if edits_in_place {
+                command_executor.limit_latest_render_footprint(history_before, dirty_from);
+            }
             state.command_executor = command_executor;
             if let Err(err) = command_result {
                 state.word_doc = Some(word_doc);
@@ -10189,11 +10312,18 @@ impl OffscreenDocumentView {
         // regions behind after removeHyperlink (and similarly risks stale bookmark/field draws)
         // until a later keypress happens to force a broader render.
         renderer.invalidate_paragraph_render_cache_range(dirty_from, dirty_to);
-        renderer.disable_seek_replay_once();
-        renderer.skip_change_detection_once();
-        renderer.set_incremental_dirty_from(dirty_from);
-        for pi in dirty_from..=dirty_to {
-            renderer.mark_paragraph_dirty(pi);
+        if edits_in_place {
+            let end_page = Self::lazy_visible_end(&renderer, anchor_page);
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            renderer.prepare_lazy_in_place_edit(dirty_from..=dirty_to, end_page, None);
+            renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
+        } else {
+            renderer.disable_seek_replay_once();
+            renderer.skip_change_detection_once();
+            renderer.set_incremental_dirty_from(dirty_from);
+            for pi in dirty_from..=dirty_to {
+                renderer.mark_paragraph_dirty(pi);
+            }
         }
         // Do not set a fast replay trigger: equal paragraph height does not imply that inline
         // drawing commands or interactive regions are unchanged.
@@ -10365,12 +10495,14 @@ impl OffscreenDocumentView {
                     commands: vec![command_factory(selection_before)],
                 };
                 let mut command_executor = std::mem::take(&mut state.command_executor);
+                let history_before = command_executor.history_revision();
                 let apply_result = apply_headless_commands_with_executor_to_document(
                     &mut word_doc,
                     &mut command_executor,
                     state.selection,
                     &request,
                 );
+                command_executor.limit_latest_render_footprint(history_before, dirty_from);
                 state.command_executor = command_executor;
                 match apply_result {
                     Ok(selection_after) => state.selection = selection_after,
@@ -13520,6 +13652,23 @@ impl OffscreenDocumentView {
             && dirty_from == start_para
             && overrides.dirty_to.is_none()
             && (inserts_from_caret || commands.iter().all(headless_command_formats_in_place));
+        if self.state.borrow().lazy_mode && dirty_from == start_para {
+            // A cell's edit can move the rows and columns before it.
+            let state = self.state.borrow();
+            let table_starts = commands
+                .iter()
+                .map(|command| {
+                    state
+                        .word_doc
+                        .as_ref()?
+                        .first_paragraph_of_table_order(headless_command_table(command)?)
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(start) = table_starts.and_then(|starts| starts.into_iter().min()) {
+                dirty_from = dirty_from.min(start);
+                resumes_in_window = true;
+            }
+        }
         let aligns_one_body_paragraph = start_para == end_para
             && edited_paragraph_index == start_para
             && commands
@@ -13569,6 +13718,7 @@ impl OffscreenDocumentView {
             {
                 let request = HeadlessEditRequest { commands };
                 let mut command_executor = std::mem::take(&mut state.command_executor);
+                let history_before = command_executor.history_revision();
                 // One ribbon click, one undo step — even when the selected cell
                 // range turned it into several commands.
                 command_executor.begin_group();
@@ -13581,6 +13731,13 @@ impl OffscreenDocumentView {
                 match apply_result {
                     Ok(selection_after) => {
                         command_executor.end_group();
+                        // New definitions can restyle any paragraph.
+                        resumes_in_window &=
+                            !refresh_styles && style_count(&word_doc) == style_count_before;
+                        if resumes_in_window {
+                            command_executor
+                                .limit_latest_render_footprint(history_before, dirty_from);
+                        }
                         state.command_executor = command_executor;
                         state.selection = match overrides.selection_after {
                             Some(select) => select(&word_doc).or(selection_after),
@@ -13612,8 +13769,6 @@ impl OffscreenDocumentView {
             if style_count(&word_doc) != style_count_before {
                 refresh_styles = true;
             }
-            // New definitions can restyle any paragraph.
-            resumes_in_window &= !refresh_styles;
             state.paged_images.clear();
             let options = state.options.clone();
             let numbering_part = word_doc.numbering_part.clone();
@@ -13641,8 +13796,14 @@ impl OffscreenDocumentView {
             1
         } else {
             let renderer = self.renderer.borrow();
+            // A table can start pages before the edited cell.
+            let anchor = if resumes_in_window {
+                start_para
+            } else {
+                dirty_from
+            };
             renderer
-                .cached_paragraph_start_page(dirty_from)
+                .cached_paragraph_start_page(anchor)
                 .or_else(|| renderer.visible_page_range().as_ref().map(|r| *r.end()))
                 .or_else(|| renderer.layout_page_limit())
                 .unwrap_or(1)
@@ -22438,13 +22599,17 @@ impl OffscreenDocumentView {
             renderer.set_layout_page_limit(None);
             None
         };
-        renderer.disable_seek_replay_once();
-        renderer.invalidate_layout_from(dirty_from);
-        renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
         if lazy_mode {
-            let end_page_1idx = Self::lazy_visible_end(&renderer, anchor_page);
-            renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page_1idx);
+            // The note takes room at the foot of its reference's page and
+            // renumbers the ones after it; nothing before it changes.
+            let end_page = Self::lazy_visible_end(&renderer, anchor_page);
+            renderer.set_band_redraw_suppressed_for_structural_edit(true);
+            renderer.prepare_lazy_in_place_edit(dirty_from..=dirty_from, end_page, None);
+            renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
         } else {
+            renderer.disable_seek_replay_once();
+            renderer.invalidate_layout_from(dirty_from);
+            renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
             renderer.mark_full_repaint();
         }
 

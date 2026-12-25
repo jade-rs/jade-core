@@ -19,7 +19,6 @@ pub struct UnmergeTableCellsCommand {
 struct UnmergeBackup {
     table_order_index: usize,
     table: crate::document::Table,
-    table_node_id: Option<crate::docx_xml::XmlNodeId>,
     raw_table_element: Option<XmlElement>,
 }
 
@@ -48,36 +47,18 @@ impl UnmergeTableCellsCommand {
         Ok(UnmergeBackup {
             table_order_index,
             table: table.clone(),
-            table_node_id,
             raw_table_element,
         })
     }
 
     fn restore_backup(document: &mut WordDocument, backup: &UnmergeBackup) -> CommandResult<()> {
-        let live_table_node_id = document
-            .table_by_order(backup.table_order_index)
-            .and_then(|table| table.node_id);
-        {
-            let table = document
-                .table_mut_by_order(backup.table_order_index)
-                .ok_or_else(|| CommandError::Custom("テーブルが存在しません".into()))?;
-            *table = backup.table.clone();
-            table.node_id = live_table_node_id.or(backup.table_node_id);
-        }
-
-        if let (Some(raw), Some(table_id), Some(raw_table)) = (
-            document.raw_document.as_mut(),
-            live_table_node_id.or(backup.table_node_id),
-            backup.raw_table_element.as_ref(),
-        ) {
-            let table_element = raw.element_mut(table_id).ok_or_else(|| {
-                CommandError::Custom("テーブルのXMLを復元できませんでした".into())
-            })?;
-            table_element.attributes = raw_table.attributes.clone();
-            table_element.children = raw_table.children.clone();
-            raw.rebuild_index_for_subtree(table_id);
-        }
-
+        document
+            .restore_table(
+                backup.table_order_index,
+                backup.table.clone(),
+                backup.raw_table_element.as_ref(),
+            )
+            .map_err(CommandError::Custom)?;
         document.rebuild_paragraph_surfaces();
         Ok(())
     }
