@@ -219,7 +219,7 @@ impl InsertParagraphBreaksCommand {
 
 impl Command for InsertParagraphBreakCommand {
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
-        HistoryRenderFootprint::ParagraphSplit {
+        HistoryRenderFootprint::FromParagraph {
             index: self.range.focus.paragraph,
         }
     }
@@ -513,7 +513,7 @@ const CHARACTER_FORMATTING_TAGS: &[&str] = &[
 
 impl Command for InsertParagraphBreaksCommand {
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
-        HistoryRenderFootprint::ParagraphSplit {
+        HistoryRenderFootprint::FromParagraph {
             index: self.range.focus.paragraph,
         }
     }

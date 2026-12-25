@@ -38000,6 +38000,47 @@ impl WordDocument {
         )
     }
 
+    /// Puts `paragraphs` back in place of the top-level body paragraph at
+    /// surface `index` they were joined into. The model alone changes, for an
+    /// undo that restores the round-trip XML itself and rebuilds the section
+    /// ranges and paragraph surfaces. Returns `false`, with nothing changed,
+    /// for a paragraph elsewhere.
+    pub(crate) fn restore_joined_body_paragraphs(
+        &mut self,
+        index: usize,
+        paragraphs: &[Paragraph],
+    ) -> bool {
+        let Some(body_index) = self.top_level_body_index(index) else {
+            return false;
+        };
+        let Some(document) = self.document_mut() else {
+            return false;
+        };
+        let Some(elements) = document.body.as_mut().map(|body| &mut body.elements) else {
+            return false;
+        };
+        if !matches!(elements.get(body_index), Some(BodyElement::Paragraph(_))) {
+            return false;
+        }
+        elements.splice(
+            body_index..=body_index,
+            paragraphs.iter().cloned().map(BodyElement::from_paragraph),
+        );
+        true
+    }
+
+    /// The top-level body element that paragraph surface `index` is, or `None`
+    /// for one inside a table, a text box or a note.
+    pub(crate) fn top_level_body_index(&self, index: usize) -> Option<usize> {
+        match self.paragraph_surfaces.get(index) {
+            Some(ParagraphSurface::Body { path }) => match path.as_slice() {
+                [PathEntry::Element(body_index)] => Some(*body_index),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether surface `index` is a text box's paragraph, which Find
     /// searches with the main text.
     pub fn is_text_box_paragraph_surface(&self, index: usize) -> bool {

@@ -2580,6 +2580,14 @@ pub(super) fn restore_multi_paragraph_edit(
             "missing backup paragraphs for undo".into(),
         ));
     };
+    // Rewriting the XML would be work the roll-back throws away.
+    if preserve_xml_bindings
+        && ctx
+            .document
+            .restore_joined_body_paragraphs(start_paragraph, previous_paragraphs)
+    {
+        return Ok(());
+    }
 
     {
         let paragraph = ctx
