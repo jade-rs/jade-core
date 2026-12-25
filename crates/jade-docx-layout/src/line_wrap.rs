@@ -2330,7 +2330,6 @@ fn automatic_note_separator_width_px(
         return None;
     }
     let half_em = crate::line_metrics::word_note_separator_advance_px(
-        paragraph.word_platform,
         font_descriptor,
         paragraph
             .east_asian_rules
@@ -2399,7 +2398,7 @@ fn balanced_space_width_px(
     {
         return None;
     }
-    crate::line_metrics::word_balanced_space_advance_px(paragraph.word_platform, font_descriptor)
+    crate::line_metrics::word_balanced_space_advance_px(font_descriptor)
 }
 
 // Word's balanced Latin cells differ when Japanese uses a separate requested
@@ -23644,6 +23643,10 @@ mod tests {
         let text = "界1 A ii B C";
         let paragraph = ParagraphStyle {
             word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+            east_asian_rules: EastAsianLineBreakingRules {
+                balance_single_byte_double_byte_width: true,
+                ..Default::default()
+            },
             inline_note_separator_offsets: vec![4, 9],
             ..ParagraphStyle::default()
         };
@@ -23675,7 +23678,7 @@ mod tests {
             (
                 crate::line_metrics::WordLayoutPlatform::Windows,
                 vec![4],
-                3.0,
+                8.0,
             ),
             (
                 crate::line_metrics::WordLayoutPlatform::Mac,
@@ -23685,6 +23688,10 @@ mod tests {
         ] {
             let paragraph = ParagraphStyle {
                 word_platform: platform,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    balance_single_byte_double_byte_width: true,
+                    ..Default::default()
+                },
                 inline_note_separator_offsets: offsets,
                 ..Default::default()
             };
@@ -23704,6 +23711,10 @@ mod tests {
             let text = format!("{marker} A B");
             let paragraph = ParagraphStyle {
                 word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    balance_single_byte_double_byte_width: true,
+                    ..Default::default()
+                },
                 automatic_note_separator_offset: Some(marker.len()),
                 ..ParagraphStyle::default()
             };
@@ -23759,7 +23770,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_note_separator_obeys_balance_without_changing_mac_or_ordinary_spaces() {
+    fn note_separator_obeys_balance_without_changing_ordinary_spaces() {
         use crate::line_metrics::WordLayoutPlatform;
         let ctx = TestContext::new(3.0);
         for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
@@ -23783,11 +23794,7 @@ mod tests {
                     400.0,
                 )
                 .unwrap();
-                let expected = if platform == WordLayoutPlatform::Mac || balance {
-                    8.0
-                } else {
-                    3.0
-                };
+                let expected = if balance { 8.0 } else { 3.0 };
                 assert_eq!(
                     lines[0].clusters[1].width, expected,
                     "{platform:?} balance={balance}"

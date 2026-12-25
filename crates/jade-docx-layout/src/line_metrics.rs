@@ -1308,27 +1308,16 @@ pub fn word_widens_balanced_single_byte_glyphs(platform: WordLayoutPlatform) -> 
     platform == WordLayoutPlatform::Windows
 }
 
-/// Word for Mac gives the initial authored ASCII space in a note paragraph
-/// half an em. Corpus PDFs show 5.25pt at 10.5pt after automatic references in
-/// five note fixtures and at the start of 39 subsequent paragraphs in the long
-/// note. Ordinary spaces within those runs keep their font advance.
-pub fn word_automatic_note_separator_advance_px(
-    platform: WordLayoutPlatform,
-    font_descriptor: &str,
-) -> Option<f64> {
-    word_note_separator_advance_px(platform, font_descriptor, false)
-}
-
-/// Windows Word 16.0.19127.20936 widens the authored note separator to half
-/// an em only with balanceSingleByteDoubleByteWidth. The 24 Word probes cover
-/// Arial, Century and Yu Mincho at 10.5/20pt in modes 12/15 with it on/off.
-/// Mac retains its established half-em separator independently of this flag.
+/// The authored ASCII space beside a note mark is half an em wide with
+/// balanceSingleByteDoubleByteWidth only. Windows Word 16.0.19127.20936: 24
+/// probes with Arial, Century and Yu Mincho at 10.5/20pt in modes 12/15 with it
+/// on/off. Word for Mac 16.118: 5.25pt at 10.5pt in five documents with it on,
+/// the font's own 2.2pt at 10pt in one document with it off.
 pub fn word_note_separator_advance_px(
-    platform: WordLayoutPlatform,
     font_descriptor: &str,
     balance_single_byte_double_byte_width: bool,
 ) -> Option<f64> {
-    if platform == WordLayoutPlatform::Windows && !balance_single_byte_double_byte_width {
+    if !balance_single_byte_double_byte_width {
         return None;
     }
     let (size_pt, _) = split_font_descriptor(font_descriptor)?;
@@ -1342,14 +1331,11 @@ pub fn word_note_separator_advance_px(
 /// `2. 数式`, image-inline, probe `object-spaces`). A space between two
 /// single-byte characters (`Hello World`, `A ,数`) keeps its font advance,
 /// as does every space without the setting (trust-beneficiary-sale-keep-next).
-pub fn word_balanced_space_advance_px(
-    platform: WordLayoutPlatform,
-    font_descriptor: &str,
-) -> Option<f64> {
+pub fn word_balanced_space_advance_px(font_descriptor: &str) -> Option<f64> {
     // The caller has already checked the balancing flag and the neighbour.
     // The Windows on/off captures confirm the same half-em box; the normal
     // font's pair kerning still applies to the following glyph.
-    word_note_separator_advance_px(platform, font_descriptor, true)
+    word_note_separator_advance_px(font_descriptor, true)
 }
 
 /// The family stack [`word_numbering_suffix_space_descriptor`] measures a

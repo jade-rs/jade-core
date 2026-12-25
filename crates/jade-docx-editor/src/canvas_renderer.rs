@@ -84366,6 +84366,9 @@ mod tests {
     fn note_paragraph_leading_space_uses_shared_half_em_without_changing_body_spaces() {
         let _platform = RestoreWordPlatform::mac();
         let mut document = note_test_document();
+        document
+            .east_asian_line_breaking
+            .balance_single_byte_double_byte_width = true;
         let note = document.footnotes.get_mut("2").unwrap();
         note.body = [" Alpha Beta", " Gamma Delta", " Epsilon Zeta"]
             .into_iter()
@@ -84375,7 +84378,7 @@ mod tests {
             p.runs.insert(0, note_test_run("", None));
         }
         if let BodyElement::Paragraph(p) = &mut document.body.as_mut().unwrap().elements[0] {
-            p.runs[0].text = " Control body".into();
+            p.runs[0].text = "Control body".into();
         }
         for element in document
             .body
@@ -84421,7 +84424,7 @@ mod tests {
         let control = snapshot
             .body_lines
             .iter()
-            .find(|line| line.text == " Control body")
+            .find(|line| line.text == "Control body")
             .unwrap();
         assert!(space_widths(control)
             .iter()
@@ -84547,6 +84550,9 @@ mod tests {
     fn inline_note_separator_preserves_empty_runs_and_ordinary_spaces() {
         let _platform = RestoreWordPlatform::mac();
         let mut document = note_test_document();
+        document
+            .east_asian_line_breaking
+            .balance_single_byte_double_byte_width = true;
         let paragraph = document.body.as_mut().unwrap().elements[1]
             .as_paragraph_mut()
             .unwrap();
