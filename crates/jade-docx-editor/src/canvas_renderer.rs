@@ -6835,6 +6835,13 @@ where
     edit_render_this_pass: bool,
     /// Dirty visible pages a lazy band edit left unpainted (session lifetime).
     band_redraw_skipped_pages: Cell<u64>,
+    /// Set by a lazy edit whose host fetches the pages it shows; taken at
+    /// render entry into `edit_paint`.
+    edit_paint_once: Option<LazyEditPaint>,
+    /// The page to paint when the band render of a lazy edit escalates.
+    escalated_edit_paint_once: Option<EditPaint>,
+    /// Which pages this render paints when no band applies.
+    edit_paint: EditPaint,
     /// Skipped table cell fragments kept in place across terminal band seeks.
     band_redraw_retained_seek_cells: u64,
     /// Completed clipped page renders that reused both header and footer.
@@ -9664,6 +9671,35 @@ where
         self.forced_seek_snapshot = None;
         self.force_prefix_replay_all = false;
         self.prefix_replay_until = None;
+    }
+
+    /// Prepares the lazy render of an edit that changed the paragraphs
+    /// `edited` without adding or removing one. The walk resumes at the first
+    /// visible page and repaints through `end_page` (1-indexed).
+    ///
+    /// `retained` names the edited paragraph and its height before the edit
+    /// when it is the only one. The layout after it then stays if its geometry
+    /// comes out unchanged.
+    pub(crate) fn prepare_lazy_in_place_edit(
+        &mut self,
+        edited: std::ops::RangeInclusive<usize>,
+        end_page: usize,
+        retained: Option<(usize, f64)>,
+    ) {
+        let dirty_from = *edited.start();
+        if edited.end() != edited.start() {
+            // A band repaints only the first of them.
+            self.set_band_redraw_suppressed_for_structural_edit(true);
+        }
+        self.prefer_visible_window_seek_once();
+        self.set_incremental_dirty_from(dirty_from);
+        if !retained
+            .is_some_and(|(index, height)| self.prepare_completed_pagination_edit(index, height))
+        {
+            self.invalidate_layout_from(dirty_from);
+        }
+        self.invalidate_paragraph_wrap_cache_from(dirty_from);
+        self.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
     }
 
     pub(crate) fn prefer_dirty_page_seek_once(&mut self) {
@@ -13191,6 +13227,9 @@ where
             edit_render_pending: false,
             edit_render_this_pass: false,
             band_redraw_skipped_pages: Cell::new(0),
+            edit_paint_once: None,
+            escalated_edit_paint_once: None,
+            edit_paint: EditPaint::Every,
             band_redraw_retained_seek_cells: 0,
             band_redraw_retained_chrome_pages: 0,
             band_redraw_fallback_page_not_dirty: Cell::new(0),
@@ -13336,6 +13375,63 @@ where
 
     pub fn band_redraw_retained_chrome_pages(&self) -> u64 {
         self.band_redraw_retained_chrome_pages
+    }
+
+    /// Leaves the pages of the next edit render that `paint` does not name to
+    /// the host's fetch. Only for an edit that reports its dirty regions and
+    /// returns no page images.
+    pub(crate) fn paint_lazy_edit_once(&mut self, paint: LazyEditPaint) {
+        self.edit_paint_once = Some(paint);
+    }
+
+    /// Takes the one-shot paint requests for the render that starts now.
+    fn resolve_edit_paint(&mut self, options: &Options) -> EditPaint {
+        let requested = self.edit_paint_once.take();
+        let escalated = self.escalated_edit_paint_once.take();
+        let requested = requested
+            .filter(|_| self.edit_render_this_pass)
+            .map(|paint| match paint {
+                LazyEditPaint::Page(page) => EditPaint::Only(page),
+                LazyEditPaint::Nothing => EditPaint::Nothing,
+            });
+        if self.band_redraw_plan.is_some() {
+            self.escalated_edit_paint_once = requested;
+            return EditPaint::Every;
+        }
+        // A full repaint reports no dirty regions, so its pages must be painted.
+        // Comment markers are recorded as they are painted.
+        escalated
+            .or(requested)
+            .filter(|_| {
+                !(self.pageless_mode
+                    || self.render_skip_draw
+                    || self.needs_full_repaint()
+                    || self.host.requires_full_page_repaint_without_band()
+                    || options.render_comments && self.document_has_comments)
+            })
+            .unwrap_or(EditPaint::Every)
+    }
+
+    /// Marks the visible pages an edit render left unpainted as holding no
+    /// pixels, so nothing builds on what they showed before the edit.
+    fn forget_pages_left_to_the_fetch(&mut self) {
+        let paint = std::mem::replace(&mut self.edit_paint, EditPaint::Every);
+        if paint == EditPaint::Every {
+            return;
+        }
+        let pages = self
+            .visible_page_range
+            .clone()
+            .unwrap_or_else(|| 1..=self.host.page_count());
+        for page in pages {
+            let repainted = self
+                .render_dirty_pages
+                .as_ref()
+                .is_none_or(|dirty| dirty.contains(&page));
+            if repainted && !paint.covers(page) {
+                self.host.forget_page_pixels(page.saturating_sub(1));
+            }
+        }
     }
 
     /// Makes band renders paint only the band page. Set for lazy sessions,
@@ -14702,6 +14798,9 @@ where
         {
             return false;
         }
+        if !self.edit_paint.covers(page) {
+            return false;
+        }
         if self
             .fast_replay_draw_through_page
             .is_some_and(|last| page > last)
@@ -15154,6 +15253,13 @@ where
             }
         }
         let newly_promoted = self.mark_page_dirty_for_current_render(page);
+        if !self.edit_paint.covers(page) {
+            // The host's fetch paints this page, with what was deferred for it.
+            if page == self.deferred_cached_draw_page {
+                self.deferred_cached_draw_commands.clear();
+            }
+            return Ok(());
+        }
         if newly_promoted && page == self.current_page_number && !self.pageless_mode {
             self.materialize_promoted_current_page(page)?;
         }
@@ -20704,6 +20810,8 @@ where
             }
         }
 
+        self.edit_paint = self.resolve_edit_paint(options);
+
         if self.band_redraw_plan.is_none() && self.host.requires_full_page_repaint_without_band() {
             self.render_full_repaint = true;
             self.render_dirty_pages = None;
@@ -22668,6 +22776,9 @@ where
                 page,
             ));
         }
+
+        self.escalated_edit_paint_once = None;
+        self.forget_pages_left_to_the_fetch();
 
         // Edit-pixel-reuse signal: this render reached the non-escalate
         // completion, so any page it painted is fully valid. If this was an edit
@@ -57934,6 +58045,36 @@ pub struct EditDownstream {
     hyperlinks: Vec<HyperlinkRegion>,
     objects: Vec<RegisteredObjectRegion>,
     page_origins: Vec<PhysicalPageOrigin>,
+}
+
+/// What a lazy edit paints itself when it cannot repaint only a band. The host
+/// fetches every page it shows after an edit, and a fetch repaints a page whose
+/// pixels it may not use, so painting such a page here is wasted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LazyEditPaint {
+    /// The edited page (1-indexed), whose pixels the fetch takes.
+    Page(usize),
+    /// Nothing: the fetch repaints every page.
+    Nothing,
+}
+
+/// The pages a render paints, among those its visible range allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditPaint {
+    Every,
+    /// One page (1-indexed).
+    Only(usize),
+    Nothing,
+}
+
+impl EditPaint {
+    fn covers(self, page: usize) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Only(only) => only == page,
+            Self::Nothing => false,
+        }
+    }
 }
 
 /// The region lists a pixel-only rerender sets aside; see
