@@ -17076,7 +17076,12 @@ fn find_next_tab_stop(
         return hanging;
     }
     let interval = paragraph_style.default_tab_width.max(1.0);
-    let offset = (cursor_x - tab_origin_x).max(0.0);
+    // Word for Mac 16.118 continues the grid left of the margin.
+    let offset = if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+        cursor_x - tab_origin_x
+    } else {
+        (cursor_x - tab_origin_x).max(0.0)
+    };
     let next_multiple = (offset / interval).floor() + 1.0;
     let position = tab_origin_x + next_multiple * interval;
     (position, TabAlignment::Left, TabLeader::None)
@@ -33278,6 +33283,23 @@ mod tests {
                     lines[0].tab_stops[0].end_x
                 );
             }
+        }
+    }
+
+    // Word for Mac 16.118, a tab in text that starts left of the margin.
+    #[test]
+    fn mac_default_tab_grid_continues_left_of_the_margin() {
+        for (platform, target) in [
+            (crate::line_metrics::WordLayoutPlatform::Mac, -50.0),
+            (crate::line_metrics::WordLayoutPlatform::Windows, 50.0),
+        ] {
+            let style = ParagraphStyle {
+                word_platform: platform,
+                default_tab_width: 50.0,
+                ..ParagraphStyle::default()
+            };
+            let (position, ..) = find_next_tab_stop(&style, 0.0, -80.0, &[]);
+            assert_eq!(position, target, "{platform:?}");
         }
     }
 
