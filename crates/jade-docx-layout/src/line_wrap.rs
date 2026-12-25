@@ -14035,8 +14035,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
                     && script != ScriptCategory::EastAsia
                     && single_char(metric_grapheme).is_some_and(|c| {
-                        // A date, time or ratio stays whole.
-                        matches!(c, '/' | ':')
+                        c == ' '
+                            && paragraph_style.kinsoku_enabled()
+                            && closing_mark_follows_space(text, grapheme_start_abs - base_offset)
+                            // Dots stay with the number they lead to.
+                            || c == '.'
+                                && text[grapheme_start_abs - base_offset..]
+                                    .trim_start_matches('.')
+                                    .starts_with(|next: char| next.is_ascii_digit())
+                            // A date, time or ratio stays whole.
+                            || matches!(c, '/' | ':')
                             && text[..grapheme_start_abs - base_offset]
                                 .ends_with(|previous: char| previous.is_ascii_digit())
                             || matches!(
@@ -15982,10 +15990,6 @@ fn windows_kinsoku_joins_space(text: &str, offset: usize) -> bool {
     while start > 0 && bytes[start - 1] == b' ' {
         start -= 1;
     }
-    let mut end = offset + 1;
-    while bytes.get(end) == Some(&b' ') {
-        end += 1;
-    }
     let opens = start > 0
         && match bytes[start - 1] {
             b'(' | b'[' | b'{' | b'\\' | b'$' => true,
@@ -15993,14 +15997,22 @@ fn windows_kinsoku_joins_space(text: &str, offset: usize) -> bool {
             _ => text[..start].ends_with(['\u{201c}', '\u{2018}', '\u{a3}', '\u{a5}']),
         };
     // Spaces that end the text or stand before a break or tab stay spaces.
-    (opens && bytes.get(end).is_some_and(|&byte| byte >= b' '))
-        || bytes.get(end).is_some_and(|byte| match byte {
-            b')' | b']' | b'}' | b'!' | b'?' | b':' | b';' | b',' | b'.' | b'%' => true,
-            byte if byte.is_ascii() => false,
-            _ => text[end..].starts_with([
-                '\u{201d}', '\u{2019}', '\u{b0}', '\u{a2}', '\u{2030}', '\u{2032}',
-            ]),
-        })
+    opens
+        && text[offset..]
+            .trim_start_matches(' ')
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte >= b' ')
+        || closing_mark_follows_space(text, offset)
+}
+
+/// Whether the space at `offset` of `text` stands before a mark that may not
+/// start a line. Word for Mac 16.118 does not break there either.
+fn closing_mark_follows_space(text: &str, offset: usize) -> bool {
+    text[offset..].trim_start_matches(' ').starts_with([
+        ')', ']', '}', '!', '?', ':', ';', ',', '.', '%', '\u{201d}', '\u{2019}', '\u{b0}',
+        '\u{a2}', '\u{2030}', '\u{2032}',
+    ])
 }
 
 fn is_shrinkable_word_space(cluster: &InlineCluster) -> bool {
@@ -33231,6 +33243,18 @@ mod tests {
         }
     }
 
+    // Word for Mac 16.118 does not break at a space before a mark that may not
+    // start a line.
+    #[test]
+    fn mac_closing_mark_keeps_the_space_before_it() {
+        let style = mac_style(15, "left", true);
+        let first = |text: &str, style: &ParagraphStyle| {
+            mac_first_line(text, 105.0, style).trim_end().to_string()
+        };
+        assert_eq!(first("aaaa bbbb ) cc", &style), "aaaa");
+        assert_eq!(first("aaaa bbbb cc", &style), "aaaa bbbb");
+    }
+
     // Word for Mac 16.118 goes on beside a square drawing in a gap of 25.8pt.
     #[test]
     fn mac_text_fills_a_narrow_gap_beside_a_square_drawing() {
@@ -33257,6 +33281,14 @@ mod tests {
         );
         assert_eq!(narrow, [0.0, 266.0]);
         assert_eq!(narrower, [0.0]);
+    }
+
+    // Word for Mac 16.118, dots typed before a page number.
+    #[test]
+    fn mac_typed_dots_stay_with_the_number_after_them() {
+        let style = mac_style(15, "left", true);
+        let line = mac_first_line("aa aaaa.....9", 125.0, &style);
+        assert_eq!(line.trim_end(), "aa");
     }
 
     // Word for Mac 16.118, a right and a center stop at 150px.
