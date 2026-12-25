@@ -1,6 +1,5 @@
 use crate::document::{
-    BorderEdge, DropCap, DropCapKind, Indent, ParagraphBorders, RunProperties, Shading, Spacing,
-    TabStop,
+    BorderEdge, Indent, ParagraphBorders, RunProperties, Shading, Spacing, TabStop,
 };
 use crate::docx_xml::{DocxXmlDocument, XmlAttribute, XmlElement, XmlNode, XmlNodeId};
 use crate::word_document::WordDocument;
@@ -103,52 +102,6 @@ pub(crate) fn sync_paragraph_style_xml(
                 remove_paragraph_property_child(paragraph_properties, "w:pStyle");
             }
         }
-    });
-}
-
-pub(crate) fn sync_paragraph_drop_cap_xml(
-    word_doc: &mut WordDocument,
-    paragraph_index: usize,
-    drop_cap: Option<DropCap>,
-) {
-    sync_paragraph_properties_xml(word_doc, paragraph_index, |raw, paragraph_properties| {
-        remove_paragraph_property_child(paragraph_properties, "w:framePr");
-        let Some(drop_cap) = drop_cap else {
-            return;
-        };
-        let kind = match drop_cap.kind {
-            DropCapKind::Drop => "drop",
-            DropCapKind::Margin => "margin",
-        };
-        let child = raw.create_element(
-            "w:framePr",
-            vec![
-                XmlAttribute {
-                    name: "w:dropCap".to_string(),
-                    value: kind.to_string(),
-                },
-                XmlAttribute {
-                    name: "w:lines".to_string(),
-                    value: drop_cap.lines.clamp(1, 10).to_string(),
-                },
-                XmlAttribute {
-                    name: "w:wrap".to_string(),
-                    value: "around".to_string(),
-                },
-                XmlAttribute {
-                    name: "w:vAnchor".to_string(),
-                    value: "text".to_string(),
-                },
-                XmlAttribute {
-                    name: "w:hAnchor".to_string(),
-                    value: "text".to_string(),
-                },
-            ],
-            Vec::new(),
-        );
-        paragraph_properties
-            .children
-            .insert(0, XmlNode::Element(child));
     });
 }
 

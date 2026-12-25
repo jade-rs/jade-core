@@ -283,6 +283,18 @@ enum HfSegment {
     Right,
 }
 
+/// Which paragraphs `apply_inline_style_with_scope` repaints after its command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineEditScope {
+    /// The paragraphs the selection covers.
+    Selection,
+    /// From the first paragraph through the selection's last one, for package
+    /// edits that may insert blocks before the caret.
+    FullDocument,
+    /// One paragraph the caller names. The selection stays where it is.
+    Paragraph(usize),
+}
+
 /// Cursor state when editing a header or footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -9612,6 +9624,12 @@ impl OffscreenDocumentView {
                             footprint = HistoryRenderFootprint::Structural;
                         }
                     }
+                    if let HistoryRenderFootprint::ParagraphSplit { index } = footprint {
+                        // A cell's row and a note's page can change above it.
+                        if !state_mut.lazy_mode || !word_doc.is_body_paragraph_surface(index) {
+                            footprint = HistoryRenderFootprint::Structural;
+                        }
+                    }
                     if let Some(selection) = restore_selection {
                         state_mut.selection = Some(selection);
                     }
@@ -9664,6 +9682,16 @@ impl OffscreenDocumentView {
                 dirty = dirty.min(after_start.paragraph);
             }
             if matches!(footprint, HistoryRenderFootprint::Structural) {
+                // With the caret in the text beside a drop cap, the letter's
+                // paragraph before it may be what changed.
+                let state = self.state.borrow();
+                if state
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|word_doc| word_doc.drop_cap_at(dirty).is_some())
+                {
+                    dirty = dirty.saturating_sub(1);
+                }
                 let renderer = self.renderer.borrow();
                 let table_id = renderer
                     .cell_id_for_paragraph(before_start.paragraph)
@@ -9791,6 +9819,23 @@ impl OffscreenDocumentView {
                 // shifted lines below it, so it must stay off for this render.
                 renderer.set_band_redraw_suppressed_for_structural_edit(true);
                 renderer.mark_paragraph_dirty(dirty_from);
+                if matches!(footprint, HistoryRenderFootprint::ParagraphSplit { index } if index == dirty_from)
+                {
+                    // Nothing before the split paragraph changed: resume at
+                    // the first visible page, as Enter itself does.
+                    if let Some(anchor_page) = renderer.cached_paragraph_start_page(dirty_from) {
+                        Self::ensure_visible_page_range_for_edit(
+                            &mut renderer,
+                            lazy_mode,
+                            anchor_page,
+                        );
+                        renderer.invalidate_layout_from(dirty_from);
+                        renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+                        let end_page = Self::lazy_visible_end(&renderer, anchor_page);
+                        renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
+                        renderer.prefer_visible_window_seek_once();
+                    }
+                }
             }
         }
 
@@ -9952,20 +9997,24 @@ impl OffscreenDocumentView {
         F: Fn(&mut InlineFormattingState),
         G: Fn(SelectionRange) -> Box<dyn Command>,
     {
-        self.apply_inline_style_with_scope(update_inline, command_factory, false)
+        self.apply_inline_style_with_scope(
+            update_inline,
+            command_factory,
+            InlineEditScope::Selection,
+        )
     }
 
     fn apply_inline_style_with_scope<F, G>(
         &self,
         update_inline: F,
         command_factory: G,
-        full_document: bool,
+        scope: InlineEditScope,
     ) -> Result<JsValue, JsValue>
     where
         F: Fn(&mut InlineFormattingState),
         G: Fn(SelectionRange) -> Box<dyn Command>,
     {
-        self.apply_inline_style_anchored(update_inline, command_factory, full_document, None)
+        self.apply_inline_style_anchored(update_inline, command_factory, scope, None)
     }
 
     /// [`Self::apply_inline_style_with_scope`] whose repaint keeps the page
@@ -9976,7 +10025,7 @@ impl OffscreenDocumentView {
         &self,
         update_inline: F,
         command_factory: G,
-        full_document: bool,
+        scope: InlineEditScope,
         anchor: Option<usize>,
     ) -> Result<JsValue, JsValue>
     where
@@ -9997,18 +10046,19 @@ impl OffscreenDocumentView {
                     .unwrap_or_else(|| SelectionRange::collapsed(TextPosition::default()))
             })
         };
-        let dirty_from = if full_document {
-            0
-        } else {
-            selection_before
-                .anchor
-                .paragraph
-                .min(selection_before.focus.paragraph)
-        };
-        let dirty_to = selection_before
+        let selection_from = selection_before
+            .anchor
+            .paragraph
+            .min(selection_before.focus.paragraph);
+        let selection_to = selection_before
             .anchor
             .paragraph
             .max(selection_before.focus.paragraph);
+        let (dirty_from, dirty_to) = match scope {
+            InlineEditScope::Selection => (selection_from, selection_to),
+            InlineEditScope::FullDocument => (0, selection_to),
+            InlineEditScope::Paragraph(paragraph) => (paragraph, paragraph),
+        };
 
         // Release the renderer's document Rc before the command mutates the
         // model, as the typing and history paths do: while the renderer holds
@@ -10147,7 +10197,7 @@ impl OffscreenDocumentView {
             let dirty_regions_js =
                 Self::dirty_regions_to_js(&self.lazy_payload_dirty_regions(&mut renderer)?);
             (None, dirty_regions_js)
-        } else if full_document {
+        } else if matches!(scope, InlineEditScope::FullDocument) {
             // Package imports can introduce uncached images. The async caller
             // waits for decoding before transferring these page canvases.
             (None, Array::new().into())
@@ -12342,6 +12392,8 @@ impl OffscreenDocumentView {
             })
             .map(|(band, _)| band);
         let paints_terminal_band = terminal_band.is_some();
+        let replaces_paragraphs =
+            selection_before.anchor.paragraph != selection_before.focus.paragraph;
 
         {
             let mut renderer = self.renderer.borrow_mut();
@@ -12354,6 +12406,20 @@ impl OffscreenDocumentView {
                     new_selection,
                 );
                 renderer.prefer_trailing_join_band_once(Some(band));
+            } else if replaces_paragraphs {
+                // The replaced paragraphs and the breaks can cancel out in the
+                // paragraph count, so neither the count nor the edited
+                // paragraph's geometry shows that later paragraphs moved or
+                // were renumbered. Typing over such a selection does the same.
+                renderer.set_band_redraw_suppressed_for_structural_edit(true);
+                renderer.set_incremental_dirty_from(dirty_from);
+                renderer.invalidate_layout_from(dirty_from);
+                renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+                if lazy_mode {
+                    renderer.prefer_visible_window_seek_once();
+                } else {
+                    renderer.disable_seek_replay_once();
+                }
             } else if edited_paragraph_numbered {
                 // Numbered paragraph breaks change the marker text of downstream list items.
                 // Cached render entries only know the resolved marker drawn during the previous
@@ -12367,7 +12433,13 @@ impl OffscreenDocumentView {
                 );
                 // Wrap cache includes marker width and remains a tail invalidation for now.
                 renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
-                renderer.disable_seek_replay_once();
+                if lazy_mode {
+                    // The page start restores the counters its markers go on
+                    // from; without a usable one this walks from the start.
+                    renderer.prefer_visible_window_seek_once();
+                } else {
+                    renderer.disable_seek_replay_once();
+                }
             } else if !use_single_break_optimizations {
                 renderer.set_incremental_dirty_from(dirty_from);
                 // Preserve downstream render cache for multi-break inserts by shifting
@@ -12435,6 +12507,12 @@ impl OffscreenDocumentView {
                     split_at_end,
                     old_height,
                 );
+                if lazy_mode {
+                    // As for typing: resume at the first visible page, which
+                    // is never past the split paragraph, rather than walk
+                    // from the start of the document.
+                    renderer.prefer_visible_window_seek_once();
+                }
             }
 
             // Paragraph break can reflow content across subsequent pages.
@@ -12487,6 +12565,7 @@ impl OffscreenDocumentView {
                         && use_single_break_optimizations
                         && !edited_paragraph_in_table
                         && !edited_paragraph_numbered
+                        && !replaces_paragraphs
                     {
                         // Setup lightweight rendering path for paragraph breaks,
                         // without its page cap: the walk would end at the cap,
@@ -13293,6 +13372,14 @@ impl OffscreenDocumentView {
         if headless_edit_is_dirty_from_document_start(&commands) {
             dirty_from = 0;
         }
+        // From the text beside a drop cap, the command changes the letter's
+        // paragraph before it.
+        if commands
+            .iter()
+            .any(|command| matches!(command, HeadlessCommand::SetDropCap { .. }))
+        {
+            dirty_from = dirty_from.saturating_sub(1);
+        }
         // Structural inserts (e.g. InsertTable) add brand-new body elements
         // *after* the anchor paragraph without changing the anchor's own
         // content or height. That violates the fast-replay assumption — if we
@@ -13356,7 +13443,8 @@ impl OffscreenDocumentView {
             });
         // A TOC insert creates `_Toc…` bookmarks on headings; the renderer's
         // bookmark→paragraph map must be rebuilt so the entries' PAGEREF page
-        // numbers resolve.
+        // numbers resolve. A drop cap moves the bookmarks after it by a
+        // paragraph.
         let rebuild_bookmarks = commands.iter().any(|command| {
             matches!(
                 command,
@@ -13365,6 +13453,7 @@ impl OffscreenDocumentView {
                     | HeadlessCommand::InsertCoverPage { .. }
                     | HeadlessCommand::ConvertFootnoteToEndnote { .. }
                     | HeadlessCommand::ConvertEndnoteToFootnote { .. }
+                    | HeadlessCommand::SetDropCap { .. }
             )
         });
 
@@ -15927,6 +16016,25 @@ impl OffscreenDocumentView {
         )
     }
 
+    /// Creates bookmark `name` at body paragraph `paragraph` and leaves the
+    /// selection where it is.
+    ///
+    /// `createBookmark` marks the paragraph that holds the caret, so a host
+    /// that bookmarks another paragraph had to move the caret there and back
+    /// (LAWGUE does this for each article it saves). Text the user typed
+    /// while the caret was away landed in the other article (jlsi/jade#781).
+    /// This runs the same `CreateBookmarkCommand`, as one undo step, and
+    /// repaints only `paragraph`.
+    #[wasm_bindgen(js_name = createBookmarkAt)]
+    pub fn create_bookmark_at(&self, paragraph: u32, name: String) -> Result<JsValue, JsValue> {
+        let paragraph = paragraph as usize;
+        self.apply_inline_style_with_scope(
+            |_| {},
+            move |_| Box::new(CreateBookmarkCommand::new(paragraph, name.clone())),
+            InlineEditScope::Paragraph(paragraph),
+        )
+    }
+
     #[wasm_bindgen(js_name = deleteBookmark)]
     pub fn delete_bookmark(&self, name: String) -> Result<JsValue, JsValue> {
         self.apply_inline_style(
@@ -16379,7 +16487,7 @@ impl OffscreenDocumentView {
                         .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0))),
                 )
             },
-            true,
+            InlineEditScope::FullDocument,
         )?;
         self.wait_for_pending_images().await?;
         if !self.state.borrow().lazy_mode {

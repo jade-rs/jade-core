@@ -905,6 +905,11 @@ impl BorderSide {
 
 #[path = "word_document/change_tracking.rs"]
 mod change_tracking;
+#[path = "word_document/drop_cap.rs"]
+mod drop_cap;
+#[path = "word_document/drop_cap_size.rs"]
+mod drop_cap_size;
+pub(crate) use drop_cap::{CaretShift, DropCapEdits, DropCapTarget};
 #[path = "word_document/protection.rs"]
 mod protection;
 #[path = "word_document/review_tools.rs"]
@@ -16872,17 +16877,25 @@ impl WordDocument {
         let mut lines = Vec::new();
         collect(elements, &mut lines);
         let mut text = lines.join("\n");
-        // The separator after the note's number: Word saves a space there
-        // as a run of its own, other tools start the text with a tab. A
-        // space the text itself starts with stays.
+        // The separator after the note's number: Word saves a space there,
+        // and text typed right after it joins that space's run. Other tools
+        // start the text with a tab.
         let separator_run = elements
             .iter()
             .find_map(|element| match element {
                 BodyElement::Paragraph(paragraph) => Some(paragraph),
                 _ => None,
             })
-            .and_then(|paragraph| paragraph.runs.iter().find(|run| !run.text.is_empty()))
-            .is_some_and(|run| run.text == " ");
+            .is_some_and(|paragraph| {
+                let Some(first) = paragraph.runs.iter().position(|run| !run.text.is_empty()) else {
+                    return false;
+                };
+                let follows_number = paragraph.runs[..=first]
+                    .iter()
+                    .any(|run| run.has_footnote_ref || run.has_endnote_ref);
+                let text = &paragraph.runs[first].text;
+                text == " " || (follows_number && text.starts_with(' '))
+            });
         if separator_run || text.starts_with('\t') {
             text.remove(0);
         }
@@ -39577,6 +39590,23 @@ impl WordDocument {
         )
     }
 
+    /// [`Self::model_to_rendered_text_position`], on the side of the inline
+    /// objects at that model offset that `rendered_offset` is on.
+    pub(crate) fn model_to_rendered_text_position_beside_objects(
+        &self,
+        position: TextPosition,
+        rendered_offset: usize,
+    ) -> TextPosition {
+        let before = self.model_to_rendered_text_position(position);
+        let objects = self
+            .rendered_object_spans(position.paragraph)
+            .into_iter()
+            .filter(|&(offset, len)| offset == position.offset && len == 0)
+            .count();
+        let passed = (rendered_offset.saturating_sub(before.offset) / OBJECT_CHAR_LEN).min(objects);
+        TextPosition::new(position.paragraph, before.offset + passed * OBJECT_CHAR_LEN)
+    }
+
     /// [`Self::model_to_rendered_text_position`] with fields at their run
     /// text.
     fn model_to_rendered_base(&self, position: TextPosition) -> TextPosition {
@@ -49047,6 +49077,30 @@ impl WordDocument {
                     }
                     children.insert(at, node);
                 }
+            }
+        }
+        // A range left without text is wanted at one offset. Its end went
+        // after the text before that offset and its start in front of the
+        // text after it, which can put the end first.
+        for range in ranges.iter_mut() {
+            let position = |children: &[XmlNode], start: bool| {
+                children.iter().position(|child| {
+                    marker_id(child)
+                        .is_some_and(|(is_start, id)| is_start == start && id == range.id)
+                })
+            };
+            let (Some(start), Some(end)) = (position(children, true), position(children, false))
+            else {
+                continue;
+            };
+            if end < start {
+                let node = children.remove(start);
+                children.insert(end, node);
+                range.start = children[..end]
+                    .iter()
+                    .map(|child| text_length(child, &run_lengths))
+                    .sum();
+                range.end = range.start;
             }
         }
     }
@@ -80330,6 +80384,48 @@ mod tests {
                 .unwrap();
             check(&doc);
             assert_eq!(doc.export_docx().unwrap(), split_bytes);
+        }
+    }
+
+    #[test]
+    fn note_text_leaves_out_the_separator_after_typing_beside_the_number() {
+        use crate::commands::{insert_text::InsertTextCommand, CommandContext, CommandExecutor};
+        use jade_docx_layout::selection::{SelectionRange, TextPosition};
+
+        let bytes = std::fs::read(fixture_path("hello.docx")).unwrap();
+        let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        let endnote = doc.insert_endnote_at(0, 0, "earlier").unwrap();
+        let spaced = doc.insert_endnote_at(0, 1, " spaced").unwrap();
+        let surface = doc
+            .surface_index_for_story("endnote", 0, None, Some(&endnote))
+            .unwrap();
+        let range = SelectionRange::collapsed(TextPosition::new(surface, 2));
+        let mut selection = Some(range);
+        CommandExecutor::new()
+            .execute(
+                Box::new(InsertTextCommand::new(range, "Edited ".into(), None)),
+                &mut CommandContext::new(&mut doc, &mut selection),
+            )
+            .unwrap();
+
+        let reopened = executor::block_on(WordDocument::load(
+            &doc.export_docx().unwrap(),
+            &Options::default(),
+        ))
+        .unwrap();
+        for document in [&doc, &reopened] {
+            let texts: Vec<_> = document
+                .endnote_infos()
+                .into_iter()
+                .map(|note| (note.id, note.text))
+                .collect();
+            assert_eq!(
+                texts,
+                [
+                    (endnote.clone(), "Edited earlier".to_string()),
+                    (spaced.clone(), " spaced".to_string()),
+                ]
+            );
         }
     }
 

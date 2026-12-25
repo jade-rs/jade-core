@@ -4365,9 +4365,9 @@ impl StableEditMetadata {
         restore_unchanged_paragraph_regions(images, self.images, edited, |region| {
             (region.page, region.paragraph_index)
         });
-        restore_unchanged_paragraph_regions(objects, self.objects, edited, |region| {
-            (region.page, region.paragraph_index)
-        });
+        // The edited paragraph anchors no object, so the previous list is
+        // complete. Its order is the paint order that hit testing relies on.
+        *objects = self.objects;
     }
 }
 
@@ -5077,6 +5077,8 @@ struct CachedParagraphRender {
     selection_text: String,
     selection_lines: Vec<SelectionLineLayout>,
     hyperlink_regions: Vec<CachedHyperlinkRegion>,
+    /// The marker `commands` draw, if the paragraph has one.
+    numbering_region: Option<Box<NumberingDebugInfo>>,
     /// The render pass that last stored or replayed this entry (see
     /// `ParagraphRenderCache::current_start_page`).
     visited_pass: std::cell::Cell<u64>,
@@ -5107,6 +5109,19 @@ impl CachedParagraphRender {
             if !retained.holds(region.paragraph) {
                 out.push(region.to_public_with_y_offset(offset));
             }
+        }
+    }
+
+    fn append_numbering_region_with_y_offset(
+        &self,
+        offset: f64,
+        out: &mut Vec<NumberingDebugInfo>,
+    ) {
+        if let Some(region) = self.numbering_region.as_deref() {
+            out.push(NumberingDebugInfo {
+                y: region.y + offset,
+                ..region.clone()
+            });
         }
     }
 
@@ -9160,6 +9175,10 @@ where
                     &self.hyperlink_retained,
                     &mut self.hyperlink_regions,
                 );
+                entry.append_numbering_region_with_y_offset(
+                    0.0,
+                    self.numbering_debug_regions.get_mut(),
+                );
             }
 
             // Prefix reconstruction is only relevant for visible pages; draw immediately.
@@ -9315,9 +9334,20 @@ where
         {
             return Some(entry.start_page.saturating_add(1));
         }
-        self.paragraph_render_cache
+        let rendered_page = self
+            .paragraph_render_cache
             .borrow()
-            .current_start_page(paragraph_index)
+            .current_start_page(paragraph_index);
+        // A paragraph in a frame is laid out outside the flow, and neither
+        // cache has it.
+        rendered_page.or_else(|| {
+            self.paragraph_frame_debug_regions
+                .iter()
+                .find(|frame| {
+                    (frame.first_paragraph..=frame.last_paragraph).contains(&paragraph_index)
+                })
+                .map(|frame| frame.page)
+        })
     }
 
     /// First page (1-indexed) of the paragraph's current layout group.
@@ -9598,11 +9628,13 @@ where
             // selection change can invalidate pages beyond the edited one.
             || self.inline_selection_paint_dirty
             || self.pageless_mode
-            // Inline pictures belong to a single paragraph. Floating objects
-            // and shape groups can affect other paragraphs' paint or layout.
-            || self.object_debug_regions.borrow().iter().any(|region| {
-                !region.inline_picture || region.paragraph_index == paragraph_index
-            })
+            // An object belongs to its anchor paragraph. While the edited
+            // paragraph keeps its geometry, no other anchor moves.
+            || self
+                .object_debug_regions
+                .borrow()
+                .iter()
+                .any(|region| region.paragraph_index == paragraph_index)
             // A cell's text height alone does not prove that its table kept
             // the same column widths and positions of the other cells.
             || self.selection.cell_id_for_paragraph(paragraph_index).is_some()
@@ -15390,6 +15422,7 @@ where
                 &mut self.deferred_cached_draw_commands,
                 self.use_selection_overlay,
             );
+            self.invalidate_context_state_tracking();
         }
         Ok(())
     }
@@ -22518,6 +22551,13 @@ where
             )?;
         }
 
+        if self.pageless_mode {
+            // Paragraphs replayed from the cache advance the flow without
+            // asking for space, and the pass began with an empty canvas.
+            self.host
+                .ensure_pageless_height(self.current_y, self.margin_bottom)?;
+        }
+
         // Whether this walk reached the end of the document. The stable-edit
         // path below sets `last_layout_complete` back to what the pass before
         // it reached, which says nothing about this walk.
@@ -22547,6 +22587,7 @@ where
                     self.use_selection_overlay,
                 )
                 .map_err(PainterError::into_js_value)?;
+                self.invalidate_context_state_tracking();
             }
             self.render_footer_simple()?;
             // A footnote still continuing after the last body page gets pages
@@ -25345,11 +25386,17 @@ where
             body_element_index,
             section_index,
         );
-        if std::mem::take(&mut self.paragraph_replayed) && options.any_formatting_marks() {
-            // A replayed paragraph commits its lines on this page as a
-            // painted one does (see `note_mid_page_section_line`). Replays
-            // that hide marks keep the behaviour they have always had.
-            self.note_mid_page_section_line(self.active_section_index);
+        if std::mem::take(&mut self.paragraph_replayed) {
+            // The replay set its own fonts and colours on the painter. Without
+            // this, the next painted paragraph trusts the ones set before it,
+            // and a list number takes the colour of the paragraph mark above.
+            self.invalidate_context_state_tracking();
+            if options.any_formatting_marks() {
+                // A replayed paragraph commits its lines on this page as a
+                // painted one does (see `note_mid_page_section_line`). Replays
+                // that hide marks keep the behaviour they have always had.
+                self.note_mid_page_section_line(self.active_section_index);
+            }
         }
         result
     }
@@ -25755,6 +25802,10 @@ where
                                     &self.hyperlink_retained,
                                     &mut self.hyperlink_regions,
                                 );
+                                entry.append_numbering_region_with_y_offset(
+                                    y_offset,
+                                    self.numbering_debug_regions.get_mut(),
+                                );
 
                                 let mut draw_replay = should_draw_cached_replay;
                                 // If layout shifted, we cannot reuse the previous page bitmap even if
@@ -25868,6 +25919,10 @@ where
                                 y_offset,
                                 &self.hyperlink_retained,
                                 &mut self.hyperlink_regions,
+                            );
+                            entry.append_numbering_region_with_y_offset(
+                                y_offset,
+                                self.numbering_debug_regions.get_mut(),
                             );
 
                             let mut draw_replay = should_draw_cached_replay;
@@ -25987,6 +26042,10 @@ where
                         y_offset,
                         &self.hyperlink_retained,
                         &mut self.hyperlink_regions,
+                    );
+                    entry.append_numbering_region_with_y_offset(
+                        y_offset,
+                        self.numbering_debug_regions.get_mut(),
                     );
 
                     let draw_replay = should_draw_cached_replay;
@@ -26210,6 +26269,10 @@ where
                         &self.hyperlink_retained,
                         &mut self.hyperlink_regions,
                     );
+                    entry.append_numbering_region_with_y_offset(
+                        y_offset,
+                        self.numbering_debug_regions.get_mut(),
+                    );
 
                     let draw_replay = should_draw_cached_replay;
                     if draw_replay {
@@ -26357,6 +26420,10 @@ where
                                     &self.hyperlink_retained,
                                     &mut self.hyperlink_regions,
                                 );
+                                entry.append_numbering_region_with_y_offset(
+                                    y_offset,
+                                    self.numbering_debug_regions.get_mut(),
+                                );
 
                                 let mut draw_replay = should_draw_cached_replay;
                                 // If layout shifted (y_offset != 0), we cannot reuse the previous
@@ -26470,6 +26537,10 @@ where
                                 y_offset,
                                 &self.hyperlink_retained,
                                 &mut self.hyperlink_regions,
+                            );
+                            entry.append_numbering_region_with_y_offset(
+                                y_offset,
+                                self.numbering_debug_regions.get_mut(),
                             );
 
                             let mut draw_replay = should_draw_cached_replay;
@@ -26662,6 +26733,10 @@ where
                             &self.hyperlink_retained,
                             &mut self.hyperlink_regions,
                         );
+                        entry.append_numbering_region_with_y_offset(
+                            y_offset,
+                            self.numbering_debug_regions.get_mut(),
+                        );
 
                         let mut draw_replay = should_draw_cached_replay;
                         // If layout shifted (y_offset != 0), we cannot reuse the previous
@@ -26762,6 +26837,10 @@ where
                         y_offset,
                         &self.hyperlink_retained,
                         &mut self.hyperlink_regions,
+                    );
+                    entry.append_numbering_region_with_y_offset(
+                        y_offset,
+                        self.numbering_debug_regions.get_mut(),
                     );
 
                     let mut draw_replay = should_draw_cached_replay;
@@ -31332,6 +31411,13 @@ where
                         selection_text: cache_selection_text,
                         selection_lines: cache_selection_lines,
                         hyperlink_regions: cache_hyperlink_regions,
+                        numbering_region: self
+                            .numbering_debug_regions
+                            .get_mut()
+                            .last()
+                            .filter(|region| region.paragraph == paragraph_index)
+                            .cloned()
+                            .map(Box::new),
                         visited_pass: std::cell::Cell::new(0),
                     },
                 );
@@ -60211,13 +60297,17 @@ mod tests {
     }
 
     mod cell_highlight_tests;
+    mod completed_pagination_objects;
     mod decoration_histories;
+    mod enter_window_seek;
     mod float_seek_tests;
     mod float_wrap_witness_tests;
     mod note_host_flow_tests;
     mod note_seek_tests;
+    mod numbering_region_replay;
     mod numbering_snapshot_histories;
     mod numbering_width_histories;
+    mod pageless_height;
     mod paragraph_render_hash_tests;
     mod revision_snapshot_histories;
     mod run_flag_histories;
@@ -61689,6 +61779,8 @@ mod tests {
         cursor: usize,
         pages: Vec<jade_painter::recording::RecordingPainter>,
         device_pixel_ratio: f64,
+        /// The logical height a pageless pass asked for.
+        pageless_height: Option<f64>,
     }
 
     impl PerPageRecordingHost {
@@ -61701,6 +61793,7 @@ mod tests {
                     cursor: 0,
                     pages: pages.clone(),
                     device_pixel_ratio: 1.0,
+                    pageless_height: None,
                 },
                 pages,
             )
@@ -61731,15 +61824,17 @@ mod tests {
             &mut self,
             _width: f64,
             _height: f64,
-            _pageless: bool,
-            _margin_top: f64,
+            pageless: bool,
+            margin_top: f64,
         ) -> Result<(), JsValue> {
+            self.pageless_height = pageless.then_some(margin_top);
             Ok(())
         }
         fn clear(&mut self, _page_width: f64, _pageless: bool, _full: f64) -> Result<(), JsValue> {
             Ok(())
         }
-        fn ensure_pageless_height(&mut self, _h: f64, _mb: f64) -> Result<(), JsValue> {
+        fn ensure_pageless_height(&mut self, h: f64, mb: f64) -> Result<(), JsValue> {
+            self.pageless_height = self.pageless_height.map(|height| height.max(h + mb));
             Ok(())
         }
         fn start_new_page(&mut self, _w: f64, _h: f64, _mt: f64) -> Result<(), JsValue> {
@@ -61750,7 +61845,7 @@ mod tests {
             value
         }
         fn canvas_css_size(&self) -> (f64, f64) {
-            (600.0, 800.0)
+            (600.0, self.pageless_height.unwrap_or(800.0))
         }
         fn page_count(&self) -> usize {
             self.pages.len()
@@ -70558,6 +70653,53 @@ mod tests {
         fresh.render(&document, &options).expect("fresh render");
         assert_eq!(fresh.cached_paragraph_start_page(edited), Some(1));
         assert_eq!(drawn(&painter), drawn(&fresh_painter));
+    }
+
+    #[test]
+    fn a_paragraph_painted_after_a_replayed_one_keeps_its_own_colour() {
+        use jade_painter::recording::Op;
+        // Paged: a pageless host re-activates its canvas per line, which
+        // resets the tracker and hides the leak.
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(NonCanvasHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        let document = doc_with_paragraph_texts(&["first", "second", "third"]);
+        let options = Options {
+            show_formatting_marks: true,
+            ..Options::default()
+        };
+        let text_colours = |ops: Vec<Op>| {
+            let mut fill = String::new();
+            let mut saved = Vec::new();
+            let mut drawn = Vec::new();
+            for op in ops {
+                match op {
+                    Op::Save => saved.push(fill.clone()),
+                    Op::Restore => fill = saved.pop().unwrap_or_default(),
+                    Op::SetFillStyle(value) => fill = value,
+                    Op::FillText(text, _, _) if text != "↵" => drawn.push((text, fill.clone())),
+                    _ => {}
+                }
+            }
+            drawn
+        };
+        renderer.render(&document, &options).expect("first render");
+        let expected = text_colours(painter.ops());
+        assert!(!expected.is_empty());
+
+        // Paint the first and third paragraphs, and replay the second.
+        renderer.invalidate_paragraph_render_cache_indices(&[0, 2]);
+        renderer.reset_paragraph_render_cache_stats();
+        renderer.mark_full_repaint();
+        painter.clear();
+        renderer.render(&document, &options).expect("mixed repaint");
+        assert!(renderer.paragraph_render_cache_stats().hits > 0);
+        assert_eq!(text_colours(painter.ops()), expected);
     }
 
     #[test]
@@ -89195,6 +89337,7 @@ mod tests {
             selection_text: "p9".to_string(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
+            numbering_region: None,
             visited_pass: std::cell::Cell::new(u64::MAX),
         });
 
@@ -89581,7 +89724,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_pagination_edit_does_not_skip_object_hit_registration() {
+    fn completed_pagination_edit_is_refused_only_in_an_object_anchor() {
         let mut renderer = test_renderer();
         renderer
             .object_debug_regions
@@ -89602,9 +89745,11 @@ mod tests {
                 },
             });
 
-        assert!(!renderer.prepare_completed_pagination_edit(0, 20.0));
+        assert!(!renderer.prepare_completed_pagination_edit(5, 20.0));
         assert!(!renderer.preserve_completed_pagination_on_stable_edit);
         assert!(renderer.fast_replay_trigger.is_none());
+
+        assert!(renderer.prepare_completed_pagination_edit(0, 20.0));
     }
 
     #[test]
@@ -90196,6 +90341,7 @@ mod tests {
             selection_text: String::new(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
+            numbering_region: None,
             visited_pass: std::cell::Cell::new(u64::MAX),
         });
 
@@ -92403,6 +92549,34 @@ mod tests {
             }
         }
         assert!(exercised_page_crossing, "a band must reach the page bottom");
+    }
+
+    /// An edit lays out and paints the pages around the edited paragraph's
+    /// own, so a paragraph in a frame has to have one too.
+    #[test]
+    fn a_framed_paragraph_reports_the_page_its_frame_is_on() {
+        let frame = ParagraphFrame {
+            width_twips: Some(2880),
+            h_anchor: Some(FrameAnchor::Margin),
+            v_anchor: Some(FrameAnchor::Text),
+            wrap: Some(FrameWrap::Around),
+            ..ParagraphFrame::default()
+        };
+        let mut document = framed_paragraph_document(frame, "after the frame");
+        let (renderer, _) = render_framed_paragraph_document(&document);
+        for paragraph in 0..3 {
+            assert_eq!(renderer.cached_paragraph_start_page(paragraph), Some(1));
+        }
+
+        let mut pages_before = doc_with_paragraph_texts(&["body ".repeat(4000).as_str()]);
+        let before = pages_before.body.as_mut().unwrap().elements.remove(0);
+        document.body.as_mut().unwrap().elements.insert(0, before);
+        let (renderer, _) = render_framed_paragraph_document(&document);
+        let page = renderer.paragraph_frame_debug_regions()[0].page;
+        assert!(page > 1, "the frame moved to a later page");
+        for paragraph in 1..3 {
+            assert_eq!(renderer.cached_paragraph_start_page(paragraph), Some(page));
+        }
     }
 
     #[test]
@@ -96828,6 +97002,7 @@ mod tests {
                 selection_text: String::new(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                numbering_region: None,
                 visited_pass: std::cell::Cell::new(u64::MAX),
             },
         );
@@ -96901,6 +97076,7 @@ mod tests {
                 selection_text: "AAA".to_string(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                numbering_region: None,
                 visited_pass: std::cell::Cell::new(u64::MAX),
             });
             cache.entries[1] = Some(CachedParagraphRender {
@@ -96923,6 +97099,7 @@ mod tests {
                 selection_text: "BBB".to_string(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                numbering_region: None,
                 visited_pass: std::cell::Cell::new(u64::MAX),
             });
         }
@@ -97054,6 +97231,7 @@ mod tests {
                     selection_text: format!("p{idx}"),
                     selection_lines: Vec::new(),
                     hyperlink_regions: Vec::new(),
+                    numbering_region: None,
                     visited_pass: std::cell::Cell::new(u64::MAX),
                 });
             }
