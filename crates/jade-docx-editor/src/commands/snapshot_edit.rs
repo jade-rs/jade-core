@@ -221,6 +221,76 @@ impl Command for SnapshotEditCommand {
     }
 }
 
+/// A document mutation that must not run twice, because it reads the clock, the
+/// layout or the host. Undo and redo exchange the document with the state on
+/// the other side of the edit.
+pub(crate) struct RunOnceEditCommand {
+    name: &'static str,
+    mutate: Option<RunOnceMutation>,
+    /// The document before the edit, or after it once it is undone.
+    other: Option<Box<WordDocumentSnapshot>>,
+    previous_selection: Option<SelectionRange>,
+}
+
+type RunOnceMutation = Box<dyn FnOnce(&mut WordDocument) -> Result<(), String>>;
+
+impl RunOnceEditCommand {
+    pub(crate) fn new(
+        name: &'static str,
+        mutate: impl FnOnce(&mut WordDocument) -> Result<(), String> + 'static,
+    ) -> Self {
+        Self {
+            name,
+            mutate: Some(Box::new(mutate)),
+            other: None,
+            previous_selection: None,
+        }
+    }
+
+    fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let other = self
+            .other
+            .take()
+            .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?;
+        self.other = Some(Box::new(
+            ctx.document
+                .exchange_snapshot(*other)
+                .ok_or(CommandError::DocumentUnavailable)?,
+        ));
+        Ok(())
+    }
+}
+
+impl Command for RunOnceEditCommand {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let Some(mutate) = self.mutate.take() else {
+            self.previous_selection = *ctx.selection;
+            return self.exchange(ctx);
+        };
+        let before = ctx
+            .document
+            .snapshot_including_package()
+            .ok_or(CommandError::DocumentUnavailable)?;
+        if let Err(error) = mutate(ctx.document) {
+            ctx.document.restore_snapshot(before);
+            return Err(CommandError::Custom(error));
+        }
+        self.other = Some(Box::new(before));
+        self.previous_selection = *ctx.selection;
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.exchange(ctx)?;
+        *ctx.selection = self.previous_selection;
+        Ok(())
+    }
+}
+
 /// Applies a pre-parsed package edit only if its source has not changed.
 /// The normal command executor owns undo/redo; browser imports do not reset it.
 ///

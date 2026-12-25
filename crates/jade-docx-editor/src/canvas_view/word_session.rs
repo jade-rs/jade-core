@@ -6,12 +6,12 @@
 //! A model action runs on a detached session over the document: the view's
 //! selection and what the last layout knew (cells, tables, pages, links) go
 //! in, the action's commands run on a private executor, and the whole action
-//! is one [`SnapshotEditCommand`] — one undo step, as one OK in a Word
+//! is one [`RunOnceEditCommand`] — one undo step, as one OK in a Word
 //! dialog is — after which the view repaints the document.
 
 use super::*;
 use crate::canvas_renderer::HyperlinkRegion;
-use crate::commands::snapshot_edit::SnapshotEditCommand;
+use crate::commands::snapshot_edit::RunOnceEditCommand;
 use crate::word::{CellLayout, WordSession};
 use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
 use std::cell::RefCell;
@@ -610,31 +610,19 @@ impl OffscreenDocumentView {
                 .ensure_roundtrip_xml()
                 .map_err(|error| JsValue::from_str(&error.to_string()))?;
         }
-        let action = RefCell::new(Some(action));
         let outcome: Rc<RefCell<Option<Outcome<T>>>> = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
-        // The document as the action left it: a redo restores it rather
-        // than running the action (which may read the clock or the layout)
-        // again.
-        let after: RefCell<Option<crate::word_document::WordDocumentSnapshot>> = RefCell::new(None);
         let payload = self.apply_document_command_at(anchor, move |_| {
-            Box::new(SnapshotEditCommand::new(name, move |document| {
-                let Some(action) = action.borrow_mut().take() else {
-                    if let Some(snapshot) = after.borrow().clone() {
-                        document.restore_snapshot(snapshot);
-                    }
-                    return Ok(());
-                };
+            Box::new(RunOnceEditCommand::new(name, move |document| {
                 let mut session = DetachedSession {
                     document,
                     selection: Some(selection),
                     executor: CommandExecutor::new(),
-                    facts: Rc::clone(&facts),
+                    facts,
                     cells_selected: None,
                 };
                 let result = action(&mut session)?;
                 *sink.borrow_mut() = Some((session.selection, result));
-                *after.borrow_mut() = document.snapshot_including_package();
                 Ok(())
             }))
         })?;
