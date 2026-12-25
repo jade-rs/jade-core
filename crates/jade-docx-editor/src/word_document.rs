@@ -3054,12 +3054,13 @@ impl WordDocument {
             .iter()
             .find(|r| r.r#type == RelationshipTypes::OfficeDocument.as_str())
         {
-            doc_rel.target.clone()
+            Self::resolve_target_path("", &doc_rel.target)
         } else {
             return Ok(document);
         };
 
         document.load_part(&doc_target)?;
+        document.document_part = document.parts.get(&doc_target).cloned();
 
         // Parse the document XML if loaded
         if let Some(doc_part) = document.document_part.clone() {
@@ -8395,10 +8396,6 @@ impl WordDocument {
                     content,
                     parsed_document: None,
                 };
-
-                if path.contains("document.xml") {
-                    self.document_part = Some(part.clone());
-                }
 
                 self.parts.insert(path.to_string(), part);
             }
@@ -54493,7 +54490,6 @@ mod tests {
             Ok(expected) => {
                 result.expect("load normalized part bytes");
                 assert_eq!(doc.parts[path].content, expected);
-                assert_eq!(doc.document_part.as_ref().unwrap().content, expected);
             }
             Err(expected) => assert_eq!(result.unwrap_err().to_string(), expected.to_string()),
         }
@@ -58332,6 +58328,30 @@ mod tests {
             zip.write_all(content.as_bytes()).expect("write part");
         }
         zip.finish().expect("finish zip").into_inner()
+    }
+
+    #[test]
+    fn main_part_named_by_an_absolute_target_opens() {
+        let bytes = build_docx_from_parts(&[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/document2.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Renamed</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        ]);
+        let doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        assert_eq!(doc.rendered_paragraph_text(0), "Renamed");
+        let exported = doc.export_docx().unwrap();
+        let reopened =
+            executor::block_on(WordDocument::load(&exported, &Options::default())).unwrap();
+        assert_eq!(reopened.rendered_paragraph_text(0), "Renamed");
     }
 
     const SMARTART_DATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

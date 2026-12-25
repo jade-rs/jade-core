@@ -1,11 +1,12 @@
 use crate::line_metrics::{
     apply_word_east_asian_font_line_height, apply_word_font_proportional_line_height,
     doc_grid_has_active_char_grid, doc_grid_has_active_line_grid, resolve_effective_snap_to_grid,
-    resolve_line_height_points_with_default_multiplier, resolve_widow_orphan_decision,
-    text_font_slots, word_east_asian_fe_font_size_floor, word_east_asian_font_line_box_applies,
-    word_east_asian_font_line_height_pt, word_grid_line_centres_text, word_run_border_extent_pt,
-    word_sizes_east_asian_lines_from_faces, word_tallest_single_line_height_pt,
-    WidowOrphanDecision, WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER,
+    resolve_line_height_points_with_default_multiplier, resolve_paragraph_snap_to_grid,
+    resolve_widow_orphan_decision, text_font_slots, word_east_asian_fe_font_size_floor,
+    word_east_asian_font_line_box_applies, word_east_asian_font_line_height_pt,
+    word_grid_line_centres_text, word_run_border_extent_pt, word_sizes_east_asian_lines_from_faces,
+    word_tallest_single_line_height_pt, WidowOrphanDecision,
+    WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER,
 };
 use crate::line_wrap::{
     apply_paragraph_indent_with_char_unit, layout_text_vertically, merge_east_asian_rules,
@@ -978,12 +979,8 @@ fn build_empty_paragraph_input<C: LineWrapContext>(
 ) -> Result<ParagraphLayoutInput, C::Error> {
     let document = layout_context.document;
     let doc_grid = paragraph_doc_grid(document);
-    let paragraph_snap_to_grid = paragraph
-        .properties
-        .as_ref()
-        .and_then(|props| props.snap_to_grid);
-    let snap_to_grid = resolve_effective_snap_to_grid(
-        paragraph_snap_to_grid,
+    let snap_to_grid = resolve_paragraph_snap_to_grid(
+        paragraph.properties.as_ref(),
         document.snap_to_grid_default,
         doc_grid,
     );
@@ -1313,12 +1310,8 @@ fn build_paragraph_input<C: LineWrapContext>(
         }
     }
 
-    let paragraph_snap_to_grid = paragraph
-        .properties
-        .as_ref()
-        .and_then(|props| props.snap_to_grid);
-    let snap_to_grid = resolve_effective_snap_to_grid(
-        paragraph_snap_to_grid,
+    let snap_to_grid = resolve_paragraph_snap_to_grid(
+        paragraph.properties.as_ref(),
         document.snap_to_grid_default,
         doc_grid,
     );
@@ -1343,7 +1336,6 @@ fn build_paragraph_input<C: LineWrapContext>(
         snap_to_grid,
         doc_grid,
         Some(section_content_height_pt),
-        estimate_paragraph_font_size(paragraph),
     );
 
     let (line_height_points, proportional_sizing) = paragraph_line_height_points(

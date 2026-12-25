@@ -148,7 +148,6 @@ impl WordGridLineSizing {
         snap: bool,
         grid: Option<&DocGrid>,
         section_content_height_pt: Option<f32>,
-        base_font_size: f32,
     ) -> Option<Self> {
         if !word_grid_line_centres_text(snap, grid) {
             return None;
@@ -156,7 +155,6 @@ impl WordGridLineSizing {
         let pitch_pt = f64::from(effective_doc_grid_line_pitch_pt(
             grid,
             section_content_height_pt,
-            base_font_size,
         )?);
         let at_least_pt = spacing
             .filter(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))
@@ -194,20 +192,25 @@ impl WordGridLineSizing {
     fn grid_line_px(self, single_px: Option<f64>) -> Option<f64> {
         let single_px = single_px.filter(|px| px.is_finite() && *px > 0.0)?;
         let pitch_px = self.pitch_pt * 96.0 / 72.0;
-        if word_layout_platform() == WordLayoutPlatform::Windows {
-            // Word for Windows 16.0.19127.20936 multiplies the pitch, not the
-            // font box: 12pt Times New Roman (13.8pt) on a 15.6pt grid is
-            // 17.94pt apart at 1.15 lines and 23.4pt at 1.5, where 1.5 font
-            // boxes would round up to two pitches. Text taller than that many
-            // pitches still takes the whole pitches it needs and no more: a
-            // 24pt line of the 1.5-spaced paragraph is 31.2pt, like a single
-            // spaced one, and a multiple below one keeps the whole pitch.
-            let steps = (single_px / pitch_px).ceil().max(1.0).max(self.multiple);
-            return Some(steps * pitch_px);
-        }
-        Some(((single_px * self.multiple / pitch_px).ceil().max(1.0)) * pitch_px)
+        // Word for Windows 16.0.19127.20936 multiplies the pitch, not the
+        // font box: 12pt Times New Roman (13.8pt) on a 15.6pt grid is
+        // 17.94pt apart at 1.15 lines and 23.4pt at 1.5, where 1.5 font
+        // boxes would round up to two pitches. Text taller than that many
+        // pitches still takes the whole pitches it needs and no more: a
+        // 24pt line of the 1.5-spaced paragraph is 31.2pt, like a single
+        // spaced one, and a multiple below one keeps the whole pitch.
+        // Word for Mac 16.114 does the same: 11pt MS Mincho at 1.15 lines is
+        // 18.17pt apart on a 15.8pt grid and 20.7pt on an 18pt one.
+        Some(word_grid_line_steps(single_px / pitch_px, self.multiple) * pitch_px)
     }
 }
+
+/// How many grid pitches an auto line takes: its multiple, or the whole
+/// pitches its single line needs when that is more.
+fn word_grid_line_steps(single_pitches: f64, multiple: f64) -> f64 {
+    single_pitches.ceil().max(1.0).max(multiple)
+}
+
 /// Each auto/minimum-spaced Mac line and minimum-spaced Windows line uses its
 /// own known font box. Unknown faces, exact spacing and snapped grids retain
 /// their other sizing paths.
@@ -4186,6 +4189,11 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         "Noto Sans JP" | "NotoSansJP" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1160.0, 288.0, 1000.0))
         }
+        // Word for Mac 16.114 sets text in this missing face in MS Mincho:
+        // 12pt lines are 15.6pt apart.
+        "Noto Sans CJK JP" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((220.0, 36.0, 256.0))
+        }
         // macOS Hiragino Kaku Gothic ProN and Pro, W3 and W6: hhea 880/-120,
         // 1000 units/em in every weight. Word's East Asian box excludes the
         // face's 500-unit Latin line gap.
@@ -4479,6 +4487,10 @@ fn word_latin_font_vertical_units(
             Some((2210.0, 514.0))
         }
         "Times New Roman" => Some((1825.0 + external_leading(87.0), 443.0)),
+        // Word for Mac 16.114 sets text in this missing face in Times New Roman.
+        "Liberation Serif" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((1825.0 + external_leading(87.0), 443.0))
+        }
         "Century" => Some((2019.0, 443.0)),
         // All four original Windows Word Bookman XPS faces retain this hhea
         // box. Keep Mac's existing host-measured line metrics unchanged.
@@ -5355,11 +5367,17 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
 /// Both Word platforms size an unsnapped atLeast line from its fonts and only
 /// then apply w:line as a lower bound. Windows Word 16.0.19127.20936 minimum/auto
 /// controls independently retain the requested minimum and embedded font data.
+/// Word for Mac 16.114 does so for a zero minimum too: 11pt MS PMincho lines
+/// are 14.3pt apart.
 pub fn word_minimum_line_height_pt(spacing: Option<&Spacing>) -> Option<f32> {
     spacing
         .filter(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))
         .and_then(|spacing| spacing.line)
-        .filter(|line| line.is_finite() && *line > 0.0)
+        .filter(|line| {
+            line.is_finite()
+                && (*line > 0.0
+                    || (*line == 0.0 && word_layout_platform() == WordLayoutPlatform::Mac))
+        })
 }
 
 /// Word's line height, in points, for an empty paragraph whose mark is set in
@@ -5594,12 +5612,9 @@ pub fn doc_grid_has_active_line_grid(doc_grid: Option<&DocGrid>) -> bool {
 pub fn doc_grid_line_unit_pitch_pt(
     doc_grid: Option<&DocGrid>,
     section_content_height_pt: Option<f32>,
-    base_font_size: f32,
 ) -> Option<f32> {
     doc_grid_has_active_line_grid(doc_grid)
-        .then(|| {
-            effective_doc_grid_line_pitch_pt(doc_grid, section_content_height_pt, base_font_size)
-        })
+        .then(|| effective_doc_grid_line_pitch_pt(doc_grid, section_content_height_pt))
         .flatten()
 }
 
@@ -5616,19 +5631,12 @@ const WORD_SNAP_LINES_PER_PAGE_DEFAULT: f32 = 30.5;
 fn effective_doc_grid_line_pitch_pt(
     doc_grid: Option<&DocGrid>,
     section_content_height_pt: Option<f32>,
-    base_font_size: f32,
 ) -> Option<f32> {
     let raw_pitch = doc_grid.and_then(|g| g.line_pitch)?;
-    // A large Windows run consumes multiple authored grid pitches; it does
-    // not replace a valid pitch with a body-height-derived estimate.
-    if word_layout_platform() == WordLayoutPlatform::Windows
-        && raw_pitch.is_finite()
-        && raw_pitch >= 8.0
-    {
-        return Some(raw_pitch);
-    }
-    let min_credible = (base_font_size * 1.12).max(8.0);
-    if raw_pitch >= min_credible {
+    // A large run consumes multiple authored grid pitches; it does not
+    // replace a valid pitch with a body-height-derived estimate. Word for Mac
+    // 16.114 sets 22pt Yu Mincho and 20pt Arial in two 18pt pitches.
+    if raw_pitch.is_finite() && raw_pitch >= 8.0 {
         return Some(raw_pitch);
     }
     let body = section_content_height_pt?;
@@ -5700,6 +5708,30 @@ pub fn resolve_effective_snap_to_grid(
         return section_grid_is_active;
     }
     section_grid_is_active
+}
+
+/// [`resolve_effective_snap_to_grid`] for the lines of a paragraph. Word for
+/// Mac 16.114 takes one with `w:line="0" w:lineRule="atLeast"` off a line
+/// grid: on an 18pt grid its 11pt MS PMincho lines are 14.3pt apart, as they
+/// are without a grid.
+pub fn resolve_paragraph_snap_to_grid(
+    properties: Option<&ParagraphProperties>,
+    document_snap_to_grid_default: bool,
+    doc_grid: Option<&DocGrid>,
+) -> bool {
+    let leaves_line_grid = word_layout_platform() == WordLayoutPlatform::Mac
+        && !doc_grid_has_active_char_grid(doc_grid)
+        && properties
+            .and_then(|properties| properties.spacing.as_ref())
+            .is_some_and(|spacing| {
+                spacing.line_rule.as_deref() == Some("atLeast") && spacing.line == Some(0.0)
+            });
+    !leaves_line_grid
+        && resolve_effective_snap_to_grid(
+            properties.and_then(|properties| properties.snap_to_grid),
+            document_snap_to_grid_default,
+            doc_grid,
+        )
 }
 
 /// Resolves paragraph line height in points.
@@ -5822,9 +5854,7 @@ pub fn resolve_line_height_points_with_default_multiplier(
         .and_then(|value| value.line_rule.as_deref())
         .is_some_and(|rule| matches!(rule, "exact" | "exactly"));
     if snap_to_grid && !exact_spacing {
-        if let Some(pitch) =
-            effective_doc_grid_line_pitch_pt(doc_grid, section_content_height_pt, base_font_size)
-        {
+        if let Some(pitch) = effective_doc_grid_line_pitch_pt(doc_grid, section_content_height_pt) {
             if pitch > 0.0 {
                 // Word keeps document-grid line pitch as a floor for auto/atLeast paragraphs when
                 // snap-to-grid applies to an active line grid.
@@ -5835,7 +5865,17 @@ pub fn resolve_line_height_points_with_default_multiplier(
                     // A font box taller than one grid step occupies the next
                     // whole step. Word's 14pt MS Mincho box is 18.15625pt, so
                     // an 18pt grid gives it 36pt, centred by the line geometry.
-                    line_height = (line_height / pitch).ceil() * pitch;
+                    let multiple = proportional_line_multiple(spacing).unwrap_or(1.0);
+                    let single = if spacing_explicit {
+                        implicit_line_box_pt
+                            .filter(|value| value.is_finite() && *value > 0.0)
+                            .unwrap_or(base_font_size)
+                    } else {
+                        line_height
+                    };
+                    line_height =
+                        word_grid_line_steps(f64::from(single / pitch), f64::from(multiple)) as f32
+                            * pitch;
                 }
             }
         }
@@ -7476,7 +7516,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_grid_multiplies_the_pitch_instead_of_the_font_box() {
+    fn grid_multiplies_the_pitch_instead_of_the_font_box() {
         let previous = word_layout_platform();
         let grid = doc_grid("lines", Some(15.6), None);
         let px = |pt: f64| pt * 96.0 / 72.0;
@@ -7486,7 +7526,7 @@ mod tests {
                 line_rule: Some("auto".into()),
                 ..Spacing::default()
             };
-            WordGridLineSizing::new(Some(&spacing), true, Some(&grid), Some(648.0), 12.0).unwrap()
+            WordGridLineSizing::new(Some(&spacing), true, Some(&grid), Some(648.0)).unwrap()
         };
         set_word_layout_platform(WordLayoutPlatform::Windows);
         // 12pt Times New Roman is 13.8pt and 24pt is 27.6pt.
@@ -7506,8 +7546,10 @@ mod tests {
             );
         }
         set_word_layout_platform(WordLayoutPlatform::Mac);
-        let mac = sizing(1.5).line_height_px(Some(px(13.8)), 40.0);
-        assert!((mac - px(31.2)).abs() < 1e-4, "{mac}");
+        for (line, single_pt, expected_pt) in [(1.15, 14.27, 17.94), (1.5, 13.8, 23.4)] {
+            let mac = sizing(line).line_height_px(Some(px(single_pt)), 40.0);
+            assert!((mac - px(expected_pt)).abs() < 1e-4, "{line}: {mac}");
+        }
         set_word_layout_platform(previous);
     }
 
@@ -7515,7 +7557,7 @@ mod tests {
     fn mac_grid_sizes_each_lines_face_instead_of_the_paragraph_maximum() {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let grid = doc_grid("linesAndChars", Some(14.95), Some(3.0));
-        let sizing = WordGridLineSizing::new(None, true, Some(&grid), Some(650.0), 11.0).unwrap();
+        let sizing = WordGridLineSizing::new(None, true, Some(&grid), Some(650.0)).unwrap();
         // numbering-restart's MS Mincho first line uses one grid step;
         // the following Yu Gothic line needs two, in the same paragraph.
         for (face, steps) in [("11.00pt MS Mincho", 1.0), ("11.00pt Yu Gothic", 2.0)] {
@@ -7530,20 +7572,17 @@ mod tests {
         assert_eq!(sizing.line_height_px(None, 40.0), 40.0);
         assert_eq!(sizing.line_height_px(Some(f64::NAN), 40.0), 40.0);
         let tiny = doc_grid("lines", Some(5.0), None);
-        let effective =
-            WordGridLineSizing::new(None, true, Some(&tiny), Some(610.0), 11.0).unwrap();
+        let effective = WordGridLineSizing::new(None, true, Some(&tiny), Some(610.0)).unwrap();
         assert!((effective.line_height_px(Some(18.0), 40.0) - 20.0 * 96.0 / 72.0).abs() < 1e-5);
         let exact = Spacing {
             line: Some(12.0),
             line_rule: Some("exact".into()),
             ..Spacing::default()
         };
-        assert!(
-            WordGridLineSizing::new(Some(&exact), true, Some(&grid), Some(650.0), 11.0).is_none()
-        );
-        assert!(WordGridLineSizing::new(None, false, Some(&grid), Some(650.0), 11.0).is_none());
+        assert!(WordGridLineSizing::new(Some(&exact), true, Some(&grid), Some(650.0)).is_none());
+        assert!(WordGridLineSizing::new(None, false, Some(&grid), Some(650.0)).is_none());
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert!(WordGridLineSizing::new(None, true, Some(&grid), Some(650.0), 11.0).is_some());
+        assert!(WordGridLineSizing::new(None, true, Some(&grid), Some(650.0)).is_some());
     }
 
     /// Word for Mac 16.114 atLeast probe (18pt `lines` grid, 10.5pt MS
@@ -7575,9 +7614,8 @@ mod tests {
                 (f64::from(resolved) - expected).abs() < 1e-4,
                 "{value}: {resolved}"
             );
-            let sizing =
-                WordGridLineSizing::new(Some(&spacing), true, Some(&grid), Some(700.0), 10.5)
-                    .expect("atLeast lines are sized on the grid");
+            let sizing = WordGridLineSizing::new(Some(&spacing), true, Some(&grid), Some(700.0))
+                .expect("atLeast lines are sized on the grid");
             assert!(
                 (sizing.line_height_px(single, 0.0) - px(expected)).abs() < 1e-4,
                 "{value}"
@@ -7588,6 +7626,54 @@ mod tests {
             );
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
+    }
+
+    #[test]
+    fn mac_missing_faces_take_the_line_of_the_face_that_replaces_them() {
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (missing, replacement) in [
+            ("Liberation Serif", "Times New Roman"),
+            ("Noto Sans CJK JP", "MS Mincho"),
+        ] {
+            let metrics = |family| word_font_vertical_metrics_px(&format!("12pt '{family}'"));
+            assert!(metrics(missing).is_some(), "{missing}");
+            assert_eq!(metrics(missing), metrics(replacement), "{missing}");
+        }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn mac_zero_at_least_line_leaves_the_line_grid() {
+        let grid = doc_grid("lines", Some(18.0), None);
+        let char_grid = doc_grid("linesAndChars", Some(18.0), Some(0.0));
+        let properties = |line| ParagraphProperties {
+            spacing: Some(Spacing {
+                line: Some(line),
+                line_rule: Some("atLeast".into()),
+                ..Spacing::default()
+            }),
+            ..ParagraphProperties::default()
+        };
+        let previous = word_layout_platform();
+        for (platform, line, grid, expected) in [
+            (WordLayoutPlatform::Mac, 0.0, &grid, false),
+            (WordLayoutPlatform::Mac, 12.0, &grid, true),
+            (WordLayoutPlatform::Mac, 0.0, &char_grid, true),
+            (WordLayoutPlatform::Windows, 0.0, &grid, true),
+        ] {
+            set_word_layout_platform(platform);
+            let snaps = resolve_paragraph_snap_to_grid(Some(&properties(line)), true, Some(grid));
+            assert_eq!(snaps, expected, "{platform:?} {line}");
+            let minimum = word_minimum_line_height_pt(properties(line).spacing.as_ref());
+            let keeps_face_box = platform == WordLayoutPlatform::Mac || line > 0.0;
+            assert_eq!(
+                minimum,
+                keeps_face_box.then_some(line),
+                "{platform:?} {line}"
+            );
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]
@@ -7974,7 +8060,7 @@ mod tests {
         ] {
             let grid = doc_grid(grid_type, Some(18.0), None);
             assert_eq!(
-                doc_grid_line_unit_pitch_pt(Some(&grid), Some(650.0), 12.0),
+                doc_grid_line_unit_pitch_pt(Some(&grid), Some(650.0)),
                 expected,
                 "{grid_type}"
             );
@@ -7984,10 +8070,10 @@ mod tests {
             ..DocGrid::default()
         };
         assert_eq!(
-            doc_grid_line_unit_pitch_pt(Some(&untyped), Some(650.0), 12.0),
+            doc_grid_line_unit_pitch_pt(Some(&untyped), Some(650.0)),
             None
         );
-        assert_eq!(doc_grid_line_unit_pitch_pt(None, Some(650.0), 12.0), None);
+        assert_eq!(doc_grid_line_unit_pitch_pt(None, Some(650.0)), None);
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 

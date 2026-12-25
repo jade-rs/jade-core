@@ -116,6 +116,9 @@ fn is_word_normal_table_style(style: &TableStyleDefinition) -> bool {
         .any(|key| matches!(key.as_str(), "tablenormal" | "normaltable"))
 }
 
+/// Word's size for text no level of the style cascade sizes.
+const WORD_UNSET_FONT_SIZE_PT: f32 = 10.0;
+
 #[allow(clippy::too_many_arguments)]
 /// See [`StylesPart::word_default`].
 const WORD_DEFAULT_STYLES_XML: &str = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="游明朝" w:eastAsia="游明朝" w:hAnsi="游明朝" w:cs="Times New Roman"/><w:kern w:val="2"/><w:sz w:val="21"/><w:szCs w:val="22"/><w:lang w:val="en-US" w:eastAsia="ja-JP" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/><w:qFormat/><w:pPr><w:widowControl w:val="0"/><w:jc w:val="both"/></w:pPr></w:style><w:style w:type="character" w:default="1" w:styleId="a0"><w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/><w:unhideWhenUsed/></w:style><w:style w:type="table" w:default="1" w:styleId="a1"><w:name w:val="Normal Table"/><w:uiPriority w:val="99"/><w:semiHidden/><w:unhideWhenUsed/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style></w:styles>"#;
@@ -196,11 +199,17 @@ impl StylesPart {
     }
 
     /// Apply Word's built-in run defaults when a present styles part omits
-    /// `rPrDefault`. This is a load-time fallback, not authored formatting:
-    /// explicit (even empty) defaults and all paragraph styles stay intact.
+    /// `rPrDefault`, and `w:sz`'s own 10pt default (§17.3.2.38) when it has one
+    /// without a size. This is a load-time fallback, not authored formatting:
+    /// what the defaults do set and all paragraph styles stay intact.
     pub fn inherit_missing_word_run_defaults(&mut self) {
-        if self.doc_default_run_properties.is_none() {
-            self.doc_default_run_properties = Self::word_default().doc_default_run_properties;
+        match self.doc_default_run_properties.as_mut() {
+            Some(defaults) => {
+                defaults.font_size.get_or_insert(WORD_UNSET_FONT_SIZE_PT);
+            }
+            None => {
+                self.doc_default_run_properties = Self::word_default().doc_default_run_properties;
+            }
         }
     }
 
@@ -3803,12 +3812,15 @@ mod tests {
         ] {
             let xml = format!("<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults>{defaults}</w:docDefaults></w:styles>");
             let mut styles = StylesPart::from_xml(&xml).unwrap();
-            let before = styles.doc_default_run_properties().cloned();
-            assert!(before.is_some(), "{defaults}");
+            let mut expected = styles
+                .doc_default_run_properties()
+                .cloned()
+                .expect(defaults);
+            expected.font_size.get_or_insert(10.0);
             styles.inherit_missing_word_run_defaults();
             assert_eq!(
                 styles.doc_default_run_properties(),
-                before.as_ref(),
+                Some(&expected),
                 "{defaults}"
             );
         }

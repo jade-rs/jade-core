@@ -207,13 +207,8 @@ impl Model {
             if self.concrete[num][ancestor].is_some() {
                 continue;
             }
-            // In Word for Windows an overridden level is unused until the num
-            // numbers it itself.
-            if let Some(start) = config.override_start(num, ancestor) {
-                if !self.windows {
-                    self.concrete[num][ancestor] = Some(start);
-                }
-            } else {
+            // An overridden level is unused until the num numbers it itself.
+            if config.override_start(num, ancestor).is_none() {
                 let value = self.shared[definition][ancestor]
                     .unwrap_or_else(|| config.start(num, ancestor).unwrap_or(1));
                 self.concrete[num][ancestor] = Some(value);

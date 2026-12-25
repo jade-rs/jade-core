@@ -167,6 +167,26 @@ it does not prove that the other 25 probes match Word. Relevant follow-ups:
 - [#221: reproducible Office/cloud fonts](https://github.com/jade-rs/jade-core/issues/221)
 - [#222: full corpus inventory and complete raw glyph capture](https://github.com/jade-rs/jade-core/issues/222)
 
+## Rules measured on documents outside this repository
+
+Word for Mac 16.114 PDFs of 326 private documents established the rules below.
+The documents cannot be published, so synthetic unit tests cover the rules and
+no reference PDF is stored here. Replace this gap with captured probes when Word
+is next available.
+
+| Construct | Word for Mac 16.114 |
+| --- | --- |
+| Auto line on a line grid | The line multiple, or the whole pitches the single line needs, whichever is more |
+| `w:line="0" w:lineRule="atLeast"` on a line grid | Leaves the grid and takes the face's own line box |
+| No `w:sz` in the style cascade | 10pt |
+| `balanceSingleByteDoubleByteWidth` | Full-width characters take two tracking intervals; a space that opens a paragraph or flanks a field is half an em |
+| Trailing spaces | Left out of the aligned width unless `w:wordWrap` is off |
+| Generated numbering label | No automatic East Asian and Latin spacing |
+| Number superseded by a tracked deletion | No suffix and no gap before the new number |
+| List item under tracked changes | Loses its number only when its paragraph mark is deleted |
+| `w:framePr` in a header or footer | Placed as in the body, so a framed page number shares the next paragraph's line |
+| Empty paragraph that only ends a section | No line of its own after another paragraph |
+
 ## Running and updating
 
 ```sh
