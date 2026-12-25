@@ -243,6 +243,13 @@ Spacing and justification:
 | Justified line with tabs | Only the text after the last tab is spread or squeezed |
 | ASCII spaces that start a justified line | Keep their width; U+3000 grows like a character |
 | Balanced space after a tab or line break | Half an em |
+| Space beside a note mark | Half an em with `balanceSingleByteDoubleByteWidth`; the font's own width without it (the latter: one document, no probe) |
+| Space before a mark that may not start a line | The line does not break there (one document, no probe) |
+| Dots typed before a number | Stay with the number (one document, no probe) |
+| Default tabs of text left of the margin | The grid continues there, at negative multiples too (one document, no probe) |
+| Spaces that close the text at a right or center tab | Left out of the alignment (one document, no probe) |
+| Word before a later tab | Goes down whole before the tab is placed (one document, no probe) |
+| Segoe UI Symbol | The line takes its `hhea` box (one document, no probe) |
 | Auto space | Stands beside squared units, not beside Roman numeral characters or kana marks |
 | `useWord97LineBreakRules` below mode 15 | No auto space at a character of a field result or hyperlink |
 | Auto space after the last character that crosses the edge, mode 15 | Half of it counts as room |
@@ -262,6 +269,11 @@ Tables and drawings:
 | Text box in a drawing group | Laid out like a stand-alone one; the group scales the box, not its text or insets, and a flip never mirrors the text |
 | Wrapped drawing in mode 15 | Does not rise above the body |
 | Drawing that may not overlap | Moves beside the other one, or below it |
+| Drawing beside a floating table with `w:tblOverlap="never"` | Moves beside the table (one document, no probe) |
+| Gap beside a square drawing | Holds text from 18pt on. Word was seen to use 25.8pt; 18pt is the limit in table cells. A word too wide for it starts below the drawing in mode 15 (one document, no probe) |
+| Line on both sides of a drawing | Its parts share a baseline (one document, no probe) |
+| Floating table without `w:horzAnchor` | Measured from the text column, not from the page (one document, no probe) |
+| `w:hRule="atLeast"` row that breaks | The rest is at least that high again, up to a full page |
 | Table floating in a cell, mode 15 | Placed from the edges of the cell's text. The text runs beside it and the row holds it |
 | Text of a merged cell | Runs beside all its rows and over the page. Vertical text is as long as the rows are high together |
 | Autofit column narrower than East Asian characters that may not part | Grows to them, their indents and the margins, rounded up to a twip; the table grows with it |
