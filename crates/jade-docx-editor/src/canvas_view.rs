@@ -159,7 +159,8 @@ fn headless_edit_is_dirty_from_document_start(commands: &[HeadlessCommand]) -> b
 
 /// Whether the command only changes how its own paragraphs are laid out, so
 /// nothing before them moves and a lazy render may resume at the first visible
-/// page, as it does for typing.
+/// page, as it does for typing. A list item after them can take another
+/// number; the paragraph cache compares the counters, so it is drawn again.
 fn headless_command_formats_in_place(command: &HeadlessCommand) -> bool {
     matches!(
         command,
@@ -167,6 +168,12 @@ fn headless_command_formats_in_place(command: &HeadlessCommand) -> bool {
             | HeadlessCommand::SetParagraphShading { .. }
             | HeadlessCommand::SetParagraphIndent { .. }
             | HeadlessCommand::AdjustParagraphIndent { .. }
+            | HeadlessCommand::SetParagraphLineSpacing { .. }
+            | HeadlessCommand::SetParagraphMetrics { .. }
+            | HeadlessCommand::SetParagraphStyle { .. }
+            | HeadlessCommand::SetNumbering { .. }
+            | HeadlessCommand::ApplyMultilevelList { .. }
+            | HeadlessCommand::ApplyCustomMultilevelList { .. }
     )
 }
 
@@ -13485,8 +13492,7 @@ impl OffscreenDocumentView {
                 } => edits_list_item,
                 _ => false,
             });
-        let formats_in_place = self.state.borrow().lazy_mode
-            && !is_structural_insert
+        let mut formats_in_place = self.state.borrow().lazy_mode
             && dirty_from == start_para
             && overrides.dirty_to.is_none()
             && commands.iter().all(headless_command_formats_in_place);
@@ -13582,6 +13588,8 @@ impl OffscreenDocumentView {
             if style_count(&word_doc) != style_count_before {
                 refresh_styles = true;
             }
+            // New definitions can restyle any paragraph.
+            formats_in_place &= !refresh_styles;
             state.paged_images.clear();
             let options = state.options.clone();
             let numbering_part = word_doc.numbering_part.clone();
@@ -13656,7 +13664,7 @@ impl OffscreenDocumentView {
                 renderer.mark_paragraph_dirty(pi);
             }
         }
-        if is_structural_insert {
+        if is_structural_insert && !formats_in_place {
             // The inserted table pushes all content after the anchor paragraph
             // downward and introduces fresh body elements that no cache entry
             // covers. Force a full repaint so every affected page is

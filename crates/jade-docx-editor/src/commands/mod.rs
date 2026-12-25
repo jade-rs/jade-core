@@ -20,6 +20,7 @@ pub mod apply_strike;
 pub mod apply_subscript;
 pub mod apply_superscript;
 pub mod apply_underline;
+mod body_element_undo;
 pub mod bookmark;
 pub mod change_case;
 pub mod clear_formatting;
