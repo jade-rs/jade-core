@@ -349,8 +349,10 @@ where
 /// The dirty regions of a lazy-mode edit's payload, which the main thread
 /// fetches bitmaps for on demand: the pass's own, the pages
 /// [`settle_drawn_pages`] draws again, and the `kept` pages earlier
-/// unreported passes settled. Clears them, but for kept pages past where a
-/// bounded pass stopped. Should settling fail, `kept` is left as it was.
+/// unreported passes settled. A pass that repaints everything lists no region
+/// of its own, so it reports every page of the visible range whole. Clears
+/// them, but for kept pages past where a bounded pass stopped. Should settling
+/// fail, `kept` is left as it was.
 pub(super) fn take_lazy_payload_dirty_regions<P>(
     renderer: &mut CanvasRenderer<P>,
     kept: &mut KeptPages,
@@ -359,7 +361,17 @@ where
     P: jade_painter::Painter,
     P::Error: jade_canvas_painter::PainterError,
 {
-    settle_drawn_pages(renderer)?;
+    let settled = settle_drawn_pages(renderer)?;
+    if renderer.needs_full_repaint() {
+        let mut pages = take_reportable_kept_pages(renderer, kept);
+        pages.extend(settled.pages);
+        pages.extend(crate::snapshot_plan::filter_pages_by_visible_range(
+            (0..renderer.page_count()).collect(),
+            renderer.visible_page_range(),
+        ));
+        renderer.clear_dirty_regions();
+        return Ok(whole_page_rects(renderer, &pages));
+    }
     report_kept_pages(renderer, kept);
     renderer.coalesce_dirty_regions();
     let dirty_regions = renderer.dirty_regions();

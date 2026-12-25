@@ -243,6 +243,10 @@ impl Editor {
             resumes(&self.renderer) > before,
             "{label}: walked from the start"
         );
+        assert!(
+            self.renderer.seek_pass_record.borrow().from > 0,
+            "{label}: resumed at the first paragraph"
+        );
         if let Some(paint) = self.paint {
             let edited_pages = self
                 .pages
