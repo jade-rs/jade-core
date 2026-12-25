@@ -9940,17 +9940,24 @@ impl OffscreenDocumentView {
                 // paragraph's own band and keep the pre-undo pixels for the
                 // shifted lines below it, so it must stay off for this render.
                 renderer.set_band_redraw_suppressed_for_structural_edit(true);
-                renderer.mark_paragraph_dirty(dirty_from);
-                if matches!(footprint, HistoryRenderFootprint::FromParagraph { .. }) {
-                    // Nothing before that paragraph changed: resume at the
-                    // first visible page, as Enter itself does. The caret
-                    // names the page, since a table can start pages before
-                    // the cell that was edited.
-                    let caret = selection_before.normalized().0.paragraph;
-                    if let Some(anchor_page) = renderer
-                        .cached_paragraph_start_page(caret)
-                        .or_else(|| renderer.cached_paragraph_start_page(dirty_from))
-                    {
+                // Nothing before a `FromParagraph` paragraph changed: resume at
+                // the first visible page, as Enter itself does. The caret names
+                // the page, since a table can start pages before the cell that
+                // was edited.
+                let anchor_page = matches!(footprint, HistoryRenderFootprint::FromParagraph { .. })
+                    .then(|| {
+                        let caret = selection_before.normalized().0.paragraph;
+                        renderer
+                            .cached_paragraph_start_page(caret)
+                            .or_else(|| renderer.cached_paragraph_start_page(dirty_from))
+                            .or_else(|| renderer.visible_page_range().map(|range| *range.start()))
+                    })
+                    .flatten();
+                match anchor_page {
+                    // Not `mark_paragraph_dirty` as well: for a paragraph with
+                    // no known place it asks for a full repaint, which drops
+                    // the pages marked here from the payload.
+                    Some(anchor_page) => {
                         Self::ensure_visible_page_range_for_edit(
                             &mut renderer,
                             lazy_mode,
@@ -9962,6 +9969,7 @@ impl OffscreenDocumentView {
                         renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
                         renderer.prefer_visible_window_seek_once();
                     }
+                    None => renderer.mark_paragraph_dirty(dirty_from),
                 }
             }
         }
