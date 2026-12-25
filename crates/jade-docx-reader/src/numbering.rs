@@ -215,7 +215,14 @@ impl NumberingPart {
     pub fn from_xml(xml: &str) -> ParseResult<Self> {
         let mut part = Self::new();
         part.parse(xml)?;
-        part.resolve_list_style_links(xml);
+        // A linked definition has no levels, so few parts need the search.
+        if part
+            .abstract_nums
+            .values()
+            .any(|definition| definition.levels.is_empty())
+        {
+            part.resolve_list_style_links(xml);
+        }
         Ok(part)
     }
 

@@ -864,8 +864,14 @@ fn advance_raises_limited_to_their_lines(
 /// building a Two-Way searcher on every call. For the few dozen characters of
 /// the punctuation tables this was a visible share of wrapping Japanese text,
 /// where it runs once per grapheme; a plain scan is much cheaper.
+///
+/// Kana, ideographs, letters and digits are nearly all text and in no table.
 fn char_set_contains(set: &str, character: char) -> bool {
-    set.chars().any(|candidate| candidate == character)
+    !matches!(
+        character,
+        ' ' | '0'..='9' | 'A'..='Z' | 'a'..='z'
+            | '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{4E00}'..='\u{9FFF}'
+    ) && set.chars().any(|candidate| candidate == character)
 }
 
 fn single_char(text: &str) -> Option<char> {
@@ -2805,23 +2811,26 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     };
     // Word for Mac 16 also gives a whole cell to a circled number and to any
     // glyph that is an em wide in a fixed East Asian face.
-    let mac_full_width_symbol = !grapheme.is_ascii()
-        && paragraph_style.is_some_and(|style| {
-            style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-        })
-        && (matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
-            || font_descriptor
-                .and_then(crate::line_metrics::word_fixed_east_asian_em_px)
-                .is_some_and(|em| measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX));
-    // Half-width katakana counts as half-width text in Word for Mac 16.114.
-    let mac_half_width_kana = matches!(
-        grapheme.as_bytes(),
-        [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
-    ) && paragraph_style
+    let mac = paragraph_style
         .is_some_and(|style| style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac);
+    let mac_full_width_symbol = || {
+        mac && !grapheme.is_ascii()
+            && (matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
+                || font_descriptor
+                    .and_then(crate::line_metrics::word_fixed_east_asian_em_px)
+                    .is_some_and(|em| {
+                        measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+                    }))
+    };
+    // Half-width katakana counts as half-width text in Word for Mac 16.114.
+    let mac_half_width_kana = mac
+        && matches!(
+            grapheme.as_bytes(),
+            [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
+        );
     let full_grid_cell = script == ScriptCategory::EastAsia && !mac_half_width_kana
         || (observed_unicode_width.is_some() && grapheme == "…")
-        || mac_full_width_symbol;
+        || mac_full_width_symbol();
     let glyph_width = if measured_width_is_oracle {
         measured_glyph_width
     } else {
@@ -3123,12 +3132,10 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
 
     // Only a digit right before East Asian text needs its face's metrics, so
     // the descriptor is parsed at those boundaries alone.
-    let kana_before_latin = is_full_width_kana(grapheme)
+    let kana_before_latin = mac
+        && is_full_width_kana(grapheme)
         && next_grapheme
-            .is_some_and(|next| next.starts_with(|ch: char| ch.is_ascii_alphanumeric()))
-        && paragraph_style.is_some_and(|paragraph| {
-            paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-        });
+            .is_some_and(|next| next.starts_with(|ch: char| ch.is_ascii_alphanumeric()));
     let trailing_auto_space = (kana_before_latin
         || is_ascii_digit_grapheme(grapheme)
             && next_grapheme.is_some_and(is_auto_space_east_asian_text))
@@ -6383,7 +6390,8 @@ impl WrappedLine {
                     && cluster.inline_object.is_some() == object
             })
         };
-        let (visible_text, object) = (has(false), has(true));
+        let visible_text = has(false);
+        let object = !visible_text && has(true);
         let skips = |cluster: &InlineCluster| {
             cluster.sizes_no_line(mac)
                 && (visible_text || object && (!mac || cluster.text == "\u{3000}"))
@@ -12001,11 +12009,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             next_grapheme_at_absolute_offset(text, base_offset, grapheme_end_abs)
                         }
                     });
-            let overflow_punctuation_set = run_overflow_punctuation_set.or((hangs_without_language
-                && !next_grapheme.is_some_and(|next| {
-                    next.starts_with(|ch: char| matches!(ch, '0'..='9' | '０'..='９'))
-                }))
-            .then_some(MAC_OVERFLOW_PUNCT_JAPANESE));
+            let overflow_punctuation_set = run_overflow_punctuation_set.or_else(|| {
+                (hangs_without_language
+                    && !next_grapheme.is_some_and(|next| {
+                        next.starts_with(|ch: char| matches!(ch, '0'..='9' | '０'..='９'))
+                    }))
+                .then_some(MAC_OVERFLOW_PUNCT_JAPANESE)
+            });
 
             if grapheme == "\r" {
                 continue;
@@ -13606,20 +13616,24 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 } else {
                     BoundMarks::default()
                 };
-                let candidate_side = (
-                    grapheme,
-                    compressed_mark_script(script, proportional_mark),
-                    mark_cell_width(
+                // Only a squeezed line asks for it: naming the mark compares
+                // the character with every one of them.
+                let candidate_side = || {
+                    (
                         grapheme,
-                        script,
-                        computed.advance.adjusted_glyph_width,
-                        candidate_width,
-                    ),
-                );
+                        compressed_mark_script(script, proportional_mark),
+                        mark_cell_width(
+                            grapheme,
+                            script,
+                            computed.advance.adjusted_glyph_width,
+                            candidate_width,
+                        ),
+                    )
+                };
                 let fits_with_mac_punctuation_squeeze = squeezes_mac_line
                     && mac_squeeze_admits(
                         &current_line_clusters,
-                        candidate_side,
+                        candidate_side(),
                         candidate_width,
                         candidate_auto_space_leading,
                         is_auto_space_boundary(paragraph_style, grapheme, next_grapheme),
@@ -13692,18 +13706,18 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         let squeeze = if mac_punctuation_compression_enabled(paragraph_style) {
                             mac_squeeze_budget_with(
                                 &current_line_clusters,
-                                candidate_side,
+                                candidate_side(),
                                 candidate_width,
                                 candidate_auto_space_leading,
                                 true,
                             )
                             .shrink()
-                                + final_centred_blank(candidate_side, paragraph_style)
-                                + cell_hanging_half(candidate_side, paragraph_style)
+                                + final_centred_blank(candidate_side(), paragraph_style)
+                                + cell_hanging_half(candidate_side(), paragraph_style)
                                 + mac_spaces_room(
                                     &current_line_clusters
                                         [after_last_tab(&current_line_clusters)..],
-                                    Some(candidate_side),
+                                    Some(candidate_side()),
                                     paragraph_style,
                                 )
                                 .shrink
@@ -14465,21 +14479,41 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     Ok(lines)
 }
 
+/// Whether `text` is one character of the blocks that hold the full-width
+/// marks, U+3000..=U+303F and U+FF00..=U+FF7F. Kana and ideographs, nearly all
+/// text, leave the wrap loop's questions about marks here.
+fn in_mark_block(text: &str) -> bool {
+    matches!(text.as_bytes(), [0xe3, 0x80, _] | [0xef, 0xbc | 0xbd, _])
+}
+
 // Blank sides follow JLREQ classes: half an em before an opening or after a
 // closing/stop/comma; a centered mark has a quarter on each side. Adjacent
 // punctuation already uses contextual shaping and must not be reduced twice.
 fn punctuation_blank_before(text: &str) -> bool {
-    matches!(
-        text,
-        "（" | "［" | "｛" | "「" | "『" | "【" | "〔" | "〈" | "《"
-    )
+    in_mark_block(text)
+        && matches!(
+            text,
+            "（" | "［" | "｛" | "「" | "『" | "【" | "〔" | "〈" | "《"
+        )
 }
 
 fn punctuation_blank_after(text: &str) -> bool {
-    matches!(
-        text,
-        "）" | "］" | "｝" | "」" | "』" | "】" | "〕" | "〉" | "》" | "、" | "，" | "。" | "．"
-    )
+    in_mark_block(text)
+        && matches!(
+            text,
+            "）" | "］"
+                | "｝"
+                | "」"
+                | "』"
+                | "】"
+                | "〕"
+                | "〉"
+                | "》"
+                | "、"
+                | "，"
+                | "。"
+                | "．"
+        )
 }
 
 fn mac_mark_hangs(text: &str) -> bool {
@@ -37560,14 +37594,12 @@ mod tests {
     fn char_set_contains_matches_str_contains_for_every_overflow_table() {
         for set in [
             WORD_OVERFLOW_PUNCT_JAPANESE,
+            MAC_OVERFLOW_PUNCT_JAPANESE,
             WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED,
             WORD_OVERFLOW_PUNCT_CHINESE_TRADITIONAL,
             WORD_OVERFLOW_PUNCT_KOREAN,
         ] {
-            for character in set
-                .chars()
-                .chain(['a', 'あ', '。', '\u{3000}', '😀', '\u{0}'])
-            {
+            for character in ('\u{0}'..='\u{FFFF}').chain(['😀']) {
                 assert_eq!(
                     char_set_contains(set, character),
                     set.contains(character),

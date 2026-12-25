@@ -3015,7 +3015,13 @@ pub(crate) fn parse_half_points(value: &str) -> Option<f32> {
 /// A length in twips. Word for Mac 16.118 drops the fraction some producers
 /// write, as it does in a font size.
 pub(crate) fn parse_twips(value: &str) -> Option<f32> {
-    value.parse::<f32>().ok().map(f32::trunc)
+    let twips = value.parse::<f32>().ok()?;
+    // Nearly every length is a whole number, which `trunc`, a library call on
+    // x86-64, need not see.
+    if twips as i32 as f32 == twips {
+        return Some(twips);
+    }
+    Some(twips.trunc())
 }
 
 fn parse_indent_definition(element: &BytesStart) -> Option<Indent> {

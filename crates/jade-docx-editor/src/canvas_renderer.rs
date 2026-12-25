@@ -762,10 +762,13 @@ fn segment_text_is_whitespace(text: &str) -> bool {
 /// Whether `text` leaves a line with other text its height, on the current
 /// platform ([`jade_docx_layout::line_metrics::blank_text_sizes_no_line`]).
 fn text_sizes_no_line(text: &str) -> bool {
-    jade_docx_layout::line_metrics::blank_text_sizes_no_line(
-        text,
-        jade_docx_layout::line_metrics::word_layout_platform(),
-    )
+    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    match word_layout_platform() {
+        // Reads text no further than its first visible character. On Mac a
+        // zero-width space, which is no white space, is blank as well.
+        WordLayoutPlatform::Windows => !text_has_visible_char(text),
+        platform => jade_docx_layout::line_metrics::blank_text_sizes_no_line(text, platform),
+    }
 }
 
 /// Whether `text` has a character that is not white space. Most text is
@@ -25628,11 +25631,9 @@ where
             && self
                 .page_drawing_wrap
                 .leaves_page(body_element_index, self.current_page_number);
-        if page_break_before_requires_advance(
-            page_break_before || leaves_page,
-            self.current_y,
-            self.effective_body_top(),
-        ) {
+        if (page_break_before || leaves_page)
+            && page_break_before_requires_advance(true, self.current_y, self.effective_body_top())
+        {
             let preceding_after = self
                 .last_document
                 .as_deref()
@@ -37174,21 +37175,25 @@ where
             let mut object_top = 0.0_f64;
             // Word for Mac 16.118 sets the parts of a line on the two sides of
             // a drawing on one baseline: a picture in one makes both taller.
-            let mut object_lines = line_index..line_index + 1;
+            let mut include_objects = |line: &WrappedLine| {
+                for cluster in &line.clusters {
+                    if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
+                        has_inline_object = true;
+                        object_top = object_top.min(top);
+                        min_top_offset = min_top_offset.min(top);
+                        max_bottom_offset = max_bottom_offset.max(bottom);
+                    }
+                }
+            };
             if paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             {
                 let next = band_starts.partition_point(|&start| start <= line_index);
-                object_lines = band_starts[next.max(1) - 1]
+                let band = band_starts[next.max(1) - 1]
                     ..band_starts.get(next).copied().unwrap_or(lines_len);
-            }
-            for cluster in lines[object_lines].iter().flat_map(|line| &line.clusters) {
-                if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
-                    has_inline_object = true;
-                    object_top = object_top.min(top);
-                    min_top_offset = min_top_offset.min(top);
-                    max_bottom_offset = max_bottom_offset.max(bottom);
-                }
+                lines[band].iter().for_each(include_objects);
+            } else {
+                include_objects(wrapped_line);
             }
             // Word for Mac sizes an auto-spaced line that an inline object
             // makes taller than its text by the object plus the spacing
