@@ -177,6 +177,20 @@ fn headless_command_formats_in_place(command: &HeadlessCommand) -> bool {
     )
 }
 
+/// Whether the command only adds content at or after `caret`'s paragraph, so a
+/// lazy render may resume at the first visible page, as it does for Enter.
+fn headless_command_inserts_from(command: &HeadlessCommand, caret: usize) -> bool {
+    match command {
+        HeadlessCommand::InsertTable {
+            after_paragraph: paragraph,
+            ..
+        }
+        | HeadlessCommand::InsertText { paragraph, .. }
+        | HeadlessCommand::InsertParagraphBreak { paragraph, .. } => *paragraph >= caret,
+        _ => false,
+    }
+}
+
 /// Whether a body command reshapes layout beyond the edited paragraph's own
 /// height, so the edit drops the layout from its dirty paragraph and
 /// repaints fully instead of arming fast replay (see the call site).
@@ -9647,7 +9661,7 @@ impl OffscreenDocumentView {
                             footprint = HistoryRenderFootprint::Structural;
                         }
                     }
-                    if let HistoryRenderFootprint::ParagraphSplit { index } = footprint {
+                    if let HistoryRenderFootprint::FromParagraph { index } = footprint {
                         // A cell's row and a note's page can change above it.
                         if !state_mut.lazy_mode || !word_doc.is_body_paragraph_surface(index) {
                             footprint = HistoryRenderFootprint::Structural;
@@ -9833,7 +9847,7 @@ impl OffscreenDocumentView {
                 // shifted lines below it, so it must stay off for this render.
                 renderer.set_band_redraw_suppressed_for_structural_edit(true);
                 renderer.mark_paragraph_dirty(dirty_from);
-                if matches!(footprint, HistoryRenderFootprint::ParagraphSplit { index } if index == dirty_from)
+                if matches!(footprint, HistoryRenderFootprint::FromParagraph { index } if index == dirty_from)
                 {
                     // Nothing before the split paragraph changed: resume at
                     // the first visible page, as Enter itself does.
@@ -13492,10 +13506,20 @@ impl OffscreenDocumentView {
                 } => edits_list_item,
                 _ => false,
             });
-        let mut formats_in_place = self.state.borrow().lazy_mode
+        let inserts_from_caret = start_para == end_para
+            && commands
+                .iter()
+                .all(|command| headless_command_inserts_from(command, start_para))
+            && self
+                .state
+                .borrow()
+                .word_doc
+                .as_ref()
+                .is_some_and(|doc| doc.top_level_body_index(start_para).is_some());
+        let mut resumes_in_window = self.state.borrow().lazy_mode
             && dirty_from == start_para
             && overrides.dirty_to.is_none()
-            && commands.iter().all(headless_command_formats_in_place);
+            && (inserts_from_caret || commands.iter().all(headless_command_formats_in_place));
         let aligns_one_body_paragraph = start_para == end_para
             && edited_paragraph_index == start_para
             && commands
@@ -13589,7 +13613,7 @@ impl OffscreenDocumentView {
                 refresh_styles = true;
             }
             // New definitions can restyle any paragraph.
-            formats_in_place &= !refresh_styles;
+            resumes_in_window &= !refresh_styles;
             state.paged_images.clear();
             let options = state.options.clone();
             let numbering_part = word_doc.numbering_part.clone();
@@ -13645,7 +13669,7 @@ impl OffscreenDocumentView {
             None
         };
 
-        if formats_in_place {
+        if resumes_in_window {
             let end_page = Self::lazy_visible_end(&renderer, anchor_page);
             let retained = old_height
                 .filter(|_| aligns_one_body_paragraph)
@@ -13664,7 +13688,7 @@ impl OffscreenDocumentView {
                 renderer.mark_paragraph_dirty(pi);
             }
         }
-        if is_structural_insert && !formats_in_place {
+        if is_structural_insert && !resumes_in_window {
             // The inserted table pushes all content after the anchor paragraph
             // downward and introduces fresh body elements that no cache entry
             // covers. Force a full repaint so every affected page is
@@ -13678,7 +13702,7 @@ impl OffscreenDocumentView {
             // equation), placing the caret before the inserted body element.
             renderer.invalidate_layout_from(dirty_from);
             renderer.mark_full_repaint();
-        } else if let Some(old_h) = old_height.filter(|_| !formats_in_place) {
+        } else if let Some(old_h) = old_height.filter(|_| !resumes_in_window) {
             if lazy_mode {
                 renderer.set_fast_replay_trigger(edited_paragraph_index, old_h);
             } else {
@@ -13724,7 +13748,7 @@ impl OffscreenDocumentView {
         // empty their canvases, so the fetch and the next edit repaint them.
         // A full repaint needs its snapshots: without them it reports only the
         // pages that still hold pixels, not every page that changed.
-        let defer_snapshots = formats_in_place && !renderer.needs_full_repaint();
+        let defer_snapshots = resumes_in_window && !renderer.needs_full_repaint();
         let (snapshots, dirty_regions) =
             self.capture_paged_images_with_policy(&mut renderer, defer_snapshots)?;
         drop(renderer);
@@ -13752,7 +13776,7 @@ impl OffscreenDocumentView {
         Reflect::set(&result, &JsValue::from_str("dirtyRegions"), &dirty_regions)?;
         {
             let renderer_ref = self.renderer.borrow();
-            if formats_in_place {
+            if resumes_in_window {
                 Self::write_edit_render_metadata(
                     &result,
                     &renderer_ref,
@@ -17538,8 +17562,22 @@ impl OffscreenDocumentView {
         } else if lazy_mode {
             // A delete that leaves the paragraph count unchanged is
             // layout-equivalent to typing, so it takes the same visible-window
-            // seek as insert-text. Other joins can shift surviving indices.
-            if merged_paragraphs {
+            // seek as insert-text. So does one across paragraphs from a
+            // top-level one: nothing before it changed. A band of that
+            // paragraph never holds, because the lines below it move up.
+            // Other joins can shift surviving indices.
+            let deletes_range_from_body = merged_paragraphs
+                && !selection_before.is_collapsed()
+                && self
+                    .state
+                    .borrow()
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.top_level_body_index(dirty_from).is_some());
+            if deletes_range_from_body {
+                renderer.set_band_redraw_suppressed_for_structural_edit(true);
+                renderer.prefer_visible_window_seek_once();
+            } else if merged_paragraphs {
                 renderer.disable_seek_replay_once();
             } else {
                 renderer.prefer_visible_window_seek_once();

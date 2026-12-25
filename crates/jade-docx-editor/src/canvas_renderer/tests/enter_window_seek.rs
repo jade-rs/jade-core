@@ -553,3 +553,35 @@ proptest! {
         check(visible, paint, &history);
     }
 }
+
+/// A table goes in before a paragraph and moves the ones after it. Its cells
+/// need a start page even when the edit left the painting to the host: the next
+/// edit in a cell lays out and paints the pages around it.
+#[test]
+fn an_inserted_table_matches_a_full_layout() {
+    for paint in PAINTS {
+        for more in [0, 1, 4] {
+            let mut editor = Editor::new(6, paint);
+            let at = editor.first_visible_paragraph() + more;
+            let anchor = editor.renderer.cached_paragraph_start_page(at).unwrap();
+            paragraphs(&mut editor.document).insert(at, band_table_with_cell_paragraphs(3));
+            editor
+                .renderer
+                .invalidate_paragraph_render_cache_range(at, at);
+            editor
+                .renderer
+                .set_band_redraw_suppressed_for_structural_edit(true);
+            let end = *editor.window.end();
+            editor
+                .renderer
+                .prepare_lazy_in_place_edit(at..=at, end, None);
+            editor.render_and_compare(at, anchor, &format!("{paint:?} table at {more}"));
+            for cell in at..at + 3 {
+                assert!(
+                    editor.renderer.cached_paragraph_start_page(cell).is_some(),
+                    "{paint:?} table at {more}: cell paragraph {cell}"
+                );
+            }
+        }
+    }
+}

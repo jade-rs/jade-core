@@ -129,9 +129,10 @@ pub enum HistoryRenderFootprint {
     /// The old or restored last paragraph is empty. No surviving paragraph
     /// changes index, so a checkpoint before the pair can still be used.
     TrailingParagraphJoin { index: usize },
-    /// Paragraph `index` was split by Enter, or joined back. Nothing before it
-    /// changed, so a layout can resume at a page that starts at or before it.
-    ParagraphSplit { index: usize },
+    /// Nothing before paragraph `index` changed (Enter split it, a style was
+    /// applied from it on), so a layout can resume at a page that starts at or
+    /// before it.
+    FromParagraph { index: usize },
     /// The edit may reflow other content or shift surviving paragraph indices.
     Structural,
 }
