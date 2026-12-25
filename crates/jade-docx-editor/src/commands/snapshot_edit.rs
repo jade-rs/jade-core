@@ -224,7 +224,7 @@ impl Command for SnapshotEditCommand {
 /// A document mutation that must not run twice, because it reads the clock, the
 /// layout or the host. Undo and redo exchange the document with the state on
 /// the other side of the edit.
-pub(crate) struct RunOnceEditCommand {
+pub struct RunOnceEditCommand {
     name: &'static str,
     mutate: Option<RunOnceMutation>,
     /// The document before the edit, or after it once it is undone.
@@ -235,7 +235,7 @@ pub(crate) struct RunOnceEditCommand {
 type RunOnceMutation = Box<dyn FnOnce(&mut WordDocument) -> Result<(), String>>;
 
 impl RunOnceEditCommand {
-    pub(crate) fn new(
+    pub fn new(
         name: &'static str,
         mutate: impl FnOnce(&mut WordDocument) -> Result<(), String> + 'static,
     ) -> Self {
