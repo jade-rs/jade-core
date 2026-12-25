@@ -12420,16 +12420,24 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     &mut snap_to_chars_cell_width_cache,
                     fitting_prefix.as_mut(),
                 )?;
-                // Word for Mac ends the visible text at a right position tab
-                // and lets the spaces that close the paragraph pass it.
-                let field = &text[grapheme_end_abs - base_offset..];
+                // Word for Mac 16.118 aligns the visible text at a right or
+                // center tab, without the spaces that close it.
+                let mac =
+                    paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
+                let mut field = &text[grapheme_end_abs - base_offset..];
+                if mac {
+                    field = field.split(['\t', '\n']).next().unwrap_or_default();
+                }
                 let visible = field.trim_end_matches(' ');
-                let segment_width = if !windows_tabs
-                    && positional.is_some()
-                    && alignment == TabAlignment::Right
-                    && visible.len() < field.len()
-                    && !visible.contains(['\t', '\n'])
-                {
+                let leaves_spaces_outside = if mac {
+                    matches!(alignment, TabAlignment::Right | TabAlignment::Center)
+                } else {
+                    !windows_tabs
+                        && positional.is_some()
+                        && alignment == TabAlignment::Right
+                        && !visible.contains(['\t', '\n'])
+                };
+                let segment_width = if leaves_spaces_outside && visible.len() < field.len() {
                     let (spaces, _) = measure_tab_segment(
                         ctx,
                         text,
@@ -33244,6 +33252,33 @@ mod tests {
         );
         assert_eq!(narrow, [0.0, 266.0]);
         assert_eq!(narrower, [0.0]);
+    }
+
+    // Word for Mac 16.118, a right and a center stop at 150px.
+    #[test]
+    fn mac_aligned_tab_leaves_closing_spaces_outside() {
+        for (kind, start) in [("right", 130.0), ("center", 140.0)] {
+            for text in ["\tab", "\tab  ", "\tab  \tc"] {
+                let style = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                    tab_stops: resolve_tab_stops(&[TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(112.5),
+                        leader: None,
+                    }]),
+                    ..ParagraphStyle::default()
+                };
+                let context = TestContext::new(10.0);
+                let lines =
+                    wrap_text_into_lines(&context, text, &[make_run(text)], 0.0, &style, 0, 400.0)
+                        .unwrap();
+                assert!(
+                    (lines[0].tab_stops[0].end_x - start).abs() < 0.01,
+                    "{kind} {text:?}: {}",
+                    lines[0].tab_stops[0].end_x
+                );
+            }
+        }
     }
 
     /// Word for Windows 16.0.19127, 12pt Times New Roman in a 468pt text
