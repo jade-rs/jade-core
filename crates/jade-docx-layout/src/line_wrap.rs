@@ -11796,6 +11796,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 || !is_justified_alignment(&paragraph_style.alignment))
             && paragraph_style.float_line_segments.is_empty()
             && paragraph_style.hyphenation.is_none()
+            && text.contains('\t'))
+        || (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && !paragraph_style.bidi
+            && !is_justified_alignment(&paragraph_style.alignment)
+            && paragraph_style.hyphenation.is_none()
             && text.contains('\t'));
     let cell_decimal_stop = paragraph_style.cell_decimal_stop_px().filter(|_| {
         positional_tab_stops.is_none()
@@ -12693,6 +12698,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         let field_end = origin + start + width;
                         (start, (field_end > origin + available).then_some(field_end))
                     };
+                let restricted_by_float = (tab_base - frame_base_x).abs() > f64::EPSILON
+                    || paragraph_style.line_base_width(frame_available, lines.len())
+                        < frame_available - f64::EPSILON;
                 // Word for Mac 16.118 fills the line after a left tab. When not
                 // even the first character or word has room there, the tab goes
                 // down with it (modes 11, 12 and 15).
@@ -12700,12 +12708,15 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     == crate::line_metrics::WordLayoutPlatform::Mac
                     && positional.is_none()
                     && alignment == TabAlignment::Left
-                    && paragraph_style.float_line_segments.is_empty()
+                    && !restricted_by_float
                     && implicit_capacity > 0.0
                     && segment_width > implicit_capacity
                 {
-                    let first = &text[..grapheme_end_abs - base_offset
-                        + first_unit_after_tab(&text[grapheme_end_abs - base_offset..]).len()];
+                    let first = &text[..mac_word_end(
+                        text,
+                        grapheme_end_abs - base_offset,
+                        paragraph_style.kinsoku_enabled(),
+                    )];
                     let (width, _) = measure_tab_segment(
                         ctx,
                         first,
@@ -12761,9 +12772,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // only the overflowing glyphs leaves the tab on the previous
                 // line and incorrectly starts the remainder at the left edge.
                 let effective_available = (line_available - WRAP_SAFETY_PX).max(1.0);
-                let restricted_by_float = (tab_base - frame_base_x).abs() > f64::EPSILON
-                    || paragraph_style.line_base_width(frame_available, lines.len())
-                        < frame_available - f64::EPSILON;
                 // Before compatibility mode 15 a left stop at the right edge
                 // itself already lies beyond the line.
                 let beyond_frame = target_x > line_origin + effective_available
@@ -13371,7 +13379,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         current_width + (end - start) as f64 * 5.0 * candidate_width
                             > effective_available
                     };
-                    if let Some(end) = fitting_ascii_word_end(text, start).filter(|&end| {
+                    let word_end = if windows_tabs {
+                        fitting_ascii_word_end(text, start)
+                    } else {
+                        Some(mac_word_end(text, start, paragraph_style.kinsoku_enabled()))
+                    };
+                    if let Some(end) = word_end.filter(|&end| {
                         has_aligned_windows_tabs
                             || (may_overflow(end) && text[end..].contains('\t'))
                     }) {
@@ -16157,6 +16170,17 @@ fn first_unit_after_tab(text: &str) -> &str {
         }
     }
     &text[..end]
+}
+
+/// End of the word at `start` of `text`, with the marks a space parts from it
+/// that may not start a line.
+fn mac_word_end(text: &str, start: usize, kinsoku: bool) -> usize {
+    let mut end = start + first_unit_after_tab(&text[start..]).len();
+    while kinsoku && text[end..].starts_with(' ') && closing_mark_follows_space(text, end) {
+        let spaces = text[end..].len() - text[end..].trim_start_matches(' ').len();
+        end += spaces + first_unit_after_tab(&text[end + spaces..]).len();
+    }
+    end
 }
 
 /// Start of the text a line's last tab leaves to be justified.
@@ -33244,15 +33268,21 @@ mod tests {
     }
 
     // Word for Mac 16.118 does not break at a space before a mark that may not
-    // start a line.
+    // start a line, nor a word to be placed before or after a tab.
     #[test]
     fn mac_closing_mark_keeps_the_space_before_it() {
-        let style = mac_style(15, "left", true);
+        let mut style = mac_style(15, "left", true);
         let first = |text: &str, style: &ParagraphStyle| {
             mac_first_line(text, 105.0, style).trim_end().to_string()
         };
         assert_eq!(first("aaaa bbbb ) cc", &style), "aaaa");
         assert_eq!(first("aaaa bbbb cc", &style), "aaaa bbbb");
+        style.tab_stops = resolve_tab_stops(&[TabStop {
+            kind: Some("left".into()),
+            position: Some(37.5),
+            leader: None,
+        }]);
+        assert_eq!(first("aaaa\tbbbb ) cc", &style), "aaaa");
     }
 
     // Word for Mac 16.118 goes on beside a square drawing in a gap of 25.8pt.
@@ -33333,6 +33363,53 @@ mod tests {
             let (position, ..) = find_next_tab_stop(&style, 0.0, -80.0, &[]);
             assert_eq!(position, target, "{platform:?}");
         }
+    }
+
+    // Word for Mac 16.118 wraps the whole word before it places a later tab.
+    #[test]
+    fn mac_whole_words_wrap_before_later_tabs() {
+        let mut style = mac_style(15, "left", true);
+        style.default_tab_width = 50.0;
+        let text = "aaaa bbbb cccccc\t1";
+        let context = TestContext::new(10.0);
+        let lines =
+            wrap_text_into_lines(&context, text, &[make_run(text)], 0.0, &style, 0, 125.0).unwrap();
+        let ends: Vec<f64> = lines
+            .iter()
+            .flat_map(|line| &line.tab_stops)
+            .map(|tab| tab.end_x)
+            .collect();
+        let texts: Vec<String> = collect_line_infos(&lines)
+            .iter()
+            .map(|line| line.text.trim_end().to_string())
+            .collect();
+        assert_eq!(texts, ["aaaa bbbb", "cccccc1"]);
+        assert!((ends[0] - 100.0).abs() < 0.01, "{ends:?}");
+    }
+
+    // Word for Mac 16.118: a drawing beside another line changes nothing.
+    #[test]
+    fn mac_tab_goes_down_with_its_word_above_a_float() {
+        let mut style = mac_style(15, "left", true);
+        style.tab_stops = resolve_tab_stops(&[TabStop {
+            kind: Some("left".into()),
+            position: Some(112.5),
+            leader: None,
+        }]);
+        let segment = |width| FloatLineSegment {
+            start_x: 0.0,
+            width,
+            skipped_lines_before: 0,
+            exact_clearance_height: 0.0,
+            shares_band_with_previous: false,
+            windows_square_drawing: false,
+            windows_one_sided_contour: false,
+        };
+        style.float_line_segments = vec![segment(200.0), segment(200.0), segment(120.0)];
+        assert_eq!(
+            mac_first_line("aa\tbbbbbbbb cc", 200.0, &style).trim_end(),
+            "aa"
+        );
     }
 
     /// Word for Windows 16.0.19127, 12pt Times New Roman in a 468pt text
