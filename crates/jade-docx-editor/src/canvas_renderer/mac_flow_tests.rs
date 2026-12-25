@@ -76,3 +76,21 @@ fn a_drawing_moves_beside_a_table_that_forbids_overlap() {
     let moved = left(r#"<w:tblOverlap w:val="never"/>"#);
     assert!(moved > 170.0, "{moved}");
 }
+
+/// The parts of a line on both sides of a drawing share a baseline.
+#[test]
+fn a_picture_lowers_the_line_on_both_sides_of_a_drawing() {
+    let inline = text_box(
+        r#"<wp:extent cx="254000" cy="508000"/>"#,
+        "inline",
+        (20, 40),
+        "q",
+    );
+    let body = format!(
+        "<w:p>{}<w:r><w:t>Axxxxxxxxx xxxxxxxxxx </w:t></w:r>{inline}<w:r><w:t>B</w:t></w:r></w:p>",
+        floating_box(100, (60, 60), "Q"),
+    );
+    let found = origins(Mac, &body, "AB");
+    assert!(found[1].0 > 230.0, "{found:?}");
+    assert!((found[0].1 - found[1].1).abs() < 0.01, "{found:?}");
+}

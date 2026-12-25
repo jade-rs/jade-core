@@ -36969,7 +36969,17 @@ where
             }
             let mut has_inline_object = false;
             let mut object_top = 0.0_f64;
-            for cluster in &wrapped_line.clusters {
+            // Word for Mac 16.118 sets the parts of a line on the two sides of
+            // a drawing on one baseline: a picture in one makes both taller.
+            let mut object_lines = line_index..line_index + 1;
+            if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            {
+                let next = band_starts.partition_point(|&start| start <= line_index);
+                object_lines = band_starts[next.max(1) - 1]
+                    ..band_starts.get(next).copied().unwrap_or(lines_len);
+            }
+            for cluster in lines[object_lines].iter().flat_map(|line| &line.clusters) {
                 if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
                     has_inline_object = true;
                     object_top = object_top.min(top);
