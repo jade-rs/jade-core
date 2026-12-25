@@ -4649,6 +4649,21 @@ pub struct InlineObject {
     /// Depth below the baseline: an inline equation's denominator or
     /// subscript hangs below the line's baseline.
     pub descent: f64,
+    /// For a picture or text box, the line height of the face its run is set
+    /// in, which line wrapping fills in where Word for Mac counts it: see
+    /// [`InlineObject::ascent_beside_text`]. `None` for an equation.
+    pub face_height: Option<f64>,
+}
+
+impl InlineObject {
+    /// The least ascent of a line that has text and this object. A line of
+    /// Word for Mac 16.118 is at least as tall as the line of the face the
+    /// object's run is set in, however low the object is, and what that adds
+    /// goes above the text: a 5pt picture in 20pt Arial beside 10pt Cambria
+    /// makes a 23pt line that keeps Cambria's descent.
+    pub fn ascent_beside_text(&self, text_descent: f64) -> f64 {
+        (self.face_height.unwrap_or(0.0) - text_descent.max(0.0)).max(0.0)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -6232,7 +6247,10 @@ impl WrappedLine {
                     .word_proportional_line_sizing
                     .map(|sizing| sizing.multiple())
                     .filter(|multiple| has_objects && *multiple >= 1.0)
-                    .map(|multiple| height - height / multiple)
+                    .map(|multiple| {
+                        (height - height / multiple)
+                            .max(line.object_face_height_px() * (multiple - 1.0))
+                    })
             };
             let (mut ascent, mut descent) = line
                 .content_box_px_with_paragraph_mark(if extra.is_none() {
@@ -6284,6 +6302,11 @@ impl WrappedLine {
                 match extra {
                     Some(extra) if objects_only || content_height > height => {
                         content_height + extra
+                    }
+                    Some(extra)
+                        if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac =>
+                    {
+                        height.max(content_height + extra)
                     }
                     _ => height.max(content_height),
                 }
@@ -6368,6 +6391,14 @@ impl WrappedLine {
                 .segments
                 .iter()
                 .any(|segment| segment.text_position_px() != 0.0)
+    }
+
+    /// The tallest [`InlineObject::face_height`] on the line.
+    pub fn object_face_height_px(&self) -> f64 {
+        self.clusters
+            .iter()
+            .filter_map(|cluster| cluster.inline_object?.face_height)
+            .fold(0.0, f64::max)
     }
 
     fn line_box_px(&self, include_objects: bool) -> Option<(f64, f64)> {
@@ -6455,6 +6486,13 @@ impl WrappedLine {
             }
             extent =
                 Some(extent.map_or((a, d), |(ascent, descent)| (ascent.max(a), descent.max(d))));
+        }
+        if include_objects && visible_text {
+            if let Some((ascent, descent)) = extent.as_mut() {
+                for object in self.clusters.iter().filter_map(|c| c.inline_object) {
+                    *ascent = ascent.max(object.ascent_beside_text(*descent));
+                }
+            }
         }
         extent.map(|(ascent, descent)| (ascent, descent, tallest_face))
     }
@@ -6751,11 +6789,11 @@ impl WrappedLine {
             .rposition(|cluster| !cluster.is_whitespace)
             .map_or(0, |last| last + 1);
         if style.word_platform != Mac
-            || !style.enable_line_break_rules
             || mixed.is_none()
-                && self.clusters[..content]
-                    .iter()
-                    .any(|cluster| is_justification_space(&cluster.text, Mac))
+                && (!style.enable_line_break_rules
+                    || self.clusters[..content]
+                        .iter()
+                        .any(|cluster| is_justification_space(&cluster.text, Mac)))
         {
             return false;
         }
@@ -7219,7 +7257,7 @@ impl WrappedLine {
     pub fn mac_justification(&self, style: &ParagraphStyle) -> Option<MacJustification> {
         use crate::line_metrics::WordLayoutPlatform::Mac;
         let rules = &style.east_asian_rules;
-        if style.word_platform != Mac || !style.enable_line_break_rules || style.bidi {
+        if style.word_platform != Mac || style.bidi {
             return None;
         }
         // An ideographic space that starts the line grows like any character.
@@ -7232,6 +7270,12 @@ impl WrappedLine {
         }
         let last = self.clusters.iter().rposition(|c| !c.is_whitespace)?;
         let line = self.clusters.get(first..=last)?;
+        if let Some(plan) = self.mac_note_line_justification(first..last + 1, style) {
+            return Some(plan);
+        }
+        if !style.enable_line_break_rules {
+            return None;
+        }
         let texts: Vec<&str> = line.iter().map(|cluster| cluster.text.as_str()).collect();
         let balanced = rules.balance_single_byte_double_byte_width;
         fn measured_width(cluster: &InlineCluster) -> f64 {
@@ -7288,6 +7332,68 @@ impl WrappedLine {
                 behind: if since_2013 { em / 64.0 } else { 0.0 },
             },
         )
+    }
+
+    /// The plan for a justified line of Western text with a note reference.
+    /// Word for Mac 16.118 treats the reference like an East Asian character:
+    /// each side of it is a gap, a space there being one with it, that takes
+    /// its share after the other word spaces are full.
+    fn mac_note_line_justification(
+        &self,
+        text: std::ops::Range<usize>,
+        style: &ParagraphStyle,
+    ) -> Option<MacJustification> {
+        if !self.segments.iter().any(is_note_reference) {
+            return None;
+        }
+        let line = &self.clusters[text.clone()];
+        if line
+            .iter()
+            .any(|cluster| is_non_whitespace_east_asian_grapheme(&cluster.text))
+        {
+            return None;
+        }
+        let since_2013 = !is_before_word_2013_layout(style);
+        let em = line
+            .iter()
+            .map(|cluster| cluster_em_px(cluster, &self.segments))
+            .fold(0.0, f64::max);
+        let mut gaps = vec![MacJustifiedGap::Fixed; text.start];
+        for (cluster, next) in line.iter().zip(&line[1..]) {
+            let gap = if is_shrinkable_word_space(cluster) {
+                if touches_note_reference(cluster, &self.segments) {
+                    MacJustifiedGap::Character
+                } else {
+                    let average = cluster
+                        .layout
+                        .as_ref()
+                        .map_or(0.0, |layout| f64::from(layout.space_average_width));
+                    let widest = if since_2013 {
+                        1.5 * cluster.width
+                    } else if average > 0.0 {
+                        average
+                    } else {
+                        0.4 * em
+                    };
+                    MacJustifiedGap::WordSpace {
+                        room: (widest - cluster.width).max(0.0),
+                    }
+                }
+            } else if !is_shrinkable_word_space(next)
+                && in_note_reference(cluster, &self.segments)
+                    != in_note_reference(next, &self.segments)
+            {
+                MacJustifiedGap::Character
+            } else {
+                MacJustifiedGap::Fixed
+            };
+            gaps.push(gap);
+        }
+        gaps.contains(&MacJustifiedGap::Character)
+            .then_some(MacJustification {
+                gaps,
+                behind: if since_2013 { em / 64.0 } else { 0.0 },
+            })
     }
 
     /// Extra advance after each character of a justified Word for Mac line of
@@ -11877,6 +11983,23 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
 
     for (run_index, run_style) in run_styles.iter().enumerate() {
         if let Some(object) = run_style.inline_object {
+            let mut object = object;
+            if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                && !paragraph_style.exact_line_spacing
+                && paragraph_style.word_grid_line_sizing.is_none()
+                && object.face_height.is_some()
+                && paragraph_style
+                    .word_proportional_line_sizing
+                    .is_none_or(|sizing| sizing.multiple() >= 1.0)
+            {
+                let face = ctx.resolve_run_style(run_style.properties.as_deref())?;
+                object.face_height = Some(
+                    crate::line_metrics::word_latin_font_line_height_pt(
+                        &face.font_descriptor_latin_ascii,
+                    )
+                    .map_or(0.0, points_to_px),
+                );
+            }
             let object_width = object.width.max(1.0);
             let effective_available = (current_available - WRAP_SAFETY_PX).max(1.0);
             let effective_available = tab_fit_width(
@@ -12476,6 +12599,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // Word for Mac 16.118 aligns the visible text at a right or
                 // center tab, without the spaces that close it.
                 let mut field = &text[grapheme_end_abs - base_offset..];
+                let whole_tail = field;
                 if mac {
                     field = field
                         .split([
@@ -12755,6 +12879,45 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let restricted_by_float = (tab_base - frame_base_x).abs() > f64::EPSILON
                     || paragraph_style.line_base_width(frame_available, lines.len())
                         < frame_available - f64::EPSILON;
+                // Word for Mac 16.118 draws the last field of a line back from
+                // a right or center stop until it ends within the line. Beside
+                // a drawing the words that fit do so when not all of them fit.
+                let mac_pulled_back_width = if mac
+                    && positional.is_none()
+                    && !mirror_tab
+                    && !mac_stop_at_edge
+                    && matches!(alignment, TabAlignment::Right | TabAlignment::Center)
+                    && !whole_tail[field.len()..].starts_with('\t')
+                {
+                    let room = line_available - WRAP_SAFETY_PX - current_width;
+                    if segment_width <= room + WRAP_FIT_TOLERANCE_PX {
+                        Some(segment_width)
+                    } else if restricted_by_float {
+                        let mut fitting = None;
+                        for (end, _) in field.match_indices(' ') {
+                            let (width, _) = measure_tab_segment(
+                                ctx,
+                                &text[..grapheme_end_abs - base_offset + end],
+                                run_styles,
+                                run_index,
+                                grapheme_end_abs,
+                                base_offset,
+                                paragraph_style,
+                                &mut snap_to_chars_cell_width_cache,
+                                None,
+                            )?;
+                            if width > room + WRAP_FIT_TOLERANCE_PX {
+                                break;
+                            }
+                            fitting = Some(width).filter(|width| *width > 0.0);
+                        }
+                        fitting
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 // Word for Mac 16.118 fills the line after a left tab. When not
                 // even the first character or word has room there, the tab goes
                 // down with it (modes 11, 12 and 15).
@@ -12762,8 +12925,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     == crate::line_metrics::WordLayoutPlatform::Mac
                     && positional.is_none()
                     && alignment == TabAlignment::Left
-                    && !restricted_by_float
-                    && implicit_capacity > 0.0
+                    && (restricted_by_float || implicit_capacity > 0.0)
                     && segment_width > implicit_capacity
                 {
                     let first = &text[..mac_word_end(
@@ -12811,6 +12973,15 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     desired_width = desired_width.min(last_start).max(current_width);
                     authored_field_end_x =
                         (last_start >= current_width).then_some(frame_right_edge);
+                }
+                if let Some(width) = mac_pulled_back_width {
+                    let stop = match alignment {
+                        TabAlignment::Center => target_x - line_origin - width / 2.0,
+                        _ => target_x - line_origin - width,
+                    };
+                    let last_start = line_available - WRAP_SAFETY_PX - width;
+                    desired_width = stop.min(last_start).max(current_width);
+                    authored_field_end_x = Some(line_origin + desired_width + width);
                 }
                 // Word moves the tab with the word after it when that word
                 // has no room on this line.
@@ -14003,7 +14174,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 break InlineClusterLayout {
                     character_border_edges: 0,
                     proportional_mark,
-                    space_average_width: if grapheme == " " && mac_squeeze_enabled(paragraph_style)
+                    space_average_width: if grapheme == " "
+                        && (mac_squeeze_enabled(paragraph_style)
+                            || paragraph_style.word_platform
+                                == crate::line_metrics::WordLayoutPlatform::Mac
+                                && is_before_word_2013_layout(paragraph_style)
+                                && is_justified_alignment(&paragraph_style.alignment))
                     {
                         crate::line_metrics::word_windows_average_character_width_px(font_desc)
                             .unwrap_or(0.0) as f32
@@ -16134,6 +16310,12 @@ fn touches_note_reference(cluster: &InlineCluster, segments: &[TextSegment]) -> 
     })
 }
 
+fn in_note_reference(cluster: &InlineCluster, segments: &[TextSegment]) -> bool {
+    segments.iter().any(|segment| {
+        segment.start <= cluster.start && cluster.start < segment.end && is_note_reference(segment)
+    })
+}
+
 /// What Word for Windows adds after each cluster of `interior` to widen a
 /// justified line with a note reference by `extra`. Each side of the
 /// reference is a place to widen like a word space, a space there being one
@@ -16145,13 +16327,6 @@ fn windows_note_line_growth(
     interior: std::ops::Range<usize>,
     extra: f64,
 ) -> Vec<(usize, f64)> {
-    let in_reference = |cluster: &InlineCluster| {
-        segments.iter().any(|segment| {
-            segment.start <= cluster.start
-                && cluster.start < segment.end
-                && is_note_reference(segment)
-        })
-    };
     let mut places = Vec::new();
     for index in interior.clone() {
         let cluster = &clusters[index];
@@ -16164,7 +16339,8 @@ fn windows_note_line_growth(
             places.push((index, room));
         } else if index + 1 < interior.end
             && !is_shrinkable_word_space(&clusters[index + 1])
-            && in_reference(cluster) != in_reference(&clusters[index + 1])
+            && in_note_reference(cluster, segments)
+                != in_note_reference(&clusters[index + 1], segments)
         {
             places.push((index, 0.0));
         }
@@ -17469,9 +17645,7 @@ fn measure_tab_segment<C: LineWrapContext>(
     mut fitting_prefix: Option<&mut TabFieldPrefix>,
 ) -> Result<(f64, Option<f64>), C::Error> {
     let mut width = 0.0;
-    let measures_objects = paragraph_style.word_platform
-        == crate::line_metrics::WordLayoutPlatform::Windows
-        && paragraph_style.has_aligned_tab_fields();
+    let measures_objects = paragraph_style.has_aligned_tab_fields();
     // Nondecimal tab lookahead needs only the total advance. Avoid numeric
     // scanning in those common paths (including implicit default tabs).
     let has_decimal_stop = paragraph_style
@@ -24103,6 +24277,7 @@ mod tests {
                     width: 100.0,
                     height: 80.0,
                     descent: 0.0,
+                    face_height: Some(0.0),
                 }),
             },
             RunStyle {
@@ -24694,6 +24869,7 @@ mod tests {
                         width: 20.0,
                         height: 20.0,
                         descent: 0.0,
+                        face_height: Some(0.0),
                     }),
                 ),
                 run(object_end, text.len(), None),
@@ -24743,7 +24919,7 @@ mod tests {
             let run = |start, end| RunStyle {
                 start, end, properties: None, revision: None, hyperlink: None,
                 inline_object: (start == object).then_some(InlineObject {
-                    width: 20.0, height: 20.0, descent: 0.0,
+                    width: 20.0, height: 20.0, descent: 0.0, face_height: Some(0.0),
                 }),
             };
             let whole = vec![run(0, object), run(object, object_end), run(object_end, text.len())];
@@ -25083,6 +25259,7 @@ mod tests {
                 width: points_to_px(100.0),
                 height: points_to_px(35.0),
                 descent: 0.0,
+                face_height: Some(0.0),
             };
             let mut lines = wrap_text_into_lines(
                 &TestContext::new(10.0),
@@ -25149,6 +25326,7 @@ mod tests {
                 width: points_to_px(124.1),
                 height: points_to_px(25.8),
                 descent: 0.0,
+                face_height: Some(0.0),
             }),
         };
         let lines = wrap_text_into_lines(
@@ -25338,6 +25516,7 @@ mod tests {
                 width: 100.0,
                 height: 118.8,
                 descent: 0.0,
+                face_height: Some(0.0),
             },
         );
         let mut line = WrappedLine {
@@ -25442,6 +25621,7 @@ mod tests {
                 width: points_to_px(124.1),
                 height: points_to_px(25.8),
                 descent: 0.0,
+                face_height: Some(0.0),
             }),
         };
         let lines = wrap_text_into_lines(
@@ -25477,6 +25657,7 @@ mod tests {
                     width: 20.0,
                     height: points_to_px(10.0),
                     descent: 0.0,
+                    face_height: Some(0.0),
                 },
             )
             .with_object_position(Some(position));
@@ -25491,6 +25672,7 @@ mod tests {
                 width: 20.0,
                 height: 30.0,
                 descent: 0.0,
+                face_height: Some(0.0),
             },
         )
         .with_object_position(Some(f32::NAN));
@@ -32757,6 +32939,7 @@ mod tests {
                         width: 7.0,
                         height: 8.0,
                         descent: 0.0,
+                        face_height: Some(0.0),
                     })
                 }
             }
@@ -33563,6 +33746,116 @@ mod tests {
         assert_eq!(
             mac_first_line("aa\tbbbbbbbb cc", 200.0, &style).trim_end(),
             "aa"
+        );
+    }
+
+    // Word for Mac 16.118 draws a field at a right or centre stop back until it
+    // ends within the line; beside a drawing only the words that fit.
+    #[test]
+    fn mac_field_at_a_stop_is_drawn_back_into_the_line() {
+        let mut style = mac_style(15, "left", true);
+        for (kind, field, start) in [("right", "bbbb", 160.0), ("center", "bbbb", 160.0)] {
+            style.tab_stops = resolve_tab_stops(&[TabStop {
+                kind: Some(kind.into()),
+                position: Some(145.0),
+                leader: None,
+            }]);
+            let text = format!("aa\t{field}");
+            let lines = wrap_text_into_lines(
+                &TestContext::new(10.0),
+                &text,
+                &[make_run(&text)],
+                0.0,
+                &style,
+                0,
+                200.0,
+            )
+            .unwrap();
+            assert_eq!(lines.len(), 1, "{kind}");
+            let end = lines[0].tab_stops[0].end_x;
+            assert!(end <= start + 0.01, "{kind}: {end}");
+        }
+    }
+
+    // Word for Mac 16.118: the word spaces away from a note mark grow by half
+    // their width first; what is left goes to them and the sides of the mark.
+    #[test]
+    fn mac_widens_the_sides_of_a_note_reference_last() {
+        let text = "aaa bbb1 ccc ddd";
+        let part = |start, end, note_reference| RunStyle {
+            start,
+            end,
+            properties: Some(Rc::new(RunProperties {
+                note_reference,
+                ..RunProperties::default()
+            })),
+            ..make_run(text)
+        };
+        let runs = [
+            part(0, 7, false),
+            part(7, 8, true),
+            part(8, text.len(), false),
+        ];
+        // The first space, the gap before the mark, the space after it and the
+        // last space.
+        let growth = |mode, extra: f64| {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+                alignment: "both".into(),
+                east_asian_rules: EastAsianLineBreakingRules {
+                    compatibility_mode: Some(mode),
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let ctx = TestContext::new(10.0);
+            let line = wrap_text_into_lines(&ctx, text, &runs, 0.0, &style, 0, 500.0)
+                .unwrap()
+                .remove(0);
+            let shares = line.mac_justification(&style).unwrap().advances_px(extra);
+            [3, 6, 8, 12].map(|index| shares[index])
+        };
+        let behind = points_to_px(11.0) / 64.0;
+        let near = |actual: [f64; 4], expected: [f64; 4]| {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} {expected}");
+            }
+        };
+        near(growth(15, 8.0), [4.0, 0.0, 0.0, 4.0]);
+        let share = (8.0 + 2.0 * behind) / 4.0;
+        near(
+            growth(15, 18.0),
+            [5.0 + share - behind, share, share, 5.0 + share - behind],
+        );
+    }
+
+    // Word for Mac 16.118 takes a tab to the far side of a drawing with the
+    // word after it when the near side cannot hold that word.
+    #[test]
+    fn mac_tab_crosses_a_float_with_its_word() {
+        let mut style = mac_style(15, "left", true);
+        style.tab_stops = resolve_tab_stops(&[TabStop {
+            kind: Some("left".into()),
+            position: Some(37.5),
+            leader: None,
+        }]);
+        let segment = |start_x, shares_band_with_previous| FloatLineSegment {
+            start_x,
+            width: 90.0,
+            skipped_lines_before: 0,
+            exact_clearance_height: 0.0,
+            shares_band_with_previous,
+            windows_square_drawing: true,
+            windows_one_sided_contour: false,
+        };
+        style.float_line_segments = vec![segment(0.0, false), segment(110.0, true)];
+        assert_eq!(
+            mac_first_line("aa\tbbbbbb cc", 200.0, &style).trim_end(),
+            "aa"
+        );
+        assert_eq!(
+            mac_first_line("aa\tbbb cc", 200.0, &style).trim_end(),
+            "aabbb"
         );
     }
 

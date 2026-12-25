@@ -218,6 +218,9 @@ pub(super) struct FloatLookaheadPin {
 pub(super) struct FloatLookaheadApplied {
     pub(super) anchor_element: usize,
     pub(super) natural_height: f64,
+    /// Word for Mac: the height the drawings added, from the same line plan
+    /// as `natural_height`.
+    pub(super) planned_growth: Option<f64>,
     pub(super) pin_anchor: bool,
 }
 
