@@ -31481,6 +31481,33 @@ impl WordDocument {
             .find(|boundary| column >= boundary.start && column < boundary.end)
     }
 
+    /// Puts back a table and its `<w:tbl>` as they were before an edit, node
+    /// ids included. The edit may have rebuilt the element under a new id; the
+    /// undo of an earlier edit names the old one. Returns `false`, with only
+    /// the model restored, when there is no XML to put back.
+    pub(crate) fn restore_table(
+        &mut self,
+        table_order_index: usize,
+        table: Table,
+        raw_table: Option<&XmlElement>,
+    ) -> Result<bool, String> {
+        let current = self
+            .table_mut_by_order(table_order_index)
+            .ok_or_else(|| format!("table {table_order_index} was not found"))?;
+        let live_id = current.node_id.or(table.node_id);
+        *current = table;
+        let (Some(live_id), Some(raw_table)) = (live_id, raw_table) else {
+            current.node_id = live_id;
+            return Ok(false);
+        };
+        let Some(raw) = self.raw_document.as_mut() else {
+            return Ok(false);
+        };
+        raw.replace_element(live_id, raw_table.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     pub(crate) fn rewrite_table_xml_from_model(
         &mut self,
         table_order_index: usize,

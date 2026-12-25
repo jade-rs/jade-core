@@ -487,7 +487,9 @@ mod tests {
     use crate::word_document::RevisionSession;
     use crate::Options;
     use futures::executor;
-    use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
+    use jade_docx_headless_api::{
+        HeadlessCommand, HeadlessEditRequest, HeadlessTableCellSelection,
+    };
     use std::path::PathBuf;
 
     fn load(name: &str) -> WordDocument {
@@ -831,8 +833,7 @@ mod tests {
         );
     }
 
-    /// The review commands keep the paragraphs they touch rather than a copy
-    /// of the whole document, which on a long document was most of their time.
+    /// A table edit keeps its table rather than a copy of the whole document.
     #[test]
     fn table_edits_undo_exactly() {
         let table = 0;
@@ -902,6 +903,100 @@ mod tests {
         }
     }
 
+    /// Row, column and merge edits rebuild the table's XML, so undoing one has
+    /// to give back the elements the undo of the edit before it refers to.
+    #[test]
+    fn consecutive_table_edits_undo_exactly() {
+        let table_order_index = 0;
+        let cells = |columns: std::ops::Range<usize>| {
+            columns
+                .map(|column| HeadlessTableCellSelection {
+                    row: 0,
+                    column,
+                    column_span: 1,
+                })
+                .collect::<Vec<_>>()
+        };
+        let edits = [
+            HeadlessCommand::SetTableCellShading {
+                table_order_index,
+                row: 0,
+                column: 0,
+                color: Some("#ffee00".into()),
+            },
+            HeadlessCommand::SetTableAlignment {
+                table_order_index,
+                alignment: "right".into(),
+            },
+            HeadlessCommand::SetTableColumnWidths {
+                table_order_index,
+                widths: vec![60.0, 90.0],
+            },
+            HeadlessCommand::InsertTableRow {
+                table_order_index,
+                row_index: 1,
+                template_row: Some(0),
+            },
+            HeadlessCommand::InsertTableColumn {
+                table_order_index,
+                column_index: 1,
+                width: None,
+                template_column: Some(0),
+            },
+            HeadlessCommand::DeleteTableRow {
+                table_order_index,
+                row_index: 0,
+            },
+            HeadlessCommand::MergeTableCells {
+                table_order_index,
+                selected_cells: cells(0..2),
+            },
+            HeadlessCommand::SplitTableCell {
+                table_order_index,
+                row: 0,
+                column: 0,
+                columns: 2,
+                rows: 1,
+            },
+        ];
+        for first in &edits {
+            for second in &edits {
+                let mut doc = load("table2x2.docx");
+                let mut executor = CommandExecutor::new();
+                let mut states = vec![state(&doc)];
+                for edit in [first, second] {
+                    let request = HeadlessEditRequest {
+                        commands: vec![edit.clone()],
+                    };
+                    // The first edit can leave nothing for the second to do.
+                    let applied = apply_headless_commands_with_executor_to_document(
+                        &mut doc,
+                        &mut executor,
+                        None,
+                        &request,
+                    );
+                    if applied.is_ok() && executor.undo_depth() == states.len() {
+                        states.push(state(&doc));
+                    }
+                }
+                assert!(states.len() > 1, "{first:?} applies");
+                for before in states.iter().rev().skip(1) {
+                    let mut selection = None;
+                    let undone = executor
+                        .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                        .unwrap_or_else(|error| panic!("{first:?}, {second:?}: {error}"));
+                    assert!(undone);
+                    assert!(
+                        state(&doc) == *before,
+                        "{first:?}, {second:?}: undo restores the document and its node ids"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The review commands keep the paragraphs they touch rather than a copy
+    /// of the whole document, which on a long document was most of their time.
     #[test]
     fn review_edits_keep_their_paragraphs_instead_of_a_snapshot() {
         let mut doc = load("contract.docx");
