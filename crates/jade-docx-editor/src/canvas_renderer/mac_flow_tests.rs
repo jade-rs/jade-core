@@ -1,7 +1,7 @@
 //! Where Word for Mac 16.118 puts rows, tables and drawings that share a page.
 
 use super::windows_layout_rule_tests::{filled, styled_origins};
-use jade_docx_reader::word_platform::WordLayoutPlatform::{self, Mac};
+use jade_docx_reader::word_platform::WordLayoutPlatform::{self, Mac, Windows};
 
 fn paragraph(text: &str) -> String {
     format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
@@ -38,6 +38,24 @@ fn floating_box(x: i64, size: (i64, i64), mark: &str) -> String {
 
 fn origins(platform: WordLayoutPlatform, body: &str, marks: &str) -> Vec<(f64, f64)> {
     styled_origins(platform, body, "", "", Some(15), marks)
+}
+
+/// A row that breaks applies its least height to each of its parts.
+#[test]
+fn a_continued_row_keeps_its_least_height() {
+    let text: String = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        .map(paragraph)
+        .concat();
+    let height = r#"<w:trHeight w:val="1200" w:hRule="atLeast"/>"#;
+    let body = [filled(28), table("", height, &text), paragraph("Z")].concat();
+    let below = |platform| {
+        let found = origins(platform, &body, "FGZ");
+        assert!(found[0].1 > 600.0 && found[1].1 < 100.0, "{found:?}");
+        found[2].1 - found[1].1
+    };
+    let mac = below(Mac);
+    assert!((mac - 60.0).abs() < 0.2, "{mac}");
+    assert!(below(Windows) < 50.0);
 }
 
 /// A drawing goes beside a floating table that may not be overlapped.

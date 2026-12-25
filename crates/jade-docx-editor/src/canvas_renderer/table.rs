@@ -2007,6 +2007,19 @@ impl SplitPreparedRow {
             .zip(&self.tail_cells)
             .all(|(head, tail)| head.skip_render || has_content(head) || !has_content(tail))
     }
+
+    /// Word for Mac 16.118 applies an `atLeast` height again to the rest of
+    /// the row on its next page.
+    fn with_continued_minimum(mut self, row: &TableRow, full_page: f64) -> Self {
+        if row.height_rule == Some(TableRowHeightRule::AtLeast)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            let height = resolve_row_height(self.tail_height, 0.0, row, &self.tail_cells);
+            self.tail_height = self.tail_height.max(height.min(full_page));
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5468,7 +5481,9 @@ where
                                 self.restore_note_registration_state(saved);
                             }
                         }
-                        if let Some(split) = split {
+                        if let Some(split) = split.map(|split| {
+                            split.with_continued_minimum(row, full_page_content_height)
+                        }) {
                             if !row_notes_registered && !indices_preassigned {
                                 row_notes_registered = true;
                                 let changed = self.register_table_row_notes(
@@ -6316,6 +6331,7 @@ where
                             || height > full_height + ROW_SPLIT_EPSILON
                             || split.starts_all_cells()
                     })
+                    .map(|split| split.with_continued_minimum(row, full_height))
                 } else {
                     None
                 };
@@ -18426,7 +18442,9 @@ fn split_nested_table_for_available_height(
                 body_page_height,
                 false,
                 keep_after_spacing,
-            ) {
+            )
+            .map(|split| split.with_continued_minimum(source, body_page_height))
+            {
                 head_rows.push(NestedRowLayout {
                     cells: split.head_cells,
                     height: split.head_height,
