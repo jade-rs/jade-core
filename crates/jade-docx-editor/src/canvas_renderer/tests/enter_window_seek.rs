@@ -585,3 +585,52 @@ fn an_inserted_table_matches_a_full_layout() {
         }
     }
 }
+
+/// A table that starts before the visible pages gains and loses a row, and one
+/// of its cells more text. The render resumes no later than the page the table
+/// starts on, and the visible pages of the table and after it must follow.
+#[test]
+fn an_edited_table_that_starts_before_the_window_matches_a_full_layout() {
+    fn rows(editor: &mut Editor, at: usize) -> &mut Vec<jade_docx_reader::document::TableRow> {
+        let BodyElement::Table(table) = &mut paragraphs(&mut editor.document)[at] else {
+            unreachable!("the table goes in at {at}")
+        };
+        &mut table.rows
+    }
+    fn edit(editor: &mut Editor, at: usize, label: &str) {
+        let (start, end) = (*editor.window.start(), *editor.window.end());
+        editor
+            .renderer
+            .set_band_redraw_suppressed_for_structural_edit(true);
+        editor
+            .renderer
+            .prepare_lazy_in_place_edit(at..=at, end, None);
+        editor.render_and_compare(at, start, label);
+    }
+    for paint in PAINTS {
+        let mut editor = Editor::new(6, paint);
+        let at = editor.first_visible_paragraph() - 2;
+        let BodyElement::Table(mut table) = band_table_with_cell_paragraphs(2) else {
+            unreachable!("a table")
+        };
+        table.rows = vec![table.rows[0].clone(); 60];
+        paragraphs(&mut editor.document).insert(at, BodyElement::Table(table));
+        edit(&mut editor, at, &format!("{paint:?} table"));
+
+        let row = rows(&mut editor, at)[40].clone();
+        rows(&mut editor, at).insert(40, row);
+        edit(&mut editor, at, &format!("{paint:?} row added"));
+
+        let BodyElement::Paragraph(cell) = &mut rows(&mut editor, at)[45].cells[0].blocks[0] else {
+            unreachable!("the cells hold paragraphs")
+        };
+        cell.runs[0].text = "more text in the cell ".repeat(30);
+        edit(&mut editor, at, &format!("{paint:?} cell filled"));
+
+        rows(&mut editor, at).remove(10);
+        edit(&mut editor, at, &format!("{paint:?} row removed"));
+
+        paragraphs(&mut editor.document).remove(at);
+        edit(&mut editor, at, &format!("{paint:?} table removed"));
+    }
+}

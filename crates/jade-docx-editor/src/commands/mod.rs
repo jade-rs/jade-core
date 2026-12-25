@@ -555,6 +555,23 @@ impl CommandExecutor {
         true
     }
 
+    /// Notes that the entry recorded since `previous_revision` changed nothing
+    /// before paragraph `index`, so its undo and redo may lay the document out
+    /// from there. An entry that already names a smaller range keeps it.
+    pub(crate) fn limit_latest_render_footprint(&mut self, previous_revision: u64, index: usize) {
+        if self.recorded != previous_revision.saturating_add(1)
+            || self.next_undo_render_footprint() != Some(HistoryRenderFootprint::Structural)
+        {
+            return;
+        }
+        if let Some(inner) = self.undo_stack.pop() {
+            self.undo_stack.push(Box::new(RenderedFromCommand {
+                inner,
+                from: Some(index),
+            }));
+        }
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
@@ -644,6 +661,56 @@ impl CommandExecutor {
             self.undo_stack.push(command);
         }
         Ok(Some(footprint))
+    }
+}
+
+/// An applied command that changed nothing before a known paragraph; see
+/// [`CommandExecutor::limit_latest_render_footprint`].
+struct RenderedFromCommand {
+    inner: Box<dyn Command>,
+    /// `None` once another edit joined this entry.
+    from: Option<usize>,
+}
+
+impl Command for RenderedFromCommand {
+    fn append_history_command(
+        &mut self,
+        command: Box<dyn Command>,
+    ) -> Result<(), Box<dyn Command>> {
+        self.inner.append_history_command(command)?;
+        self.from = None;
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn tracks_formatting(&self) -> bool {
+        self.inner.tracks_formatting()
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.inner.apply(ctx)
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.inner.undo(ctx)
+    }
+
+    fn redo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.inner.redo(ctx)
+    }
+
+    fn should_record_history(&self) -> bool {
+        self.inner.should_record_history()
+    }
+
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        self.from.map_or_else(
+            || self.inner.history_render_footprint(),
+            |index| HistoryRenderFootprint::FromParagraph { index },
+        )
     }
 }
 
@@ -1040,6 +1107,35 @@ mod tests {
         assert_eq!(
             NoopCommand.history_render_footprint(),
             HistoryRenderFootprint::Structural,
+        );
+    }
+
+    #[test]
+    fn a_limited_footprint_covers_only_the_entry_it_was_recorded_for() {
+        let mut document = sample_document("Hello");
+        let mut selection = None;
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        let mut executor = CommandExecutor::new();
+        let from = Some(HistoryRenderFootprint::FromParagraph { index: 3 });
+
+        let before = executor.history_revision();
+        executor.limit_latest_render_footprint(before, 3);
+        assert_eq!(executor.next_undo_render_footprint(), None);
+        executor.execute(Box::new(NoopCommand), &mut ctx).unwrap();
+        executor.limit_latest_render_footprint(before, 3);
+        assert_eq!(executor.undo_with_footprint(&mut ctx).unwrap(), from);
+        assert_eq!(executor.redo_with_footprint(&mut ctx).unwrap(), from);
+
+        // An edit that recorded nothing leaves the entry before it alone, and
+        // one that joins it can reach further.
+        executor.limit_latest_render_footprint(executor.history_revision(), 1);
+        assert_eq!(executor.next_undo_render_footprint(), from);
+        let before = executor.history_revision();
+        executor.execute(Box::new(NoopCommand), &mut ctx).unwrap();
+        assert!(executor.join_latest_undo(before));
+        assert_eq!(
+            executor.next_undo_render_footprint(),
+            Some(HistoryRenderFootprint::Structural)
         );
     }
 
