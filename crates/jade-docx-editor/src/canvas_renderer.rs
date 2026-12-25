@@ -13368,11 +13368,11 @@ where
         escalated
             .or(requested)
             .filter(|_| {
-                !self.pageless_mode
-                    && !self.render_skip_draw
-                    && !self.needs_full_repaint()
-                    && !self.host.requires_full_page_repaint_without_band()
-                    && !(options.render_comments && self.document_has_comments)
+                !(self.pageless_mode
+                    || self.render_skip_draw
+                    || self.needs_full_repaint()
+                    || self.host.requires_full_page_repaint_without_band()
+                    || options.render_comments && self.document_has_comments)
             })
             .unwrap_or(EditPaint::Every)
     }
