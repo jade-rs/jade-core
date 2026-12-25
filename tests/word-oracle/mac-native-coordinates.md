@@ -190,7 +190,8 @@ is next available.
 ### Rules added with Word for Mac 16.118
 
 Synthetic documents exported by Word for Mac 16.118 (26121439) established these
-rules; the unit tests hold the measured values. "Mode" is `w:compatibilityMode`.
+rules, except where a row names another source; the unit tests hold the
+measured values. "Mode" is `w:compatibilityMode`.
 
 Lines and fonts:
 
@@ -267,7 +268,12 @@ Tables and drawings:
 | Alignment in a cell | Counts the spacing of the last character |
 | Manual line break in a justified cell | The line before it is spread unless `doNotExpandShiftReturn` is set |
 | `w:tcFitText` | Fits the text to one point less than the cell's text width; the gaps replace the character spacing |
-| Vertical text in a cell | Keeps its character spacing, and `w:jc` places it along the height of the cell |
+| Vertical text in a cell | Keeps its character spacing, and `w:jc` places it along the height of the cell. An upright glyph sits on the vertical origin its font declares (one document, no probe tells these apart) |
+| Row of nothing but parts of merges | Keeps a declared minimum that its own lines fit (one document, no probe) |
+| Page-positioned top-and-bottom drawing | The whole page clears it, the text above its anchor too (one document, no probe) |
+| Anchor that no longer fits once the page clears its drawing | The page keeps its first layout, and the anchor starts the next page (one document, no probe) |
+| Paragraph of a drawing with `allowOverlap="0"` and no room | Starts the next page (one document, no probe) |
+| Line of only an inline picture beside a top-and-bottom drawing | Goes wholly below the drawing (one document, no probe) |
 
 Pages, lists and fields:
 
