@@ -6231,6 +6231,27 @@ impl WrappedLine {
                     ascent = ascent.max(mark_ascent);
                 }
             }
+            // The parts of a band share a baseline on Mac: a picture in one
+            // makes the others as tall above it.
+            if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+                let start = (0..=index)
+                    .rev()
+                    .find(|&line| !style.line_shares_float_band(line))
+                    .unwrap_or(0);
+                let end = (index + 1..lines.len())
+                    .find(|&line| !style.line_shares_float_band(line))
+                    .unwrap_or(lines.len());
+                if end - start > 1 {
+                    for (top, bottom) in lines[start..end]
+                        .iter()
+                        .flat_map(|line| &line.clusters)
+                        .filter_map(InlineCluster::inline_object_bounds_px)
+                    {
+                        ascent = ascent.max(-top);
+                        descent = descent.max(bottom);
+                    }
+                }
+            }
             if first_band.contains(&index) {
                 (ascent, descent) = crate::line_metrics::line_font_box_with_numbering_ascent(
                     (ascent, descent),
@@ -11818,8 +11839,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && !paragraph_style.enable_line_break_rules
         && !paragraph_style.bidi;
     let hangs_windows_marks = paragraph_style.hangs_windows_justified_marks();
-    let windows_float_words =
-        !paragraph_style.bidi && !paragraph_style.float_line_segments.is_empty();
+    // On Mac only mode 15 was seen to keep words whole beside a drawing.
+    let windows_float_words = !paragraph_style.bidi
+        && !paragraph_style.float_line_segments.is_empty()
+        && (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            || !is_before_word_2013_layout(paragraph_style));
     let compresses_mac_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Mac
         && compresses_punctuation(
@@ -12431,7 +12455,15 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
                 let mut field = &text[grapheme_end_abs - base_offset..];
                 if mac {
-                    field = field.split(['\t', '\n']).next().unwrap_or_default();
+                    field = field
+                        .split([
+                            '\t',
+                            '\n',
+                            jade_docx_reader::PAGE_BREAK_CHAR,
+                            jade_docx_reader::COLUMN_BREAK_CHAR,
+                        ])
+                        .next()
+                        .unwrap_or_default();
                 }
                 let visible = field.trim_end_matches(' ');
                 let leaves_spaces_outside = if mac {
@@ -16172,10 +16204,24 @@ fn first_unit_after_tab(text: &str) -> &str {
     &text[..end]
 }
 
+/// Whether words of `c`'s script run on without spaces between them.
+fn writes_words_unspaced(c: char) -> bool {
+    // Thai, Lao, Myanmar and Khmer.
+    matches!(c, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}')
+}
+
 /// End of the word at `start` of `text`, with the marks a space parts from it
-/// that may not start a line.
+/// that may not start a line. A word also ends after a hyphen or dash.
 fn mac_word_end(text: &str, start: usize, kinsoku: bool) -> usize {
-    let mut end = start + first_unit_after_tab(&text[start..]).len();
+    let word = first_unit_after_tab(&text[start..]);
+    if word.contains(writes_words_unspaced) {
+        return start + word.graphemes(true).next().map_or(0, str::len);
+    }
+    let breaks = |c| matches!(c, '-' | '\u{2013}' | '\u{2014}' | '\u{200b}');
+    if let Some((at, mark)) = word.char_indices().find(|&(_, c)| breaks(c)) {
+        return start + at + mark.len_utf8();
+    }
+    let mut end = start + word.len();
     while kinsoku && text[end..].starts_with(' ') && closing_mark_follows_space(text, end) {
         let spaces = text[end..].len() - text[end..].trim_start_matches(' ').len();
         end += spaces + first_unit_after_tab(&text[end + spaces..]).len();
@@ -33385,6 +33431,44 @@ mod tests {
             .collect();
         assert_eq!(texts, ["aaaa bbbb", "cccccc1"]);
         assert!((ends[0] - 100.0).abs() < 0.01, "{ends:?}");
+    }
+
+    // A hyphenated word still breaks at its hyphen before a tab, and a script
+    // without word spaces between its letters.
+    #[test]
+    fn mac_word_before_a_tab_breaks_where_it_does_without_one() {
+        let mut style = mac_style(15, "left", true);
+        style.default_tab_width = 50.0;
+        for text in ["aaaa bbbb cc-cccc", "aaaa bbbb ccc\u{2014}ccc"] {
+            let plain = mac_first_line(text, 145.0, &style);
+            assert!(plain.ends_with(['-', '\u{2014}']), "{plain}");
+            let tabbed = mac_first_line(&format!("{text}\t1"), 145.0, &style);
+            assert_eq!(tabbed, plain);
+        }
+        let thai = "aaaa กกกกกกกกกกกก";
+        assert_eq!(
+            mac_first_line(&format!("{thai}\t1"), 100.0, &style),
+            mac_first_line(thai, 100.0, &style)
+        );
+    }
+
+    // The field at an aligned tab ends at a page or column break.
+    #[test]
+    fn mac_aligned_tab_field_ends_at_a_flow_break() {
+        let mut style = mac_style(15, "left", true);
+        style.tab_stops = resolve_tab_stops(&[TabStop {
+            kind: Some("right".into()),
+            position: Some(112.5),
+            leader: None,
+        }]);
+        for text in ["\tab\u{c}more  ", "\tab  \u{c}more", "\tab\u{e}more  "] {
+            let context = TestContext::new(10.0);
+            let lines =
+                wrap_text_into_lines(&context, text, &[make_run(text)], 0.0, &style, 0, 400.0)
+                    .unwrap();
+            let end = lines[0].tab_stops[0].end_x;
+            assert!((end - 130.0).abs() < 0.01, "{text:?}: {end}");
+        }
     }
 
     // Word for Mac 16.118: a drawing beside another line changes nothing.
