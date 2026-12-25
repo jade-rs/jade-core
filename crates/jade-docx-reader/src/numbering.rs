@@ -134,7 +134,9 @@ pub fn omitted_level_start() -> u32 {
 
 impl NumberingLevel {
     fn first_value(&self) -> Option<u32> {
-        Some(self.start.unwrap_or_else(omitted_level_start))
+        // `None` lets a counter that has not started begin at one.
+        self.start
+            .or_else(|| Some(omitted_level_start()).filter(|start| *start == 0))
     }
 
     fn valid_restart(&self) -> Option<u32> {
