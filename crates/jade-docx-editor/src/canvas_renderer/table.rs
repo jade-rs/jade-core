@@ -11368,6 +11368,12 @@ where
         self.clear_current_page_for_render(next_page, Some(story_number))?;
         self.draw_content_crop_marks_for_page(next_page);
         self.current_page_number += 1;
+        // Otherwise the next section would take the table's pages for its own.
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            self.record_page_section(self.current_page_number);
+        }
         self.current_page_started_this_pass = true;
         self.deferred_cached_draw_page = self.current_page_number;
         self.deferred_cached_draw_commands.clear();
