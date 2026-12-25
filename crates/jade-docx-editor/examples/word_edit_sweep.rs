@@ -313,6 +313,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;
     fixtures.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some("docx"));
+    // A caller short of time leaves a generated corpus out by its name.
+    if let Ok(prefix) = std::env::var("JADE_SWEEP_SKIP_PREFIX") {
+        fixtures.retain(|path| {
+            path.file_name()
+                .is_none_or(|name| !name.to_string_lossy().starts_with(&prefix))
+        });
+    }
     fixtures.sort();
 
     let mut report = BTreeMap::<String, Value>::new();

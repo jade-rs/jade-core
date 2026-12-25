@@ -4214,9 +4214,9 @@ impl StableEditMetadata {
         restore_unchanged_paragraph_regions(images, self.images, edited, |region| {
             (region.page, region.paragraph_index)
         });
-        restore_unchanged_paragraph_regions(objects, self.objects, edited, |region| {
-            (region.page, region.paragraph_index)
-        });
+        // The edited paragraph anchors no object, so the previous list is
+        // complete. Its order is the paint order that hit testing relies on.
+        *objects = self.objects;
     }
 }
 
@@ -4926,6 +4926,8 @@ struct CachedParagraphRender {
     selection_text: String,
     selection_lines: Vec<SelectionLineLayout>,
     hyperlink_regions: Vec<CachedHyperlinkRegion>,
+    /// The marker `commands` draw, if the paragraph has one.
+    numbering_region: Option<Box<NumberingDebugInfo>>,
     /// The render pass that last stored or replayed this entry (see
     /// `ParagraphRenderCache::current_start_page`).
     visited_pass: std::cell::Cell<u64>,
@@ -4956,6 +4958,19 @@ impl CachedParagraphRender {
             if !retained.holds(region.paragraph) {
                 out.push(region.to_public_with_y_offset(offset));
             }
+        }
+    }
+
+    fn append_numbering_region_with_y_offset(
+        &self,
+        offset: f64,
+        out: &mut Vec<NumberingDebugInfo>,
+    ) {
+        if let Some(region) = self.numbering_region.as_deref() {
+            out.push(NumberingDebugInfo {
+                y: region.y + offset,
+                ..region.clone()
+            });
         }
     }
 
@@ -8896,6 +8911,10 @@ where
                     &self.hyperlink_retained,
                     &mut self.hyperlink_regions,
                 );
+                entry.append_numbering_region_with_y_offset(
+                    0.0,
+                    self.numbering_debug_regions.get_mut(),
+                );
             }
 
             // Prefix reconstruction is only relevant for visible pages; draw immediately.
@@ -9053,9 +9072,20 @@ where
         {
             return Some(entry.start_page.saturating_add(1));
         }
-        self.paragraph_render_cache
+        let rendered_page = self
+            .paragraph_render_cache
             .borrow()
-            .current_start_page(paragraph_index)
+            .current_start_page(paragraph_index);
+        // A paragraph in a frame is laid out outside the flow, and neither
+        // cache has it.
+        rendered_page.or_else(|| {
+            self.paragraph_frame_debug_regions
+                .iter()
+                .find(|frame| {
+                    (frame.first_paragraph..=frame.last_paragraph).contains(&paragraph_index)
+                })
+                .map(|frame| frame.page)
+        })
     }
 
     /// First page (1-indexed) of the paragraph's current layout group.
@@ -9336,11 +9366,13 @@ where
             // selection change can invalidate pages beyond the edited one.
             || self.inline_selection_paint_dirty
             || self.pageless_mode
-            // Inline pictures belong to a single paragraph. Floating objects
-            // and shape groups can affect other paragraphs' paint or layout.
-            || self.object_debug_regions.borrow().iter().any(|region| {
-                !region.inline_picture || region.paragraph_index == paragraph_index
-            })
+            // An object belongs to its anchor paragraph. While the edited
+            // paragraph keeps its geometry, no other anchor moves.
+            || self
+                .object_debug_regions
+                .borrow()
+                .iter()
+                .any(|region| region.paragraph_index == paragraph_index)
             // A cell's text height alone does not prove that its table kept
             // the same column widths and positions of the other cells.
             || self.selection.cell_id_for_paragraph(paragraph_index).is_some()
@@ -25331,6 +25363,10 @@ where
                                     &self.hyperlink_retained,
                                     &mut self.hyperlink_regions,
                                 );
+                                entry.append_numbering_region_with_y_offset(
+                                    y_offset,
+                                    self.numbering_debug_regions.get_mut(),
+                                );
 
                                 let mut draw_replay = should_draw_cached_replay;
                                 // If layout shifted, we cannot reuse the previous page bitmap even if
@@ -25444,6 +25480,10 @@ where
                                 y_offset,
                                 &self.hyperlink_retained,
                                 &mut self.hyperlink_regions,
+                            );
+                            entry.append_numbering_region_with_y_offset(
+                                y_offset,
+                                self.numbering_debug_regions.get_mut(),
                             );
 
                             let mut draw_replay = should_draw_cached_replay;
@@ -25563,6 +25603,10 @@ where
                         y_offset,
                         &self.hyperlink_retained,
                         &mut self.hyperlink_regions,
+                    );
+                    entry.append_numbering_region_with_y_offset(
+                        y_offset,
+                        self.numbering_debug_regions.get_mut(),
                     );
 
                     let draw_replay = should_draw_cached_replay;
@@ -25786,6 +25830,10 @@ where
                         &self.hyperlink_retained,
                         &mut self.hyperlink_regions,
                     );
+                    entry.append_numbering_region_with_y_offset(
+                        y_offset,
+                        self.numbering_debug_regions.get_mut(),
+                    );
 
                     let draw_replay = should_draw_cached_replay;
                     if draw_replay {
@@ -25933,6 +25981,10 @@ where
                                     &self.hyperlink_retained,
                                     &mut self.hyperlink_regions,
                                 );
+                                entry.append_numbering_region_with_y_offset(
+                                    y_offset,
+                                    self.numbering_debug_regions.get_mut(),
+                                );
 
                                 let mut draw_replay = should_draw_cached_replay;
                                 // If layout shifted (y_offset != 0), we cannot reuse the previous
@@ -26046,6 +26098,10 @@ where
                                 y_offset,
                                 &self.hyperlink_retained,
                                 &mut self.hyperlink_regions,
+                            );
+                            entry.append_numbering_region_with_y_offset(
+                                y_offset,
+                                self.numbering_debug_regions.get_mut(),
                             );
 
                             let mut draw_replay = should_draw_cached_replay;
@@ -26238,6 +26294,10 @@ where
                             &self.hyperlink_retained,
                             &mut self.hyperlink_regions,
                         );
+                        entry.append_numbering_region_with_y_offset(
+                            y_offset,
+                            self.numbering_debug_regions.get_mut(),
+                        );
 
                         let mut draw_replay = should_draw_cached_replay;
                         // If layout shifted (y_offset != 0), we cannot reuse the previous
@@ -26338,6 +26398,10 @@ where
                         y_offset,
                         &self.hyperlink_retained,
                         &mut self.hyperlink_regions,
+                    );
+                    entry.append_numbering_region_with_y_offset(
+                        y_offset,
+                        self.numbering_debug_regions.get_mut(),
                     );
 
                     let mut draw_replay = should_draw_cached_replay;
@@ -30616,6 +30680,13 @@ where
                         selection_text: cache_selection_text,
                         selection_lines: cache_selection_lines,
                         hyperlink_regions: cache_hyperlink_regions,
+                        numbering_region: self
+                            .numbering_debug_regions
+                            .get_mut()
+                            .last()
+                            .filter(|region| region.paragraph == paragraph_index)
+                            .cloned()
+                            .map(Box::new),
                         visited_pass: std::cell::Cell::new(0),
                     },
                 );
@@ -58702,12 +58773,14 @@ mod tests {
     }
 
     mod cell_highlight_tests;
+    mod completed_pagination_objects;
     mod decoration_histories;
     mod enter_window_seek;
     mod float_seek_tests;
     mod float_wrap_witness_tests;
     mod note_host_flow_tests;
     mod note_seek_tests;
+    mod numbering_region_replay;
     mod numbering_snapshot_histories;
     mod numbering_width_histories;
     mod pageless_height;
@@ -87533,6 +87606,7 @@ mod tests {
             selection_text: "p9".to_string(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
+            numbering_region: None,
             visited_pass: std::cell::Cell::new(u64::MAX),
         });
 
@@ -87919,7 +87993,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_pagination_edit_does_not_skip_object_hit_registration() {
+    fn completed_pagination_edit_is_refused_only_in_an_object_anchor() {
         let mut renderer = test_renderer();
         renderer
             .object_debug_regions
@@ -87940,9 +88014,11 @@ mod tests {
                 },
             });
 
-        assert!(!renderer.prepare_completed_pagination_edit(0, 20.0));
+        assert!(!renderer.prepare_completed_pagination_edit(5, 20.0));
         assert!(!renderer.preserve_completed_pagination_on_stable_edit);
         assert!(renderer.fast_replay_trigger.is_none());
+
+        assert!(renderer.prepare_completed_pagination_edit(0, 20.0));
     }
 
     #[test]
@@ -88534,6 +88610,7 @@ mod tests {
             selection_text: String::new(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
+            numbering_region: None,
             visited_pass: std::cell::Cell::new(u64::MAX),
         });
 
@@ -90508,6 +90585,34 @@ mod tests {
             }
         }
         assert!(exercised_page_crossing, "a band must reach the page bottom");
+    }
+
+    /// An edit lays out and paints the pages around the edited paragraph's
+    /// own, so a paragraph in a frame has to have one too.
+    #[test]
+    fn a_framed_paragraph_reports_the_page_its_frame_is_on() {
+        let frame = ParagraphFrame {
+            width_twips: Some(2880),
+            h_anchor: Some(FrameAnchor::Margin),
+            v_anchor: Some(FrameAnchor::Text),
+            wrap: Some(FrameWrap::Around),
+            ..ParagraphFrame::default()
+        };
+        let mut document = framed_paragraph_document(frame, "after the frame");
+        let (renderer, _) = render_framed_paragraph_document(&document);
+        for paragraph in 0..3 {
+            assert_eq!(renderer.cached_paragraph_start_page(paragraph), Some(1));
+        }
+
+        let mut pages_before = doc_with_paragraph_texts(&["body ".repeat(4000).as_str()]);
+        let before = pages_before.body.as_mut().unwrap().elements.remove(0);
+        document.body.as_mut().unwrap().elements.insert(0, before);
+        let (renderer, _) = render_framed_paragraph_document(&document);
+        let page = renderer.paragraph_frame_debug_regions()[0].page;
+        assert!(page > 1, "the frame moved to a later page");
+        for paragraph in 1..3 {
+            assert_eq!(renderer.cached_paragraph_start_page(paragraph), Some(page));
+        }
     }
 
     #[test]
@@ -94915,6 +95020,7 @@ mod tests {
                 selection_text: String::new(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                numbering_region: None,
                 visited_pass: std::cell::Cell::new(u64::MAX),
             },
         );
@@ -94988,6 +95094,7 @@ mod tests {
                 selection_text: "AAA".to_string(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                numbering_region: None,
                 visited_pass: std::cell::Cell::new(u64::MAX),
             });
             cache.entries[1] = Some(CachedParagraphRender {
@@ -95010,6 +95117,7 @@ mod tests {
                 selection_text: "BBB".to_string(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
+                numbering_region: None,
                 visited_pass: std::cell::Cell::new(u64::MAX),
             });
         }
@@ -95141,6 +95249,7 @@ mod tests {
                     selection_text: format!("p{idx}"),
                     selection_lines: Vec::new(),
                     hyperlink_regions: Vec::new(),
+                    numbering_region: None,
                     visited_pass: std::cell::Cell::new(u64::MAX),
                 });
             }

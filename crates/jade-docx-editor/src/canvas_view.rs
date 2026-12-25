@@ -9682,6 +9682,16 @@ impl OffscreenDocumentView {
                 dirty = dirty.min(after_start.paragraph);
             }
             if matches!(footprint, HistoryRenderFootprint::Structural) {
+                // With the caret in the text beside a drop cap, the letter's
+                // paragraph before it may be what changed.
+                let state = self.state.borrow();
+                if state
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|word_doc| word_doc.drop_cap_at(dirty).is_some())
+                {
+                    dirty = dirty.saturating_sub(1);
+                }
                 let renderer = self.renderer.borrow();
                 let table_id = renderer
                     .cell_id_for_paragraph(before_start.paragraph)
@@ -12382,6 +12392,8 @@ impl OffscreenDocumentView {
             })
             .map(|(band, _)| band);
         let paints_terminal_band = terminal_band.is_some();
+        let replaces_paragraphs =
+            selection_before.anchor.paragraph != selection_before.focus.paragraph;
 
         {
             let mut renderer = self.renderer.borrow_mut();
@@ -12394,6 +12406,20 @@ impl OffscreenDocumentView {
                     new_selection,
                 );
                 renderer.prefer_trailing_join_band_once(Some(band));
+            } else if replaces_paragraphs {
+                // The replaced paragraphs and the breaks can cancel out in the
+                // paragraph count, so neither the count nor the edited
+                // paragraph's geometry shows that later paragraphs moved or
+                // were renumbered. Typing over such a selection does the same.
+                renderer.set_band_redraw_suppressed_for_structural_edit(true);
+                renderer.set_incremental_dirty_from(dirty_from);
+                renderer.invalidate_layout_from(dirty_from);
+                renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
+                if lazy_mode {
+                    renderer.prefer_visible_window_seek_once();
+                } else {
+                    renderer.disable_seek_replay_once();
+                }
             } else if edited_paragraph_numbered {
                 // Numbered paragraph breaks change the marker text of downstream list items.
                 // Cached render entries only know the resolved marker drawn during the previous
@@ -12539,6 +12565,7 @@ impl OffscreenDocumentView {
                         && use_single_break_optimizations
                         && !edited_paragraph_in_table
                         && !edited_paragraph_numbered
+                        && !replaces_paragraphs
                     {
                         // Setup lightweight rendering path for paragraph breaks,
                         // without its page cap: the walk would end at the cap,
@@ -13345,6 +13372,14 @@ impl OffscreenDocumentView {
         if headless_edit_is_dirty_from_document_start(&commands) {
             dirty_from = 0;
         }
+        // From the text beside a drop cap, the command changes the letter's
+        // paragraph before it.
+        if commands
+            .iter()
+            .any(|command| matches!(command, HeadlessCommand::SetDropCap { .. }))
+        {
+            dirty_from = dirty_from.saturating_sub(1);
+        }
         // Structural inserts (e.g. InsertTable) add brand-new body elements
         // *after* the anchor paragraph without changing the anchor's own
         // content or height. That violates the fast-replay assumption — if we
@@ -13408,7 +13443,8 @@ impl OffscreenDocumentView {
             });
         // A TOC insert creates `_Toc…` bookmarks on headings; the renderer's
         // bookmark→paragraph map must be rebuilt so the entries' PAGEREF page
-        // numbers resolve.
+        // numbers resolve. A drop cap moves the bookmarks after it by a
+        // paragraph.
         let rebuild_bookmarks = commands.iter().any(|command| {
             matches!(
                 command,
@@ -13417,6 +13453,7 @@ impl OffscreenDocumentView {
                     | HeadlessCommand::InsertCoverPage { .. }
                     | HeadlessCommand::ConvertFootnoteToEndnote { .. }
                     | HeadlessCommand::ConvertEndnoteToFootnote { .. }
+                    | HeadlessCommand::SetDropCap { .. }
             )
         });
 

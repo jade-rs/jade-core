@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 from zipfile import ZipFile
 
 import pymupdf
@@ -483,11 +485,37 @@ def pdf_page_sizes(path):
         return [(page.rect.width, page.rect.height) for page in pdf]
 
 
+class CaptureShare:
+    """The captures one of several parallel processes checks.
+
+    Every process walks the same list, and each capture goes to the process
+    with the fewest fixtures so far, so they agree without talking.
+    """
+
+    def __init__(self, index, count):
+        self.index = index
+        self.loads = [0] * count
+        self.seen = 0
+        self.taken = 0
+
+    def takes(self, fixtures):
+        owner = self.loads.index(min(self.loads))
+        self.loads[owner] += fixtures
+        self.seen += 1
+        self.taken += owner == self.index
+        return owner == self.index
+
+
+CAPTURE_SHARE = None
+
+
 def check_capture(capture_path, capture_hash, remaining, output_dir,
                   native_executable, system_fonts, native_options, *,
                   page_size_tolerance=0.0, require_pdf_reading_order=False,
                   compare_vector_shapes=None, project_text_clipping=False,
                   independent_print_layout=False, print_layout_only=False):
+    if CAPTURE_SHARE is not None and not CAPTURE_SHARE.takes(len(remaining)):
+        return
     require(sha256(capture_path.read_bytes()) == capture_hash, f'{capture_path}: Word capture changed')
     require(not print_layout_only or (system_fonts and not project_text_clipping),
             'Print Layout-only captures require system fonts and unclipped extraction')
@@ -4304,7 +4332,33 @@ def check_display_math_style_size(output_dir, native_executable, system_fonts):
     )
 
 
-if __name__ == '__main__':
+def check_in_parallel(arguments, jobs):
+    """Runs this script `jobs` times, each on its share of the captures."""
+    with tempfile.TemporaryDirectory() as directory:
+        reports = [Path(directory) / f'{index}.json' for index in range(jobs)]
+        workers = [
+            subprocess.Popen([
+                sys.executable, '-u', __file__, *arguments, '--jobs', str(jobs),
+                '--share', str(index), '--share-report', str(report),
+            ])
+            for index, report in enumerate(reports)
+        ]
+        # Wait for all of them, so one failure does not hide another.
+        codes = [worker.wait() for worker in workers]
+        require(not any(codes), f'Parallel checks failed with exit codes {codes}')
+        require_every_capture_checked([json.loads(report.read_text()) for report in reports])
+
+
+def require_every_capture_checked(reports):
+    seen = {report['seen'] for report in reports}
+    taken = sum(report['taken'] for report in reports)
+    require(len(seen) == 1 and seen == {taken} and taken > 0,
+            f'Parallel checks did not cover every capture once: {reports}')
+    print(f'{taken} captures checked by {len(reports)} processes')
+
+
+def main(arguments):
+    global CAPTURE_SHARE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native-executable', type=Path)
     parser.add_argument('--output-directory', type=Path, required=True)
@@ -4313,10 +4367,25 @@ if __name__ == '__main__':
         '--picture-tab-regressions', choices=('include', 'only', 'skip'), default='include',
         help='Run only the fixed-picture tab gate or skip that gate in a full run.',
     )
-    args = parser.parse_args()
+    parser.add_argument('--jobs', type=int, default=1, help='Processes to share the captures between.')
+    parser.add_argument('--share', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--share-report', type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args(arguments)
+    require(args.jobs >= 1, '--jobs must be at least 1')
+    if args.jobs > 1 and args.share is None:
+        check_in_parallel(arguments, args.jobs)
+        return
+    if args.share is not None:
+        CAPTURE_SHARE = CaptureShare(args.share, args.jobs)
     verifier = check_bordered_proportional_pictures if args.picture_tab_regressions == 'only' else check
     verifier(
         args.output_directory.resolve(),
         args.native_executable.resolve() if args.native_executable else None,
         args.system_fonts, picture_tab_mode=args.picture_tab_regressions,
     )
+    if CAPTURE_SHARE is not None:
+        args.share_report.write_text(json.dumps({'seen': CAPTURE_SHARE.seen, 'taken': CAPTURE_SHARE.taken}))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
