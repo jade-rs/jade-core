@@ -9947,9 +9947,11 @@ impl OffscreenDocumentView {
                 let anchor_page = matches!(footprint, HistoryRenderFootprint::FromParagraph { .. })
                     .then(|| {
                         let caret = selection_before.normalized().0.paragraph;
-                        renderer
-                            .cached_paragraph_start_page(caret)
-                            .or_else(|| renderer.cached_paragraph_start_page(dirty_from))
+                        // A cell the edit added has no place yet; one before it
+                        // in the table does.
+                        (dirty_from..=caret.max(dirty_from))
+                            .rev()
+                            .find_map(|index| renderer.cached_paragraph_start_page(index))
                             .or_else(|| renderer.visible_page_range().map(|range| *range.start()))
                     })
                     .flatten();
