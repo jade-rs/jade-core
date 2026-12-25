@@ -13,6 +13,7 @@
 //! run of paragraphs, so they keep those paragraphs, the package parts (small
 //! next to the body) and a journal of the round-trip XML instead.
 
+use super::body_element_undo::BodyElementUndo;
 use super::paragraph_undo::ParagraphRangeUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::{WordDocument, WordDocumentSnapshot};
@@ -31,6 +32,9 @@ pub enum EditScope {
     /// revision id counter and the body paragraphs in this inclusive range
     /// (none for `None`) — without adding or removing paragraphs.
     Paragraphs(Option<(usize, usize)>),
+    /// The package parts, the round-trip XML and the top-level body element
+    /// at this index, next to which it can add elements.
+    BodyElement(usize),
 }
 
 /// A document mutation made undoable by keeping the state it can change. The
@@ -41,13 +45,94 @@ pub struct SnapshotEditCommand {
     name: &'static str,
     scope: EditScope,
     mutate: DocumentMutation,
-    undo: Option<EditUndo>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
-enum EditUndo {
+/// The state an edit can change, kept while it runs and for its undo.
+pub(crate) enum EditCheckpoint {
     Snapshot(Box<WordDocumentSnapshot>),
-    Paragraphs(ParagraphRangeUndo),
+    Paragraphs {
+        undo: Box<ParagraphRangeUndo>,
+        paragraph_count: usize,
+    },
+    BodyElement(Box<BodyElementUndo>),
+}
+
+impl EditCheckpoint {
+    /// Keeps what `scope` covers. The journal can only roll back XML that
+    /// exists, and only `document.xml`: a document whose round-trip XML is not
+    /// prepared yet keeps a snapshot instead, and so do a range with a note
+    /// paragraph, whose XML is in its own part, and a range past the last
+    /// paragraph, so the edit reports that itself.
+    pub(crate) fn begin(ctx: &mut CommandContext<'_>, scope: EditScope) -> CommandResult<Self> {
+        let paragraph_count = ctx.document.paragraph_count();
+        match scope {
+            EditScope::Paragraphs(range)
+                if ctx.document.raw_document.is_some()
+                    && range.is_none_or(|(start, end)| {
+                        end < paragraph_count
+                            && !(start..=end)
+                                .any(|index| ctx.document.is_note_paragraph_surface(index))
+                    }) =>
+            {
+                Ok(Self::Paragraphs {
+                    undo: Box::new(ParagraphRangeUndo::begin_with_package(ctx, range)?),
+                    paragraph_count,
+                })
+            }
+            EditScope::BodyElement(index) if ctx.document.raw_document.is_some() => Ok(
+                Self::BodyElement(Box::new(BodyElementUndo::begin(ctx, index)?)),
+            ),
+            _ => Ok(Self::Snapshot(Box::new(
+                ctx.document
+                    .snapshot_including_package()
+                    .ok_or(CommandError::DocumentUnavailable)?,
+            ))),
+        }
+    }
+
+    /// Ends a successful edit; the checkpoint is then its undo.
+    pub(crate) fn finish(mut self, ctx: &mut CommandContext<'_>) -> Self {
+        match &mut self {
+            Self::Snapshot(_) => {}
+            Self::Paragraphs {
+                undo,
+                paragraph_count,
+            } => {
+                undo.finish(ctx);
+                debug_assert_eq!(
+                    ctx.document.paragraph_count(),
+                    *paragraph_count,
+                    "an edit changed the paragraph count outside its scope"
+                );
+            }
+            Self::BodyElement(undo) => undo.finish(ctx),
+        }
+        self
+    }
+
+    /// Puts the document back after an edit that failed part-way.
+    pub(crate) fn abort(self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        match self {
+            Self::Snapshot(snapshot) => ctx.document.restore_snapshot(*snapshot),
+            Self::Paragraphs { undo, .. } => undo.abort(ctx),
+            Self::BodyElement(undo) => return undo.abort(ctx),
+        }
+        Ok(())
+    }
+
+    /// Undoes the edit [`Self::finish`] ended.
+    pub(crate) fn undo(self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        match self {
+            Self::Snapshot(snapshot) => {
+                ctx.document.restore_snapshot(*snapshot);
+                Ok(())
+            }
+            Self::Paragraphs { undo, .. } => undo.undo(ctx),
+            Self::BodyElement(undo) => undo.undo(ctx),
+        }
+    }
 }
 
 impl SnapshotEditCommand {
@@ -106,63 +191,19 @@ impl Command for SnapshotEditCommand {
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.undo = None;
         let previous_selection = *ctx.selection;
-        // The journal can only roll back XML that exists; a document whose
-        // round-trip XML is not prepared yet keeps the snapshot instead, and
-        // so does a range past the last paragraph, so the mutation reports
-        // that itself.
-        let paragraph_count = ctx.document.paragraph_count();
-        let scope = match self.scope {
-            EditScope::Paragraphs(range)
-                if ctx.document.raw_document.is_some()
-                    && range.is_none_or(|(_, end)| end < paragraph_count) =>
-            {
-                EditScope::Paragraphs(range)
+        let checkpoint = EditCheckpoint::begin(ctx, self.scope)?;
+        // Keep the undo data only once the mutation succeeded: a failed
+        // command must leave neither the document changed nor a history entry
+        // behind.
+        let undo = match (self.mutate)(ctx.document) {
+            Ok(true) => checkpoint.finish(ctx),
+            Ok(false) => {
+                checkpoint.abort(ctx)?;
+                return Ok(());
             }
-            _ => EditScope::Document,
-        };
-        // Keep the state first and the undo data only once the mutation
-        // succeeded: a failed command must leave neither the document changed
-        // nor a history entry behind.
-        let undo = match scope {
-            EditScope::Paragraphs(range) => {
-                let mut checkpoint = ParagraphRangeUndo::begin_with_package(ctx, range)?;
-                match (self.mutate)(ctx.document) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        checkpoint.abort(ctx);
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        checkpoint.abort(ctx);
-                        return Err(CommandError::Custom(error));
-                    }
-                }
-                checkpoint.finish(ctx);
-                debug_assert_eq!(
-                    ctx.document.paragraph_count(),
-                    paragraph_count,
-                    "{} changed the paragraph count outside its edit scope",
-                    self.name
-                );
-                EditUndo::Paragraphs(checkpoint)
-            }
-            EditScope::Document => {
-                let snapshot = ctx
-                    .document
-                    .snapshot_including_package()
-                    .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
-                match (self.mutate)(ctx.document) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        ctx.document.restore_snapshot(snapshot);
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        ctx.document.restore_snapshot(snapshot);
-                        return Err(CommandError::Custom(error));
-                    }
-                }
-                EditUndo::Snapshot(Box::new(snapshot))
+            Err(error) => {
+                checkpoint.abort(ctx)?;
+                return Err(CommandError::Custom(error));
             }
         };
         self.undo = Some(undo);
@@ -171,14 +212,10 @@ impl Command for SnapshotEditCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        match self
-            .undo
+        self.undo
             .take()
             .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?
-        {
-            EditUndo::Snapshot(snapshot) => ctx.document.restore_snapshot(*snapshot),
-            EditUndo::Paragraphs(checkpoint) => checkpoint.undo(ctx)?,
-        }
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
@@ -804,7 +841,10 @@ mod tests {
             let mut selection = None;
             let mut ctx = CommandContext::new(&mut doc, &mut selection);
             command.apply(&mut ctx).expect("decide");
-            assert!(matches!(command.undo, Some(EditUndo::Paragraphs(_))));
+            assert!(matches!(
+                command.undo,
+                Some(EditCheckpoint::Paragraphs { .. })
+            ));
             command.undo(&mut ctx).expect("undo");
         }
     }

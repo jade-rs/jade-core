@@ -269,9 +269,9 @@ impl Editor {
             )
             .unwrap();
         for (page, shown) in self.pages.iter().zip(&mut self.shown) {
-            let painted = painted(page);
-            if !painted.is_empty() {
-                *shown = painted;
+            // A page that was started again may have come out blank.
+            if !page.ops().is_empty() {
+                *shown = painted(page);
             }
         }
         for page in anchor..=end {
@@ -310,6 +310,12 @@ enum FormattingKind {
     Size(f32),
     Centered,
     Indent(f32),
+    /// Line spacing, and space before and after.
+    Spacing(f32, f32),
+    KeepNext,
+    /// Adds the list to an unnumbered paragraph and takes it from a numbered
+    /// one, so every later item is renumbered.
+    ToggleList,
 }
 
 impl Editor {
@@ -343,6 +349,33 @@ impl Editor {
                         left: Some(left),
                         ..Default::default()
                     });
+                }
+                FormattingKind::Spacing(line, around) => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .spacing = Some(crate::document::Spacing {
+                        line: Some(line),
+                        before: Some(around),
+                        after: Some(around),
+                        ..Default::default()
+                    });
+                }
+                FormattingKind::KeepNext => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .keep_next = Some(true);
+                }
+                FormattingKind::ToggleList => {
+                    let properties = paragraph.properties.get_or_insert_with(Default::default);
+                    properties.numbering = match properties.numbering {
+                        Some(_) => None,
+                        None => Some(Numbering {
+                            id: Some("1".into()),
+                            level: Some(0),
+                        }),
+                    };
                 }
             }
         }
@@ -384,12 +417,22 @@ fn formatting_one_or_several_paragraphs_matches_a_full_layout() {
     use FormattingKind::*;
     for paragraph in [0, 1, 4] {
         for more in [0, 2] {
-            let history = [Bold, Size(6.0), Size(20.0), Centered, Indent(48.0), Bold].map(|kind| {
-                Formatting {
-                    paragraph,
-                    more,
-                    kind,
-                }
+            let history = [
+                Bold,
+                Size(6.0),
+                Size(20.0),
+                Centered,
+                Indent(48.0),
+                ToggleList,
+                Spacing(24.0, 12.0),
+                KeepNext,
+                ToggleList,
+                Bold,
+            ]
+            .map(|kind| Formatting {
+                paragraph,
+                more,
+                kind,
             });
             for paint in PAINTS {
                 check_formatting(6, paint, &history);
@@ -483,6 +526,10 @@ proptest! {
                 (6.0f32..24.0).prop_map(FormattingKind::Size),
                 Just(FormattingKind::Centered),
                 (0.0f32..120.0).prop_map(FormattingKind::Indent),
+                (12.0f32..40.0, 0.0f32..24.0)
+                    .prop_map(|(line, around)| FormattingKind::Spacing(line, around)),
+                Just(FormattingKind::KeepNext),
+                Just(FormattingKind::ToggleList),
             ]).prop_map(|(paragraph, more, kind)| Formatting { paragraph, more, kind }),
             1..6,
         ),
@@ -504,5 +551,37 @@ proptest! {
         ),
     ) {
         check(visible, paint, &history);
+    }
+}
+
+/// A table goes in before a paragraph and moves the ones after it. Its cells
+/// need a start page even when the edit left the painting to the host: the next
+/// edit in a cell lays out and paints the pages around it.
+#[test]
+fn an_inserted_table_matches_a_full_layout() {
+    for paint in PAINTS {
+        for more in [0, 1, 4] {
+            let mut editor = Editor::new(6, paint);
+            let at = editor.first_visible_paragraph() + more;
+            let anchor = editor.renderer.cached_paragraph_start_page(at).unwrap();
+            paragraphs(&mut editor.document).insert(at, band_table_with_cell_paragraphs(3));
+            editor
+                .renderer
+                .invalidate_paragraph_render_cache_range(at, at);
+            editor
+                .renderer
+                .set_band_redraw_suppressed_for_structural_edit(true);
+            let end = *editor.window.end();
+            editor
+                .renderer
+                .prepare_lazy_in_place_edit(at..=at, end, None);
+            editor.render_and_compare(at, anchor, &format!("{paint:?} table at {more}"));
+            for cell in at..at + 3 {
+                assert!(
+                    editor.renderer.cached_paragraph_start_page(cell).is_some(),
+                    "{paint:?} table at {more}: cell paragraph {cell}"
+                );
+            }
+        }
     }
 }

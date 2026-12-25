@@ -9350,14 +9350,22 @@ where
             .current_start_page(paragraph_index);
         // A paragraph in a frame is laid out outside the flow, and neither
         // cache has it.
-        rendered_page.or_else(|| {
-            self.paragraph_frame_debug_regions
-                .iter()
-                .find(|frame| {
-                    (frame.first_paragraph..=frame.last_paragraph).contains(&paragraph_index)
-                })
-                .map(|frame| frame.page)
-        })
+        rendered_page
+            .or_else(|| {
+                self.paragraph_frame_debug_regions
+                    .iter()
+                    .find(|frame| {
+                        (frame.first_paragraph..=frame.last_paragraph).contains(&paragraph_index)
+                    })
+                    .map(|frame| frame.page)
+            })
+            .or_else(|| {
+                // An edit that left its pages to the host's fetch laid out table
+                // cells without recording them in either cache.
+                let layouts = self.selection.paragraphs();
+                let line = layouts.get(paragraph_index)?.lines.first()?;
+                Some(self.page_for_y(line.absolute_top) + 1)
+            })
     }
 
     /// First page (1-indexed) of the paragraph's current layout group.
