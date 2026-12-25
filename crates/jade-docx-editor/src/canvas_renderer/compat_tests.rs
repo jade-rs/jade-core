@@ -834,6 +834,31 @@ fn mac_row_of_continuations_adds_its_bottom_border_to_its_minimum() {
     assert!((merged - plain).abs() < 0.1, "{merged} {plain}");
 }
 
+/// Rows Word for Mac 16.118 merges down in every cell stay at a declared
+/// minimum below the usual line height that their own exact lines fit.
+#[test]
+fn mac_rows_of_merges_keep_a_minimum_their_lines_fit() {
+    let _platform = RestorePlatform::after_setting(WordLayoutPlatform::Mac);
+    let height = |merges: [&str; 2]| {
+        let rows = [
+            table_row([("", "A"), ("", "")]),
+            table_row([(merges[0], ""), (merges[0], "")]),
+            table_row([(merges[1], ""), (merges[1], "")]),
+        ]
+        .concat()
+        .replace(r#"w:val="600" w:hRule="exact""#, r#"w:val="200""#)
+        .replace(
+            "<w:pPr></w:pPr>",
+            r#"<w:pPr><w:spacing w:line="160" w:lineRule="exact"/></w:pPr>"#,
+        );
+        let y = mac_baselines(&bordered_table(4, &rows), &["A", "Z"]);
+        y[1] - y[0]
+    };
+    let merged = height([r#"<w:vMerge w:val="restart"/>"#, "<w:vMerge/>"]);
+    let plain = height(["", ""]);
+    assert!((merged - plain).abs() < 0.1, "{merged} {plain}");
+}
+
 /// Word for Mac 16.118 leaves a justified line without a space or an East
 /// Asian gap to widen at its natural width, even where two runs meet.
 #[test]

@@ -2399,6 +2399,28 @@ impl LayoutConfig {
             .unwrap_or(self.line_height)
     }
 
+    /// What a row holding nothing but parts of merges takes: a line, and on
+    /// Mac no more than its own paragraphs' lines beside a declared minimum.
+    fn contentless_row_height(&self, row: &TableRow) -> f64 {
+        let mut height = self.line_height;
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && row.height_rule == Some(TableRowHeightRule::AtLeast)
+        {
+            let lines = |cell: &TableCell| {
+                cell.blocks
+                    .iter()
+                    .map(|block| match block {
+                        BodyElement::Paragraph(paragraph) => self.line_height_for(paragraph),
+                        _ => self.line_height,
+                    })
+                    .sum::<f64>()
+            };
+            height = height.min(row.cells.iter().map(lines).fold(0.0, f64::max));
+        }
+        height + 2.0 * self.padding_y
+    }
+
     fn paragraph_numbering(&self, paragraph: &Paragraph) -> Option<&Rc<CellNumbering>> {
         self.paragraph_numbering
             .get(&(paragraph as *const Paragraph as usize))
@@ -2891,6 +2913,17 @@ where
         self.set_font(font_descriptor);
         self.context
             .measure_upright_vertical_advance(text)
+            .map_err(PainterError::into_js_value)
+    }
+
+    fn measure_upright_vertical_origin(
+        &self,
+        text: &str,
+        font_descriptor: &str,
+    ) -> Result<Option<f64>, Self::Error> {
+        self.set_font(font_descriptor);
+        self.context
+            .measure_upright_vertical_origin(text)
             .map_err(PainterError::into_js_value)
     }
 
@@ -4440,7 +4473,7 @@ where
                 .fold(0.0_f64, f64::max);
             let mut row_height = resolve_row_height(
                 content_height,
-                layout_config.line_height + 2.0 * padding_y,
+                layout_config.contentless_row_height(row),
                 row,
                 &row_layout,
             );
@@ -4477,7 +4510,7 @@ where
                     row_heights[row_index] = row_height_without_merge_owners(
                         cells,
                         &spans[row_index],
-                        layout_config.line_height + 2.0 * padding_y,
+                        layout_config.contentless_row_height(&table.rows[row_index]),
                         &table.rows[row_index],
                     );
                 }
@@ -22848,7 +22881,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
             .fold(0.0_f64, f64::max);
         let mut row_height = resolve_row_height(
             content_height,
-            config.line_height + 2.0 * config.padding_y,
+            config.contentless_row_height(row),
             row,
             &prepared,
         );
@@ -22885,7 +22918,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
                     heights[index] = row_height_without_merge_owners(
                         &row.cells,
                         &spans[index],
-                        config.line_height + 2.0 * config.padding_y,
+                        config.contentless_row_height(&table.rows[index]),
                         &table.rows[index],
                     );
                 }

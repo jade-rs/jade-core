@@ -9181,8 +9181,15 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
                     }
                 });
             let Some(advance) = advance else { continue };
+            // Word for Mac 16.118 sets the glyph on the font's vertical origin,
+            // not its horizontal ascent below the top of its cell.
+            let origin = if mac {
+                ctx.measure_upright_vertical_origin(&cluster.text, descriptor)?
+            } else {
+                None
+            };
             let glyph_width = cluster.width;
-            cluster.layout.get_or_insert(InlineClusterLayout {
+            let layout = cluster.layout.get_or_insert(InlineClusterLayout {
                 character_border_edges: 0,
                 proportional_mark: false,
                 space_average_width: 0.0,
@@ -9196,6 +9203,7 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
                 font_ascent: None,
                 font_descent: None,
             });
+            layout.font_ascent = origin.or(layout.font_ascent);
             // Word for Mac 16.118 spaces the characters down the column too.
             let spacing = if mac { style.letter_spacing_px } else { 0.0 };
             cluster.width = (advance * style.text_scale_x.max(0.01) + spacing).max(1.0);
@@ -10460,6 +10468,15 @@ pub trait LineWrapContext {
     }
     /// Optional font-provided advance for an upright glyph, before text scaling.
     fn measure_upright_vertical_advance(
+        &self,
+        _text: &str,
+        _font_descriptor: &str,
+    ) -> Result<Option<f64>, Self::Error> {
+        Ok(None)
+    }
+    /// Optional font-provided distance from the top of an upright glyph's
+    /// advance to its baseline.
+    fn measure_upright_vertical_origin(
         &self,
         _text: &str,
         _font_descriptor: &str,

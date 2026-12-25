@@ -744,6 +744,15 @@ fn vertical_cell_text_is_spaced_and_aligned_down_its_cell() {
     let [spaced, below] = baselines(40, "left");
     assert!((first - spaced).abs() < 0.01);
     assert!((below - second - 2.0).abs() < 0.01, "{second} {below}");
+    // The font's vertical origin is .88 em down, its ascent 1.16 em. The page
+    // margin leaves the cell at the top of the body.
+    let top = placed_lines(Parts {
+        body: r#"<w:p><w:pPr><w:spacing w:line="200" w:lineRule="exact"/></w:pPr><w:r><w:t>1</w:t></w:r></w:p>"#,
+        ..Parts::default()
+    })[0]
+        .0
+        - 8.0;
+    assert!((first - top - 8.8).abs() < 0.1, "{first} {top}");
     // 60pt less two characters of 12pt leave 36pt.
     for (alignment, offset) in [("center", 18.0), ("right", 36.0)] {
         let [moved, _] = baselines(40, alignment);
