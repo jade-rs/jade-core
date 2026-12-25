@@ -107,6 +107,33 @@ fn objects(renderer: &CanvasRenderer<RecordingPainter>) -> serde_json::Value {
     serde_json::to_value(&*renderer.object_debug_regions.borrow()).unwrap()
 }
 
+/// Whether two values are equal, but for the rounding of positions summed in a
+/// different order.
+fn same_but_for_rounding(actual: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (actual, expected) {
+        (Value::Number(actual), Value::Number(expected)) => {
+            (actual.as_f64().unwrap() - expected.as_f64().unwrap()).abs() < 1e-6
+        }
+        (Value::Array(actual), Value::Array(expected)) => {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| same_but_for_rounding(actual, expected))
+        }
+        (Value::Object(actual), Value::Object(expected)) => {
+            actual.len() == expected.len()
+                && actual.iter().all(|(key, actual)| {
+                    expected
+                        .get(key)
+                        .is_some_and(|expected| same_but_for_rounding(actual, expected))
+                })
+        }
+        _ => actual == expected,
+    }
+}
+
 fn lay_out(document: &Document) -> (CanvasRenderer<RecordingPainter>, Vec<Vec<Op>>) {
     let (host, pages) = PerPageRecordingHost::new(HOST_PAGES);
     let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
@@ -191,7 +218,11 @@ fn check(objects_in: &[Object], mode: Option<u32>, edits: &[Edit]) -> usize {
             for (index, (actual, expected)) in screen.iter().zip(&expected).enumerate() {
                 assert_eq!(actual, expected, "{label}: page {}", index + 1);
             }
-            assert_eq!(objects(&renderer), objects(&fresh), "{label}: objects");
+            let (actual, expected) = (objects(&renderer), objects(&fresh));
+            assert!(
+                same_but_for_rounding(&actual, &expected),
+                "{label}: objects\n{actual}\n{expected}"
+            );
             for index in 0..PARAGRAPHS + objects_in.len() {
                 assert_eq!(
                     renderer.cached_paragraph_start_page(index),
