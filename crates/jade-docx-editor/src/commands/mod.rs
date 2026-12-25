@@ -558,7 +558,7 @@ impl CommandExecutor {
     /// Notes that the entry recorded since `previous_revision` changed nothing
     /// before paragraph `index`, so its undo and redo may lay the document out
     /// from there. An entry that already names a smaller range keeps it.
-    pub(crate) fn limit_latest_render_footprint(&mut self, previous_revision: u64, index: usize) {
+    pub fn limit_latest_render_footprint(&mut self, previous_revision: u64, index: usize) {
         if self.recorded != previous_revision.saturating_add(1)
             || self.next_undo_render_footprint() != Some(HistoryRenderFootprint::Structural)
         {
