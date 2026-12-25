@@ -9947,11 +9947,14 @@ impl OffscreenDocumentView {
                 let anchor_page = matches!(footprint, HistoryRenderFootprint::FromParagraph { .. })
                     .then(|| {
                         let caret = selection_before.normalized().0.paragraph;
-                        // A cell the edit added has no place yet; one before it
-                        // in the table does.
-                        (dirty_from..=caret.max(dirty_from))
-                            .rev()
+                        // The cells of an added column have no place yet, but a
+                        // paragraph near them does.
+                        const NEARBY: usize = 32;
+                        (0..=NEARBY)
+                            .flat_map(|step| [caret.checked_sub(step), caret.checked_add(step)])
+                            .flatten()
                             .find_map(|index| renderer.cached_paragraph_start_page(index))
+                            .or_else(|| renderer.cached_paragraph_start_page(dirty_from))
                             .or_else(|| renderer.visible_page_range().map(|range| *range.start()))
                     })
                     .flatten();
