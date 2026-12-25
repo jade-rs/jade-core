@@ -9072,9 +9072,20 @@ where
         {
             return Some(entry.start_page.saturating_add(1));
         }
-        self.paragraph_render_cache
+        let rendered_page = self
+            .paragraph_render_cache
             .borrow()
-            .current_start_page(paragraph_index)
+            .current_start_page(paragraph_index);
+        // A paragraph in a frame is laid out outside the flow, and neither
+        // cache has it.
+        rendered_page.or_else(|| {
+            self.paragraph_frame_debug_regions
+                .iter()
+                .find(|frame| {
+                    (frame.first_paragraph..=frame.last_paragraph).contains(&paragraph_index)
+                })
+                .map(|frame| frame.page)
+        })
     }
 
     /// First page (1-indexed) of the paragraph's current layout group.
@@ -90574,6 +90585,34 @@ mod tests {
             }
         }
         assert!(exercised_page_crossing, "a band must reach the page bottom");
+    }
+
+    /// An edit lays out and paints the pages around the edited paragraph's
+    /// own, so a paragraph in a frame has to have one too.
+    #[test]
+    fn a_framed_paragraph_reports_the_page_its_frame_is_on() {
+        let frame = ParagraphFrame {
+            width_twips: Some(2880),
+            h_anchor: Some(FrameAnchor::Margin),
+            v_anchor: Some(FrameAnchor::Text),
+            wrap: Some(FrameWrap::Around),
+            ..ParagraphFrame::default()
+        };
+        let mut document = framed_paragraph_document(frame, "after the frame");
+        let (renderer, _) = render_framed_paragraph_document(&document);
+        for paragraph in 0..3 {
+            assert_eq!(renderer.cached_paragraph_start_page(paragraph), Some(1));
+        }
+
+        let mut pages_before = doc_with_paragraph_texts(&["body ".repeat(4000).as_str()]);
+        let before = pages_before.body.as_mut().unwrap().elements.remove(0);
+        document.body.as_mut().unwrap().elements.insert(0, before);
+        let (renderer, _) = render_framed_paragraph_document(&document);
+        let page = renderer.paragraph_frame_debug_regions()[0].page;
+        assert!(page > 1, "the frame moved to a later page");
+        for paragraph in 1..3 {
+            assert_eq!(renderer.cached_paragraph_start_page(paragraph), Some(page));
+        }
     }
 
     #[test]
