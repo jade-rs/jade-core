@@ -91,6 +91,8 @@ struct ActiveField {
     // stack frame prevents an inner `begin` from overwriting its parent's IF
     // instruction before the outer `separate` marker is reached.
     instruction: Option<String>,
+    // Where each run of the instruction starts in it, and its formatting.
+    instruction_formats: Vec<(usize, crate::document::EqArgumentFormat)>,
     // A field opened while its parent is still reading instruction text is an
     // operand, not visible document content. Its cached result is substituted
     // into the parent instruction when this frame closes.
@@ -359,6 +361,7 @@ impl XmlEventSource for RawTreeTeeReader<'_> {
 #[derive(Default)]
 pub struct DocumentParser {
     text_box_depth: usize,
+    marks_field_results: bool,
 }
 
 impl DocumentParser {
@@ -379,6 +382,14 @@ impl DocumentParser {
     /// is mainly a convenience constructor for callers that prefer fluent APIs.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether to mark the runs of field results and hyperlinks
+    /// ([`crate::document::RunTextControls::in_field_result`]). Few documents
+    /// are laid out by it, so it is off by default.
+    pub fn marking_field_results(mut self, marks: bool) -> Self {
+        self.marks_field_results = marks;
+        self
     }
 
     /// Parses the provided XML string representing `word/document.xml` and
@@ -723,6 +734,15 @@ impl DocumentParser {
                             props.numbering_before_change = previous
                                 .as_ref()
                                 .and_then(|previous| previous.numbering.clone());
+                            props.list_before_change = previous.as_ref().map(|previous| {
+                                previous
+                                    .numbering
+                                    .clone()
+                                    .unwrap_or(crate::document::Numbering {
+                                        id: None,
+                                        level: None,
+                                    })
+                            });
                             props.properties_before_change = previous.map(Box::new);
                         }
                         // A tracked change to a run's formatting: what the
@@ -963,6 +983,14 @@ impl DocumentParser {
                                 );
                             }
                         }
+                        b"w:divId" => {
+                            if parsing_paragraph_props {
+                                Self::apply_paragraph_div_id(
+                                    e.attributes(),
+                                    &mut current_paragraph_props,
+                                );
+                            }
+                        }
                         b"w:contextualSpacing" => {
                             if parsing_paragraph_props {
                                 Self::apply_paragraph_contextual_spacing(
@@ -1071,12 +1099,14 @@ impl DocumentParser {
                                             String::from_utf8_lossy(&attr.value).to_string();
                                         match key {
                                             b"w:w" => {
-                                                if let Ok(v) = value.parse::<f32>() {
+                                                if let Some(v) = crate::styles::parse_twips(&value)
+                                                {
                                                     page_settings.width = Some(v / 20.0);
                                                 }
                                             }
                                             b"w:h" => {
-                                                if let Ok(v) = value.parse::<f32>() {
+                                                if let Some(v) = crate::styles::parse_twips(&value)
+                                                {
                                                     page_settings.height = Some(v / 20.0);
                                                 }
                                             }
@@ -1101,7 +1131,7 @@ impl DocumentParser {
                                         let key = attr.key.as_ref();
                                         let value =
                                             String::from_utf8_lossy(&attr.value).to_string();
-                                        if let Ok(v) = value.parse::<f32>() {
+                                        if let Some(v) = crate::styles::parse_twips(&value) {
                                             match key {
                                                 b"w:left" => {
                                                     page_settings.margin_left = Some(v / 20.0)
@@ -1896,10 +1926,9 @@ impl DocumentParser {
                             if parsing_run_props {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:val" {
-                                        if let Ok(val) =
-                                            String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                        {
-                                            let size = val / 2.0;
+                                        if let Some(size) = crate::styles::parse_half_points(
+                                            &String::from_utf8_lossy(&attr.value),
+                                        ) {
                                             Self::apply_to_active_run_props(
                                                 parsing_paragraph_run_props,
                                                 &mut current_paragraph_run_props,
@@ -1917,10 +1946,9 @@ impl DocumentParser {
                             if parsing_run_props {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:val" {
-                                        if let Ok(val) =
-                                            String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                        {
-                                            let size = val / 2.0;
+                                        if let Some(size) = crate::styles::parse_half_points(
+                                            &String::from_utf8_lossy(&attr.value),
+                                        ) {
                                             Self::apply_to_active_run_props(
                                                 parsing_paragraph_run_props,
                                                 &mut current_paragraph_run_props,
@@ -3442,10 +3470,9 @@ impl DocumentParser {
                         if parsing_run_props {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:val" {
-                                    if let Ok(val) =
-                                        String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                    {
-                                        let size = val / 2.0;
+                                    if let Some(size) = crate::styles::parse_half_points(
+                                        &String::from_utf8_lossy(&attr.value),
+                                    ) {
                                         Self::apply_to_active_run_props(
                                             parsing_paragraph_run_props,
                                             &mut current_paragraph_run_props,
@@ -3463,10 +3490,9 @@ impl DocumentParser {
                         if parsing_run_props {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:val" {
-                                    if let Ok(val) =
-                                        String::from_utf8_lossy(&attr.value).parse::<f32>()
-                                    {
-                                        let size = val / 2.0;
+                                    if let Some(size) = crate::styles::parse_half_points(
+                                        &String::from_utf8_lossy(&attr.value),
+                                    ) {
                                         Self::apply_to_active_run_props(
                                             parsing_paragraph_run_props,
                                             &mut current_paragraph_run_props,
@@ -3718,6 +3744,14 @@ impl DocumentParser {
                             );
                         }
                     }
+                    b"w:divId" => {
+                        if parsing_paragraph_props {
+                            Self::apply_paragraph_div_id(
+                                e.attributes(),
+                                &mut current_paragraph_props,
+                            );
+                        }
+                    }
                     b"w:contextualSpacing" => {
                         if parsing_paragraph_props {
                             Self::apply_paragraph_contextual_spacing(
@@ -3801,12 +3835,12 @@ impl DocumentParser {
                                     let value = String::from_utf8_lossy(&attr.value).to_string();
                                     match key {
                                         b"w:w" => {
-                                            if let Ok(v) = value.parse::<f32>() {
+                                            if let Some(v) = crate::styles::parse_twips(&value) {
                                                 page_settings.width = Some(v / 20.0);
                                             }
                                         }
                                         b"w:h" => {
-                                            if let Ok(v) = value.parse::<f32>() {
+                                            if let Some(v) = crate::styles::parse_twips(&value) {
                                                 page_settings.height = Some(v / 20.0);
                                             }
                                         }
@@ -3830,7 +3864,7 @@ impl DocumentParser {
                                 for attr in e.attributes().flatten() {
                                     let key = attr.key.as_ref();
                                     let value = String::from_utf8_lossy(&attr.value).to_string();
-                                    if let Ok(v) = value.parse::<f32>() {
+                                    if let Some(v) = crate::styles::parse_twips(&value) {
                                         match key {
                                             b"w:left" => page_settings.margin_left = Some(v / 20.0),
                                             b"w:right" => {
@@ -3921,6 +3955,20 @@ impl DocumentParser {
                             .find(|field| field.instruction.is_some())
                         {
                             if let Some(buffer) = field.instruction.as_mut() {
+                                let props = current_run_props.as_ref();
+                                let half_points = |points: f32| (points * 2.0).round();
+                                field.instruction_formats.push((
+                                    buffer.len(),
+                                    crate::document::EqArgumentFormat {
+                                        fonts: props.and_then(|props| props.fonts.clone()),
+                                        size: props
+                                            .and_then(|props| props.font_size)
+                                            .map(|size| half_points(size) as u32),
+                                        position: props
+                                            .and_then(|props| props.text_position)
+                                            .map(|position| half_points(position) as i32),
+                                    },
+                                ));
                                 buffer.push_str(&current_instr_text);
                             }
                             if let Some(buffer) = field.saved_instruction.as_mut() {
@@ -4056,6 +4104,14 @@ impl DocumentParser {
                                     }
                                 }
                             }
+                            if self.marks_field_results
+                                && (!hyperlink_stack.is_empty()
+                                    || active_fields
+                                        .iter()
+                                        .any(|field| field.instruction.is_none()))
+                            {
+                                run.mark_in_field_result();
+                            }
                             if run.text.contains('\n')
                                 && !current_run_has_carriage_return
                                 && !current_run_has_attributed_soft_break
@@ -4097,6 +4153,7 @@ impl DocumentParser {
                                         fonts: pending.fonts.clone(),
                                         guide_runs: pending.guide_runs.clone(),
                                         continuation: index > 0,
+                                        overstrike: None,
                                     }));
                                 }
                             }
@@ -5314,6 +5371,8 @@ impl DocumentParser {
         let mut text_box_blur_radius_px: Option<f64> = None;
         let mut text_box_soft_edge_radius_px: Option<f64> = None;
         let mut text_box_effect_ref: Option<u8> = None;
+        // The `idx` of the shape style's `a:lnRef`; 0 and no style draw no line.
+        let mut text_box_line_ref = 0u8;
         let mut in_line_definition = false;
         let mut in_line_solid_fill = false;
         let mut in_shape_solid_fill = false;
@@ -5507,6 +5566,9 @@ impl DocumentParser {
                             }
                         }
                         b"a:effectLst" => in_effect_list = true,
+                        b"a:lnRef" => {
+                            text_box_line_ref = Self::drawingml_line_ref(e);
+                        }
                         b"a:effectRef" => {
                             text_box_effect_ref = e
                                 .attributes()
@@ -5712,6 +5774,7 @@ impl DocumentParser {
                 Ok(Event::Empty(ref e)) => {
                     extras.start(e, true);
                     match e.name().as_ref() {
+                        b"a:lnRef" => text_box_line_ref = Self::drawingml_line_ref(e),
                         b"wp:inline" => {
                             image.layout.kind = RunImageKind::Inline;
                         }
@@ -6185,7 +6248,14 @@ impl DocumentParser {
                 text: text_box_text.unwrap_or_default(),
                 layout: image.layout,
                 blocks: text_box_blocks.unwrap_or_default(),
-                border: text_box_border.unwrap_or_default(),
+                border: text_box_border.unwrap_or_else(|| TextBoxBorder {
+                    style: if text_box_line_ref > 0 {
+                        TextBoxBorderStyle::Solid
+                    } else {
+                        TextBoxBorderStyle::None
+                    },
+                    ..TextBoxBorder::default()
+                }),
                 shadow: text_box_shadow,
                 inner_shadow: text_box_inner_shadow,
                 glow: text_box_glow,
@@ -6213,6 +6283,15 @@ impl DocumentParser {
         } else {
             Ok(None)
         }
+    }
+
+    /// The `idx` of a shape style's `a:lnRef`; 0 names no line.
+    fn drawingml_line_ref(e: &BytesStart<'_>) -> u8 {
+        e.attributes()
+            .flatten()
+            .find(|attribute| attribute.key.as_ref() == b"idx")
+            .and_then(|attribute| String::from_utf8_lossy(&attribute.value).parse().ok())
+            .unwrap_or(0)
     }
 
     fn resolve_explicit_drawingml_color(
@@ -6420,7 +6499,8 @@ impl DocumentParser {
         }
 
         let mut reader = Reader::from_str(inner_xml);
-        reader.config_mut().trim_text(true);
+        // A grouped text box's runs keep the spaces around their words.
+        reader.config_mut().trim_text(false);
         let mut buf = Vec::new();
         let mut group = RunShapeGroup::default();
         let mut current_shape: Option<RunGroupShape> = None;
@@ -6479,8 +6559,9 @@ impl DocumentParser {
                         b"w:txbxContent" | b"wp:txbxContent" if current_shape.is_some() => {
                             let inner =
                                 self.extract_inner_xml(&mut reader, element.name().as_ref())?;
-                            let (_, plain_text) = self.parse_text_box_content(&inner)?;
+                            let (blocks, plain_text) = self.parse_text_box_content(&inner)?;
                             if let Some(shape) = current_shape.as_mut() {
+                                shape.blocks = GroupedStory(blocks);
                                 shape.text = plain_text;
                             }
                             buf.clear();
@@ -7478,6 +7559,7 @@ impl DocumentParser {
         let xml = format!("{DOC_PREFIX}{inner_xml}{DOC_SUFFIX}");
         let parser = DocumentParser {
             text_box_depth: self.text_box_depth + 1,
+            marks_field_results: self.marks_field_results,
         };
         let document = parser.parse_document_xml(&xml)?;
 
@@ -8974,37 +9056,49 @@ impl DocumentParser {
             for attr in attributes.flatten() {
                 match attr.key.as_ref() {
                     b"w:left" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.left = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:right" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.right = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:start" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.start = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:end" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.end = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:firstLine" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.first_line = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:hanging" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             indent.hanging = Some(val / 20.0);
                             updated = true;
                         }
@@ -9069,13 +9163,17 @@ impl DocumentParser {
             for attr in attributes.flatten() {
                 match attr.key.as_ref() {
                     b"w:before" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             spacing.before = Some(val / 20.0);
                             updated = true;
                         }
                     }
                     b"w:after" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             spacing.after = Some(val / 20.0);
                             updated = true;
                         }
@@ -9093,7 +9191,9 @@ impl DocumentParser {
                         }
                     }
                     b"w:line" => {
-                        if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                        if let Some(val) =
+                            crate::styles::parse_twips(&String::from_utf8_lossy(&attr.value))
+                        {
                             line_value = Some(val);
                         }
                     }
@@ -9125,17 +9225,7 @@ impl DocumentParser {
             }
 
             if let Some(line_raw) = line_value {
-                let rule = spacing.line_rule.as_deref().unwrap_or("auto");
-                let converted = match rule {
-                    "atLeast" => line_raw / 20.0,
-                    "exact" => line_raw / 20.0,
-                    "exactly" => line_raw / 20.0,
-                    _ => line_raw / 240.0,
-                };
-                spacing.line = Some(converted);
-                if spacing.line_rule.is_none() {
-                    spacing.line_rule = Some("auto".to_string());
-                }
+                spacing.set_line_units(line_raw);
                 updated = true;
             }
 
@@ -9404,6 +9494,16 @@ impl DocumentParser {
         let value = Self::parse_on_off_attr(attributes);
         let paragraph_props = props.get_or_insert_with(ParagraphProperties::default);
         paragraph_props.suppress_auto_hyphens = Some(value);
+    }
+
+    fn apply_paragraph_div_id(attributes: Attributes<'_>, props: &mut Option<ParagraphProperties>) {
+        for attribute in attributes.flatten() {
+            if attribute.key.as_ref() == b"w:val" {
+                props
+                    .get_or_insert_with(ParagraphProperties::default)
+                    .div_id = Some(String::from_utf8_lossy(&attribute.value).into());
+            }
+        }
     }
 
     /// Applies `w:contextualSpacing` (ECMA-376 Part 1 §17.3.1.9). The toggle
@@ -10093,6 +10193,7 @@ impl DocumentParser {
                     is_instruction_operand,
                     operand_result: String::new(),
                     saved_instruction: Some(String::new()),
+                    instruction_formats: Vec::new(),
                     word_mac_body_result: None,
                     paragraph_run_start: None,
                     sequence_result_run: None,
@@ -10117,7 +10218,10 @@ impl DocumentParser {
                         toc_entry_fields.push(entry);
                     }
                     if let Some(kind) = Self::parse_field_instruction(&instr) {
-                        active_fields[pos].kind = Some(kind.with_lock(active_fields[pos].locked));
+                        let field = &mut active_fields[pos];
+                        let kind =
+                            with_eq_argument_formats(kind, &instr, &field.instruction_formats);
+                        field.kind = Some(kind.with_lock(field.locked));
                     } else if field_instruction_is_toc(&instr) {
                         // `TOC` is not pushed as an active field: its result is
                         // generated body content (headings + PAGEREF page
@@ -10146,6 +10250,9 @@ impl DocumentParser {
                         // resolving nested operands or retaining a zero-width
                         // semantic closing run.
                         field.kind = Self::parse_field_instruction(&instr)
+                            .map(|kind| {
+                                with_eq_argument_formats(kind, &instr, &field.instruction_formats)
+                            })
                             .map(|kind| kind.with_lock(field.locked));
                     }
                     if !field.is_instruction_operand && field.kind.is_some() {
@@ -10218,6 +10325,7 @@ impl DocumentParser {
                         is_instruction_operand,
                         operand_result: String::new(),
                         saved_instruction: None,
+                        instruction_formats: Vec::new(),
                         word_mac_body_result: None,
                         paragraph_run_start: Some(paragraph_run_start),
                         sequence_result_run: None,
@@ -11047,6 +11155,7 @@ impl DocumentParser {
             "GOTOBUTTON" => Self::parse_gotobutton_field(&raw_tokens, name_idx),
             "EQ" => parse_eq_ruby_field(normalized)
                 .or_else(|| parse_eq_enclosed_field(normalized))
+                .or_else(|| parse_eq_overstrike_field(normalized))
                 .or_else(|| {
                     parse_eq_distributed_field(normalized)
                         .map(|(text, guide)| RunFieldKind::EqDistributed { text, guide })
@@ -11841,7 +11950,78 @@ fn parse_eq_enclosed_field(instr: &str) -> Option<RunFieldKind> {
     } else {
         return None;
     };
-    Some(RunFieldKind::EqEnclosed { text, enclosure })
+    Some(RunFieldKind::EqEnclosed {
+        text,
+        enclosure,
+        formats: None,
+    })
+}
+
+/// Gives an enclosure field the formatting of the runs that spell its
+/// arguments. `formats` holds the offset in `instr` at which each run starts.
+fn with_eq_argument_formats(
+    mut kind: RunFieldKind,
+    instr: &str,
+    formats: &[(usize, crate::document::EqArgumentFormat)],
+) -> RunFieldKind {
+    if let RunFieldKind::EqEnclosed {
+        text,
+        enclosure,
+        formats: resolved,
+    } = &mut kind
+    {
+        let arguments = instr.find('(').map_or(0, |open| open + 1);
+        let format = |argument: &str| {
+            let at = arguments + instr[arguments..].find(argument)?;
+            formats
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= at)
+                .map(|(_, format)| format.clone())
+        };
+        if let (Some(text), Some(enclosure)) = (format(text), format(enclosure)) {
+            *resolved = Some(Box::new(crate::document::EqEnclosedFormats {
+                text,
+                enclosure,
+            }));
+        }
+    }
+    kind
+}
+
+/// Extracts an `EQ` overstrike of two plain strings:
+/// `EQ \o[\al|\ac|\ar|\ad](text,over)` (ECMA-376 §17.16.5.22). A blank second
+/// string of a distributed one is its guide ([`parse_eq_distributed_field`]).
+fn parse_eq_overstrike_field(instr: &str) -> Option<RunFieldKind> {
+    let (name, rest) = instr.trim().split_once(char::is_whitespace)?;
+    if !name.eq_ignore_ascii_case("EQ") {
+        return None;
+    }
+    let (switches, args) = rest.split_once('(')?;
+    let align = match switches.trim().to_ascii_lowercase().as_str() {
+        "\\o" | "\\o\\ac" => EqOverstrikeAlign::Center,
+        "\\o\\al" => EqOverstrikeAlign::Left,
+        "\\o\\ar" => EqOverstrikeAlign::Right,
+        "\\o\\ad" => EqOverstrikeAlign::Distribute,
+        _ => return None,
+    };
+    let (text, over) = args.trim_end().strip_suffix(')')?.split_once(',')?;
+    if [text, over]
+        .iter()
+        .any(|arg| arg.contains(['(', ')', ',', '\\', '"']))
+    {
+        return None;
+    }
+    let (text, over) = (
+        clean_eq_distributed_arg(text),
+        clean_eq_distributed_arg(over),
+    );
+    let over_is_guide = align == EqOverstrikeAlign::Distribute && over.trim().is_empty();
+    (!text.is_empty() && !over.is_empty() && !over_is_guide).then_some(RunFieldKind::EqOverstrike {
+        text,
+        over,
+        align,
+    })
 }
 
 fn find_matching_field_paren(text: &str) -> Option<usize> {
@@ -11864,7 +12044,8 @@ fn split_eq_distributed_args(args: &str) -> Option<(String, String)> {
             ',' if !in_quote => {
                 let text = clean_eq_distributed_arg(&args[..idx]);
                 let guide = clean_eq_distributed_arg(&args[idx + ch.len_utf8()..]);
-                if text.is_empty() || guide.is_empty() {
+                // Without a guide the text keeps its own width.
+                if text.is_empty() {
                     return None;
                 }
                 return Some((text, guide));
@@ -11876,7 +12057,8 @@ fn split_eq_distributed_args(args: &str) -> Option<(String, String)> {
 }
 
 fn clean_eq_distributed_arg(arg: &str) -> String {
-    let trimmed = arg.trim();
+    // The guide is usually a row of ideographic spaces.
+    let trimmed = arg.trim_ascii();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         trimmed[1..trimmed.len() - 1].to_string()
     } else {
@@ -14531,6 +14713,23 @@ mod tests {
         assert_eq!(mirror_of(0), Some(true));
         assert_eq!(mirror_of(1), Some(false));
         assert_eq!(mirror_of(2), None);
+    }
+
+    // Word for Mac 16.118: 100.9 twips before a paragraph set it as 100 do.
+    #[test]
+    fn direct_paragraph_lengths_drop_the_fraction_of_a_twip() {
+        let document = parse_document_from_body(
+            r#"<w:p><w:pPr><w:spacing w:before="100.9" w:after="60.9"/><w:ind w:left="220.9" w:firstLine="40.9"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>"#,
+        );
+        let body = document.body.expect("body");
+        let BodyElement::Paragraph(paragraph) = &body.elements[0] else {
+            panic!("expected paragraph");
+        };
+        let props = paragraph.properties.as_ref().unwrap();
+        let spacing = props.spacing.as_ref().unwrap();
+        assert_eq!((spacing.before, spacing.after), (Some(5.0), Some(3.0)));
+        let indent = props.indent.as_ref().unwrap();
+        assert_eq!((indent.left, indent.first_line), (Some(11.0), Some(2.0)));
     }
 
     #[test]
@@ -18556,6 +18755,19 @@ mod tests {
                 "{vert}"
             );
         }
+        // Without `a:ln` only a style's line reference draws an outline.
+        let line_ref = |idx: u8| {
+            drawing(&format!(
+                r#"<wps:style><a:lnRef idx="{idx}"/></wps:style><wps:bodyPr/>"#
+            ))
+        };
+        for (body, outline) in [
+            (drawing("<wps:bodyPr/>"), TextBoxBorderStyle::None),
+            (line_ref(0), TextBoxBorderStyle::None),
+            (line_ref(1), TextBoxBorderStyle::Solid),
+        ] {
+            assert_eq!(first_text_box(&body).border.style, outline, "{body}");
+        }
         // A shape without a text story has no text to fit.
         let shape = drawing("<wps:bodyPr><a:spAutoFit/></wps:bodyPr>").replace(
             "<wps:txbx><w:txbxContent><w:p><w:r><w:t>Fit</w:t></w:r></w:p></w:txbxContent></wps:txbx>",
@@ -18820,6 +19032,20 @@ mod tests {
             .as_ref()
             .and_then(|p| p.border.as_ref())
             .is_some_and(BorderEdge::is_visible));
+    }
+
+    #[test]
+    fn page_lengths_drop_the_fraction_of_a_twip() {
+        let settings = parse_document_from_body(
+            r#"<w:sectPr><w:pgSz w:w="12000.9" w:h="16000.9"/><w:pgMar w:left="1440.9"/></w:sectPr>"#,
+        )
+        .page_settings
+        .expect("page settings");
+        assert_eq!(
+            (settings.width, settings.height),
+            (Some(600.0), Some(800.0))
+        );
+        assert_eq!(settings.margin_left, Some(72.0));
     }
 
     #[test]
@@ -20491,6 +20717,44 @@ mod tests {
     }
 
     #[test]
+    fn field_results_are_marked_only_on_request() {
+        let mark = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        let run = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+        let xml = format!(
+            r#"{DOC_PREFIX}<w:p>{}{}<w:r><w:instrText> TOC \o </w:instrText></w:r>{}{}</w:p><w:p>{}</w:p><w:p>{}{}{}</w:p><w:p><w:hyperlink w:anchor="a">{}</w:hyperlink><w:fldSimple w:instr=" QUOTE x ">{}</w:fldSimple>{}</w:p>{DOC_SUFFIX}"#,
+            run("before"),
+            mark("begin"),
+            mark("separate"),
+            run("first"),
+            run("middle"),
+            run("last"),
+            mark("end"),
+            run("after"),
+            run("link"),
+            run("simple"),
+            run("plain"),
+        );
+        let marked = |parser: DocumentParser| -> Vec<String> {
+            let document = parser.parse_document_xml(&xml).unwrap();
+            document
+                .body
+                .unwrap()
+                .elements
+                .iter()
+                .filter_map(BodyElement::as_paragraph)
+                .flat_map(|paragraph| &paragraph.runs)
+                .filter(|run| run.is_in_field_result() && !run.cached_display_text().is_empty())
+                .map(|run| run.cached_display_text().to_string())
+                .collect()
+        };
+        assert_eq!(
+            marked(DocumentParser::new().marking_field_results(true)),
+            ["first", "middle", "last", "link", "simple"]
+        );
+        assert!(marked(DocumentParser::new()).is_empty());
+    }
+
+    #[test]
     fn empty_toc_entry_does_not_close_the_enclosing_simple_field() {
         let doc = parse_document_from_body(
             r#"<w:p><w:fldSimple w:instr=" IF 1 = 1 &quot;live&quot; &quot;other&quot; "><w:fldSimple w:instr=" TC &quot;entry&quot; "/><w:r><w:t>saved</w:t></w:r></w:fldSimple></w:p>"#,
@@ -21942,7 +22206,10 @@ mod tests {
 
     #[test]
     fn rejects_excessive_text_box_nesting_before_recursing() {
-        let parser = DocumentParser { text_box_depth: 64 };
+        let parser = DocumentParser {
+            text_box_depth: 64,
+            ..DocumentParser::new()
+        };
         let error = parser
             .parse_text_box_content("")
             .expect_err("depth limit must reject nested text boxes");
@@ -23651,6 +23918,90 @@ mod tests {
     }
 
     #[test]
+    fn eq_distributed_guide_keeps_ideographic_spaces_and_may_be_blank() {
+        for (instruction, guide) in [
+            (r"eq \o\ad(契約,　　　)", "　　　"),
+            (r"eq \o\ad(契約,  )", ""),
+        ] {
+            assert_eq!(
+                parse_eq_distributed_field(instruction),
+                Some(("契約".to_string(), guide.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_eq_distributed_text_without_a_guide() {
+        let field = |instruction: &str| {
+            let body = format!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>{instruction}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+            );
+            parse_document_from_body(&body)
+                .body
+                .as_ref()
+                .and_then(|body| body.elements.first())
+                .and_then(BodyElement::as_paragraph)
+                .and_then(|paragraph| paragraph.runs.iter().find_map(|run| run.field.clone()))
+                .map(|field| field.kind)
+        };
+        assert_eq!(
+            field(r"eq \o\ad(あああ,)"),
+            Some(RunFieldKind::EqDistributed {
+                text: "あああ".to_string(),
+                guide: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn eq_overstrike_of_two_plain_strings_keeps_both() {
+        let overstrike = |align| {
+            Some(RunFieldKind::EqOverstrike {
+                text: "あい".into(),
+                over: "AB".into(),
+                align,
+            })
+        };
+        for (instruction, expected) in [
+            (
+                r"eq \o\ad(あい,AB)",
+                overstrike(EqOverstrikeAlign::Distribute),
+            ),
+            (r"EQ \o\al(あい, AB )", overstrike(EqOverstrikeAlign::Left)),
+            (r"EQ \o\ac(あい,AB)", overstrike(EqOverstrikeAlign::Center)),
+            (r"EQ \o\ar(あい,AB)", overstrike(EqOverstrikeAlign::Right)),
+            (r"EQ \o(あい,AB)", overstrike(EqOverstrikeAlign::Center)),
+            (r"EQ \o\ad(あい,　　　)", None),
+            (r"EQ \o\ac(あい,)", None),
+            (r"EQ \o\ac(あい,AB,C)", None),
+            (r"EQ \o\ac(あい,\s\up5(AB))", None),
+            (r"EQ \f(あい,AB)", None),
+        ] {
+            assert_eq!(
+                parse_eq_overstrike_field(instruction),
+                expected,
+                "{instruction}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_line_spacing_is_an_exact_height() {
+        for rule in ["", r#" w:lineRule="auto""#, r#" w:lineRule="atLeast""#] {
+            let doc = parse_document_from_body(&format!(
+                r#"<w:p><w:pPr><w:spacing w:line="-362"{rule}/></w:pPr></w:p>"#
+            ));
+            let spacing = doc.body.as_ref().unwrap().elements[0]
+                .as_paragraph()
+                .and_then(|paragraph| paragraph.properties.as_ref())
+                .and_then(|properties| properties.spacing.clone())
+                .expect("spacing");
+            assert_eq!(spacing.line_rule.as_deref(), Some("exact"), "{rule}");
+            assert_eq!(spacing.line, Some(18.1), "{rule}");
+        }
+    }
+
+    #[test]
     fn parses_eq_overstrike_ruby_field() {
         // Older Word documents carry ruby as an `EQ` field (§17.16.5.22): the
         // guide raised by `\s\up` over the base inside an `\o` overstrike,
@@ -23694,17 +24045,57 @@ mod tests {
             parse_eq_enclosed_field(r"EQ \o\ac(○,秘)"),
             Some(RunFieldKind::EqEnclosed {
                 text: "秘".into(),
-                enclosure: "○".into()
+                enclosure: "○".into(),
+                formats: None,
             })
         );
         assert_eq!(
             parse_eq_enclosed_field(r"eq \o(株,□)"),
             Some(RunFieldKind::EqEnclosed {
                 text: "株".into(),
-                enclosure: "□".into()
+                enclosure: "□".into(),
+                formats: None,
             })
         );
         assert_eq!(parse_eq_enclosed_field(r#"EQ \o\ad("契約","　　")"#), None);
+    }
+
+    #[test]
+    fn eq_enclosure_keeps_the_formatting_of_its_arguments() {
+        let run = |props: &str, code: &str| {
+            format!(r#"<w:r><w:rPr>{props}</w:rPr><w:instrText>{code}</w:instrText></w:r>"#)
+        };
+        let code = [
+            run("", r"eq \o\ac("),
+            run(r#"<w:position w:val="-4"/><w:sz w:val="31"/>"#, "○"),
+            run("", ","),
+            run(r#"<w:sz w:val="21"/>"#, "秘"),
+            run("", ")"),
+        ]
+        .concat();
+        let separate = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+        for separate in ["", separate] {
+            let document = parse_document_from_body(&format!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>{code}{separate}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+            ));
+            let formats = document
+                .body
+                .as_ref()
+                .and_then(|body| body.elements.first())
+                .and_then(BodyElement::as_paragraph)
+                .unwrap()
+                .runs
+                .iter()
+                .find_map(|run| match &run.field.as_ref()?.kind {
+                    RunFieldKind::EqEnclosed { formats, .. } => formats.clone(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(formats.enclosure.size, Some(31));
+            assert_eq!(formats.enclosure.position, Some(-4));
+            assert_eq!(formats.text.size, Some(21));
+            assert_eq!(formats.text.position, None);
+        }
     }
 
     #[test]

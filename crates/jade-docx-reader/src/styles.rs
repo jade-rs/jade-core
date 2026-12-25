@@ -66,6 +66,9 @@ pub struct StylesPart {
     /// (indent / spacing / alignment). Applied below every named style.
     #[serde(skip_serializing_if = "Option::is_none")]
     doc_default_paragraph_properties: Option<ParagraphProperties>,
+    /// Numbering instances' levels that have no `w:ind`.
+    #[serde(skip)]
+    levels_without_indent: HashSet<(String, u32)>,
     /// Ids of the paragraph styles named `Normal`, in document order.
     #[serde(skip)]
     normal_named_paragraph_styles: Vec<String>,
@@ -139,6 +142,7 @@ impl PartialEq for StylesPart {
             table_style_order,
             doc_default_run_properties,
             doc_default_paragraph_properties,
+            levels_without_indent,
             normal_named_paragraph_styles,
         } = self;
         *paragraph_styles == other.paragraph_styles
@@ -150,6 +154,7 @@ impl PartialEq for StylesPart {
             && *table_style_order == other.table_style_order
             && *doc_default_run_properties == other.doc_default_run_properties
             && *doc_default_paragraph_properties == other.doc_default_paragraph_properties
+            && *levels_without_indent == other.levels_without_indent
             && *normal_named_paragraph_styles == other.normal_named_paragraph_styles
     }
 }
@@ -571,6 +576,69 @@ impl StylesPart {
         None
     }
 
+    /// Whether the list level `numbering` names sets an indent.
+    pub fn numbering_sets_indent(&self, numbering: &Numbering) -> bool {
+        numbering.id.as_ref().is_none_or(|id| {
+            !self
+                .levels_without_indent
+                .contains(&(id.clone(), numbering.level.unwrap_or(0)))
+        })
+    }
+
+    /// The indent of the list level a style numbers its paragraphs with
+    /// replaces the one the style inherits: Word for Mac 16.118 sets a style
+    /// with `w:numPr`, based on one with a `w:left`, at the level's
+    /// `w:left`. An indent the style or one based on it sets stays.
+    pub fn drop_indent_the_style_numbering_replaces(&self, style_id: &str, indent: &mut Indent) {
+        if self
+            .resolve_numbering(style_id)
+            .is_none_or(|numbering| !self.numbering_sets_indent(&numbering))
+        {
+            return;
+        }
+        let (mut left, mut first_line) = (false, false);
+        let mut current = Some(self.paragraph_style_or_default(style_id));
+        for _ in 0..self.paragraph_styles.len() {
+            let Some(style) = current.and_then(|id| self.paragraph_styles.get(id)) else {
+                return;
+            };
+            if let Some(own) = style
+                .paragraph_properties
+                .as_ref()
+                .and_then(|props| props.indent.as_ref())
+            {
+                left |= own.left.is_some()
+                    || own.start.is_some()
+                    || own.left_chars.is_some()
+                    || own.start_chars.is_some();
+                first_line |= own.first_line.is_some()
+                    || own.hanging.is_some()
+                    || own.first_line_chars.is_some()
+                    || own.hanging_chars.is_some();
+            }
+            if style
+                .numbering
+                .as_ref()
+                .is_some_and(|numbering| numbering.id.is_some() || numbering.level.is_some())
+            {
+                break;
+            }
+            current = style.based_on.as_deref();
+        }
+        if !left {
+            indent.left = None;
+            indent.start = None;
+            indent.left_chars = None;
+            indent.start_chars = None;
+        }
+        if !first_line {
+            indent.first_line = None;
+            indent.hanging = None;
+            indent.first_line_chars = None;
+            indent.hanging_chars = None;
+        }
+    }
+
     /// `style_id` when the document defines it as a paragraph style, else
     /// the default paragraph style: a `w:pStyle` naming a style that does
     /// not exist formats the paragraph with the default paragraph style
@@ -872,18 +940,14 @@ impl StylesPart {
         has_any.then_some(resolved)
     }
 
-    /// The document default of a toggle property is no level of its own for
-    /// Windows Word: a style that repeats it changes nothing, and one that
+    /// The document default of a toggle property is no level of its own: a style that repeats it changes nothing, and one that
     /// differs from it switches the text. [`merge_style_run_properties`] has
     /// just switched `resolved` by every toggle `style` turns on, so switch it
     /// once more for each toggle the defaults turn on.
     #[inline]
     fn keep_default_toggles(&self, resolved: &mut RunProperties, style: &RunProperties) {
         if let Some(defaults) = self.doc_default_run_properties() {
-            if run_toggles_any_on(defaults)
-                && crate::word_platform::word_layout_platform()
-                    == crate::word_platform::WordLayoutPlatform::Windows
-            {
+            if run_toggles_any_on(defaults) {
                 switch_default_toggles(resolved, style, defaults);
             }
         }
@@ -947,15 +1011,8 @@ impl StylesPart {
             return None;
         }
 
-        // Windows Word takes a toggle property from the nearest style of the
-        // chain that sets it: a bold style based on a bold one is bold.
-        let merge = if crate::word_platform::word_layout_platform()
-            == crate::word_platform::WordLayoutPlatform::Windows
-        {
-            merge_run_properties_override
-        } else {
-            merge_style_run_properties
-        };
+        // Word takes a toggle property from the nearest style of the chain
+        // that sets it: a bold style based on a bold one is bold.
         let mut resolved = RunProperties::default();
         let mut has_any = false;
         for style in overflow_chain
@@ -965,7 +1022,7 @@ impl StylesPart {
             .chain(inline_chain[..inline_len].iter().rev().flatten().copied())
         {
             if let Some(run_props) = style.run_properties.as_ref() {
-                merge(&mut resolved, run_props);
+                merge_run_properties_override(&mut resolved, run_props);
                 has_any = true;
             }
         }
@@ -1067,6 +1124,10 @@ impl StylesPart {
                                 .find(|level| level.ilvl == index)
                         })
                 }) {
+                    if level.indent.is_none() {
+                        self.levels_without_indent
+                            .insert((instance.id.clone(), level.ilvl));
+                    }
                     if let Some(style_id) = &level.paragraph_style {
                         let style_entry = self
                             .paragraph_styles
@@ -2942,14 +3003,25 @@ fn parse_on_off_attr(element: &BytesStart, key: &[u8]) -> bool {
 }
 
 fn parse_font_size(element: &BytesStart) -> Option<f32> {
-    for attr in element.attributes().flatten() {
-        if attr.key.as_ref() == b"w:val" {
-            if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
-                return Some(value / 2.0);
-            }
-        }
+    parse_half_points(&attr_value(element, b"w:val")?)
+}
+
+/// `w:sz` and `w:szCs` in points. Some producers write a fraction of a half
+/// point, which Word drops: it sets `21.12` at 10.5pt and `37.92` at 18.5pt.
+pub(crate) fn parse_half_points(value: &str) -> Option<f32> {
+    value.parse::<f32>().ok().map(|size| size.trunc() / 2.0)
+}
+
+/// A length in twips. Word for Mac 16.118 drops the fraction some producers
+/// write, as it does in a font size.
+pub(crate) fn parse_twips(value: &str) -> Option<f32> {
+    let twips = value.parse::<f32>().ok()?;
+    // Nearly every length is a whole number, which `trunc`, a library call on
+    // x86-64, need not see.
+    if twips as i32 as f32 == twips {
+        return Some(twips);
     }
-    None
+    Some(twips.trunc())
 }
 
 fn parse_indent_definition(element: &BytesStart) -> Option<Indent> {
@@ -2959,37 +3031,37 @@ fn parse_indent_definition(element: &BytesStart) -> Option<Indent> {
     for attr in element.attributes().flatten() {
         match attr.key.as_ref() {
             b"w:left" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.left = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:right" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.right = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:start" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.start = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:end" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.end = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:firstLine" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.first_line = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:hanging" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     indent.hanging = Some(value / 20.0);
                     updated = true;
                 }
@@ -3046,13 +3118,13 @@ fn parse_spacing_definition(element: &BytesStart) -> Option<Spacing> {
     for attr in element.attributes().flatten() {
         match attr.key.as_ref() {
             b"w:before" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     spacing.before = Some(value / 20.0);
                     updated = true;
                 }
             }
             b"w:after" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     spacing.after = Some(value / 20.0);
                     updated = true;
                 }
@@ -3070,7 +3142,7 @@ fn parse_spacing_definition(element: &BytesStart) -> Option<Spacing> {
                 }
             }
             b"w:line" => {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = parse_twips(&String::from_utf8_lossy(&attr.value)) {
                     line_raw = Some(value);
                 }
             }
@@ -3097,14 +3169,7 @@ fn parse_spacing_definition(element: &BytesStart) -> Option<Spacing> {
     }
 
     if let Some(raw) = line_raw {
-        let rule = spacing.line_rule.as_deref().unwrap_or("auto");
-        spacing.line = Some(match rule {
-            "atLeast" | "exact" | "exactly" => raw / 20.0,
-            _ => raw / 240.0,
-        });
-        if spacing.line_rule.is_none() {
-            spacing.line_rule = Some("auto".to_string());
-        }
+        spacing.set_line_units(raw);
         updated = true;
     }
 
@@ -3523,11 +3588,21 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end_chars.is_some() {
         target.end_chars = source.end_chars;
     }
+    // Word for Mac 16.118 takes the character units as one property as well: a
+    // style with `w:firstLineChars` drops the `w:hangingChars` it inherits.
+    let one_property = crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Mac;
     if source.first_line_chars.is_some() {
         target.first_line_chars = source.first_line_chars;
+        if one_property {
+            target.hanging_chars = None;
+        }
     }
     if source.hanging_chars.is_some() {
         target.hanging_chars = source.hanging_chars;
+        if one_property {
+            target.first_line_chars = source.first_line_chars;
+        }
     }
 }
 
@@ -4846,7 +4921,6 @@ mod tests {
     #[test]
     fn ruby_guide_character_styles_keep_chain_toggles_and_direct_overrides() {
         use crate::document::{RubyAnnotation, RubyGuideRun};
-        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
         let styles = StylesPart::from_xml(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="30"/></w:rPr></w:rPrDefault></w:docDefaults>
             <w:style w:type="character" w:styleId="Parent"><w:rPr><w:b/><w:i/><w:color w:val="FF0000"/><w:sz w:val="16"/></w:rPr></w:style>
@@ -4875,15 +4949,6 @@ mod tests {
             ..Default::default()
         };
         let original = direct.clone();
-        // Word for Mac switches the parent's bold off again; Windows Word
-        // takes the nearest style of the chain.
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        let mac = styles
-            .resolve_effective_run_properties(None, Some(&direct))
-            .unwrap();
-        set_word_layout_platform(WordLayoutPlatform::Windows);
-        let mac = mac.ruby.unwrap().guide_runs[0].properties.take().unwrap();
-        assert_eq!((mac.bold, mac.italic), (Some(false), Some(true)));
         let resolved = styles
             .resolve_effective_run_properties(None, Some(&direct))
             .unwrap();
@@ -6694,5 +6759,26 @@ mod tests {
         let part = StylesPart::from_xml(xml).expect("parse styles");
         assert_eq!(part.default_table_style_id(), None);
         assert!(part.default_table_style().is_none());
+    }
+
+    #[test]
+    fn paragraph_lengths_drop_the_fraction_of_a_twip() {
+        let element = |xml: &'static str| BytesStart::from_content(xml, xml.find(' ').unwrap());
+        let spacing =
+            parse_spacing_definition(&element("w:spacing w:before=\"100.9\" w:after=\"60.9\""))
+                .unwrap();
+        assert_eq!((spacing.before, spacing.after), (Some(5.0), Some(3.0)));
+        let indent =
+            parse_indent_definition(&element("w:ind w:left=\"220.9\" w:hanging=\"-40.9\""))
+                .unwrap();
+        assert_eq!((indent.left, indent.hanging), (Some(11.0), Some(-2.0)));
+    }
+
+    #[test]
+    fn a_font_size_drops_the_fraction_of_a_half_point() {
+        assert_eq!(super::parse_half_points("21.12"), Some(10.5));
+        assert_eq!(super::parse_half_points("37.92"), Some(18.5));
+        assert_eq!(super::parse_half_points("21"), Some(10.5));
+        assert_eq!(super::parse_half_points("x"), None);
     }
 }

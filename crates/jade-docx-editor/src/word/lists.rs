@@ -199,7 +199,7 @@ impl ListLevel {
             start: lvl
                 .child_val("w:start")
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(1),
+                .unwrap_or_else(crate::numbering::omitted_level_start),
             alignment: lvl.child_val("w:lvlJc").unwrap_or_else(|| "left".into()),
             indent: points("w:left")
                 .or_else(|| points("w:start"))

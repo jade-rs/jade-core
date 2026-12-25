@@ -29,6 +29,25 @@ pub fn format_number_value(format: &str, value: u32, language: Option<&str>) -> 
     jade_number_format::format_number_value(format, value, language)
 }
 
+/// The list label Word for Mac 16.118 writes for zero where it is not the
+/// format's ordinary decimal fallback.
+fn mac_word_zero_label(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "lowerLetter" | "upperLetter" | "lowerRoman" | "upperRoman" | "chicago" => "",
+        "japaneseCounting"
+        | "japaneseDigitalTenThousand"
+        | "japaneseLegal"
+        | "ideographDigital"
+        | "chineseCountingThousand" => "〇",
+        "chineseCounting" => "○",
+        "koreanDigital" | "koreanCounting" => "영",
+        "ordinal" => "0th",
+        "cardinalText" => "Zero",
+        "ordinalText" => "Zeroth",
+        _ => return None,
+    })
+}
+
 type ParseResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Parsed representation of `word/numbering.xml`. Stores abstract numbering
@@ -104,7 +123,22 @@ pub struct NumberingLevel {
     pub is_legal: bool,
 }
 
+/// The number a level without `w:start` begins at: 0 on Word for Mac, as
+/// ECMA-376 Part 1 §17.9.25 has it. Word for Windows is not measured and keeps
+/// counting from one.
+pub fn omitted_level_start() -> u32 {
+    let mac = crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Mac;
+    u32::from(!mac)
+}
+
 impl NumberingLevel {
+    fn first_value(&self) -> Option<u32> {
+        // `None` lets a counter that has not started begin at one.
+        self.start
+            .or_else(|| Some(omitted_level_start()).filter(|start| *start == 0))
+    }
+
     fn valid_restart(&self) -> Option<u32> {
         self.restart
             .filter(|restart| *restart <= self.ilvl && *restart <= 7)
@@ -181,7 +215,59 @@ impl NumberingPart {
     pub fn from_xml(xml: &str) -> ParseResult<Self> {
         let mut part = Self::new();
         part.parse(xml)?;
+        // A linked definition has no levels, so few parts need the search.
+        if part
+            .abstract_nums
+            .values()
+            .any(|definition| definition.levels.is_empty())
+        {
+            part.resolve_list_style_links(xml);
+        }
         Ok(part)
+    }
+
+    /// An abstract definition with a `w:numStyleLink` has no levels of its own:
+    /// it takes those of the definition the list style names (`w:styleLink`).
+    fn resolve_list_style_links(&mut self, xml: &str) {
+        if !xml.contains("numStyleLink") {
+            return;
+        }
+        let mut reader = Reader::from_str(xml);
+        let mut current = None;
+        let (mut links, mut definitions) = (Vec::new(), HashMap::new());
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                    b"w:abstractNum" => {
+                        current = attr_value(e, b"w:abstractNumId").map(|id| id.into_owned());
+                    }
+                    name @ (b"w:numStyleLink" | b"w:styleLink") => {
+                        let style = attr_value(e, b"w:val").map(|style| style.into_owned());
+                        if let (Some(id), Some(style)) = (current.clone(), style) {
+                            if name == b"w:numStyleLink" {
+                                links.push((id, style));
+                            } else {
+                                definitions.insert(style, id);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        for (id, style) in links {
+            let levels = definitions
+                .get(&style)
+                .and_then(|definition| self.abstract_nums.get(definition))
+                .map(|definition| definition.levels.clone());
+            if let (Some(levels), Some(linked)) = (levels, self.abstract_nums.get_mut(&id)) {
+                if linked.levels.is_empty() {
+                    linked.levels = levels;
+                }
+            }
+        }
     }
 
     /// The `w:numPicBullet`s of a numbering part.
@@ -484,14 +570,15 @@ impl NumberingPart {
                             first_line: None,
                         });
 
-                        let [left, hanging, first_line] =
-                            attr_values(e, [b"w:left", b"w:hanging", b"w:firstLine"]);
+                        let [left, start, hanging, first_line] =
+                            attr_values(e, [b"w:left", b"w:start", b"w:hanging", b"w:firstLine"]);
                         for (value, side) in [
-                            (left, &mut indent.left),
+                            (left.or(start), &mut indent.left),
                             (hanging, &mut indent.hanging),
                             (first_line, &mut indent.first_line),
                         ] {
-                            if let Some(parsed) = value.and_then(|value| value.parse::<f32>().ok())
+                            if let Some(parsed) =
+                                value.and_then(|value| crate::styles::parse_twips(&value))
                             {
                                 *side = Some(parsed / 20.0);
                             }
@@ -629,12 +716,12 @@ impl NumberingPart {
                 if *in_level_run_props {
                     if let Some(level) = current_level.as_mut() {
                         if let Some(val) = attr_value(e, b"w:val") {
-                            if let Ok(parsed) = val.parse::<f32>() {
+                            if let Some(size) = crate::styles::parse_half_points(&val) {
                                 let props = ensure_run_props(level);
                                 if e.name().as_ref() == b"w:szCs" {
-                                    props.font_size_complex = Some(parsed / 2.0);
+                                    props.font_size_complex = Some(size);
                                 } else {
-                                    props.font_size = Some(parsed / 2.0);
+                                    props.font_size = Some(size);
                                 }
                             }
                         }
@@ -1081,7 +1168,7 @@ impl NumberingPart {
             }
         }
         self.abstract_level_info(num_id, level)
-            .and_then(|level| level.start)
+            .and_then(NumberingLevel::first_value)
     }
 
     fn abstract_level_info(&self, num_id: &str, level: u32) -> Option<&NumberingLevel> {
@@ -1260,23 +1347,29 @@ impl NumberingPart {
             .and_then(|info| info.num_fmt.as_deref())
             .unwrap_or("decimal");
 
-        // Decimal formats represent zero directly. Preserve the existing
-        // one-based fallback for alphabetic and other numbering systems.
-        let value = if matches!(
-            format,
-            "decimal"
-                | "decimalHalfWidth"
-                | "decimalFullWidth"
-                | "decimalFullWidth2"
-                | "decimalZero"
-        ) {
+        let windows = crate::word_platform::word_layout_platform()
+            == crate::word_platform::WordLayoutPlatform::Windows;
+        if value == 0 && !windows {
+            if let Some(zero) = mac_word_zero_label(format) {
+                return zero.to_owned();
+            }
+        }
+        // Decimal formats represent zero directly. Word for Windows is not
+        // measured for the others, which count from one there.
+        let value = if !windows
+            || matches!(
+                format,
+                "decimal"
+                    | "decimalHalfWidth"
+                    | "decimalFullWidth"
+                    | "decimalFullWidth2"
+                    | "decimalZero"
+            ) {
             value
         } else {
             value.max(1)
         };
         let language = level_info.and_then(|info| info.language.as_deref());
-        let windows = crate::word_platform::word_layout_platform()
-            == crate::word_platform::WordLayoutPlatform::Windows;
         let worded = matches!(format, "ordinal" | "cardinalText" | "ordinalText");
         // Word for Windows takes the language from the paragraph mark and
         // ignores the level's. Callers that know no paragraph keep the level's.
@@ -1603,7 +1696,9 @@ impl NumberingCounter {
                 // numbers it, and a label that names it shows the shared list.
                 if level_override.is_none_or(|value| value.start.is_none()) {
                     concrete[index] = Some(shared[index].unwrap_or_else(|| {
-                        abstract_level.and_then(|level| level.start).unwrap_or(1)
+                        abstract_level
+                            .and_then(NumberingLevel::first_value)
+                            .unwrap_or(1)
                     }));
                     shared[index] = concrete[index];
                 }
@@ -1695,7 +1790,7 @@ impl NumberingCounter {
                     match numbering {
                         Some(part) if shared.is_none() => part
                             .abstract_level_info(num_id, level)
-                            .and_then(|level| level.start),
+                            .and_then(NumberingLevel::first_value),
                         _ => start,
                     },
                 ),
@@ -2465,7 +2560,7 @@ mod tests {
         let state = counter.state_for("a", "0");
         counter.initialize_ancestor_levels(Some(&numbering), "a", 2);
         assert!(counter.matches_state("a", "0", &state));
-        // Word for Windows 16.0.19127 and Word for Mac 16.114: the overridden
+        // Word for Windows 16.0.19127 and Word for Mac 16.118: the overridden
         // level stays unused until the num numbers it, and then starts at the
         // override.
         use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
@@ -3147,6 +3242,76 @@ mod tests {
         assert_eq!(number("21", 2), "1");
     }
 
+    /// Word for Mac 16.118 numbers such a list 0, 1, 2; a Roman 0 is empty.
+    #[test]
+    fn a_level_without_a_start_counts_from_zero() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%2."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let mut counter = NumberingCounter::new();
+        let mut label = |level: u32| {
+            counter.increment_with(
+                Some(&part),
+                "1",
+                "0",
+                level,
+                part.start_value("1", level),
+                part.has_start_override("1", level),
+            );
+            part.format_number("1", level, &counter)
+        };
+        assert_eq!(
+            [label(0), label(0), label(1), label(1)],
+            ["0.", "1.", ".", "I."]
+        );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut counter = NumberingCounter::new();
+        let mut label = |level: u32| {
+            counter.increment_with(
+                Some(&part),
+                "1",
+                "0",
+                level,
+                part.start_value("1", level),
+                part.has_start_override("1", level),
+            );
+            part.format_number("1", level, &counter)
+        };
+        assert_eq!(
+            [label(0), label(0), label(1), label(1)],
+            ["1.", "2.", "I.", "II."]
+        );
+    }
+
+    #[test]
+    fn mac_word_writes_zero_by_the_number_format() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (format, zero) in [
+            ("upperLetter", ""),
+            ("aiueoFullWidth", "0"),
+            ("japaneseCounting", "〇"),
+            ("chineseCounting", "○"),
+            ("koreanDigital", "영"),
+            ("ordinal", "0th"),
+            ("cardinalText", "Zero"),
+            ("numberInDash", "- 0 -"),
+            ("decimalZero", "00"),
+        ] {
+            let part = NumberingPart::from_xml(&format!(
+                r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="0"/><w:numFmt w:val="{format}"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ))
+            .unwrap();
+            let mut counter = NumberingCounter::new();
+            counter.increment_with(Some(&part), "1", "0", 0, Some(0), false);
+            assert_eq!(part.format_number("1", 0, &counter), zero, "{format}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+    }
+
     #[test]
     fn parses_escaped_numeric_attributes_and_preserves_invalid_values() {
         let xml = r#"<w:numbering xmlns:w="urn:w">
@@ -3181,6 +3346,32 @@ mod tests {
         assert_eq!(fonts.ascii.as_deref(), Some("A&B"));
         assert_eq!(fonts.east_asia.as_deref(), Some("&unknown;"));
         assert_eq!(part.numbering_instances["1"].overrides[&0].start, Some(0));
+    }
+
+    #[test]
+    fn a_list_style_link_takes_the_levels_of_the_linked_definition() {
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Alpha"/></w:abstractNum>
+            <w:abstractNum w:abstractNumId="1"><w:styleLink w:val="Alpha"/>
+            <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1)"/><w:pPr><w:ind w:left="960" w:hanging="960"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let level = part.get_level_info("2", 0).unwrap();
+        assert_eq!(level.lvl_text.as_deref(), Some("%1)"));
+        assert_eq!(level.indent.as_ref().unwrap().left, Some(48.0));
+    }
+
+    #[test]
+    fn reads_the_start_indent_of_a_level() {
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0"><w:pPr><w:ind w:start="720" w:hanging="360"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let level = part.get_level_info("1", 0).unwrap();
+        assert_eq!(level.indent.as_ref().unwrap().left, Some(36.0));
     }
 
     #[test]
@@ -3434,7 +3625,7 @@ mod tests {
             &[("1", 0), ("1", 0), ("2", 0), ("1", 0), ("2", 0)],
         );
         // Until it numbers the overridden level, its labels show the shared
-        // list there too (Word for Mac 16.114).
+        // list there too (Word for Mac 16.118).
         let unused_parent = labels(
             "%1.%2)",
             &over(2, 0, 1),
@@ -3669,7 +3860,7 @@ mod word_restart_compatibility_tests {
             ),
         ] {
             let xml = format!(
-                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:lvlText w:val="%2."/></w:lvl><w:lvl w:ilvl="2"><w:start w:val="3"/><w:lvlText w:val="%3."/>{restart}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:lvlText w:val="%2."/></w:lvl><w:lvl w:ilvl="2"><w:start w:val="3"/><w:lvlText w:val="%3."/>{restart}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
             );
             assert_eq!(
                 labels(&xml, &[(1, 2), (1, 1), (1, 2), (1, 0), (1, 2)]),
@@ -3681,7 +3872,7 @@ mod word_restart_compatibility_tests {
 
     #[test]
     fn word_ignores_start_and_restart_inside_concrete_level() {
-        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="3"/><w:lvlRestart w:val="0"/><w:lvlText w:val="%2."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:start w:val="9"/><w:lvlRestart w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%2)"/></w:lvl></w:lvlOverride></w:num></w:numbering>"#;
+        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="3"/><w:lvlRestart w:val="0"/><w:lvlText w:val="%2."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:start w:val="9"/><w:lvlRestart w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%2)"/></w:lvl></w:lvlOverride></w:num></w:numbering>"#;
         let part = NumberingPart::from_xml(xml).unwrap();
         assert_eq!(part.format_number("1", 1, &NumberingCounter::new()), "III)");
         assert_eq!(
@@ -3736,7 +3927,7 @@ mod legal_word_compatibility_tests {
             (r#"<w:isLgl w:val="off"/>"#, "III.01"),
         ] {
             let xml = format!(
-                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/>{flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/>{flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
             );
             assert_eq!(labels(&xml, &[(1, 0), (1, 1)]), ["III", expected], "{flag}");
             // Implicit ancestors use their initial value; legal decimal keeps zero.
@@ -3752,11 +3943,11 @@ mod legal_word_compatibility_tests {
             ("<w:isLgl/>", r#"<w:isLgl w:val="0"/>"#, "III.a"),
         ] {
             let xml = format!(
-                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/><w:lvlText w:val="%2"/>{abstract_flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2"/>{replacement_flag}</w:lvl></w:lvlOverride></w:num></w:numbering>"#
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2"/>{abstract_flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2"/>{replacement_flag}</w:lvl></w:lvlOverride></w:num></w:numbering>"#
             );
             assert_eq!(labels(&xml, &[(1, 0), (1, 1)]), ["III", expected]);
         }
-        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="none"/><w:lvlText w:val="%1"/><w:isLgl/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/><w:isLgl/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#;
+        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="none"/><w:lvlText w:val="%1"/><w:isLgl/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/><w:isLgl/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#;
         assert_eq!(labels(xml, &[(1, 0), (1, 1)]), ["", ".1"]);
         let xml = xml.replace(
             r#"<w:numFmt w:val="none"/>"#,

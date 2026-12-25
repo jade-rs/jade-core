@@ -2643,6 +2643,17 @@ struct MixedRunDrawing {
     unmodeled_vml: bool,
 }
 
+/// See [`WordDocument::background_header_stories`].
+// Read by the renderer, which the document core does not have.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct BackgroundHeaderStories {
+    /// Follows the header the page has.
+    pub(crate) after_header: Rc<Body>,
+    /// Stands for the header of a page that has none.
+    pub(crate) without_header: Rc<Body>,
+}
+
 // Some header/footer editing helpers are consumed only by the visual editor.
 // The headless core intentionally compiles this implementation without those
 // callers, so retain the shared methods without treating them as dead code.
@@ -2677,6 +2688,39 @@ impl WordDocument {
             Some(section) => hf_reference_for_section(document, section, role, variant),
             None => document_wide_hf_reference(document, role, variant),
         }
+    }
+
+    /// The empty paragraphs Word for Mac lays out in the header for a page
+    /// background, or `None` for a document without one.
+    pub(crate) fn background_header_stories(&self) -> Option<BackgroundHeaderStories> {
+        self.document.as_ref()?.background_color.as_ref()?;
+        let styles = self.styles_part.as_ref();
+        let story = |style_ids: &[Option<&str>]| {
+            let mut elements = style_ids
+                .iter()
+                .map(|style_id| {
+                    BodyElement::from_paragraph(Paragraph {
+                        runs: Vec::new(),
+                        properties: Some(ParagraphProperties {
+                            style: style_id.map(Into::into),
+                            ..Default::default()
+                        }),
+                        node_id: None,
+                        comment_ranges: Vec::new(),
+                        comment_markers: Vec::new(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(styles) = styles {
+                Self::apply_style_paragraph_defaults_to_elements(&mut elements, styles, false);
+            }
+            Rc::new(Body { elements })
+        };
+        let header = styles.and_then(|styles| styles.resolve_paragraph_style_id("header"));
+        Some(BackgroundHeaderStories {
+            after_header: story(&[None]),
+            without_header: story(&[header, None]),
+        })
     }
 
     fn header_footer_body_for_reference(&self, relationship_id: &str) -> Option<Rc<Body>> {
@@ -3001,6 +3045,16 @@ impl WordDocument {
             .unwrap_or_default()
     }
 
+    /// The parser for stories that are laid out under `settings`.
+    fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        DocumentParser::new().marking_field_results(
+            jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
+                &settings.compat,
+                settings.compatibility_mode,
+            ),
+        )
+    }
+
     async fn load_with_roundtrip_xml(
         data: &[u8],
         options: &Options,
@@ -3096,7 +3150,7 @@ impl WordDocument {
                 reading_theme.as_ref(),
                 &reading_settings.color_scheme_mapping,
             );
-            let parser = DocumentParser::new();
+            let parser = Self::story_parser(&reading_settings);
             // When the raw tree is needed, one tokenization feeds both the
             // layout model and the lossless tree patched on save. Initial
             // rendering can defer building that tree until the first edit.
@@ -3496,6 +3550,15 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
+            if jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
+            {
+                let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
+                if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
+                    let margins = jade_docx_reader::web_settings::div_left_margins(web_settings);
+                    Self::apply_web_div_margins(&mut body.elements, &margins);
+                }
+            }
 
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
@@ -3503,6 +3566,9 @@ impl WordDocument {
             Self::give_textless_shapes_an_inner_paragraph(&mut parsed_doc);
             if let Some(styles_part) = document.styles_part.as_ref() {
                 parsed_doc.default_font_size = styles_part.doc_default_font_size();
+                parsed_doc.default_language = styles_part
+                    .doc_default_run_properties()
+                    .and_then(|properties| properties.language.clone());
                 Self::apply_style_paragraph_defaults_to_document(
                     &mut parsed_doc,
                     styles_part,
@@ -3647,20 +3713,15 @@ impl WordDocument {
         self.loaded_document_settings().document_variables
     }
 
-    fn loaded_document_settings(&self) -> DocumentSettings {
-        let Some(document_part) = self.document_part.as_ref() else {
-            return DocumentSettings::default();
-        };
-        let Some(settings_rel) = document_part
+    /// The document part's related part of a type, as text.
+    fn loaded_related_part(&self, relationship: RelationshipTypes) -> Option<&str> {
+        let document_part = self.document_part.as_ref()?;
+        let related = document_part
             .relationships
             .iter()
-            .find(|rel| rel.r#type == RelationshipTypes::Settings.as_str())
-        else {
-            return DocumentSettings::default();
-        };
-        let path = Self::resolve_target_path(&document_part.path, &settings_rel.target);
-        let content = self
-            .parts
+            .find(|rel| rel.r#type == relationship.as_str())?;
+        let path = Self::resolve_target_path(&document_part.path, &related.target);
+        self.parts
             .get(&path)
             .map(|part| part.content.as_str())
             .or_else(|| {
@@ -3668,8 +3729,33 @@ impl WordDocument {
                     .as_ref()
                     .and_then(|package| package.get(&path))
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            });
-        content
+            })
+    }
+
+    /// Word for Mac 16.118 moves a paragraph with a `w:divId` right by its
+    /// `div`'s left margin, on top of the paragraph's own indent.
+    fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
+        for element in elements {
+            match element {
+                BodyElement::Paragraph(paragraph) => {
+                    if let Some(props) = paragraph.properties.as_mut() {
+                        if let Some(left) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
+                            props.div_left_margin = *left;
+                        }
+                    }
+                }
+                BodyElement::Table(table) => {
+                    for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                        Self::apply_web_div_margins(&mut cell.blocks, margins);
+                    }
+                }
+                BodyElement::Math(_) => {}
+            }
+        }
+    }
+
+    fn loaded_document_settings(&self) -> DocumentSettings {
+        self.loaded_related_part(RelationshipTypes::Settings)
             .and_then(|xml| DocumentSettings::from_xml(xml).ok())
             .unwrap_or_default()
     }
@@ -4477,14 +4563,14 @@ impl WordDocument {
                                     });
                             }
                         }
-                        if let Some(text_box) = run.text_box.as_mut() {
+                        run.visit_box_blocks_mut(&mut |blocks| {
                             Self::resolve_package_value_fields_in_elements(
-                                &mut text_box.blocks,
+                                blocks,
                                 properties,
                                 variables,
                                 package_size_bytes,
                             );
-                        }
+                        });
                     }
                 }
                 BodyElement::Table(table) => {
@@ -4619,12 +4705,9 @@ impl WordDocument {
                 }
                 BodyElement::Paragraph(paragraph) => {
                     for run in &mut paragraph.runs {
-                        if let Some(text_box) = run.text_box.as_mut() {
-                            Self::apply_table_style_cell_margins_to_elements(
-                                &mut text_box.blocks,
-                                styles,
-                            );
-                        }
+                        run.visit_box_blocks_mut(&mut |blocks| {
+                            Self::apply_table_style_cell_margins_to_elements(blocks, styles);
+                        });
                     }
                 }
                 BodyElement::Math(_) => {}
@@ -4680,9 +4763,9 @@ impl WordDocument {
                 }
                 BodyElement::Paragraph(paragraph) => {
                     for run in &mut paragraph.runs {
-                        if let Some(text_box) = run.text_box.as_mut() {
-                            Self::apply_table_styles_to_elements(&mut text_box.blocks, styles);
-                        }
+                        run.visit_box_blocks_mut(&mut |blocks| {
+                            Self::apply_table_styles_to_elements(blocks, styles);
+                        });
                     }
                 }
                 BodyElement::Math(_) => {}
@@ -4876,7 +4959,7 @@ impl WordDocument {
         }
     }
 
-    fn apply_style_paragraph_defaults_to_paragraph(
+    pub(crate) fn apply_style_paragraph_defaults_to_paragraph(
         paragraph: &mut Paragraph,
         styles: &StylesPart,
         table_style: Option<&ParagraphProperties>,
@@ -4891,6 +4974,28 @@ impl WordDocument {
         if let Some(mut style_props) =
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
+            let mut keeps_style_indent = false;
+            if jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
+            {
+                let numbering = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.numbering.as_ref());
+                if numbering.is_some_and(|numbering| numbering.id.as_deref() == Some("0")) {
+                    // Taking the numbering off a paragraph takes away the
+                    // style's left and first-line indent too, whether or not
+                    // the style numbers its paragraphs.
+                    style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
+                } else if let Some(numbering) = numbering {
+                    keeps_style_indent =
+                        numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
+                } else if let Some((own, indent)) =
+                    paragraph_style_id.zip(style_props.indent.as_mut())
+                {
+                    styles.drop_indent_the_style_numbering_replaces(own, indent);
+                }
+            }
             Self::apply_table_justification_exception(
                 &mut style_props,
                 paragraph_style_id,
@@ -4898,6 +5003,9 @@ impl WordDocument {
                 table_style,
                 override_table_justification,
             );
+            if keeps_style_indent {
+                Self::inherit_style_indent_under_numbering(paragraph, &style_props);
+            }
             match paragraph.properties.as_mut() {
                 Some(props) => Self::fill_missing_paragraph_props(props, &style_props),
                 None => paragraph.properties = Some(style_props),
@@ -4925,13 +5033,13 @@ impl WordDocument {
         }
 
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
+            run.visit_box_blocks_mut(&mut |blocks| {
                 Self::apply_style_paragraph_defaults_to_elements(
-                    &mut text_box.blocks,
+                    blocks,
                     styles,
                     override_table_justification,
                 );
-            }
+            });
         }
     }
 
@@ -4982,6 +5090,22 @@ impl WordDocument {
         }
 
         if let Some(props) = paragraph.properties.as_mut() {
+            if let Some(before) = props
+                .list_before_change
+                .as_mut()
+                .filter(|before| before.id.is_none() || before.level.is_none())
+            {
+                let style = props
+                    .properties_before_change
+                    .as_ref()
+                    .and_then(|previous| previous.style.as_deref())
+                    .or_else(|| styles.default_paragraph_style_id())
+                    .and_then(|id| styles.resolve_numbering(id));
+                if let Some(style) = style {
+                    before.id = before.id.take().or(style.id);
+                    before.level = before.level.or(style.level);
+                }
+            }
             if props.tabs.is_empty() {
                 if let Some(style_id) = props.style.as_deref() {
                     if let Some(style) = styles.get_style(style_id) {
@@ -5000,9 +5124,9 @@ impl WordDocument {
         }
 
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_style_numbering_to_elements(&mut text_box.blocks, styles);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                Self::apply_style_numbering_to_elements(blocks, styles);
+            });
         }
     }
 
@@ -5176,10 +5300,9 @@ impl WordDocument {
 
         let mut fonts_changed = false;
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
-                fonts_changed |=
-                    Self::apply_run_font_defaults_to_elements(&mut text_box.blocks, styles);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                fonts_changed |= Self::apply_run_font_defaults_to_elements(blocks, styles);
+            });
 
             if !has_fallback {
                 continue;
@@ -5325,6 +5448,11 @@ impl WordDocument {
 
     fn apply_theme_to_shape_group(group: &mut RunShapeGroup, theme: &ThemePart, force: bool) {
         for shape in &mut group.children {
+            if force {
+                Self::force_apply_theme_to_elements(&mut shape.blocks.0, theme);
+            } else {
+                Self::apply_theme_to_elements(&mut shape.blocks.0, theme);
+            }
             if let Some(style) = shape.text_style.as_mut() {
                 if force || style.color.is_none() {
                     if let Some(slot) = style.theme_color.as_deref() {
@@ -5579,6 +5707,28 @@ impl WordDocument {
             }
             _ => false,
         }
+    }
+
+    /// Under a list level without a `w:ind` Word for Mac 16.118 keeps the
+    /// style's left and first-line indent. A direct `w:leftChars="0"` only takes the character
+    /// indent away, not the one in twips.
+    fn inherit_style_indent_under_numbering(
+        paragraph: &mut Paragraph,
+        style_props: &ParagraphProperties,
+    ) {
+        let Some(style) = style_props.indent.as_ref() else {
+            return;
+        };
+        let indent = paragraph
+            .properties
+            .get_or_insert_with(Default::default)
+            .indent
+            .get_or_insert_with(Default::default);
+        if indent.left_chars == Some(0) && indent.left.is_none() && indent.start.is_none() {
+            indent.left = style.left;
+            indent.start = style.start;
+        }
+        Self::fill_missing_indent_groups(indent, style);
     }
 
     /// Fills style-derived indent values into a paragraph's direct indent,
@@ -9013,8 +9163,8 @@ impl WordDocument {
                 let paragraph = paragraph.as_mut();
                 for run in &mut paragraph.runs {
                     // A text box's pictures are related from the same part.
-                    if let Some(text_box) = run.text_box.as_mut() {
-                        for block in &mut text_box.blocks {
+                    run.visit_box_blocks_mut(&mut |blocks| {
+                        for block in blocks {
                             Self::resolve_images_in_element(
                                 block,
                                 doc_part,
@@ -9024,7 +9174,7 @@ impl WordDocument {
                                 convert_metafile,
                             );
                         }
-                    }
+                    });
                     if let Some(group) = run
                         .image
                         .as_mut()
@@ -9176,11 +9326,11 @@ impl WordDocument {
                         }
                     }
 
-                    if let Some(text_box) = run.text_box.as_mut() {
-                        for block in &mut text_box.blocks {
+                    run.visit_box_blocks_mut(&mut |blocks| {
+                        for block in blocks {
                             Self::resolve_hyperlinks_in_element(block, doc_part, rel_map);
                         }
-                    }
+                    });
                 }
             }
             BodyElement::Table(table) => {
@@ -9815,6 +9965,7 @@ impl WordDocument {
                             }
                         }
                         crate::document::RunFieldKind::EqDistributed { text, .. }
+                        | crate::document::RunFieldKind::EqOverstrike { text, .. }
                         | crate::document::RunFieldKind::EqRuby { text, .. }
                         | crate::document::RunFieldKind::EqEnclosed { text, .. } => {
                             Self::push_header_text(
@@ -36349,7 +36500,7 @@ impl WordDocument {
         _variant: HeaderFooterVariant,
         part_path: &str,
     ) -> Result<(), String> {
-        let parser = DocumentParser::new();
+        let parser = Self::story_parser(&self.loaded_document_settings());
         let part = self
             .parts
             .get(part_path)
@@ -42347,7 +42498,10 @@ impl WordDocument {
             || offset != run.text.len()
             || run.node_id != Some(raw.id)
             || raw.name != "w:r"
-            || run.text_controls.is_some()
+            || run
+                .text_controls
+                .as_ref()
+                .is_some_and(|controls| !controls.only_mark_field_result())
             || run.image.is_some()
             || run.text_box.is_some()
             || run.math.is_some()
@@ -44125,9 +44279,9 @@ impl WordDocument {
             if let Some(props) = run.properties.as_mut() {
                 Self::apply_theme_fonts_to_run_props(props, theme);
             }
-            if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_theme_fonts_to_blocks(&mut text_box.blocks, theme);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                Self::apply_theme_fonts_to_blocks(blocks, theme);
+            });
         }
     }
 
@@ -46988,6 +47142,13 @@ impl WordDocument {
                 ),
             );
         }
+        let style_draws_line = child_mut(wsp, "wps:style")
+            .and_then(|style| child_mut(style, "a:lnRef"))
+            .is_some_and(|line| {
+                line.attributes
+                    .iter()
+                    .any(|attribute| attribute.name == "idx" && attribute.value != "0")
+            });
         let Some(sp_pr) = child_mut(wsp, "wps:spPr") else {
             return;
         };
@@ -47066,11 +47227,24 @@ impl WordDocument {
                 .width_px
                 .map(|width| (width.max(0.0) * EMU_PER_PX).round() as i64);
             let has_line = child_mut(sp_pr, "a:ln").is_some();
-            if !has_line
-                && (desired_color.is_some() || text_box.border.style == TextBoxBorderStyle::None)
-            {
+            // A shape that has no outline of its own or from its style needs
+            // none taken away.
+            let removes_line =
+                text_box.border.style == TextBoxBorderStyle::None && style_draws_line;
+            if !has_line && (desired_color.is_some() || removes_line) {
                 let line = doc.create_element("a:ln", Vec::new(), Vec::new());
-                sp_pr.children.push(XmlNode::Element(line));
+                let at = child_index(
+                    sp_pr,
+                    &[
+                        "a:effectLst",
+                        "a:effectDag",
+                        "a:scene3d",
+                        "a:sp3d",
+                        "a:extLst",
+                    ],
+                )
+                .unwrap_or(sp_pr.children.len());
+                sp_pr.children.insert(at, XmlNode::Element(line));
             }
             if let Some(line) = child_mut(sp_pr, "a:ln") {
                 if let Some(width_emu) = width_emu.filter(|width| *width > 0) {
@@ -50367,6 +50541,7 @@ impl WordDocument {
                 trailing_floating_drawing: false,
                 symbols,
                 source_alternate: None,
+                in_field_result: false,
             })
         });
         Some((combined, pieces.len()))
@@ -50612,7 +50787,9 @@ impl WordDocument {
             RunFieldKind::Date {
                 format: Some(picture),
             } => format!(" DATE \\@ \"{picture}\" \\* MERGEFORMAT "),
-            RunFieldKind::EqEnclosed { text, enclosure } => {
+            RunFieldKind::EqEnclosed {
+                text, enclosure, ..
+            } => {
                 format!(" EQ \\o\\ac({enclosure},{text}) ")
             }
             RunFieldKind::Time {
@@ -58728,6 +58905,59 @@ mod tests {
         );
         assert!(document.contains("w14:textOutline"), "{document}");
         assert!(document.contains("<a:outerShdw"), "{document}");
+    }
+
+    /// Resizing a shape that has no outline writes none, and one its style
+    /// outlines gets its `a:ln` before the effects, where the schema has it.
+    #[test]
+    fn resizing_a_shape_keeps_its_outline_valid() {
+        use crate::commands::{
+            transform_object::TransformObjectCommand, CommandContext, CommandExecutor,
+        };
+        let resized = |style: &str, remove_outline: bool| {
+            let body = format!(
+                r#"<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="952500" cy="952500"/><wp:wrapNone/><wp:docPr id="3" name="Shape 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:effectLst/></wps:spPr>{style}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#
+            );
+            let data = object_docx(&body, "", &[]);
+            let mut word_doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("shape");
+            if remove_outline {
+                let text_box = word_doc.paragraph_mut(0).unwrap().runs[0].text_box.as_mut();
+                text_box.unwrap().border.style = TextBoxBorderStyle::None;
+            }
+            let transform = FloatingObjectTransform {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+                rotation_deg: 0.0,
+            };
+            let target = FloatingObjectTarget {
+                paragraph_index: 0,
+                run_index: 0,
+                kind: FloatingObjectKind::TextBox,
+            };
+            let mut selection = None;
+            let mut context = CommandContext::new(&mut word_doc, &mut selection);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(TransformObjectCommand::new(target, transform)),
+                    &mut context,
+                )
+                .expect("resize");
+            exported_document_xml(&word_doc)
+        };
+        let plain = resized("", false);
+        assert!(plain.contains(r#"cx="1905000""#), "{plain}");
+        assert!(!plain.contains("<a:ln"), "{plain}");
+        let styled = resized(
+            r#"<wps:style><a:lnRef idx="2"><a:srgbClr val="000000"/></a:lnRef></wps:style>"#,
+            true,
+        );
+        assert!(
+            styled.contains("<a:ln><a:noFill/></a:ln><a:effectLst/>"),
+            "{styled}"
+        );
     }
 
     #[test]

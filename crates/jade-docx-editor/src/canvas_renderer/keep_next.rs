@@ -39,7 +39,7 @@ pub(super) struct BandPlacement {
 struct BandMeasurement {
     placement: BandPlacement,
     counter: NumberingCounter,
-    deleted: HashMap<String, Vec<u32>>,
+    deleted: RevisionNumberingOffsets,
     height: f64,
 }
 
@@ -51,7 +51,7 @@ impl BandMeasurements {
         &mut self,
         placement: BandPlacement,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         height: f64,
     ) {
         self.0.push_back(BandMeasurement {
@@ -96,7 +96,7 @@ impl BandMeasurements {
         &mut self,
         placement: &BandPlacement,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
     ) -> Option<f64> {
         while self.0.front()?.placement.first < placement.first {
             self.0.pop_front();
@@ -241,7 +241,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
     ) -> Result<f64, JsValue> {
@@ -268,7 +268,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
         measure: Measure,
@@ -288,6 +288,8 @@ where
         measurer.margin_right = self.margin_right;
         measurer.margin_top = self.margin_top;
         measurer.margin_bottom = self.margin_bottom;
+        measurer.header_distance = self.header_distance;
+        measurer.footer_distance = self.footer_distance;
         measurer.fixed_page_margins = self.active_section_fixed_page_margins();
         measurer.current_page_number = self.current_page_number;
         measurer.page_offset_y = self.page_offset_y;
@@ -437,6 +439,7 @@ where
         measurer.document_no_tab_hanging_indent = self.document_no_tab_hanging_indent;
         measurer.document_hyphenation = self.document_hyphenation;
         measurer.document_expands_shift_return = self.document_expands_shift_return;
+        measurer.document_numbering_tab_ignores_indent = self.document_numbering_tab_ignores_indent;
         measurer.document_underlines_trailing_spaces = self.document_underlines_trailing_spaces;
         measurer.document_html_auto_spacing = self.document_html_auto_spacing;
         measurer.document_aligns_tables_row_by_row = self.document_aligns_tables_row_by_row;
@@ -446,6 +449,7 @@ where
         measurer.document_keeps_contextual_spacing_in_tables =
             self.document_keeps_contextual_spacing_in_tables;
         measurer.document_splits_page_break_and_mark = self.document_splits_page_break_and_mark;
+        measurer.mac_space_before_follows_break = self.mac_space_before_follows_break;
         measurer.document_east_asian_rules = self.document_east_asian_rules.clone();
         measurer
             .contextual_suppress_before

@@ -1,18 +1,18 @@
 use crate::line_metrics::{
     apply_word_east_asian_font_line_height, apply_word_font_proportional_line_height,
-    doc_grid_has_active_char_grid, doc_grid_has_active_line_grid, resolve_effective_snap_to_grid,
+    default_line_spacing_multiplier, doc_grid_has_active_char_grid, doc_grid_has_active_line_grid,
+    grid_sets_line_height, resolve_effective_snap_to_grid,
     resolve_line_height_points_with_default_multiplier, resolve_paragraph_snap_to_grid,
     resolve_widow_orphan_decision, text_font_slots, word_east_asian_fe_font_size_floor,
     word_east_asian_font_line_box_applies, word_east_asian_font_line_height_pt,
     word_grid_line_centres_text, word_run_border_extent_pt, word_sizes_east_asian_lines_from_faces,
     word_tallest_single_line_height_pt, WidowOrphanDecision,
-    WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER,
 };
 use crate::line_wrap::{
     apply_paragraph_indent_with_char_unit, layout_text_vertically, merge_east_asian_rules,
     prepare_drop_cap_layout, resolve_indent_first_line_pt, resolve_indent_left_pt,
-    resolve_tab_stops, wrap_text_into_lines, EastAsianLineBreakingRules, LineWrapContext,
-    ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
+    resolve_tab_stops, wrap_text_into_lines, EastAsianLineBreakingRules, IndentCharUnit,
+    LineWrapContext, ParagraphStyle, RunStyle, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use crate::section_transition::{
     parity_page_advances, resolve_page_margins, resolve_section_transition, section_start_number,
@@ -444,6 +444,71 @@ pub fn paragraph_indent_char_unit_pt_with_grid(
     base
 }
 
+/// The units of a paragraph's character indents. Word for Mac 16.118 counts
+/// the left and right indents in characters of the default paragraph style and
+/// the first line's in those of the paragraph's first text: with a 9pt Normal
+/// style and 10pt text, 100 units are 9pt and 10pt. The first line's character
+/// carries its tracking, twice under `w:balanceSingleByteDoubleByteWidth`,
+/// and either one the character grid's spacing.
+pub fn paragraph_indent_char_unit(
+    paragraph: &jade_docx_reader::Paragraph,
+    styles: Option<&StylesPart>,
+    doc_grid: Option<&jade_docx_reader::DocGrid>,
+    snap_to_grid: bool,
+    balance_single_byte_double_byte_width: bool,
+) -> IndentCharUnit {
+    let whole = paragraph_indent_char_unit_pt_with_grid(paragraph, styles, doc_grid, snap_to_grid);
+    if crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac {
+        return whole.into();
+    }
+    let grid_pt = doc_grid
+        .filter(|_| snap_to_grid && doc_grid_has_active_char_grid(doc_grid))
+        .and_then(|grid| grid.char_space)
+        .filter(|space| space.is_finite())
+        .map_or(0.0, f64::from);
+    let edges_pt = styles.map_or(whole, |styles| {
+        let size = styles
+            .default_paragraph_style_id()
+            .and_then(|id| styles.resolve_font_size(id))
+            .or_else(|| styles.doc_default_font_size())
+            .unwrap_or(10.0);
+        (f64::from(size) + grid_pt).max(1.0)
+    });
+    let first = paragraph
+        .runs
+        .iter()
+        .find(|run| !run.text.is_empty() && !run_is_hidden_text(run))
+        .and_then(|run| run.properties.as_ref());
+    let first_line_pt = first.map_or(whole, |first| {
+        let style = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.style.as_deref())
+            .or_else(|| styles.and_then(StylesPart::default_paragraph_style_id))
+            .and_then(|id| styles?.resolve_run_properties(id));
+        let style = style.as_ref();
+        let size = first
+            .font_size
+            .or_else(|| style.and_then(|style| style.font_size));
+        let tracking = first
+            .char_spacing
+            .or_else(|| style.and_then(|style| style.char_spacing))
+            .unwrap_or(0.0);
+        let intervals = if balance_single_byte_double_byte_width {
+            2.0
+        } else {
+            1.0
+        };
+        size.map_or(whole, |size| {
+            (f64::from(size) + grid_pt + intervals * f64::from(tracking)).max(1.0)
+        })
+    });
+    IndentCharUnit {
+        edges_pt,
+        first_line_pt,
+    }
+}
+
 /// Character ruler spacing uses the same font/style/grid unit as paragraph indents.
 pub fn ruler_character_unit_px(
     document: &Document,
@@ -847,6 +912,7 @@ fn paragraph_line_height_points<C: LineWrapContext>(
     section_content_height_pt: f32,
 ) -> Result<(f32, Option<crate::line_metrics::WordProportionalLineSizing>), C::Error> {
     let document = layout_context.document;
+    let snap_to_grid = grid_sets_line_height(snap_to_grid, doc_grid);
     let font_size = if document.east_asian_line_breaking.use_east_asian_layout
         || doc_grid_has_active_line_grid(doc_grid)
         || doc_grid_has_active_char_grid(doc_grid)
@@ -871,14 +937,10 @@ fn paragraph_line_height_points<C: LineWrapContext>(
     } else {
         implicit_line_box_pt
     };
-    let default_line_spacing_multiplier = if document.east_asian_line_breaking.use_east_asian_layout
-        && !doc_grid_has_active_line_grid(doc_grid)
-        && !doc_grid_has_active_char_grid(doc_grid)
-    {
-        WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER
-    } else {
-        1.15
-    };
+    let default_line_spacing_multiplier = default_line_spacing_multiplier(
+        document.east_asian_line_breaking.use_east_asian_layout,
+        doc_grid,
+    );
     let spacing = paragraph
         .properties
         .as_ref()
@@ -1213,17 +1275,15 @@ fn build_paragraph_input<C: LineWrapContext>(
         .or(inherited_bidi)
         .unwrap_or(false);
     if let Some(props) = paragraph.properties.as_ref() {
-        paragraph_style.exact_line_spacing = matches!(
-            props
-                .spacing
-                .as_ref()
-                .and_then(|spacing| spacing.line_rule.as_deref()),
-            Some("exact" | "exactly")
-        );
+        paragraph_style.exact_line_spacing =
+            crate::line_metrics::word_line_spacing_is_exact(props.spacing.as_ref());
         paragraph_style.text_alignment = props.text_alignment.clone();
         if let Some(alignment) = &props.alignment {
             paragraph_style.alignment = alignment.to_string();
         }
+        let div_margin = points_to_px(props.div_left_margin);
+        base_x += div_margin;
+        paragraph_style.tab_origin_offset -= div_margin;
         if let Some(indent) = &props.indent {
             // Character-unit indents ("1字") scale with the paragraph font
             // size in Word (plus the grid cell's extra spacing when the
@@ -1233,11 +1293,14 @@ fn build_paragraph_input<C: LineWrapContext>(
                 document.snap_to_grid_default,
                 doc_grid,
             );
-            let char_unit_pt = paragraph_indent_char_unit_pt_with_grid(
+            let char_unit = paragraph_indent_char_unit(
                 paragraph,
                 layout_context.styles,
                 doc_grid,
                 indent_snap_to_grid,
+                paragraph_style
+                    .east_asian_rules
+                    .balance_single_byte_double_byte_width,
             );
             apply_paragraph_indent_with_char_unit(
                 &mut base_x,
@@ -1247,7 +1310,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                     .numbering
                     .as_ref()
                     .is_some_and(crate::line_wrap::numbering_sets_first_line),
-                char_unit_pt,
+                char_unit,
             );
             let offsets = word_oracle_non_numbered_left_indent_report_offsets(document, paragraph);
             if nonzero_word_oracle_offsets(offsets) {
@@ -1291,8 +1354,7 @@ fn build_paragraph_input<C: LineWrapContext>(
         paragraph_style.tab_stops = resolve_tab_stops(&props.tabs);
         paragraph_style.positional_tabs =
             crate::line_wrap::resolve_positional_tabs(props.positional_tabs.as_ref());
-        let defaults =
-            EastAsianLineBreakingRules::from_settings(&document.east_asian_line_breaking);
+        let defaults = EastAsianLineBreakingRules::from_document(document);
         paragraph_style.east_asian_rules =
             merge_east_asian_rules(&defaults, props.east_asian_settings.as_ref());
         paragraph_style.enable_line_break_rules =
@@ -1498,35 +1560,67 @@ pub fn manual_page_break_preserves_spacing_collapse(
     })
 }
 
-/// A final manual break on the section mark shares the incoming section's page
-/// advance. The section still decides whether to insert an odd/even filler.
-/// Not when the paragraph mark is split from the break
-/// ([`windows_splits_page_break_and_mark`]): it takes a page of its own.
-pub fn windows_section_consumes_final_manual_page_break(
+/// Whether a final manual break adds no page of its own. On Windows a break on
+/// the section mark shares the incoming section's page advance, and the section
+/// still decides whether to insert an odd/even filler. On Mac a break that ends
+/// the document, or a section followed by one on a new page, keeps the paragraph
+/// mark on its own page. Neither holds when `w:splitPgBreakAndParaMark` sends
+/// the mark to the next page.
+pub fn consumes_final_manual_page_break(
     document: &Document,
     element_index: usize,
     section_index: usize,
 ) -> bool {
-    crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Windows
-        && element_index.checked_add(1).is_some_and(|next_index| {
-            document
-                .sections
-                .get(section_index + 1)
-                .is_some_and(|next| next.start == next_index)
-        })
-        && !windows_splits_page_break_and_mark(document)
+    let Some(next_index) = element_index.checked_add(1) else {
+        return false;
+    };
+    if crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac {
+        let ends_document = document
+            .body
+            .as_ref()
+            .is_some_and(|body| body.elements.len() == next_index);
+        let ends_section = document
+            .sections
+            .get(section_index + 1)
+            .is_some_and(|next| {
+                next.start == next_index
+                    && next
+                        .properties
+                        .as_ref()
+                        .and_then(|section| section.section_type.as_deref())
+                        != Some("continuous")
+            });
+        return (ends_document || ends_section) && !splits_page_break_and_mark(document);
+    }
+    document
+        .sections
+        .get(section_index + 1)
+        .is_some_and(|next| next.start == next_index)
+        && !splits_page_break_and_mark(document)
 }
 
 /// Whether the mark of a paragraph ending in a page break follows the break:
 /// `w:splitPgBreakAndParaMark` before compatibility mode 15. Word for Windows
-/// 16.0.19127.20936 then sets it as an empty line, with the paragraph's
-/// spacing after below, at the top of the new page.
-pub fn windows_splits_page_break_and_mark(document: &Document) -> bool {
-    crate::line_metrics::windows_legacy_compat_option(
-        &document.compat,
-        document.east_asian_line_breaking.compatibility_mode,
-        "splitPgBreakAndParaMark",
-    )
+/// 16.0.19127.20936 and Word for Mac 16.118 then set it as an empty line,
+/// with the paragraph's spacing after below, at the top of the new page.
+pub fn splits_page_break_and_mark(document: &Document) -> bool {
+    let mode = document.east_asian_line_breaking.compatibility_mode;
+    let option = "splitPgBreakAndParaMark";
+    if crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac {
+        return mode.is_none_or(|mode| mode < 15) && document.compat.option(option);
+    }
+    crate::line_metrics::windows_legacy_compat_option(&document.compat, mode, option)
+}
+
+/// Whether the text behind a page break that opens its paragraph has the
+/// paragraph's space before on the new page, as in Word for Mac 16.118 before
+/// compatibility mode 15.
+pub fn mac_space_before_follows_break(document: &Document) -> bool {
+    crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac
+        && document
+            .east_asian_line_breaking
+            .compatibility_mode
+            .is_none_or(|mode| mode < 15)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2810,7 +2904,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 };
                 input.paragraph_index = paragraph_index;
                 let section_consumes_final_break = input.text.ends_with(PAGE_BREAK_CHAR)
-                    && windows_section_consumes_final_manual_page_break(
+                    && consumes_final_manual_page_break(
                         document,
                         element_index,
                         active_section_index,
@@ -3006,11 +3100,7 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                 == crate::line_metrics::WordLayoutPlatform::Windows
                 && input.text.contains(PAGE_BREAK_CHAR);
             let section_consumes_final_break = input.text.ends_with(PAGE_BREAK_CHAR)
-                && windows_section_consumes_final_manual_page_break(
-                    document,
-                    element_index,
-                    active_section_index,
-                );
+                && consumes_final_manual_page_break(document, element_index, active_section_index);
             deferred_section_page_break |= section_consumes_final_break;
             let section_break_without_content =
                 section_consumes_final_break && input.text == jade_docx_reader::PAGE_BREAK_STR;
@@ -3418,7 +3508,13 @@ fn layout_document_lines_with_styles_and_oracle<C: LineWrapContext>(
                         content_bottom_y,
                     );
                 }
-                if wrapped_line_index < leading_page_breaks && current_page_0 != page_before_line {
+                let mac_break_only_line = line.break_kind == crate::line_wrap::LineBreakKind::Page
+                    && line.segments.is_empty()
+                    && line.clusters.is_empty()
+                    && style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
+                if (wrapped_line_index < leading_page_breaks || mac_break_only_line)
+                    && current_page_0 != page_before_line
+                {
                     spacing_after_leading_breaks = spacing_before;
                     paragraph_ended_with_page_break = true;
                     continue;

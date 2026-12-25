@@ -353,14 +353,9 @@ impl WordDocument {
         {
             return Ok(());
         }
-        // A style toggle is relative to the destination document defaults.
-        // Encode the difference, rather than treating an absolute default as
-        // another toggle (which would invert bold/italic on repeated imports).
-        // Windows Word takes the nearest value of a paragraph style's chain as
-        // it is. There the character and table styles compare with the
-        // document default, so theirs change sides with it.
-        let windows = jade_docx_reader::word_platform::word_layout_platform()
-            == jade_docx_reader::word_platform::WordLayoutPlatform::Windows;
+        // Word takes the nearest value of a paragraph style's chain as it is.
+        // The character and table styles compare with the document default,
+        // so theirs change sides with it.
         let mut changed_defaults = Vec::new();
         for name in [
             "w:b",
@@ -382,16 +377,13 @@ impl WordDocument {
                 })
             };
             let on = enabled(&run);
-            let toggle = on ^ enabled(&old_run);
             run.children
                 .retain(|node| !matches!(node, XmlNode::Element(value) if value.name == name));
-            if toggle {
-                let value = if on || !windows { "1" } else { "0" };
+            if on != enabled(&old_run) {
+                let value = if on { "1" } else { "0" };
                 run.children
                     .push(XmlNode::Element(detached(name, vec![attr("w:val", value)])));
-                if windows {
-                    changed_defaults.push(name);
-                }
+                changed_defaults.push(name);
             }
         }
         if !changed_defaults.is_empty() {

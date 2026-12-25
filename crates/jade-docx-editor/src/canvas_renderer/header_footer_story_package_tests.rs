@@ -1169,6 +1169,73 @@ fn windows_body_ends_above_a_footer_paragraphs_space_before() {
     assert!(mac_bottom > footer_top && mac_bottom <= margin_edge + 0.01);
 }
 
+/// A page background adds an empty paragraph to every header of Word for Mac
+/// 16.118, so a tall header pushes the body one line further down.
+#[test]
+fn mac_page_background_adds_a_line_to_the_header() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+    let body = format!(
+        r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr>{STORY_REFERENCES}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1000" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#
+    );
+    let lines = "<w:p><w:r><w:t>Header</w:t></w:r></w:p>".repeat(3);
+    let body_top = |background: bool| {
+        let package = story_package(&body, &lines, "<w:p/>");
+        let mut word_doc =
+            futures::executor::block_on(WordDocument::load(&package, &Options::default()))
+                .expect("load");
+        if background {
+            let document = Rc::make_mut(word_doc.document.as_mut().expect("document"));
+            document.background_color = Some("#EEEEEE".into());
+        }
+        let mut recording = recording(true);
+        rerender(&mut recording.renderer, &word_doc);
+        let lines = recording.renderer.layout_debug_lines();
+        let line = lines.iter().find(|line| line.text == "Body").expect("body");
+        line.top
+    };
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let (plain, shaded) = (body_top(false), body_top(true));
+    set_word_layout_platform(WordLayoutPlatform::Windows);
+    // A 12pt Times New Roman line is 13.8pt.
+    assert!((shaded - plain - 18.4).abs() < 0.1, "{plain} {shaded}");
+}
+
+/// Word for Mac 16.118 moves a heading with keepNext when the paragraph below
+/// its spacing has no room, however near to the page edge the footer is.
+#[test]
+fn mac_heading_moves_with_the_next_paragraph_above_a_low_footer() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+    // The body ends at 763pt; the paragraph below the heading ends at 769pt.
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:line="13100" w:lineRule="exact"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:keepNext/><w:spacing w:after="720"/></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr>{}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1000" w:right="1440" w:bottom="400" w:left="1440" w:header="300" w:footer="300" w:gutter="0"/></w:sectPr>"#
+        ),
+        STORY_REFERENCES
+    );
+    let line = "<w:p><w:r><w:t>Footer</w:t></w:r></w:p>";
+    let package = story_package(&body, "<w:p/>", line);
+    let word_doc = futures::executor::block_on(WordDocument::load(&package, &Options::default()))
+        .expect("load");
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let mut recording = recording(true);
+    rerender(&mut recording.renderer, &word_doc);
+    set_word_layout_platform(WordLayoutPlatform::Windows);
+    let lines = recording.renderer.layout_debug_lines();
+    let page = |text: &str| {
+        lines
+            .iter()
+            .find(|line| line.text == text)
+            .expect(text)
+            .page
+    };
+    assert_eq!((page("Alpha"), page("Heading"), page("Body")), (0, 1, 1));
+}
+
 /// A header linked from a section with narrower text ends its right tab at
 /// that section's right margin, as Word for Windows paints it: the stop the
 /// first section wrote (6.5in) lies beyond the second section's margin.

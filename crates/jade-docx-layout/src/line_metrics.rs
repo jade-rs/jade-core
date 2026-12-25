@@ -157,7 +157,7 @@ impl WordGridLineSizing {
             section_content_height_pt,
         )?);
         let at_least_pt = spacing
-            .filter(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))
+            .filter(|spacing| word_line_rule(spacing) == Some("atLeast"))
             .and_then(|spacing| spacing.line)
             .map(f64::from)
             .filter(|line| line.is_finite() && *line > 0.0);
@@ -199,7 +199,7 @@ impl WordGridLineSizing {
         // pitches still takes the whole pitches it needs and no more: a
         // 24pt line of the 1.5-spaced paragraph is 31.2pt, like a single
         // spaced one, and a multiple below one keeps the whole pitch.
-        // Word for Mac 16.114 does the same: 11pt MS Mincho at 1.15 lines is
+        // Word for Mac 16.118 does the same: 11pt MS Mincho at 1.15 lines is
         // 18.17pt apart on a 15.8pt grid and 20.7pt on an 18pt one.
         Some(word_grid_line_steps(single_px / pitch_px, self.multiple) * pitch_px)
     }
@@ -253,17 +253,22 @@ impl WordProportionalLineSizing {
         } else {
             f64::from(proportional_line_multiple(spacing)?)
         };
-        (multiple.is_finite() && multiple > 0.0).then_some(Self {
-            multiple,
-            minimum_pt,
-        })
+        (multiple.is_finite() && (multiple > 0.0 || word_lines_have_no_height(spacing))).then_some(
+            Self {
+                multiple,
+                minimum_pt,
+            },
+        )
     }
 
     pub fn line_height_px(self, single_px: Option<f64>, fallback_px: f64) -> f64 {
         single_px
             .filter(|px| px.is_finite() && *px > 0.0)
             .map_or(fallback_px, |single| {
-                (single * self.multiple).max(self.minimum_pt.unwrap_or(1.0) * 96.0 / 72.0)
+                let least = self
+                    .minimum_pt
+                    .unwrap_or_else(|| f64::from(least_auto_line_pt()));
+                (single * self.multiple).max(least * 96.0 / 72.0)
             })
     }
 
@@ -351,7 +356,7 @@ pub fn word_east_asian_fe_font_size_floor(
 /// moves it 8pt down, and after 20pt with before 30pt moves it 18pt — in both
 /// compatibility modes 12 and 15.
 ///
-/// Word for Windows adds the two in a document that sets
+/// Word adds the two in a document that sets
 /// `w:doNotUseHTMLParagraphAutoSpacing`
 /// ([`set_document_fixed_paragraph_spacing`]).
 pub fn collapsed_spacing_before(before: f64, preceding_after: f64) -> f64 {
@@ -372,12 +377,13 @@ thread_local! {
 /// the one above it, and ignores `w:beforeAutospacing`/`w:afterAutospacing`
 /// for the numeric `w:before`/`w:after`, nothing when they are absent: in the
 /// body, in table cells and in headers, in compatibility modes 14 and 15.
+/// Word for Mac 16.118 does the same, in the body in modes 12, 14 and 15 and in
+/// table cells.
 /// Returns whether it changed.
 pub fn set_document_fixed_paragraph_spacing(
     compat: &jade_docx_reader::settings::CompatOptions,
 ) -> bool {
-    let fixed = compat.do_not_use_html_paragraph_auto_spacing()
-        && word_layout_platform() == WordLayoutPlatform::Windows;
+    let fixed = compat.do_not_use_html_paragraph_auto_spacing();
     DOCUMENT_FIXED_PARAGRAPH_SPACING.with(|flag| flag.replace(fixed)) != fixed
 }
 
@@ -598,8 +604,8 @@ pub fn word_mac_shifted_script_size_pt(size_pt: f32, latin_ascii_stack: &str) ->
 /// (`mac-probes-20261030/word-mac-probe-vert-align`, 8–20pt) follows the
 /// face's OS/2 `ySuperscriptYOffset` and `ySubscriptYOffset`, kept to where
 /// the reduced glyphs still end inside the face's own ascent and descent:
-/// Century 0.257 and 0.066 and Yu Mincho 0.350 and 0.075, as their tables
-/// say; Calibri, whose table asks for 0.477 and 0.140, 0.333 and 0.094 (its
+/// Century 0.257 and 0.066, Cambria 0.246 and 0.076 and Yu Mincho 0.350 and
+/// 0.075, as their tables say; Calibri, whose table asks for 0.477 and 0.140, 0.333 and 0.094 (its
 /// 0.952 ascent and 0.269 descent less the 0.65 script). MS Mincho's table
 /// repeats its ascent and descent, and Word draws it 0.40 up and 0.11 down;
 /// MS PMincho shares its vertical metrics. Calibri's shares and MS Mincho's
@@ -610,6 +616,7 @@ pub fn word_mac_shifted_script_size_pt(size_pt: f32, latin_ascii_stack: &str) ->
 pub fn word_mac_script_baseline_offset_em(latin_ascii_stack: &str, superscript: bool) -> f32 {
     let (raise, lower) = match word_mac_script_face(latin_ascii_stack) {
         Some(MacScriptFace::Century) => (0.257, 0.066),
+        Some(MacScriptFace::Cambria) => (0.246, 0.076),
         Some(MacScriptFace::Calibri) => (0.333, 0.094),
         Some(MacScriptFace::YuMincho) => (0.350, 0.075),
         Some(MacScriptFace::MsMincho) => (0.40, 0.11),
@@ -626,6 +633,7 @@ pub fn word_mac_script_baseline_offset_em(latin_ascii_stack: &str, superscript: 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MacScriptFace {
     Century,
+    Cambria,
     Calibri,
     YuMincho,
     MsMincho,
@@ -642,6 +650,7 @@ fn word_mac_script_face(latin_ascii_stack: &str) -> Option<MacScriptFace> {
         .to_ascii_lowercase();
     match family.as_str() {
         "century" => Some(MacScriptFace::Century),
+        "cambria" => Some(MacScriptFace::Cambria),
         "calibri" => Some(MacScriptFace::Calibri),
         "yu mincho" | "yumincho" | "游明朝" => Some(MacScriptFace::YuMincho),
         "ms mincho" | "ms pmincho" | "ＭＳ 明朝" | "ＭＳ明朝" | "ms 明朝" | "ＭＳ Ｐ明朝"
@@ -1286,27 +1295,16 @@ pub fn word_widens_balanced_single_byte_glyphs(platform: WordLayoutPlatform) -> 
     platform == WordLayoutPlatform::Windows
 }
 
-/// Word for Mac gives the initial authored ASCII space in a note paragraph
-/// half an em. Corpus PDFs show 5.25pt at 10.5pt after automatic references in
-/// five note fixtures and at the start of 39 subsequent paragraphs in the long
-/// note. Ordinary spaces within those runs keep their font advance.
-pub fn word_automatic_note_separator_advance_px(
-    platform: WordLayoutPlatform,
-    font_descriptor: &str,
-) -> Option<f64> {
-    word_note_separator_advance_px(platform, font_descriptor, false)
-}
-
-/// Windows Word 16.0.19127.20936 widens the authored note separator to half
-/// an em only with balanceSingleByteDoubleByteWidth. The 24 Word probes cover
-/// Arial, Century and Yu Mincho at 10.5/20pt in modes 12/15 with it on/off.
-/// Mac retains its established half-em separator independently of this flag.
+/// The authored ASCII space beside a note mark is half an em wide with
+/// balanceSingleByteDoubleByteWidth only. Windows Word 16.0.19127.20936: 24
+/// probes with Arial, Century and Yu Mincho at 10.5/20pt in modes 12/15 with it
+/// on/off. Word for Mac 16.118: 5.25pt at 10.5pt in five documents with it on,
+/// the font's own 2.2pt at 10pt in one document with it off.
 pub fn word_note_separator_advance_px(
-    platform: WordLayoutPlatform,
     font_descriptor: &str,
     balance_single_byte_double_byte_width: bool,
 ) -> Option<f64> {
-    if platform == WordLayoutPlatform::Windows && !balance_single_byte_double_byte_width {
+    if !balance_single_byte_double_byte_width {
         return None;
     }
     let (size_pt, _) = split_font_descriptor(font_descriptor)?;
@@ -1320,14 +1318,11 @@ pub fn word_note_separator_advance_px(
 /// `2. 数式`, image-inline, probe `object-spaces`). A space between two
 /// single-byte characters (`Hello World`, `A ,数`) keeps its font advance,
 /// as does every space without the setting (trust-beneficiary-sale-keep-next).
-pub fn word_balanced_space_advance_px(
-    platform: WordLayoutPlatform,
-    font_descriptor: &str,
-) -> Option<f64> {
+pub fn word_balanced_space_advance_px(font_descriptor: &str) -> Option<f64> {
     // The caller has already checked the balancing flag and the neighbour.
     // The Windows on/off captures confirm the same half-em box; the normal
     // font's pair kerning still applies to the following glyph.
-    word_note_separator_advance_px(platform, font_descriptor, true)
+    word_note_separator_advance_px(font_descriptor, true)
 }
 
 /// The family stack [`word_numbering_suffix_space_descriptor`] measures a
@@ -1610,6 +1605,42 @@ pub(crate) fn word_windows_scaled_advance_px(
     Some((units * width / average + 0.5 + 1e-9).floor() * em_px / UNITS_PER_EM)
 }
 
+/// Whether the requested face is MS PMincho, MS PGothic or Meiryo UI, which
+/// set kana and marks at their own widths. Meiryo is not one of them.
+pub(crate) fn is_proportional_japanese_face(font_descriptor: &str) -> bool {
+    split_font_descriptor(font_descriptor).is_some_and(|(_, family)| {
+        matches!(
+            family.trim_matches(['\'', '"']),
+            "ＭＳ Ｐ明朝"
+                | "ＭＳＰ明朝"
+                | "MS PMincho"
+                | "ＭＳ Ｐゴシック"
+                | "ＭＳＰゴシック"
+                | "MS PGothic"
+                | "Meiryo UI"
+        )
+    })
+}
+
+/// The advance of a character of MS Mincho or MS Gothic at a character scale
+/// (`w:w`) in Word for Mac 16.118, which cuts the scale to a 128th: at 99% a
+/// 10pt character advances 9.84pt. Yu Mincho and Meiryo UI keep the scale.
+pub(crate) fn word_mac_scaled_advance_px(
+    descriptor: &str,
+    advance_px: f64,
+    scale: f64,
+) -> Option<f64> {
+    word_fixed_east_asian_em_px(descriptor)?;
+    let (_, family) = split_font_descriptor(descriptor)?;
+    if matches!(
+        metric_family_for_platform(family.trim_matches(['\'', '"'])),
+        "游明朝" | "Yu Mincho" | "YuMincho" | "YuMincho-Regular"
+    ) {
+        return None;
+    }
+    Some(advance_px * (scale * 128.0 + 1e-6).floor() / 128.0)
+}
+
 /// The average width used by Windows Word's compatibility-mode-14 mixed
 /// justification. Reuse the original font-program metrics for known Latin
 /// faces; other faces and Mac retain their established allocation.
@@ -1857,6 +1888,7 @@ pub fn word_fixed_ascii_advance_px(font_descriptor: &str) -> Option<f64> {
         WordAsciiMetrics::YuMincho(_, _)
         | WordAsciiMetrics::YuMinchoBold(_, _, _)
         | WordAsciiMetrics::YuGothicLight(_)
+        | WordAsciiMetrics::YuGothicLightBold(_)
         | WordAsciiMetrics::Century(_)
         | WordAsciiMetrics::CenturyBold(_)
         | WordAsciiMetrics::NotoSansJp(_)
@@ -1882,6 +1914,7 @@ pub(crate) enum WordAsciiMetrics {
     YuMincho(f64, bool),
     YuMinchoBold(f64, bool, f64),
     YuGothicLight(f64),
+    YuGothicLightBold(f64),
     Century(f64),
     CenturyBold(f64),
     NotoSansJp(f64),
@@ -2717,6 +2750,16 @@ const WORD_CAMBRIA_ASCII_UNITS: [u16; 95] = [
     847, 880, 693, 1131, 1032, 1586, 990, 1032, 931, 793, 648, 793, 1459,
 ];
 
+// Yu Gothic Light hmtx advances for printable ASCII, in 2048 units per em.
+const WORD_YU_GOTHIC_LIGHT_ASCII_UNITS: [u16; 95] = [
+    584, 610, 756, 1098, 1098, 1522, 1399, 379, 694, 694, 885, 1417, 451, 854, 451, 936, 1098,
+    1098, 1098, 1098, 1098, 1098, 1098, 1098, 1098, 1098, 500, 500, 1417, 1417, 1417, 975, 1733,
+    1251, 1323, 1325, 1466, 1196, 1176, 1419, 1468, 510, 737, 1356, 1153, 1835, 1475, 1432, 1290,
+    1432, 1298, 1219, 1214, 1450, 1251, 1753, 1251, 1251, 1190, 694, 1098, 694, 1024, 1024, 1024,
+    1067, 1106, 979, 1106, 1055, 608, 1047, 1106, 457, 535, 993, 457, 1686, 1106, 1061, 1106, 1106,
+    668, 969, 608, 1106, 899, 1475, 899, 899, 850, 694, 694, 694, 1417,
+];
+
 impl WordAsciiMetrics {
     /// Source-matched pair origins in the original Word PDFs. For example,
     /// Yu Mincho's 10.5pt W/o pitch is 2013 - 123 design units. Unobserved
@@ -2867,6 +2910,15 @@ impl WordAsciiMetrics {
                     _ => return None,
                 };
                 Some(unit_px * units)
+            }
+            Self::YuGothicLightBold(unit_px) => {
+                let units = WORD_YU_GOTHIC_LIGHT_ASCII_UNITS[usize::from(ascii - b' ')];
+                let bold_units = if ascii == b' ' {
+                    0.0
+                } else {
+                    2048.0 * MAC_SYNTHETIC_BOLD_EM
+                };
+                Some(unit_px * (f64::from(units) + bold_units))
             }
             Self::Aptos(unit_px, face) => {
                 let units = WORD_APTOS_ASCII_UNITS[face][usize::from(ascii - b' ')];
@@ -3485,6 +3537,11 @@ fn parse_word_ascii_metrics(
         "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light" if !bold && !italic => {
             Some(WordAsciiMetrics::YuGothicLight(em_px / 2048.0))
         }
+        "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light"
+            if bold && !italic && platform == WordLayoutPlatform::Mac =>
+        {
+            Some(WordAsciiMetrics::YuGothicLightBold(em_px / 2048.0))
+        }
         "Times New Roman" if platform == WordLayoutPlatform::Windows => Some(
             WordAsciiMetrics::TimesNewRoman(em_px / 2048.0, bold, italic),
         ),
@@ -4085,8 +4142,9 @@ const MAC_SYNTHETIC_BOLD_EM: f64 = 0.02;
 
 /// Extra advance, in px, that Word for Mac gives a glyph it emboldens itself:
 /// 1/50 em for a bold run in a face without a bold style (Yu Mincho, MS
-/// Mincho, MS Gothic, and Century, which Word for Mac ships without one, and
-/// Arial Unicode MS, whose bold 12pt kanji Word for Mac 16.114 sets at 12.24pt).
+/// Mincho, MS Gothic, SimSun, Yu Gothic Light, Century and Nova Mono, which Word
+/// for Mac has without one, and Arial Unicode MS, whose bold 12pt kanji Word for
+/// Mac 16.118 sets at 12.24pt).
 /// Word for Mac 16.113 sets bold 10.5pt `第1条（目的）` in either face at a
 /// 10.71pt pitch and the 16pt title at 16.32pt. Windows CJK uses the
 /// separate, smaller observed advance above; half cells retain their own policy.
@@ -4137,6 +4195,12 @@ pub fn word_synthetic_bold_extra_advance_px(font_descriptor: &str) -> f64 {
             | "Century"
             | "Arial Unicode MS"
             | "ArialUnicodeMS"
+            | "游ゴシック Light"
+            | "Yu Gothic Light"
+            | "YuGothic-Light"
+            | "SimSun"
+            | "宋体"
+            | "Nova Mono"
     );
     if synthesized {
         f64::from(size_pt) * 96.0 / 72.0 * MAC_SYNTHETIC_BOLD_EM
@@ -4189,7 +4253,7 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         "Noto Sans JP" | "NotoSansJP" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1160.0, 288.0, 1000.0))
         }
-        // Word for Mac 16.114 sets text in this missing face in MS Mincho:
+        // Word for Mac 16.118 sets text in this missing face in MS Mincho:
         // 12pt lines are 15.6pt apart.
         "Noto Sans CJK JP" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((220.0, 36.0, 256.0))
@@ -4202,7 +4266,6 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         | "Hiragino Kaku Gothic ProN"
         | "ヒラギノ角ゴ ProN W6"
         | "Hiragino Kaku Gothic ProN W6"
-        | "ヒラギノ角ゴ Pro W3"
         | "Hiragino Kaku Gothic Pro W3"
         | "ヒラギノ角ゴ Pro W6"
         | "Hiragino Kaku Gothic Pro W6"
@@ -4222,41 +4285,39 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         {
             Some((880.0, 120.0, 1000.0))
         }
+        // The hhea boxes of the faces embedded in Word for Mac 16.118 PDFs.
+        "メイリオ" | "Meiryo" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2171.0, 901.0, 2048.0))
+        }
+        "Meiryo UI" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2171.0, 430.0, 2048.0))
+        }
+        "微软雅黑" | "Microsoft YaHei" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2167.0, 536.0, 2048.0))
+        }
+        "Osaka" if word_layout_platform() == WordLayoutPlatform::Mac => Some((256.0, 64.0, 256.0)),
+        "Gungsuh" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((879.0, 145.0, 1024.0))
+        }
+        // SimSun's 36-unit line gap is left out, like Yu Mincho's.
+        "宋体" | "SimSun" | "新宋体" | "NSimSun" | "HGP明朝E" | "HGPMinchoE"
+        | "HGP創英角ｺﾞｼｯｸUB" | "HGPSoeiKakugothicUB"
+            if word_layout_platform() == WordLayoutPlatform::Mac =>
+        {
+            Some((220.0, 36.0, 256.0))
+        }
         // Source-matched HG Maru subsets in the unchanged Word Mac math PDF:
         // hhea 220/-36, 256 units/em, no line gap.
         "HG丸ｺﾞｼｯｸM-PRO" | "HGMaruGothicMPRO"
             if word_layout_platform() == WordLayoutPlatform::Mac => Some((220.0, 36.0, 256.0)),
-        "游明朝"
-        | "Yu Mincho"
-        | "YuMincho"
-        | "游明朝 Light"
-        | "Yu Mincho Light"
-        | "游明朝 Demibold"
-        | "Yu Mincho Demibold"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
+        // Windows Word 16.0.19127 sizes the Yu faces by their OS/2 usWin box:
+        // 10.5/12/20pt Yu Mincho probes, with and without useFELayout, give
+        // 1.673em single spacing and 1.188em ascent, and Yu Gothic lines at
+        // 9/10/10.5/11/12/20pt have the baseline and pitch of theirs.
+        _ if word_layout_platform() == WordLayoutPlatform::Windows
+            && word_yu_win_units(family).is_some() =>
         {
-            // Windows Word 16.0.19127: Yu Mincho's OS/2 usWin box,
-            // not the Mac hhea box. 10.5/12/20pt probes, with and without
-            // useFELayout, give 1.673em single spacing and 1.188em ascent.
-            Some((2038.0, 598.0, 2048.0))
-        }
-        // Windows YuGoth*.ttc uses its OS/2 usWin box, like Yu Mincho.
-        // Word 16.0.19127 long-line probes at 9/10/10.5/11/12/20pt
-        // reproduce the baseline and successive line pitch from these units.
-        "游ゴシック" | "Yu Gothic" | "YuGothic"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
-        {
-            Some((2017.0, 619.0, 2048.0))
-        }
-        "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
-        {
-            Some((2026.0, 610.0, 2048.0))
-        }
-        "游ゴシック Medium" | "Yu Gothic Medium"
-            if word_layout_platform() == WordLayoutPlatform::Windows =>
-        {
-            Some((2028.0, 608.0, 2048.0))
+            word_yu_win_units(family)
         }
         "游明朝"
         | "Yu Mincho"
@@ -4487,7 +4548,7 @@ fn word_latin_font_vertical_units(
             Some((2210.0, 514.0))
         }
         "Times New Roman" => Some((1825.0 + external_leading(87.0), 443.0)),
-        // Word for Mac 16.114 sets text in this missing face in Times New Roman.
+        // Word for Mac 16.118 sets text in this missing face in Times New Roman.
         "Liberation Serif" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1825.0 + external_leading(87.0), 443.0))
         }
@@ -4526,6 +4587,15 @@ fn word_latin_font_vertical_units(
         }
         "Tahoma" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2049.0, 423.0)),
         "Verdana" => Some((2059.0, 430.0)),
+        // Embedded in Word for Mac 16.118 PDFs; Lato has a 2000-unit em.
+        "Lato" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0))
+        }
+        "Nova Mono" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2215.0, 639.0)),
+        "Segoe UI Symbol" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2210.0, 514.0))
+        }
+        "Arial Black" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2254.0, 634.0)),
         // Word for Mac uses hhea; Windows Word 16.0.19127.20936 uses
         // Courier New 6.95's identical usWin box (1705/615, 2048 upem).
         // Both give an 11.895pt single-line pitch at 10.5pt, rather than
@@ -4557,6 +4627,12 @@ fn word_latin_font_vertical_units(
     }
 }
 
+/// Whether Word's line box for text set in `family` is known.
+pub(crate) fn word_font_family_is_known(family: &str) -> bool {
+    word_east_asian_font_vertical_units(family).is_some()
+        || word_latin_font_vertical_units(family, None).is_some()
+}
+
 /// The ascent and descent, in px, of Word's line box for a glyph drawn with
 /// `font_descriptor`: an East Asian face's
 /// ([`word_east_asian_font_vertical_metrics_px`]) or a Latin face's
@@ -4570,6 +4646,51 @@ pub fn word_font_vertical_metrics_px(font_descriptor: &str) -> Option<(f64, f64)
     let (ascent, descent) = word_latin_font_vertical_units(family, Some(font_descriptor))?;
     let size_px = f64::from(size_pt) * 96.0 / 72.0 / 2048.0;
     Some((f64::from(ascent) * size_px, f64::from(descent) * size_px))
+}
+
+/// [`word_font_vertical_metrics_px`] of a run with a character scale of
+/// `text_scale` percent (`w:w`), see [`word_mac_scaled_extent_pt`].
+pub fn word_scaled_font_vertical_metrics_px(
+    font_descriptor: &str,
+    text_scale: Option<f32>,
+) -> Option<(f64, f64)> {
+    word_mac_scaled_extent_pt(font_descriptor, text_scale)
+        .map(|(ascent, descent)| (ascent * 96.0 / 72.0, descent * 96.0 / 72.0))
+        .or_else(|| word_font_vertical_metrics_px(font_descriptor))
+}
+
+/// The ascent and descent, in points, that differ for scaled text: Word for
+/// Mac 16.118 gives it the face's OS/2 usWin box instead of its `hhea` one.
+/// 10pt Yu Mincho lines are 14.33pt apart at 100% and 16.73pt at 85% or 99%.
+fn word_mac_scaled_extent_pt(font_descriptor: &str, text_scale: Option<f32>) -> Option<(f64, f64)> {
+    if word_layout_platform() != WordLayoutPlatform::Mac
+        || text_scale.is_none_or(|scale| scale == 100.0)
+    {
+        return None;
+    }
+    let (size_pt, family) = split_font_descriptor(font_descriptor)?;
+    let (ascent, descent, units_per_em) = word_yu_win_units(family)?;
+    let half_leading = word_east_asian_font_half_leading_units(ascent, descent);
+    let size = f64::from(size_pt) / f64::from(units_per_em);
+    Some((
+        f64::from(ascent + half_leading) * size,
+        f64::from(descent + half_leading) * size,
+    ))
+}
+
+/// The OS/2 usWin ascent and descent and the units per em of the Yu faces.
+fn word_yu_win_units(family: &str) -> Option<(f32, f32, f32)> {
+    let family = metric_family_for_platform(family.trim().trim_matches(['\'', '"']).trim());
+    match family {
+        "游明朝" | "Yu Mincho" | "YuMincho" | "游明朝 Light" | "Yu Mincho Light"
+        | "游明朝 Demibold" | "Yu Mincho Demibold" => Some((2038.0, 598.0, 2048.0)),
+        "游ゴシック" | "Yu Gothic" | "YuGothic" => Some((2017.0, 619.0, 2048.0)),
+        "游ゴシック Light" | "Yu Gothic Light" | "YuGothic-Light" => {
+            Some((2026.0, 610.0, 2048.0))
+        }
+        "游ゴシック Medium" | "Yu Gothic Medium" => Some((2028.0, 608.0, 2048.0)),
+        _ => None,
+    }
 }
 
 fn word_windows_alignment_font_units(family: &str) -> Option<(f64, f64, f64)> {
@@ -4753,6 +4874,27 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
         return None;
     }
     emoji_advance_px(font_descriptor)
+}
+
+/// The advance, in px, of a circled number in a run without the East Asian
+/// font hint whose high-ANSI face is Century, Times New Roman or Arial. Those
+/// have no such glyph and Word for Mac 16.118 sets it in Cambria Math,
+/// 2459/2048 em wide.
+#[inline]
+pub(crate) fn word_mac_circled_number_advance_px(
+    grapheme: &str,
+    high_ansi_descriptor: &str,
+) -> Option<f64> {
+    let mut chars = grapheme.chars();
+    if !matches!(chars.next(), Some('\u{2460}'..='\u{2473}')) || chars.next().is_some() {
+        return None;
+    }
+    let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
+    matches!(
+        family.trim_matches(['\'', '"']),
+        "Century" | "Times New Roman" | "Arial"
+    )
+    .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
 }
 
 /// Word for Mac supplies these advances independently of the substituted face.
@@ -5227,6 +5369,28 @@ impl WordRunFaces {
         }
     }
 
+    /// These faces in a run scaled to `text_scale` percent (`w:w`).
+    pub fn with_text_scale(
+        mut self,
+        font_descriptor_latin: &str,
+        font_descriptor_east_asia: &str,
+        text_scale: Option<f32>,
+    ) -> Self {
+        if !self.east_asian_faces_size_lines {
+            return self;
+        }
+        let scaled = |descriptor: &str| {
+            word_mac_scaled_extent_pt(descriptor, text_scale)
+                .map(|(ascent, descent)| (ascent as f32, descent as f32))
+        };
+        self.latin = scaled(font_descriptor_latin).or(self.latin);
+        if let Some((ascent, descent)) = scaled(font_descriptor_east_asia) {
+            self.east_asia = Some((ascent, descent));
+            self.east_asian_line_pt = Some(ascent + descent);
+        }
+        self
+    }
+
     /// [`word_face_line_height_pt`] of the Latin face these faces were built
     /// with: the same ascent + descent, without parsing the descriptor again.
     pub fn latin_line_height_pt(&self) -> Option<f32> {
@@ -5340,7 +5504,42 @@ pub fn apply_word_font_proportional_line_height(
     let Some(multiple) = proportional_line_multiple(spacing) else {
         return line_height_pt;
     };
-    (single * multiple).max(1.0)
+    (single * multiple).max(least_auto_line_pt())
+}
+
+/// `w:lineRule` as it is laid out. Word for Mac 16.118 takes an exact height of
+/// 0 for a minimum of 0: single spacing, off the line grid.
+#[inline]
+pub fn word_line_rule(spacing: &Spacing) -> Option<&str> {
+    match spacing.line_rule.as_deref() {
+        Some("exact" | "exactly")
+            if spacing.line == Some(0.0) && word_layout_platform() == WordLayoutPlatform::Mac =>
+        {
+            Some("atLeast")
+        }
+        rule => rule,
+    }
+}
+
+/// Whether the paragraph's lines have an exact height.
+pub fn word_line_spacing_is_exact(spacing: Option<&Spacing>) -> bool {
+    matches!(spacing.and_then(word_line_rule), Some("exact" | "exactly"))
+}
+
+/// Whether lines take no height: an auto `w:line` of 0 in Word for Mac 16.118,
+/// on a line grid or off it, in compatibility modes 12, 14 and 15.
+pub fn word_lines_have_no_height(spacing: Option<&Spacing>) -> bool {
+    word_auto_line_multiple(spacing) == Some(0.0)
+        && word_layout_platform() == WordLayoutPlatform::Mac
+}
+
+/// The least height of an auto-spaced line. Word for Mac 16.118 has no floor
+/// (a 240th of a line is 0.05pt tall); a line's height stays positive here.
+fn least_auto_line_pt() -> f32 {
+    match word_layout_platform() {
+        WordLayoutPlatform::Mac => 0.001,
+        WordLayoutPlatform::Windows => 1.0,
+    }
 }
 
 /// The auto line multiple `spacing` asks for (1.0 when it sets none), or
@@ -5358,7 +5557,7 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
     let Some(line) = spacing.line else {
         return Some(1.0);
     };
-    match spacing.line_rule.as_deref() {
+    match word_line_rule(spacing) {
         Some("auto") | None => Some(line.max(0.0)),
         _ => None,
     }
@@ -5367,11 +5566,11 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
 /// Both Word platforms size an unsnapped atLeast line from its fonts and only
 /// then apply w:line as a lower bound. Windows Word 16.0.19127.20936 minimum/auto
 /// controls independently retain the requested minimum and embedded font data.
-/// Word for Mac 16.114 does so for a zero minimum too: 11pt MS PMincho lines
+/// Word for Mac 16.118 does so for a zero minimum too: 11pt MS PMincho lines
 /// are 14.3pt apart.
 pub fn word_minimum_line_height_pt(spacing: Option<&Spacing>) -> Option<f32> {
     spacing
-        .filter(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))
+        .filter(|spacing| word_line_rule(spacing) == Some("atLeast"))
         .and_then(|spacing| spacing.line)
         .filter(|line| {
             line.is_finite()
@@ -5404,15 +5603,42 @@ pub fn text_uses_east_asian_font(text: &str) -> bool {
     })
 }
 
+/// Whether `text` is nothing but blanks that do not size a line beside other
+/// text. Word for Mac 16.118 leaves out only the space, the tab, the em, en,
+/// quarter-em and ideographic spaces and the zero-width space: a 20pt no-break,
+/// thin or hair space beside 10pt Times New Roman makes a 23pt line.
+#[inline]
+pub fn blank_text_sizes_no_line(text: &str, platform: WordLayoutPlatform) -> bool {
+    match platform {
+        WordLayoutPlatform::Windows => text.chars().all(char::is_whitespace),
+        WordLayoutPlatform::Mac => text.chars().all(|ch| match ch {
+            '\u{2002}' | '\u{2003}' | '\u{2005}' | '\u{200b}' | '\u{3000}' => true,
+            '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' => false,
+            ch => ch.is_whitespace(),
+        }),
+    }
+}
+
 /// Font slots used by a run, including neutral inline note rules. In East
 /// Asian documents those rules use the East Asian face's line box, even
 /// though they have no text glyphs; ordinary empty runs remain empty.
 #[inline]
 pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
-    if run.note_separator.is_none() {
-        return text_font_slots(&run.text);
+    let (mut latin, mut east_asian) = text_font_slots(&run.text);
+    if !run.text.is_ascii() && word_layout_platform() == WordLayoutPlatform::Mac {
+        let mut buffer = [0_u8; 4];
+        for ch in run.text.chars().filter(|ch| ch.is_whitespace()) {
+            let text = ch.encode_utf8(&mut buffer);
+            if !blank_text_sizes_no_line(text, WordLayoutPlatform::Mac) {
+                let script = crate::line_wrap::classify_script(text);
+                east_asian |= script == crate::line_wrap::ScriptCategory::EastAsia;
+                latin |= script != crate::line_wrap::ScriptCategory::EastAsia;
+            }
+        }
     }
-    let (latin, east_asian) = text_font_slots(&run.text);
+    if run.note_separator.is_none() {
+        return (latin, east_asian);
+    }
     (
         latin || !east_asian_document,
         east_asian || east_asian_document,
@@ -5547,7 +5773,7 @@ pub fn word_east_asian_font_metrics_apply_on_grid(
         && (proportional_line_multiple(spacing).is_some()
             || word_minimum_line_height_pt(spacing).is_some()
             || (grid_centres_text
-                && spacing.is_some_and(|spacing| spacing.line_rule.as_deref() == Some("atLeast"))))
+                && spacing.is_some_and(|spacing| word_line_rule(spacing) == Some("atLeast"))))
 }
 
 /// Whether Word centres a line's font line box in its grid pitch: lines
@@ -5559,6 +5785,32 @@ pub fn word_east_asian_font_metrics_apply_on_grid(
 /// grid pitches (10.5/12/20pt Arial/TNR/MS Mincho/Yu Mincho probes).
 pub fn word_grid_line_centres_text(snap_to_grid: bool, doc_grid: Option<&DocGrid>) -> bool {
     snap_to_grid && doc_grid_has_active_line_grid(doc_grid)
+}
+
+/// Whether the grid a paragraph snaps to sets the height of its lines. A grid
+/// without a line pitch, which `linesAndChars` is in a table cell, does not:
+/// Word for Mac 16.118 gives such lines the height they have without a grid.
+pub fn grid_sets_line_height(snap_to_grid: bool, doc_grid: Option<&DocGrid>) -> bool {
+    snap_to_grid
+        && (word_layout_platform() == WordLayoutPlatform::Windows
+            || !doc_grid_has_active_char_grid(doc_grid)
+            || doc_grid_has_active_line_grid(doc_grid))
+}
+
+/// The line spacing of a font without a measured line box, as a share of its
+/// size.
+pub fn default_line_spacing_multiplier(
+    uses_east_asian_layout: bool,
+    doc_grid: Option<&DocGrid>,
+) -> f32 {
+    let on_grid = doc_grid_has_active_line_grid(doc_grid)
+        || word_layout_platform() == WordLayoutPlatform::Windows
+            && doc_grid_has_active_char_grid(doc_grid);
+    if uses_east_asian_layout && !on_grid {
+        WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER
+    } else {
+        1.15
+    }
 }
 
 /// Raises an auto single line height to Word's East Asian font line box when
@@ -5585,7 +5837,7 @@ fn spacing_sets_line_height(spacing: Option<&Spacing>) -> bool {
         return false;
     };
     let single_auto =
-        matches!(spacing.line_rule.as_deref(), Some("auto") | None) && (line - 1.0).abs() < 0.0001;
+        matches!(word_line_rule(spacing), Some("auto") | None) && (line - 1.0).abs() < 0.0001;
     !single_auto
 }
 
@@ -5635,7 +5887,7 @@ fn effective_doc_grid_line_pitch_pt(
     let raw_pitch = doc_grid.and_then(|g| g.line_pitch)?;
     // A large run consumes multiple authored grid pitches; it does not
     // replace a valid pitch with a body-height-derived estimate. Word for Mac
-    // 16.114 sets 22pt Yu Mincho and 20pt Arial in two 18pt pitches.
+    // 16.118 sets 22pt Yu Mincho and 20pt Arial in two 18pt pitches.
     if raw_pitch.is_finite() && raw_pitch >= 8.0 {
         return Some(raw_pitch);
     }
@@ -5711,7 +5963,7 @@ pub fn resolve_effective_snap_to_grid(
 }
 
 /// [`resolve_effective_snap_to_grid`] for the lines of a paragraph. Word for
-/// Mac 16.114 takes one with `w:line="0" w:lineRule="atLeast"` off a line
+/// Mac 16.118 takes one with `w:line="0" w:lineRule="atLeast"` off a line
 /// grid: on an 18pt grid its 11pt MS PMincho lines are 14.3pt apart, as they
 /// are without a grid.
 pub fn resolve_paragraph_snap_to_grid(
@@ -5724,7 +5976,8 @@ pub fn resolve_paragraph_snap_to_grid(
         && properties
             .and_then(|properties| properties.spacing.as_ref())
             .is_some_and(|spacing| {
-                spacing.line_rule.as_deref() == Some("atLeast") && spacing.line == Some(0.0)
+                word_line_rule(spacing) == Some("atLeast") && spacing.line == Some(0.0)
+                    || word_lines_have_no_height(Some(spacing))
             });
     !leaves_line_grid
         && resolve_effective_snap_to_grid(
@@ -5767,6 +6020,9 @@ pub fn resolve_line_height_points_with_default_multiplier(
     implicit_line_box_pt: Option<f32>,
     default_line_spacing_multiplier: f32,
 ) -> f32 {
+    if word_lines_have_no_height(spacing) {
+        return least_auto_line_pt();
+    }
     // Word for Mac 16.114: under an active line grid an atLeast line is its
     // value or the auto grid line, whichever is taller, not rounded up to
     // whole grid steps.
@@ -5775,7 +6031,7 @@ pub fn resolve_line_height_points_with_default_multiplier(
         && doc_grid_has_active_line_grid(doc_grid)
     {
         if let Some(at_least) = spacing
-            .filter(|value| value.line_rule.as_deref() == Some("atLeast"))
+            .filter(|value| word_line_rule(value) == Some("atLeast"))
             .and_then(|value| value.line)
         {
             let auto = resolve_line_height_points_with_default_multiplier(
@@ -5793,12 +6049,12 @@ pub fn resolve_line_height_points_with_default_multiplier(
     let mut line_height = base_font_size;
     let mut spacing_explicit = false;
     let single_auto_spacing = spacing.is_some_and(|value| {
-        value.line_rule.as_deref() == Some("auto")
+        word_line_rule(value) == Some("auto")
             && value.line.is_some_and(|line| (line - 1.0).abs() < 0.0001)
     });
 
     if let Some(spacing) = spacing {
-        if let Some(rule) = spacing.line_rule.as_deref() {
+        if let Some(rule) = word_line_rule(spacing) {
             match rule {
                 "atLeast" => {
                     if let Some(line) = spacing.line {
@@ -5851,7 +6107,7 @@ pub fn resolve_line_height_points_with_default_multiplier(
     }
 
     let exact_spacing = spacing
-        .and_then(|value| value.line_rule.as_deref())
+        .and_then(|value| word_line_rule(value))
         .is_some_and(|rule| matches!(rule, "exact" | "exactly"));
     if snap_to_grid && !exact_spacing {
         if let Some(pitch) = effective_doc_grid_line_pitch_pt(doc_grid, section_content_height_pt) {
@@ -6866,6 +7122,7 @@ mod tests {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         for (stack, raise, lower) in [
             ("\"Century\", serif", 5.0, 1.5),
+            ("Cambria, serif", 5.0, 1.5),
             ("Calibri, sans-serif", 7.0, 2.0),
             ("\"Yu Mincho\", \"YuMincho\"", 7.0, 1.5),
             ("游明朝", 7.0, 1.5),
@@ -7197,6 +7454,27 @@ mod tests {
             resolve_line_height_points(10.5, None, Some(&cell), true, Some(600.0), None),
             resolve_line_height_points(10.5, None, None, true, Some(600.0), None),
         );
+    }
+
+    /// Word for Mac 16.118, 10pt: 9.84pt at 99%, 8.4375pt at 85%, 10.078pt at
+    /// 101%. Yu Mincho and Meiryo UI take the scale as it is.
+    #[test]
+    fn mac_cuts_the_character_scale_of_a_fixed_face_to_a_128th() {
+        for (scale, expected) in [(0.99, 9.84375), (0.85, 8.4375), (1.01, 10.078125)] {
+            for family in ["ＭＳ 明朝", "MS Gothic"] {
+                let advance = word_mac_scaled_advance_px(&format!("10pt '{family}'"), 10.0, scale);
+                assert!(
+                    (advance.unwrap() - expected).abs() < 1e-9,
+                    "{family} {scale}"
+                );
+            }
+            for family in ["游明朝", "Meiryo UI"] {
+                assert_eq!(
+                    word_mac_scaled_advance_px(&format!("10pt '{family}'"), 10.0, scale),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
@@ -7550,6 +7828,27 @@ mod tests {
             let mac = sizing(line).line_height_px(Some(px(single_pt)), 40.0);
             assert!((mac - px(expected_pt)).abs() < 1e-4, "{line}: {mac}");
         }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn zero_line_spacing_is_special_on_mac_alone() {
+        use super::*;
+        let previous = word_layout_platform();
+        let spacing = |line: f32, rule: &str| Spacing {
+            line: Some(line),
+            line_rule: Some(rule.into()),
+            ..Spacing::default()
+        };
+        let (auto, exact) = (spacing(0.0, "auto"), spacing(0.0, "exact"));
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert!(!word_lines_have_no_height(Some(&auto)));
+        assert!(word_line_spacing_is_exact(Some(&exact)));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert!(word_lines_have_no_height(Some(&auto)));
+        assert!(!word_lines_have_no_height(Some(&spacing(0.05, "auto"))));
+        assert!(!word_line_spacing_is_exact(Some(&exact)));
+        assert!(word_line_spacing_is_exact(Some(&spacing(5.0, "exact"))));
         set_word_layout_platform(previous);
     }
 
@@ -8081,7 +8380,9 @@ mod tests {
     fn arial_unicode_bold_gets_synthetic_advance_on_mac() {
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let bold = "bold 12.00pt 'Arial Unicode MS', 'Arial', sans-serif";
-        assert!((word_synthetic_bold_extra_advance_px(bold) - 0.32).abs() < 1e-9);
+        for bold in [bold, "bold 12.00pt 'SimSun'", "bold 12.00pt 'Nova Mono'"] {
+            assert!((word_synthetic_bold_extra_advance_px(bold) - 0.32).abs() < 1e-9);
+        }
         assert_eq!(
             word_synthetic_bold_extra_advance_px("12.00pt 'Arial Unicode MS'"),
             0.0
@@ -8121,6 +8422,29 @@ mod tests {
             word_east_asian_font_vertical_units("Unregistered CJK face"),
             None
         );
+    }
+
+    #[test]
+    fn scaled_yu_text_takes_its_win_box_on_mac() {
+        let height = |descriptor: &str, scale| {
+            let (ascent, descent) =
+                word_scaled_font_vertical_metrics_px(descriptor, scale).unwrap();
+            (ascent + descent) * 0.75
+        };
+        let close = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 0.005, "{actual} {expected}");
+        };
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for face in ["10pt '游明朝'", "10pt 'Yu Gothic'"] {
+            close(height(face, None), 14.331);
+            close(height(face, Some(100.0)), 14.331);
+            close(height(face, Some(85.0)), 16.729);
+            close(height(face, Some(150.0)), 16.729);
+        }
+        close(height("10pt 'ＭＳ 明朝'", Some(85.0)), 12.969);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        close(height("10pt '游明朝'", None), 16.729);
+        close(height("10pt '游明朝'", Some(85.0)), 16.729);
     }
 
     #[test]
@@ -8455,6 +8779,12 @@ mod tests {
         }
         assert!(word_ascii_metrics("bold 11.00pt 'Yu Gothic Light'").is_none());
         assert!(word_ascii_metrics("italic 11.00pt 'Yu Gothic Light'").is_none());
+        // Word for Mac emboldens the light face: bold 14pt "H" is 10.32pt wide.
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let bold = word_ascii_metrics("bold 14.00pt 'Yu Gothic Light'").expect("bold light face");
+        assert!((bold.advance_px(b'H').unwrap() * 0.75 - 10.315).abs() < 0.001);
+        assert!((bold.advance_px(b'l').unwrap() * 0.75 - 3.404).abs() < 0.001);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
         assert!(word_ascii_metrics("11.00pt 'Yu Gothic Medium'").is_none());
         assert!(word_ascii_metrics("11.00pt 'Yu Gothic'").is_none());
     }
@@ -8896,6 +9226,26 @@ mod tests {
             word_mac_emoji_vertical_metrics_px("🧭", "10.50pt 'Arial', sans-serif"),
             None
         );
+    }
+
+    #[test]
+    fn mac_line_boxes_follow_the_faces_hhea_boxes() {
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        // Word for Mac 16.118's single-line pitches: 1.3 times the face's box.
+        for (family, size, pitch) in [
+            ("Meiryo UI", 10.0, 16.51),
+            ("メイリオ", 10.0, 19.5),
+            ("Microsoft YaHei", 10.0, 17.16),
+            ("SimSun", 12.0, 15.6),
+            ("Arial Black", 16.0, 22.56),
+            ("Segoe UI Symbol", 8.0, 10.64),
+        ] {
+            let descriptor = format!("{size:.2}pt '{family}', serif");
+            let (ascent, descent) = word_font_vertical_metrics_px(&descriptor).expect(family);
+            let line = (ascent + descent) * 0.75;
+            assert!((line - pitch).abs() < 0.05, "{family}: {line}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
     #[test]

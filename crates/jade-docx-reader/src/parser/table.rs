@@ -66,6 +66,7 @@ impl DocumentParser {
                 .as_ref()
                 .is_none_or(RunProperties::is_empty)
             && props.mark_revision.is_none()
+            && props.div_id.is_none()
             && props.alignment.is_none()
             && props.bidi.is_none()
             && props.numbering.is_none()

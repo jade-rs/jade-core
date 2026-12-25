@@ -246,11 +246,12 @@ function referenceGlyphs(name, page) {
   }
   if (name === 'unicode-segmentation-mac') {
     assert.equal(page.body.filter(([text]) => text === '禰' || text === '🧑🧑🧒🧒').length, 2);
+    // Word sets the half-width voicing mark of ﾌﾟ as a character of its own.
     const kana = page.body.findIndex(([text]) => text === 'ﾌ');
     assert.deepEqual(page.body.slice(kana, kana + 2).map(([text]) => text), ['ﾌ', 'ﾟ']);
     // Map the PDF text layer back to the graphemes whose origins Word exported.
-    const graphemes = { '禰': '禰󠄀', '🧑🧑🧒🧒': '👨👨👧👦', 'ﾌ': 'ﾌﾟ' };
-    return page.body.flatMap(([text, x, y], i) => i === kana + 1 ? [] : [[graphemes[text] ?? text, x, y]]);
+    const graphemes = { '禰': '禰󠄀', '🧑🧑🧒🧒': '👨👨👧👦' };
+    return page.body.map(([text, x, y]) => [graphemes[text] ?? text, x, y]);
   }
   return [...page.header, ...page.body, ...page.footer];
 }

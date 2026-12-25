@@ -16,6 +16,7 @@ pub mod parser;
 pub mod settings;
 pub mod styles;
 pub mod theme;
+pub mod web_settings;
 pub mod word_namespaces;
 pub mod word_platform;
 
