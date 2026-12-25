@@ -350,7 +350,7 @@ where
 /// fetches bitmaps for on demand: the pass's own, the pages
 /// [`settle_drawn_pages`] draws again, and the `kept` pages earlier
 /// unreported passes settled. A pass that repaints everything lists no region
-/// of its own, so it reports every page whole. Clears them, but for kept pages
+/// of its own, so it reports every laid out page whole. Clears them, but for kept pages
 /// past where a bounded pass stopped. Should settling fail, `kept` is left as
 /// it was.
 pub(super) fn take_lazy_payload_dirty_regions<P>(
@@ -366,7 +366,9 @@ where
         let mut pages = take_reportable_kept_pages(renderer, kept);
         pages.extend(settled.pages);
         // Not only the visible range: the edit moved that to its first change,
-        // which can be far from the pages on screen.
+        // which can be far from the pages on screen. Pages past where a
+        // bounded pass stopped are not laid out to report; the host fetches
+        // those on screen again as their layout generation is old.
         pages.extend(0..renderer.page_count());
         renderer.clear_dirty_regions();
         return Ok(whole_page_rects(renderer, &pages));
