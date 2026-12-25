@@ -31632,6 +31632,33 @@ impl WordDocument {
             .find(|boundary| column >= boundary.start && column < boundary.end)
     }
 
+    /// Puts back a table and its `<w:tbl>` as they were before an edit, node
+    /// ids included. The edit may have rebuilt the element under a new id; the
+    /// undo of an earlier edit names the old one. Returns `false`, with only
+    /// the model restored, when there is no XML to put back.
+    pub(crate) fn restore_table(
+        &mut self,
+        table_order_index: usize,
+        table: Table,
+        raw_table: Option<&XmlElement>,
+    ) -> Result<bool, String> {
+        let current = self
+            .table_mut_by_order(table_order_index)
+            .ok_or_else(|| format!("table {table_order_index} was not found"))?;
+        let live_id = current.node_id.or(table.node_id);
+        *current = table;
+        let (Some(live_id), Some(raw_table)) = (live_id, raw_table) else {
+            current.node_id = live_id;
+            return Ok(false);
+        };
+        let Some(raw) = self.raw_document.as_mut() else {
+            return Ok(false);
+        };
+        raw.replace_element(live_id, raw_table.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     pub(crate) fn rewrite_table_xml_from_model(
         &mut self,
         table_order_index: usize,
@@ -38190,6 +38217,43 @@ impl WordDocument {
             },
             _ => None,
         }
+    }
+
+    /// The top-level body element that holds a surface, a text box counting
+    /// with the paragraph it hangs from; `None` for a note.
+    fn surface_body_element(surface: &ParagraphSurface) -> Option<usize> {
+        let path = match surface {
+            ParagraphSurface::Body { path } => path,
+            ParagraphSurface::TextBox { host_path, .. } => host_path,
+            ParagraphSurface::Math { path, text_box, .. } => path
+                .as_ref()
+                .or_else(|| text_box.as_ref().map(|location| &location.host_path))?,
+            ParagraphSurface::Note { .. } => return None,
+        };
+        match path.first() {
+            Some(PathEntry::Element(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// The first paragraph surface of the top-level table that is, or holds,
+    /// the table with this order index.
+    pub(crate) fn first_paragraph_of_table_order(&self, table_order_index: usize) -> Option<usize> {
+        let element = self.body_index_holding_table_order(table_order_index)?;
+        self.paragraph_surfaces
+            .iter()
+            .position(|surface| Self::surface_body_element(surface) == Some(element))
+    }
+
+    /// The top-level body element that is, or holds, the table with this
+    /// order index.
+    pub(crate) fn body_index_holding_table_order(&self, table_order_index: usize) -> Option<usize> {
+        let body = self.document.as_ref()?.body.as_ref()?;
+        let mut counter = 0;
+        body.elements.iter().position(|element| {
+            counter += Self::count_tables_in_element(element);
+            table_order_index < counter
+        })
     }
 
     /// Whether surface `index` is a text box's paragraph, which Find

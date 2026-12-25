@@ -1,18 +1,24 @@
 //! Hyperlink authoring commands.
 //!
-//! Hyperlinks touch both paragraph XML and the main document relationship
-//! part, so undo snapshots the package as one atomic unit.
+//! Hyperlinks touch the selected paragraphs, their XML and the main document
+//! relationship part, so undo keeps those as one atomic unit.
 
+use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::word_document::WordDocumentSnapshot;
 use jade_docx_layout::selection::SelectionRange;
+
+/// All a hyperlink edit changes in the body.
+fn selected_paragraphs(range: SelectionRange) -> EditScope {
+    let (start, end) = range.normalized();
+    EditScope::Paragraphs(Some((start.paragraph, end.paragraph)))
+}
 
 pub struct InsertHyperlinkCommand {
     range: SelectionRange,
     display_text: Option<String>,
     target: String,
     tooltip: Option<String>,
-    snapshot: Option<WordDocumentSnapshot>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -28,7 +34,7 @@ impl InsertHyperlinkCommand {
             display_text,
             target,
             tooltip,
-            snapshot: None,
+            undo: None,
             previous_selection: None,
         }
     }
@@ -40,10 +46,7 @@ impl Command for InsertHyperlinkCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = ctx
-            .document
-            .snapshot_including_package()
-            .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
+        let checkpoint = EditCheckpoint::begin(ctx, selected_paragraphs(self.range))?;
         let previous_selection = *ctx.selection;
         match ctx.document.insert_hyperlink_at_selection(
             self.range,
@@ -52,13 +55,13 @@ impl Command for InsertHyperlinkCommand {
             self.tooltip.as_deref(),
         ) {
             Ok(selection_after) => {
-                self.snapshot = Some(snapshot);
+                self.undo = Some(checkpoint.finish(ctx));
                 self.previous_selection = previous_selection;
                 *ctx.selection = Some(selection_after);
                 Ok(())
             }
             Err(error) => {
-                ctx.document.restore_snapshot(snapshot);
+                checkpoint.abort(ctx)?;
                 *ctx.selection = previous_selection;
                 Err(CommandError::Custom(error))
             }
@@ -66,11 +69,10 @@ impl Command for InsertHyperlinkCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .snapshot
+        self.undo
             .take()
-            .ok_or_else(|| CommandError::Custom("hyperlink snapshot is missing".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+            .ok_or_else(|| CommandError::Custom("hyperlink snapshot is missing".into()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
@@ -78,7 +80,7 @@ impl Command for InsertHyperlinkCommand {
 
 pub struct RemoveHyperlinkCommand {
     range: SelectionRange,
-    snapshot: Option<WordDocumentSnapshot>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -86,7 +88,7 @@ impl RemoveHyperlinkCommand {
     pub fn new(range: SelectionRange) -> Self {
         Self {
             range,
-            snapshot: None,
+            undo: None,
             previous_selection: None,
         }
     }
@@ -98,20 +100,17 @@ impl Command for RemoveHyperlinkCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = ctx
-            .document
-            .snapshot_including_package()
-            .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
+        let checkpoint = EditCheckpoint::begin(ctx, selected_paragraphs(self.range))?;
         let previous_selection = *ctx.selection;
         match ctx.document.remove_hyperlink_at_selection(self.range) {
             Ok(selection_after) => {
-                self.snapshot = Some(snapshot);
+                self.undo = Some(checkpoint.finish(ctx));
                 self.previous_selection = previous_selection;
                 *ctx.selection = Some(selection_after);
                 Ok(())
             }
             Err(error) => {
-                ctx.document.restore_snapshot(snapshot);
+                checkpoint.abort(ctx)?;
                 *ctx.selection = previous_selection;
                 Err(CommandError::Custom(error))
             }
@@ -119,11 +118,10 @@ impl Command for RemoveHyperlinkCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .snapshot
+        self.undo
             .take()
-            .ok_or_else(|| CommandError::Custom("hyperlink snapshot is missing".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+            .ok_or_else(|| CommandError::Custom("hyperlink snapshot is missing".into()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

@@ -1,14 +1,15 @@
-//! Undo for edits that replace one top-level body element with several.
+//! Undo for edits that change, remove or add elements next to one top-level
+//! body element.
 //!
 //! Inserting a table splits the caret paragraph at most and puts the table
-//! next to it. A snapshot for that copied the whole body model and
-//! `document.xml`; this keeps the one element, the section ranges and page
-//! settings derived from the body, the package parts and a journal of the
-//! round-trip XML.
+//! next to it, and a table's own edits stay in the table. A snapshot for that
+//! copied the whole body model and `document.xml`; this keeps the one element,
+//! the bookmarks, section ranges and page settings that refer to the body, the
+//! package parts and a journal of the round-trip XML.
 
 use super::raw_xml_undo::RawXmlUndo;
 use super::{CommandContext, CommandError, CommandResult};
-use crate::document::{BodyElement, PageSettings, SectionProperties, SectionRange};
+use crate::document::{BodyElement, Bookmark, PageSettings, SectionProperties, SectionRange};
 use crate::word_document::PackageStateSnapshot;
 
 #[derive(Debug)]
@@ -16,6 +17,7 @@ pub(crate) struct BodyElementUndo {
     index: usize,
     element: BodyElement,
     element_count: usize,
+    bookmarks: Vec<Bookmark>,
     sections: Vec<SectionRange>,
     default_section: Option<SectionProperties>,
     page_settings: Option<PageSettings>,
@@ -25,8 +27,8 @@ pub(crate) struct BodyElementUndo {
 }
 
 impl BodyElementUndo {
-    /// Starts an edit that changes the top-level element `index` and adds
-    /// elements next to it, but touches no other one.
+    /// Starts an edit that changes or removes the top-level element `index` or
+    /// adds elements next to it, but touches no other one.
     pub(crate) fn begin(ctx: &mut CommandContext<'_>, index: usize) -> CommandResult<Self> {
         let document = ctx
             .document
@@ -45,6 +47,7 @@ impl BodyElementUndo {
                 .cloned()
                 .ok_or(CommandError::ParagraphUnavailable)?,
             element_count: elements.len(),
+            bookmarks: document.bookmarks.clone(),
             sections: document.sections.clone(),
             default_section: document.default_section.clone(),
             page_settings: document.page_settings.clone(),
@@ -81,11 +84,14 @@ impl BodyElementUndo {
             .as_mut()
             .ok_or(CommandError::DocumentUnavailable)?
             .elements;
-        let added = elements
-            .len()
+        // One past what now stands in the element's place: nothing, if the
+        // edit removed it.
+        let end = (self.index + 1 + elements.len())
             .checked_sub(self.element_count)
-            .ok_or_else(|| CommandError::Custom("the edit removed body elements".into()))?;
-        elements.splice(self.index..=self.index + added, [self.element]);
+            .filter(|end| *end >= self.index)
+            .ok_or_else(|| CommandError::Custom("the edit removed other elements".into()))?;
+        elements.splice(self.index..end, [self.element]);
+        document.bookmarks = self.bookmarks;
         document.sections = self.sections;
         document.default_section = self.default_section;
         document.page_settings = self.page_settings;
