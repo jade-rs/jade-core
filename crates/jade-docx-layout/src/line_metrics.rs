@@ -5509,6 +5509,7 @@ pub fn apply_word_font_proportional_line_height(
 
 /// `w:lineRule` as it is laid out. Word for Mac 16.118 takes an exact height of
 /// 0 for a minimum of 0: single spacing, off the line grid.
+#[inline]
 pub fn word_line_rule(spacing: &Spacing) -> Option<&str> {
     match spacing.line_rule.as_deref() {
         Some("exact" | "exactly")

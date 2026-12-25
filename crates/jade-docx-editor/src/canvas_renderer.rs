@@ -761,9 +761,13 @@ fn segment_text_is_whitespace(text: &str) -> bool {
 
 /// Whether `text` leaves a line with other text its height, on the current
 /// platform ([`jade_docx_layout::line_metrics::blank_text_sizes_no_line`]).
-fn text_sizes_no_line(text: &str) -> bool {
-    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-    match word_layout_platform() {
+#[inline]
+fn text_sizes_no_line(
+    text: &str,
+    platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+) -> bool {
+    use jade_docx_layout::line_metrics::WordLayoutPlatform;
+    match platform {
         // Reads text no further than its first visible character. On Mac a
         // zero-width space, which is no white space, is blank as well.
         WordLayoutPlatform::Windows => !text_has_visible_char(text),
@@ -28015,11 +28019,13 @@ where
         }
 
         // The item still counts in its list.
-        let takes_no_height = paragraph_takes_no_height(
-            paragraph,
-            suppress_spacing_before,
-            self.contextual_suppresses_spacing_after(body_element_index),
-        );
+        let takes_no_height = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            && paragraph_takes_no_height(
+                paragraph,
+                suppress_spacing_before,
+                self.contextual_suppresses_spacing_after(body_element_index),
+            );
         if pending_numbering.is_some()
             && (takes_no_height || self.paragraph_is_wholly_hidden(paragraph))
         {
@@ -29744,9 +29750,9 @@ where
                 .iter()
                 .rev()
                 .find(|run| {
-                    layout_text
-                        .get(run.start..run.end)
-                        .is_some_and(|text| !text_sizes_no_line(text))
+                    layout_text.get(run.start..run.end).is_some_and(|text| {
+                        !text_sizes_no_line(text, paragraph_style.word_platform)
+                    })
                 })
                 .or(run_styles.last());
             let mark_shares_last_run_font = last_run.is_some_and(|run| {
@@ -32748,7 +32754,10 @@ where
                 continue;
             }
             let blank = if mac {
-                text_sizes_no_line(&run.text)
+                text_sizes_no_line(
+                    &run.text,
+                    jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
+                )
             } else {
                 run.text
                     .chars()
@@ -32881,12 +32890,16 @@ where
                     east_asian_faces_size_lines,
                 )
             } else {
-                self.word_run_faces(&style.resolved, east_asian_faces_size_lines)
-                    .with_text_scale(
+                let faces = self.word_run_faces(&style.resolved, east_asian_faces_size_lines);
+                if style.resolved.text_scale_x == 1.0 {
+                    faces
+                } else {
+                    faces.with_text_scale(
                         &style.resolved.font_descriptor_latin_ascii,
                         &style.resolved.font_descriptor_east_asia,
                         Some((style.resolved.text_scale_x * 100.0) as f32),
                     )
+                }
             };
             let slots = run_font_slots(run, self.document_east_asian_rules.use_east_asian_layout);
             if slots.1 {
@@ -35150,7 +35163,8 @@ where
                 && wrapped.len() == 1
                 && !wrapped[0].clusters.is_empty()
                 && wrapped[0].clusters.iter().all(|cluster| {
-                    text_sizes_no_line(&cluster.text) && cluster.inline_object.is_none()
+                    text_sizes_no_line(&cluster.text, paragraph_style.word_platform)
+                        && cluster.inline_object.is_none()
                 })
         };
         let measure_line_heights = |renderer: &Self, wrapped: &Rc<[WrappedLine]>| {
@@ -35210,13 +35224,12 @@ where
             {
                 return None;
             }
-            let has_object = line
-                .clusters
-                .iter()
-                .any(|cluster| cluster.inline_object.is_some());
             let alignment = alignment_share.filter(|_| {
-                has_object
-                    || line_leading_alignment(paragraph_style.text_alignment.as_deref()).is_some()
+                line_leading_alignment(paragraph_style.text_alignment.as_deref()).is_some()
+                    || line
+                        .clusters
+                        .iter()
+                        .any(|cluster| cluster.inline_object.is_some())
             });
             let alignment = alignment.or_else(|| {
                 // A picture-only single line uses the bottom of the
@@ -37073,7 +37086,8 @@ where
             // Whitespace sizes a line only when it has no visible text (see
             // `wrapped_line_max_font_ascent`).
             let line_has_visible_text = prepared_segments.iter().any(|prepared| {
-                sizes_line(prepared) && !text_sizes_no_line(&prepared.segment.text)
+                sizes_line(prepared)
+                    && !text_sizes_no_line(&prepared.segment.text, paragraph_style.word_platform)
             });
             // A line with no visible text has a box its marks' font did not
             // size, which they can reach past: note them.
@@ -37091,7 +37105,11 @@ where
             let mut line_has_positioned_text = false;
             for prepared in &prepared_segments {
                 if !sizes_line(prepared)
-                    || (line_has_visible_text && text_sizes_no_line(&prepared.segment.text))
+                    || (line_has_visible_text
+                        && text_sizes_no_line(
+                            &prepared.segment.text,
+                            paragraph_style.word_platform,
+                        ))
                     || (mac_only_pictures_show
                         && prepared.segment.text.chars().all(|ch| ch == '\u{3000}'))
                 {
@@ -37159,7 +37177,11 @@ where
                 max_bottom_offset = max_bottom_offset.max(bottom);
                 // Few runs are moved: test that before reading the text.
                 if (prepared.style.baseline_shift_px - prepared.style.script_shift_px).abs() > 1e-6
-                    && (line_has_visible_text || !text_sizes_no_line(&prepared.segment.text))
+                    && (line_has_visible_text
+                        || !text_sizes_no_line(
+                            &prepared.segment.text,
+                            paragraph_style.word_platform,
+                        ))
                 {
                     line_has_positioned_text = true;
                 }

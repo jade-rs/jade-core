@@ -108,34 +108,32 @@ fn is_mac_latin_line_2013(style: &ParagraphStyle, clusters: &[InlineCluster]) ->
 }
 
 fn justified_word_space_shrink_ratio(style: &ParagraphStyle, clusters: &[InlineCluster]) -> f64 {
-    let mac = style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
+    let legacy = is_before_word_2013_layout(style);
+    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac {
+        // Before compatibility mode 15 Word for Windows only widens the
+        // spaces of a justified line.
+        return if legacy {
+            0.0
+        } else {
+            JUSTIFIED_WORD_SPACE_SHRINK_RATIO
+        };
+    }
     let compresses =
         compresses_punctuation(style.east_asian_rules.character_spacing_control.as_deref());
-    let legacy = is_before_word_2013_layout(style);
-    if mac && legacy && !compresses
-        || (mac && legacy || mac_squeeze_enabled(style)) && mac_east_asian_em(clusters) > 0.0
+    if legacy && !compresses
+        || (legacy || mac_squeeze_enabled(style)) && mac_east_asian_em(clusters) > 0.0
     {
         // Before mode 15 only `compressPunctuation` narrows spaces, and
         // [`mac_word_space`] narrows them with the rest of an East Asian line.
         0.0
     } else if is_mac_latin_line_2013(style, clusters) {
         JUSTIFIED_WORD_SPACE_SHRINK_RATIO
-    } else if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+    } else {
         // The original Yokohama text-box PDF contracts its five regular
         // Yu Mincho spaces by 17.4% of the source-size natural advance,
         // including at ParagraphEnd. One sixth cannot admit that line.
         // Keep a bounded fifth for Mac; only the necessary amount is removed.
         0.2
-    } else if style
-        .east_asian_rules
-        .compatibility_mode
-        .is_some_and(|mode| mode < 15)
-    {
-        // Before compatibility mode 15 Word for Windows only widens the
-        // spaces of a justified line.
-        0.0
-    } else {
-        JUSTIFIED_WORD_SPACE_SHRINK_RATIO
     }
 }
 
@@ -2581,20 +2579,16 @@ fn beside_hinted_symbol(
         })
 }
 
-// Both policies affect U+0020 only. Classify it once before resolving the
-// ordinary Times exception and the existing balanced-space fallback.
+// The width of U+0020: the ordinary Times exception, then the balanced-space
+// fallback.
 #[inline]
 fn requested_space_width_px(
-    grapheme: &str,
     paragraph: Option<&ParagraphStyle>,
     style: &ResolvedRunStyle,
     state: &TextAdvanceState,
     next: Option<&str>,
     descriptor: &str,
 ) -> Option<f64> {
-    if grapheme != " " {
-        return None;
-    }
     let beside_object = state.follows_inline_object
         || (state.prev_grapheme.is_some() && next == Some(INLINE_OBJECT_TEXT));
     if beside_object
@@ -5471,23 +5465,24 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
     } else {
         0.0
     };
-    let space_width = requested_space_width_px(
-        grapheme,
-        paragraph_style,
-        style,
-        state,
-        next_grapheme,
-        font_descriptor,
-    );
-    // Word for Mac 16.118 tracks a widened space twice, like the East Asian
-    // character it stands beside: 11pt text tracked by -1pt sets it 3.5pt wide.
-    let extra_spacing = if space_width.is_some()
-        && paragraph_style.is_some_and(|paragraph| {
-            paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-        }) {
-        extra_spacing * 2.0
+    let (space_width, extra_spacing) = if grapheme == " " {
+        let width = requested_space_width_px(
+            paragraph_style,
+            style,
+            state,
+            next_grapheme,
+            font_descriptor,
+        );
+        // Word for Mac 16.118 tracks a widened space twice, like the East Asian
+        // character it stands beside: 11pt text tracked by -1pt sets it 3.5pt
+        // wide.
+        let twice = width.is_some()
+            && paragraph_style.is_some_and(|paragraph| {
+                paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            });
+        (width, extra_spacing * if twice { 2.0 } else { 1.0 })
     } else {
-        extra_spacing
+        (None, extra_spacing)
     };
     let mut advance = compute_resolved_grapheme_advance(
         GraphemeAdvanceContext {
@@ -7291,6 +7286,10 @@ impl WrappedLine {
         style: &ParagraphStyle,
         extra: f64,
     ) -> Option<Vec<f64>> {
+        // Every justified line asks: answer before reading its characters.
+        if extra <= 0.0 || !mac_squeeze_enabled(style) || !style.enable_line_break_rules {
+            return None;
+        }
         let tab = after_last_tab(&self.clusters);
         let start = tab + self.clusters[tab..].iter().position(|c| !c.is_whitespace)?;
         let end = self.clusters.iter().rposition(|c| !c.is_whitespace)?;
@@ -7300,12 +7299,7 @@ impl WrappedLine {
             .east_asian_rules
             .compatibility_mode
             .is_some_and(|mode| mode < 15);
-        if extra <= 0.0
-            || em <= 0.0
-            || !mac_squeeze_enabled(style)
-            || !style.enable_line_break_rules
-            || !before_2013 && !clusters.iter().any(is_shrinkable_word_space)
-        {
+        if em <= 0.0 || !before_2013 && !clusters.iter().any(is_shrinkable_word_space) {
             return None;
         }
         let gaps = clusters.len() - 1;
@@ -11807,6 +11801,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             stops.iter().find(|stop| stop.ordinal == ordinal)
         }
     };
+    // Read once: every character of the loop below asks for it.
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let windows_tabs = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && matches!(
@@ -12461,8 +12457,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 )?;
                 // Word for Mac 16.118 aligns the visible text at a right or
                 // center tab, without the spaces that close it.
-                let mac =
-                    paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
                 let mut field = &text[grapheme_end_abs - base_offset..];
                 if mac {
                     field = field
@@ -13450,21 +13444,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 };
                 // Word for Mac 16.118 also counts the character spacing after
                 // the paragraph's last character.
-                let last_character_spacing = if paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Mac
-                    && grapheme_end_abs == base_offset + text.len()
-                    && !is_whitespace
-                {
-                    let twice = script == ScriptCategory::EastAsia
-                        && paragraph_style.tracks_full_width_twice();
-                    style.letter_spacing_px * if twice { 2.0 } else { 1.0 }
-                } else {
-                    0.0
-                };
+                let last_character_spacing =
+                    if mac && grapheme_end_abs == base_offset + text.len() && !is_whitespace {
+                        let twice = script == ScriptCategory::EastAsia
+                            && paragraph_style.tracks_full_width_twice();
+                        style.letter_spacing_px * if twice { 2.0 } else { 1.0 }
+                    } else {
+                        0.0
+                    };
                 // Nor does the auto space towards the next line take room.
-                let line_end_auto_space = if paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Mac
-                {
+                let line_end_auto_space = if mac {
                     computed.advance.implicit_latin_trailing_gap
                 } else {
                     0.0
@@ -13476,9 +13465,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let candidate_overflow =
                     current_width + candidate_fit_width + remaining_word_width + trailing_overhang
                         - effective_available;
-                let mac_overflow = candidate_overflow > WRAP_FIT_TOLERANCE_PX
-                    && paragraph_style.word_platform
-                        == crate::line_metrics::WordLayoutPlatform::Mac;
+                let mac_overflow = mac && candidate_overflow > WRAP_FIT_TOLERANCE_PX;
                 // Legacy Word Mac layout can break before a join control on
                 // an overwide Latin grapheme. Geeza Pro also splits a trailing
                 // ZWNJ on an overwide Arabic grapheme.
@@ -13934,8 +13921,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     crate::line_metrics::word_mac_emoji_vertical_metrics_px(grapheme, font_desc)
                 {
                     Some(metrics)
-                } else if let Some(metrics) = (paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Mac
+                } else if let Some(metrics) = (mac
                     && paragraph_style.word_east_asian_font_line_box
                     && script == ScriptCategory::EastAsia
                     && script_line_size.is_none())
@@ -14091,7 +14077,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     || (grapheme == " "
                         && paragraph_style.east_asian_rules.kinsoku != Some(false)
                         && windows_kinsoku_joins_space(text, grapheme_start_abs - base_offset)))
-                || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                || mac
                     && script != ScriptCategory::EastAsia
                     && single_char(metric_grapheme).is_some_and(|c| {
                         c == ' '
@@ -14117,7 +14103,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     });
             cluster.ends_word = windows_latin_words
                 && matches!(metric_grapheme, "-" | "\u{2013}" | "\u{2014}" | "\u{200b}")
-                || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                || mac
                     && script != ScriptCategory::EastAsia
                     && matches!(metric_grapheme, "-" | "\u{2013}" | "\u{2014}");
             cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
