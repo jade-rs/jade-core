@@ -350,9 +350,9 @@ where
 /// fetches bitmaps for on demand: the pass's own, the pages
 /// [`settle_drawn_pages`] draws again, and the `kept` pages earlier
 /// unreported passes settled. A pass that repaints everything lists no region
-/// of its own, so it reports every page of the visible range whole. Clears
-/// them, but for kept pages past where a bounded pass stopped. Should settling
-/// fail, `kept` is left as it was.
+/// of its own, so it reports every page whole. Clears them, but for kept pages
+/// past where a bounded pass stopped. Should settling fail, `kept` is left as
+/// it was.
 pub(super) fn take_lazy_payload_dirty_regions<P>(
     renderer: &mut CanvasRenderer<P>,
     kept: &mut KeptPages,
@@ -365,10 +365,9 @@ where
     if renderer.needs_full_repaint() {
         let mut pages = take_reportable_kept_pages(renderer, kept);
         pages.extend(settled.pages);
-        pages.extend(crate::snapshot_plan::filter_pages_by_visible_range(
-            (0..renderer.page_count()).collect(),
-            renderer.visible_page_range(),
-        ));
+        // Not only the visible range: the edit moved that to its first change,
+        // which can be far from the pages on screen.
+        pages.extend(0..renderer.page_count());
         renderer.clear_dirty_regions();
         return Ok(whole_page_rects(renderer, &pages));
     }
