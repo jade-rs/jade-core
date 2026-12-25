@@ -1747,8 +1747,7 @@ impl XmlElement {
         fn push_attribute(buffer: &mut String, name: &str, value: &str) {
             buffer.push(' ');
             buffer.push_str(name);
-            buffer.push('=');
-            buffer.push('"');
+            buffer.push_str("=\"");
             push_escaped_attribute(buffer, value);
             buffer.push('"');
         }
