@@ -1,5 +1,5 @@
-//! Enter and its undo in lazy mode resume at the first visible page. Every visible page
-//! must then look as it does when the document is laid out from its start.
+//! Enter, its undo and formatting in lazy mode resume at the first visible page. Every
+//! visible page must then look as it does when the document is laid out from its start.
 use super::*;
 use jade_painter::recording::{Op, RecordingPainter};
 use proptest::prelude::*;
@@ -68,6 +68,9 @@ struct Editor {
     options: Options,
     renderer: CanvasRenderer<RecordingPainter>,
     pages: Vec<RecordingPainter>,
+    /// What each page shows: its last painting, which an edit that leaves the
+    /// page as it was does not repeat.
+    shown: Vec<Vec<Op>>,
     window: std::ops::RangeInclusive<usize>,
 }
 
@@ -85,6 +88,7 @@ impl Editor {
             .render_with_numbering(&document, &options, Some(&numbering), None, None, None)
             .unwrap();
         renderer.clear_dirty_regions();
+        let shown = pages.iter().map(painted).collect();
         let window = visible..=visible + 2;
         renderer.set_visible_page_range(Some(window.clone()));
         Self {
@@ -93,6 +97,7 @@ impl Editor {
             options,
             renderer,
             pages,
+            shown,
             window,
         }
     }
@@ -201,11 +206,15 @@ impl Editor {
                 None,
             )
             .unwrap();
+        for (page, shown) in self.pages.iter().zip(&mut self.shown) {
+            let painted = painted(page);
+            if !painted.is_empty() {
+                *shown = painted;
+            }
+        }
         for page in anchor..=end {
-            let actual = painted(&self.pages[page - 1]);
-            assert!(!actual.is_empty(), "{label}: page {page} is blank");
             assert_eq!(
-                actual,
+                self.shown[page - 1],
                 painted(&expected[page - 1]),
                 "{label}: paragraph {edited}, page {page}"
             );
@@ -220,6 +229,107 @@ impl Editor {
                 Some(page),
                 "{label}: start page of paragraph {index}"
             );
+        }
+    }
+}
+
+/// Formatting of the paragraphs `paragraph..=paragraph + more`, counted from the
+/// first one that starts on the visible window.
+#[derive(Clone, Copy, Debug)]
+struct Formatting {
+    paragraph: usize,
+    more: usize,
+    kind: FormattingKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FormattingKind {
+    Bold,
+    Size(f32),
+    Centered,
+    Indent(f32),
+}
+
+impl Editor {
+    fn format(&mut self, from: usize, to: usize, kind: FormattingKind) {
+        let height = self.renderer.cached_paragraph_height(from);
+        let mut inline = false;
+        for index in from..=to {
+            let paragraph = paragraph(&mut self.document, index);
+            match kind {
+                FormattingKind::Bold | FormattingKind::Size(_) => {
+                    inline = true;
+                    for run in &mut paragraph.runs {
+                        let properties = run.properties.get_or_insert_with(Default::default);
+                        match kind {
+                            FormattingKind::Size(size) => properties.font_size = Some(size),
+                            _ => properties.bold = Some(properties.bold != Some(true)),
+                        }
+                    }
+                }
+                FormattingKind::Centered => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .alignment = Some("center".into());
+                }
+                FormattingKind::Indent(left) => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .indent = Some(crate::document::Indent {
+                        left: Some(left),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        self.renderer
+            .invalidate_paragraph_render_cache_range(from, to);
+        if !inline {
+            self.renderer
+                .set_band_redraw_suppressed_for_structural_edit(true);
+        }
+        let retained = height
+            .filter(|_| inline && from == to)
+            .map(|height| (from, height));
+        let end = *self.window.end();
+        self.renderer
+            .prepare_lazy_in_place_edit(from, end, retained);
+    }
+}
+
+fn check_formatting(visible: usize, history: &[Formatting]) {
+    let mut editor = Editor::new(visible);
+    for (step, formatting) in history.iter().enumerate() {
+        let from = editor.first_visible_paragraph() + formatting.paragraph;
+        let last = paragraphs(&mut editor.document).len() - 1;
+        let to = (from + formatting.more).min(last);
+        let Some(anchor) = editor
+            .renderer
+            .cached_paragraph_start_page(from)
+            .filter(|page| from <= last && editor.window.contains(page))
+        else {
+            continue;
+        };
+        editor.format(from, to, formatting.kind);
+        editor.render_and_compare(from, anchor, &format!("step {step} {formatting:?}"));
+    }
+}
+
+#[test]
+fn formatting_one_or_several_paragraphs_matches_a_full_layout() {
+    use FormattingKind::*;
+    for paragraph in [0, 1, 4] {
+        for more in [0, 2] {
+            let history = [Bold, Size(6.0), Size(20.0), Centered, Indent(48.0), Bold].map(|kind| {
+                Formatting {
+                    paragraph,
+                    more,
+                    kind,
+                }
+            });
+            check_formatting(6, &history);
         }
     }
 }
@@ -263,6 +373,22 @@ fn enter_at_the_start_middle_and_end_matches_a_full_layout() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn formatting_histories_match_a_full_layout(
+        visible in 2usize..12,
+        history in proptest::collection::vec(
+            (0usize..8, 0usize..4, prop_oneof![
+                Just(FormattingKind::Bold),
+                (6.0f32..24.0).prop_map(FormattingKind::Size),
+                Just(FormattingKind::Centered),
+                (0.0f32..120.0).prop_map(FormattingKind::Indent),
+            ]).prop_map(|(paragraph, more, kind)| Formatting { paragraph, more, kind }),
+            1..6,
+        ),
+    ) {
+        check_formatting(visible, &history);
+    }
+
     #[test]
     fn enter_histories_match_a_full_layout(
         visible in 2usize..12,

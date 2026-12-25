@@ -9631,6 +9631,30 @@ where
         self.prefix_replay_until = None;
     }
 
+    /// Prepares the lazy render of an edit that changed paragraphs from
+    /// `dirty_from` on without adding or removing one. The walk resumes at the
+    /// first visible page and repaints through `end_page` (1-indexed).
+    ///
+    /// `retained` names the edited paragraph and its height before the edit
+    /// when it is the only one. The layout after it then stays if its geometry
+    /// comes out unchanged.
+    pub(crate) fn prepare_lazy_in_place_edit(
+        &mut self,
+        dirty_from: usize,
+        end_page: usize,
+        retained: Option<(usize, f64)>,
+    ) {
+        self.prefer_visible_window_seek_once();
+        self.set_incremental_dirty_from(dirty_from);
+        if !retained
+            .is_some_and(|(index, height)| self.prepare_completed_pagination_edit(index, height))
+        {
+            self.invalidate_layout_from(dirty_from);
+        }
+        self.invalidate_paragraph_wrap_cache_from(dirty_from);
+        self.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
+    }
+
     pub(crate) fn prefer_dirty_page_seek_once(&mut self) {
         self.prefer_visible_window_seek_once();
         self.prefer_dirty_page_seek_once = true;
