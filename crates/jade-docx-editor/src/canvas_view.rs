@@ -10463,8 +10463,11 @@ impl OffscreenDocumentView {
         let selection_after = new_selection;
         // A lazy host fetches the pages it shows. Snapshotting them here would
         // empty their canvases, so the fetch and the next edit repaint them.
+        // A full repaint needs its snapshots: without them it reports only the
+        // pages that still hold pixels, not every page that changed.
+        let defer_snapshots = lazy_mode && !renderer.needs_full_repaint();
         let (snapshots, dirty_regions) =
-            self.capture_paged_images_with_policy(&mut renderer, lazy_mode)?;
+            self.capture_paged_images_with_policy(&mut renderer, defer_snapshots)?;
         drop(renderer);
 
         self.store_paged_images(snapshots);
@@ -13711,8 +13714,11 @@ impl OffscreenDocumentView {
         let selection_after = new_selection;
         // A lazy host fetches the pages it shows. Snapshotting them here would
         // empty their canvases, so the fetch and the next edit repaint them.
+        // A full repaint needs its snapshots: without them it reports only the
+        // pages that still hold pixels, not every page that changed.
+        let defer_snapshots = formats_in_place && !renderer.needs_full_repaint();
         let (snapshots, dirty_regions) =
-            self.capture_paged_images_with_policy(&mut renderer, lazy_mode)?;
+            self.capture_paged_images_with_policy(&mut renderer, defer_snapshots)?;
         drop(renderer);
 
         self.store_paged_images(snapshots);
