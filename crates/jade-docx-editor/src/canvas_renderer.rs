@@ -54140,6 +54140,20 @@ where
         }
     }
 
+    /// The floating tables on this page with `w:tblOverlap="never"`. Word for
+    /// Mac 16.118 moves a drawing beside them, as beside a drawing that may not
+    /// be overlapped.
+    fn tables_forbidding_overlap(&self) -> impl Iterator<Item = DrawingOverlapFrame> + '_ {
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        self.floating_table_frames
+            .iter()
+            .filter(move |table| {
+                mac && table.prevents_overlap && table.page_number == self.current_page_number
+            })
+            .map(DrawingOverlapFrame::from_table)
+    }
+
     fn windows_drawing_anchor_offset(drawing: &FloatingPaintObject<'_>) -> Option<usize> {
         match drawing {
             FloatingPaintObject::Image {
@@ -54194,15 +54208,6 @@ where
         let current_forbids_overlap = drawings
             .iter()
             .any(|drawing| self.windows_floating_overlap_option(drawing) == Some(false));
-        // Word for Mac 16.118 moves a drawing beside a floating table that may
-        // not be overlapped, as it does beside such a drawing.
-        let previous_tables = || {
-            self.floating_table_frames.iter().filter(|frame| {
-                frame.page_number == self.current_page_number
-                    && jade_docx_layout::line_metrics::word_layout_platform()
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            })
-        };
         let pin_resolved_lines = pin_line_anchors
             && drawings.iter().any(|drawing| {
                 (drawing.layout().wrap == WrapMode::Square
@@ -54217,7 +54222,7 @@ where
                     .drawing_collision
                     .is_some_and(|options| !options.allow_overlap)
             })
-            && !previous_tables().any(|table| table.prevents_overlap)
+            && self.tables_forbidding_overlap().next().is_none()
         {
             return Ok(result);
         }
@@ -54228,7 +54233,7 @@ where
             (
                 previous()
                     .filter_map(DrawingOverlapFrame::from_region)
-                    .chain(previous_tables().map(DrawingOverlapFrame::from_table))
+                    .chain(self.tables_forbidding_overlap())
                     .collect::<Vec<_>>(),
                 Vec::<FloatExclusion>::new(),
             ),

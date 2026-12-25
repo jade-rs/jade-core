@@ -2007,18 +2007,19 @@ impl SplitPreparedRow {
             .zip(&self.tail_cells)
             .all(|(head, tail)| head.skip_render || has_content(head) || !has_content(tail))
     }
+}
 
-    /// Word for Mac 16.118 applies an `atLeast` height again to the rest of
-    /// the row on its next page.
-    fn with_continued_minimum(mut self, row: &TableRow, full_page: f64) -> Self {
-        if row.height_rule == Some(TableRowHeightRule::AtLeast)
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-        {
-            let height = resolve_row_height(self.tail_height, 0.0, row, &self.tail_cells);
-            self.tail_height = self.tail_height.max(height.min(full_page));
-        }
-        self
+/// The height of the rest of a row on its next page, `room` high. Word for
+/// Mac 16.118 applies an `atLeast` height to it again.
+fn continued_row_height(height: f64, row: &TableRow, cells: &[PreparedCell], room: f64) -> f64 {
+    if row.height_rule == Some(TableRowHeightRule::AtLeast)
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+    {
+        // Short of the room: a rounding error must not send the rest on.
+        height.max(resolve_row_height(height, 0.0, row, cells).min(room - ROW_SPLIT_EPSILON))
+    } else {
+        height
     }
 }
 
@@ -5481,9 +5482,7 @@ where
                                 self.restore_note_registration_state(saved);
                             }
                         }
-                        if let Some(split) = split.map(|split| {
-                            split.with_continued_minimum(row, full_page_content_height)
-                        }) {
+                        if let Some(split) = split {
                             if !row_notes_registered && !indices_preassigned {
                                 row_notes_registered = true;
                                 let changed = self.register_table_row_notes(
@@ -5618,7 +5617,11 @@ where
                                 }
                             }
                             pending_cells = split.tail_cells;
-                            pending_height = split.tail_height;
+                            // The page just started: its header and footer may
+                            // leave less room than those of the last one.
+                            let room = self.table_row_bottom_limit() - self.current_y;
+                            pending_height =
+                                continued_row_height(split.tail_height, row, &pending_cells, room);
                             if flows_merged_cells {
                                 let tails = row_merge_tails.take();
                                 let span = match &tails {
@@ -5643,6 +5646,15 @@ where
                                 if let Some(span) = span {
                                     pending_height = size_continued_merge_rows(
                                         &pending_cells,
+                                        // The row itself ended above the break when
+                                        // only its merged text runs on.
+                                        |height, cells| {
+                                            if merged_text_splits {
+                                                height
+                                            } else {
+                                                continued_row_height(height, row, cells, room)
+                                            }
+                                        },
                                         row_index,
                                         span,
                                         &row_spans,
@@ -6331,10 +6343,10 @@ where
                             || height > full_height + ROW_SPLIT_EPSILON
                             || split.starts_all_cells()
                     })
-                    .map(|split| split.with_continued_minimum(row, full_height))
                 } else {
                     None
                 };
+                let continues = split.is_some();
                 if let Some(split) = split {
                     self.draw_table_row_visual_only(
                         &split.head_cells,
@@ -6363,6 +6375,10 @@ where
                 top = self.current_y;
                 translated_bottom = None;
                 draw_headers(self, row_index)?;
+                if continues {
+                    let room = self.table_row_bottom_limit() - self.current_y;
+                    height = continued_row_height(height, row, &cells, room);
+                }
                 fresh_frame = true;
             }
             self.draw_table_row_visual_only(
@@ -13151,7 +13167,8 @@ fn compute_floating_body_table_x(
             && table
                 .style
                 .get("table-position-horizontal-anchor")
-                .is_some_and(|anchor| {
+                // Left out, the anchor is the text on Mac.
+                .is_none_or(|anchor| {
                     !anchor.trim().eq_ignore_ascii_case("page")
                         && !anchor.trim().eq_ignore_ascii_case("margin")
                 }))
@@ -16789,6 +16806,7 @@ fn split_row_below_content(cells: &[PreparedCell], available: f64) -> SplitPrepa
 /// not.
 fn size_continued_merge_rows(
     cells: &[PreparedCell],
+    with_minimum: impl Fn(f64, &[PreparedCell]) -> f64,
     row: usize,
     span: usize,
     row_spans: &[Vec<usize>],
@@ -16802,6 +16820,7 @@ fn size_continued_merge_rows(
         .filter(|(index, cell)| !cell.skip_render && row_spans[row][*index] <= 1)
         .map(|(_, cell)| height(cell))
         .fold(MIN_ROW_HEIGHT_PX, f64::max);
+    let own = with_minimum(own, cells);
     if span <= 1 {
         return own;
     }
@@ -18454,17 +18473,21 @@ fn split_nested_table_for_available_height(
                 body_page_height,
                 false,
                 keep_after_spacing,
-            )
-            .map(|split| split.with_continued_minimum(source, body_page_height))
-            {
+            ) {
                 head_rows.push(NestedRowLayout {
                     cells: split.head_cells,
                     height: split.head_height,
                     ..row.clone()
                 });
+                let tail_cells = split.tail_cells;
                 tail_rows.push(NestedRowLayout {
-                    cells: split.tail_cells,
-                    height: split.tail_height,
+                    height: continued_row_height(
+                        split.tail_height,
+                        source,
+                        &tail_cells,
+                        body_page_height,
+                    ),
+                    cells: tail_cells,
                     ..row.clone()
                 });
                 tail_rows.extend_from_slice(&layout.rows[index + 1..]);
@@ -35922,6 +35945,16 @@ mod tests {
         table
             .style
             .insert("table-position-horizontal-anchor".into(), "text".into());
+        let with_text_anchor =
+            compute_floating_body_table_x(100.0, 400.0, 600.0, 240.0, &table, 1, Some(14));
+        let mut without_anchor = table.clone();
+        without_anchor
+            .style
+            .remove("table-position-horizontal-anchor");
+        assert_eq!(
+            compute_floating_body_table_x(100.0, 400.0, 600.0, 240.0, &without_anchor, 1, Some(14)),
+            with_text_anchor
+        );
         assert_eq!(
             compute_floating_body_table_x(100.0, 400.0, 600.0, 240.0, &table, 1, Some(14)),
             Some(260.0)

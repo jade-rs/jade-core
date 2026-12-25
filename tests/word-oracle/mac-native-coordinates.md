@@ -270,10 +270,10 @@ Tables and drawings:
 | Wrapped drawing in mode 15 | Does not rise above the body |
 | Drawing that may not overlap | Moves beside the other one, or below it |
 | Drawing beside a floating table with `w:tblOverlap="never"` | Moves beside the table (one document, no probe) |
-| Gap beside a square drawing | Holds text from 18pt on. Word was seen to use 25.8pt; 18pt is the limit in table cells. A word too wide for it starts below the drawing in mode 15 (one document, no probe) |
-| Line on both sides of a drawing | Its parts share a baseline (one document, no probe) |
-| Floating table without `w:horzAnchor` | Measured from the text column, not from the page (one document, no probe) |
-| `w:hRule="atLeast"` row that breaks | The rest is at least that high again, up to a full page |
+| Gap beside a square drawing | Holds text from 18pt on. Word was seen to use 25.8pt; 18pt is the limit in table cells. A word too wide for it starts below a drawing with text on both sides, in mode 15 (one document, no probe) |
+| Line on both sides of a drawing | An inline picture in one part lowers the baseline of both (one document, no probe) |
+| Floating table without `w:horzAnchor` | Placed as with `w:horzAnchor="text"`, not from the page (one document, no probe) |
+| `w:hRule="atLeast"` row that breaks | The rest is at least that high again, up to the room on its page |
 | Table floating in a cell, mode 15 | Placed from the edges of the cell's text. The text runs beside it and the row holds it |
 | Text of a merged cell | Runs beside all its rows and over the page. Vertical text is as long as the rows are high together |
 | Autofit column narrower than East Asian characters that may not part | Grows to them, their indents and the margins, rounded up to a twip; the table grows with it |

@@ -58,6 +58,39 @@ fn a_continued_row_keeps_its_least_height() {
     assert!(below(Windows) < 50.0);
 }
 
+/// So does one whose other cell runs on into the rows below.
+#[test]
+fn a_continued_row_with_a_merged_cell_keeps_its_least_height() {
+    let text: String = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        .map(paragraph)
+        .concat();
+    let cell = |properties: &str, content: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/>{properties}</w:tcPr>{content}</w:tc>"#
+        )
+    };
+    let table = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="1200" w:hRule="atLeast"/></w:trPr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>"#,
+        cell("", &text),
+        cell(r#"<w:vMerge w:val="restart"/>"#, &paragraph("m")),
+        cell("", &paragraph("Z")),
+        cell("<w:vMerge/>", "<w:p/>"),
+    );
+    let found = origins(Mac, &(filled(28) + &table), "FGZ");
+    assert!(found[0].1 > 600.0 && found[1].1 < 100.0, "{found:?}");
+    assert!((found[2].1 - found[1].1 - 60.0).abs() < 0.2, "{found:?}");
+}
+
+/// The least height of the rest never asks for more than the page it is on.
+#[test]
+fn a_continued_row_as_high_as_a_page_leaves_none_blank() {
+    let text: String = ["A"; 46].map(paragraph).concat() + &paragraph("G") + &paragraph("H");
+    let height = r#"<w:trHeight w:val="12960" w:hRule="atLeast"/>"#;
+    let body = table("", height, &text) + &paragraph("Z");
+    let found = origins(Mac, &body, "GHZ");
+    assert!(found.iter().all(|mark| mark.1 < 120.0), "{found:?}");
+}
+
 /// A drawing goes beside a floating table that may not be overlapped.
 #[test]
 fn a_drawing_moves_beside_a_table_that_forbids_overlap() {
@@ -75,6 +108,36 @@ fn a_drawing_moves_beside_a_table_that_forbids_overlap() {
     assert!((left("") - 92.0).abs() < 1.0, "{}", left(""));
     let moved = left(r#"<w:tblOverlap w:val="never"/>"#);
     assert!(moved > 170.0, "{moved}");
+}
+
+/// Text above a drawing wraps where the drawing ends up beside such a table.
+#[test]
+fn text_above_a_drawing_wraps_at_its_place_beside_the_table() {
+    let position = r#"<w:tblpPr w:leftFromText="0" w:rightFromText="0" w:vertAnchor="page" w:horzAnchor="page" w:tblpX="1440" w:tblpY="1440"/><w:tblOverlap w:val="never"/>"#;
+    let drawing = |x: i64| {
+        floating_box(x, (60, 60), "Q")
+            .replace(r#"relativeFrom="column""#, r#"relativeFrom="page""#)
+            .replace(r#"relativeFrom="paragraph""#, r#"relativeFrom="page""#)
+            .replace(
+                r#"<wp:positionV relativeFrom="page"><wp:posOffset>0<"#,
+                r#"<wp:positionV relativeFrom="page"><wp:posOffset>914400<"#,
+            )
+    };
+    let body = |x: i64| {
+        format!(
+            "{}<w:p><w:r><w:t>B</w:t></w:r></w:p><w:p>{}<w:r><w:t>C</w:t></w:r></w:p>",
+            table(position, "", &paragraph("T").repeat(6)),
+            drawing(x),
+        )
+    };
+    let over_table = origins(Mac, &body(100), "BQ");
+    let beside_table = origins(Mac, &body(172), "BQ");
+    for (over, beside) in over_table.iter().zip(&beside_table) {
+        assert!(
+            (over.0 - beside.0).abs() < 0.01 && (over.1 - beside.1).abs() < 0.01,
+            "{over_table:?} {beside_table:?}"
+        );
+    }
 }
 
 /// The parts of a line on both sides of a drawing share a baseline.
