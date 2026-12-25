@@ -4605,6 +4605,9 @@ fn word_latin_font_vertical_units(
             Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0))
         }
         "Nova Mono" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2215.0, 639.0)),
+        "Segoe UI Symbol" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((2210.0, 514.0))
+        }
         "Arial Black" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2254.0, 634.0)),
         // Word for Mac uses hhea; Windows Word 16.0.19127.20936 uses
         // Courier New 6.95's identical usWin box (1705/615, 2048 upem).
@@ -9247,6 +9250,7 @@ mod tests {
             ("Microsoft YaHei", 10.0, 17.16),
             ("SimSun", 12.0, 15.6),
             ("Arial Black", 16.0, 22.56),
+            ("Segoe UI Symbol", 8.0, 10.64),
         ] {
             let descriptor = format!("{size:.2}pt '{family}', serif");
             let (ascent, descent) = word_font_vertical_metrics_px(&descriptor).expect(family);
