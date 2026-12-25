@@ -146,6 +146,9 @@ jobs:
       - name: Verify macOS Skia acquisition
         run: python3 -m unittest discover -s scripts/ci -p test_prepare_macos_skia.py
 
+      - name: Verify which CI jobs are run again
+        run: python3 -m unittest discover -s scripts/ci -p test_rerun_unstarted_jobs.py
+
       - name: Verify Word inline-space probe inputs
         run: python3 -m unittest discover -s tests/word-oracle/mac-probes-20261019/generators -p test_object_spaces_probe.py
 
@@ -487,7 +490,7 @@ jobs:
         id: windows-picture-tab-regressions
         run: |
           python -m unittest discover -s scripts/word-oracle -p test_windows_picture_tab_selection.py
-          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions only --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
+          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions only --jobs 4 --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
           python scripts/word-oracle/check_windows_picture_tab_interior_space.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
       - name: Upload failed Word picture-tab regression output
         if: ${{ failure() && steps.windows-picture-tab-regressions.outcome == 'failure' }}
@@ -643,7 +646,7 @@ jobs:
           python scripts/word-oracle/check_zwnj_table_coordinates.py --platform windows --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-zwnj-table-coordinates
       - name: Assert versioned Windows page breaks in paragraphs and tables
         run: |
-          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions skip --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
+          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions skip --jobs 4 --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
           cargo test --manifest-path crates/jade-docx-native-render/Cargo.toml --locked --test manual_page_break --test nested_table_resize
       - name: Assert versioned Windows Word coordinates for column flow and aligned tabs
         run: |
