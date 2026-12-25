@@ -29649,13 +29649,19 @@ where
             && (!future_table_exclusions.is_empty()
                 || !self.active_float_exclusions.is_empty()
                 || !paragraph_float_exclusions.is_empty())
-            && paragraph_style.word_platform
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && !self.pageless_mode
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
             && self.paragraph_frame_column.is_none()
-            && matches!(float_word_compatibility, Some(12 | 14..))
+            && match paragraph_style.word_platform {
+                jade_docx_layout::line_metrics::WordLayoutPlatform::Windows => {
+                    matches!(float_word_compatibility, Some(12 | 14..))
+                }
+                // Word for Mac 16.118 does so too; only mode 15 was seen.
+                jade_docx_layout::line_metrics::WordLayoutPlatform::Mac => {
+                    matches!(float_word_compatibility, Some(15..))
+                }
+            }
         {
             // Modern Word keeps a word below a square float when the word
             // would otherwise split beside it. Legacy Word does this when

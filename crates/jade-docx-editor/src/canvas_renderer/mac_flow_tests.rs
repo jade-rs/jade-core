@@ -94,3 +94,16 @@ fn a_picture_lowers_the_line_on_both_sides_of_a_drawing() {
     assert!(found[1].0 > 230.0, "{found:?}");
     assert!((found[0].1 - found[1].1).abs() < 0.01, "{found:?}");
 }
+
+/// A word too wide for the gap beside a drawing starts below the drawing.
+#[test]
+fn a_word_too_wide_for_the_gap_beside_a_drawing_goes_below_it() {
+    let body = format!(
+        "<w:p>{}<w:r><w:t>A WXYZWORD B</w:t></w:r></w:p>",
+        floating_box(0, (440, 50), "Q"),
+    );
+    let found = origins(Mac, &body, "AW");
+    assert!((found[0].0 - 512.0).abs() < 0.5, "{found:?}");
+    assert!((found[1].0 - 72.0).abs() < 0.5, "{found:?}");
+    assert!((found[1].1 - found[0].1 - 50.0).abs() < 0.2, "{found:?}");
+}

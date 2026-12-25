@@ -7586,8 +7586,8 @@ pub struct FloatLineSegment {
     /// one: `wrapText="bothSides"` text continues on the far side of an
     /// object instead of starting a new band.
     pub shares_band_with_previous: bool,
-    /// Windows keeps whole words when flowing between the drawing's
-    /// segments. The same rule applies to square and contour wrapping.
+    /// Words stay whole when flowing between the drawing's segments: for
+    /// square and contour wrapping on Windows, for square wrapping on Mac.
     pub windows_square_drawing: bool,
     /// A one-sided Windows contour keeps words intact across physical bands.
     pub windows_one_sided_contour: bool,
@@ -8016,8 +8016,8 @@ fn line_available_segments_with_contour_bottom(
         return (single(), false, false);
     }
     let mut occupied: smallvec::SmallVec<[(f64, f64); 4]> = smallvec::SmallVec::new();
-    let mut windows_square_drawing = windows;
-    let mut windows_contour_drawing = windows_square_drawing;
+    let mut square_drawing = true;
+    let mut windows_contour_drawing = windows;
     for exclusion in exclusions.iter().filter(|exclusion| {
         exclusion.overlaps_line(
             line_top,
@@ -8036,7 +8036,7 @@ fn line_available_segments_with_contour_bottom(
             return (single(), keep_whole_words, one_sided_contour);
         }
         if exclusion.polygon.is_some() {
-            windows_square_drawing = false;
+            square_drawing = false;
             for (left, right) in exclusion.occupied_intervals_for_line(line_top, contour_bottom) {
                 let clipped = (left.max(content_left), right.min(content_right));
                 if clipped.1 > clipped.0 {
@@ -8051,7 +8051,7 @@ fn line_available_segments_with_contour_bottom(
             );
             if clipped.1 > clipped.0 {
                 occupied.push(clipped);
-                windows_square_drawing &= exclusion.square_drawing;
+                square_drawing &= exclusion.square_drawing;
                 windows_contour_drawing = false;
             }
         }
@@ -8059,7 +8059,8 @@ fn line_available_segments_with_contour_bottom(
     if occupied.is_empty() {
         return (single(), false, false);
     }
-    let minimum_width = if windows_square_drawing
+    // Word for Mac 16.118 fills narrow gaps beside a square drawing as well.
+    let minimum_width = if square_drawing
         || (windows_contour_drawing && word_compatibility.is_some_and(|mode| mode >= 15))
     {
         WINDOWS_SQUARE_WRAP_MINIMUM_WIDTH_PX
@@ -8080,7 +8081,7 @@ fn line_available_segments_with_contour_bottom(
     if content_right - cursor >= minimum_width - 1e-6 {
         gaps.push((cursor, content_right - cursor));
     }
-    let windows_drawing_words = windows_square_drawing || windows_contour_drawing;
+    let windows_drawing_words = square_drawing || windows_contour_drawing;
     if gaps.len() >= 2 {
         (gaps, windows_drawing_words, false)
     } else {
@@ -11813,10 +11814,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && !paragraph_style.enable_line_break_rules
         && !paragraph_style.bidi;
     let hangs_windows_marks = paragraph_style.hangs_windows_justified_marks();
-    let windows_float_words = paragraph_style.word_platform
-        == crate::line_metrics::WordLayoutPlatform::Windows
-        && !paragraph_style.bidi
-        && !paragraph_style.float_line_segments.is_empty();
+    let windows_float_words =
+        !paragraph_style.bidi && !paragraph_style.float_line_segments.is_empty();
     let compresses_mac_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Mac
         && compresses_punctuation(
@@ -14254,6 +14253,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     )?;
 
     if windows_float_words
+        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
         && paragraph_style
             .east_asian_rules
             .compatibility_mode
@@ -33209,6 +33209,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Word for Mac 16.118 goes on beside a square drawing in a gap of 25.8pt.
+    #[test]
+    fn mac_text_fills_a_narrow_gap_beside_a_square_drawing() {
+        crate::line_metrics::set_word_layout_platform(crate::line_metrics::WordLayoutPlatform::Mac);
+        let segments = |right: f64| {
+            let drawing = FloatExclusion {
+                left: 100.0,
+                right,
+                top: 0.0,
+                bottom: 20.0,
+                wrap_text: WrapTextSide::BothSides,
+                square_drawing: true,
+                fixed_wrap_span: None,
+                polygon: None,
+            };
+            plan_usable_line_segments_around_floats(0.0, 20.0, 1, 0.0, 300.0, &[drawing])
+                .iter()
+                .map(|segment| segment.start_x)
+                .collect::<Vec<_>>()
+        };
+        let (narrow, narrower) = (segments(266.0), segments(280.0));
+        crate::line_metrics::set_word_layout_platform(
+            crate::line_metrics::WordLayoutPlatform::Windows,
+        );
+        assert_eq!(narrow, [0.0, 266.0]);
+        assert_eq!(narrower, [0.0]);
     }
 
     /// Word for Windows 16.0.19127, 12pt Times New Roman in a 468pt text
