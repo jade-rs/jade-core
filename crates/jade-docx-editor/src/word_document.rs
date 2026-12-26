@@ -33646,6 +33646,21 @@ impl WordDocument {
     /// `comments.xml` and not by `w:id`. A resolution or a reply written
     /// anywhere else is a resolution or a reply Word does not show.
     fn ensure_comments_extended_part(&mut self) -> Result<String, String> {
+        self.ensure_comment_side_part(
+            RelationshipTypes::CommentsExtended,
+            "commentsExtended.xml",
+            COMMENTS_EXTENDED_CONTENT_TYPE,
+            &format!(r#"<w15:commentsEx xmlns:w15="{W15_NAMESPACE}"/>"#),
+        )
+    }
+
+    fn ensure_comment_side_part(
+        &mut self,
+        kind: RelationshipTypes,
+        target_name: &str,
+        content_type: &str,
+        empty_root: &str,
+    ) -> Result<String, String> {
         let (doc_path, target, added_relationship) = {
             let doc_part = self
                 .document_part
@@ -33654,14 +33669,14 @@ impl WordDocument {
             match doc_part
                 .relationships
                 .iter()
-                .find(|rel| rel.r#type == RelationshipTypes::CommentsExtended.as_str())
+                .find(|rel| rel.r#type == kind.as_str())
             {
                 Some(rel) => (doc_part.path.clone(), rel.target.clone(), None),
                 None => {
                     let rel = Relationship {
                         id: Self::next_relationship_id(&doc_part.relationships),
-                        r#type: RelationshipTypes::CommentsExtended.as_str().to_string(),
-                        target: "commentsExtended.xml".to_string(),
+                        r#type: kind.as_str().to_string(),
+                        target: target_name.to_string(),
                         target_mode: None,
                     };
                     doc_part.relationships.push(rel.clone());
@@ -33679,17 +33694,108 @@ impl WordDocument {
         let path = Self::resolve_target_path(&doc_path, &target);
         if let Some(relationship) = added_relationship {
             self.ensure_document_relationships_part_has_relationship(&relationship)?;
-            self.ensure_content_types_has_override(&path, COMMENTS_EXTENDED_CONTENT_TYPE)?;
+            self.ensure_content_types_has_override(&path, content_type)?;
         }
 
-        if !self.parts.contains_key(&path) {
+        // Optional parts may still live only in the original ZIP. Creating a
+        // blank root over one would discard earlier comments' IDs and dates.
+        if !self.parts.contains_key(&path)
+            && self
+                .package
+                .as_ref()
+                .and_then(|package| package.get(&path))
+                .is_none()
+        {
             let default = format!(
-                "{}\n<w15:commentsEx xmlns:w15=\"{W15_NAMESPACE}\"/>",
+                "{}\n{empty_root}",
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#
             );
             self.upsert_xml_part_content(&path, default);
         }
         Ok(path)
+    }
+
+    /// Word links a UTC comment timestamp through the last paragraph of
+    /// the comment and its durable ID. Neither ID is the numeric w:id.
+    fn record_comment_utc(&mut self, para_id: &str, utc: &str) -> Result<(), String> {
+        const CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
+        const CEX: &str = "http://schemas.microsoft.com/office/word/2018/wordml/cex";
+        let ids = self.ensure_comment_side_part(
+            RelationshipTypes::CommentsIds,
+            "commentsIds.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml",
+            &format!(r#"<w16cid:commentsIds xmlns:w16cid="{CID}"/>"#),
+        )?;
+        let ext = self.ensure_comment_side_part(
+            RelationshipTypes::CommentsExtensible,
+            "commentsExtensible.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtensible+xml",
+            &format!(r#"<w16cex:commentsExtensible xmlns:w16cex="{CEX}"/>"#),
+        )?;
+        let parts = [
+            (
+                &ids,
+                "w16cid:commentId",
+                "xmlns:w16cid",
+                CID,
+                "w16cid:durableId",
+                "w16cid:paraId",
+                para_id,
+            ),
+            (
+                &ext,
+                "w16cex:commentExtensible",
+                "xmlns:w16cex",
+                CEX,
+                "w16cex:durableId",
+                "w16cex:dateUtc",
+                utc,
+            ),
+        ];
+        let mut used = HashSet::new();
+        let mut docs = Vec::new();
+        for (path, ..) in &parts {
+            let xml = self
+                .read_xml_part_content(path)
+                .ok_or_else(|| format!("missing {path}"))?;
+            let doc = DocxXmlDocument::parse(&xml).map_err(|err| err.to_string())?;
+            for child in &doc.root().children {
+                if let XmlNode::Element(element) = child {
+                    for attr in &element.attributes {
+                        if attr.name.rsplit(':').next() == Some("durableId") {
+                            used.insert(attr.value.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+            docs.push(doc);
+        }
+        let durable_id = Self::mint_para_id(&used);
+        for (mut doc, (path, name, ns, uri, key, attribute, value)) in docs.into_iter().zip(parts) {
+            let root = doc.root().id;
+            let entry = doc.create_element(
+                name,
+                vec![
+                    XmlAttribute {
+                        name: ns.into(),
+                        value: uri.into(),
+                    },
+                    XmlAttribute {
+                        name: key.into(),
+                        value: durable_id.clone(),
+                    },
+                    XmlAttribute {
+                        name: attribute.into(),
+                        value: value.into(),
+                    },
+                ],
+                Vec::new(),
+            );
+            doc.insert_node(root, doc.root().children.len(), XmlNode::Element(entry))
+                .map_err(|err| err.to_string())?;
+            self.upsert_xml_part_content(path, doc.to_string().map_err(|err| err.to_string())?);
+        }
+        Ok(())
     }
 
     /// Path of an existing `commentsExtended` part, or `None` when the document
@@ -35107,6 +35213,12 @@ impl WordDocument {
         }
         let comment_id = next_id.to_string();
 
+        let (date, utc) = match date {
+            Some(date) => (Some(date), None),
+            None => crate::revision_clock::comment_date_now()
+                .map(|(local, utc)| (Some(local), Some(utc)))
+                .unwrap_or_default(),
+        };
         let mut comment_attrs = vec![XmlAttribute {
             name: "w:id".to_string(),
             value: comment_id.clone(),
@@ -35156,6 +35268,11 @@ impl WordDocument {
 
         let serialized = comments_doc.to_string().map_err(|err| err.to_string())?;
         self.upsert_xml_part_content(comments_part_path, serialized);
+        if let Some(utc) = utc {
+            let para_id = self.ensure_comment_para_id(comments_part_path, &comment_id)?;
+            self.upsert_comment_extended_entry(&para_id, None, None)?;
+            self.record_comment_utc(&para_id, &utc)?;
+        }
         self.comments.insert(
             comment_id.clone(),
             DocumentComment {

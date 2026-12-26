@@ -43,10 +43,21 @@ pub fn set_revision_clock(clock: Option<fn() -> HostTime>) {
 /// which also keeps one minute's typing in one revision.
 pub(crate) fn revision_date_now() -> Option<(String, String)> {
     let now = CLOCK.with(Cell::get)?();
-    let local = FieldDateTime {
-        second: 0,
-        ..now.local
-    };
-    let utc = datetime_from_unix(unix_seconds(&local) - now.utc_offset_seconds, 0);
-    Some((to_w3cdtf(&local), to_w3cdtf(&utc)))
+    Some(word_dates(HostTime {
+        local: FieldDateTime {
+            second: 0,
+            ..now.local
+        },
+        ..now
+    }))
+}
+
+/// Comments keep seconds. Take a single reading so the two parts agree at midnight.
+pub(crate) fn comment_date_now() -> Option<(String, String)> {
+    Some(word_dates(CLOCK.with(Cell::get)?()))
+}
+
+fn word_dates(now: HostTime) -> (String, String) {
+    let utc = datetime_from_unix(unix_seconds(&now.local) - now.utc_offset_seconds, 0);
+    (to_w3cdtf(&now.local), to_w3cdtf(&utc))
 }

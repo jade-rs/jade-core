@@ -62,8 +62,13 @@ pub fn use_local_revision_clock() {
 }
 
 fn local_now() -> jade_docx_document_core::revision_clock::HostTime {
+    host_time(chrono::Local::now().fixed_offset())
+}
+
+fn host_time(
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> jade_docx_document_core::revision_clock::HostTime {
     use chrono::{Datelike, Offset, Timelike};
-    let now = chrono::Local::now();
     jade_docx_document_core::revision_clock::HostTime {
         local: jade_docx_document_core::field_datetime::FieldDateTime {
             year: now.year(),
