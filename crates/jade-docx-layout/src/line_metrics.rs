@@ -3962,35 +3962,37 @@ pub fn word_observed_unicode_advance_px(font_descriptor: &str, grapheme: &str) -
     }
 }
 
-/// Yu Mincho pair advances verified against Word for Mac's PDF output.
-pub(crate) fn word_mac_cjk_pair_kerning_px(
-    font_descriptor: &str,
-    previous: &str,
-    current: &str,
-) -> Option<f64> {
-    if word_layout_platform() != WordLayoutPlatform::Mac {
-        return None;
-    }
-    let units = match (previous, current) {
-        // Word keeps these Yu Mincho pairs at full pitch. CoreText can
-        // otherwise apply different kana kerning across macOS versions.
-        ("メ", "ー") | ("ー", "ル") => 0.0,
-        ("す", "。") | ("ず", "、") => -307.0,
-        ("ぎ", "、") => -266.0,
-        ("え", "で" | "て") => -143.0,
-        ("プ", "ル") | ("っ", "て") | ("げ", "の" | "た" | "が" | "る") | ("ダ", "ク") => {
-            -123.0
-        }
-        ("し", "て") | ("ど", "の" | "う") => -102.0,
-        ("す", "べ") => -82.0,
-        _ => return None,
-    };
-    match word_ascii_metrics(font_descriptor)? {
-        WordAsciiMetrics::YuMincho(unit_px, _) | WordAsciiMetrics::YuMinchoBold(unit_px, _, _) => {
-            Some(units * unit_px)
-        }
-        _ => None,
-    }
+/// Whether a face has its kerning pairs in GPOS alone. Word for Mac 16.118
+/// reads those with `enableOpenTypeFeatures`, on by default from compatibility
+/// mode 15: with `w:kern`, `Wo` in 10.5pt Yu Mincho is 9.69pt apart then and
+/// 10.32pt otherwise. Faces with a `kern` table are always kerned.
+pub(crate) fn word_mac_face_lacks_kern_table(font_descriptor: &str) -> bool {
+    split_font_descriptor(font_descriptor).is_some_and(|(_, family)| {
+        matches!(
+            family
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches(['\'', '"']),
+            "Yu Mincho"
+                | "游明朝"
+                | "YuMincho"
+                | "YuMincho-Regular"
+                | "Yu Mincho Light"
+                | "游明朝 Light"
+                | "Yu Mincho Demibold"
+                | "游明朝 Demibold"
+                | "Yu Gothic"
+                | "游ゴシック"
+                | "YuGothic"
+                | "Yu Gothic Light"
+                | "游ゴシック Light"
+                | "YuGothic-Light"
+                | "Yu Gothic Medium"
+                | "游ゴシック Medium"
+        )
+    })
 }
 
 /// Whether a CSS font shorthand asks for a bold and an italic face.
@@ -7733,17 +7735,6 @@ mod tests {
             word_observed_unicode_advance_px("12.00pt 'Yu Gothic Light'", "\u{a0}"),
             Some(584.0 / 128.0)
         );
-        assert_eq!(
-            word_mac_cjk_pair_kerning_px(font, "す", "。"),
-            Some(-307.0 / 128.0)
-        );
-        assert_eq!(
-            word_mac_cjk_pair_kerning_px(font, "し", "て"),
-            Some(-102.0 / 128.0)
-        );
-        assert_eq!(word_mac_cjk_pair_kerning_px(font, "メ", "ー"), Some(0.0));
-        assert_eq!(word_mac_cjk_pair_kerning_px(font, "ー", "ル"), Some(0.0));
-        assert_eq!(word_mac_cjk_pair_kerning_px(font, "る", "。"), None);
     }
 
     #[test]

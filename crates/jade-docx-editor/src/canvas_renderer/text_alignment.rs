@@ -152,7 +152,7 @@ mod tests {
             InlineCluster::grapheme(start, start + text.len(), 10.0, text, false, false, false);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,

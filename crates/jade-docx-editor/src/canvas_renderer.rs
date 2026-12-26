@@ -5,7 +5,7 @@ use crate::draw_command::{
     DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle, TextStyle as CmdTextStyle,
 };
 use crate::number_format::{format_note_marker, format_number};
-use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingPart};
+use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingLevel, NumberingPart};
 use crate::render_host::{BoxedRenderHost, DomRenderHost, ImageCropMapping};
 use crate::theme::ThemePart;
 use crate::word_document::{
@@ -5819,6 +5819,23 @@ type AppliedRunStyleIdentityCache =
 struct FloatTableSpacing {
     paragraph_bottom: f64,
     space_after: f64,
+}
+
+impl FloatTableSpacing {
+    /// Raises an object that starts within the space below the paragraph, so
+    /// that the last line has no room above it. Word for Mac asks this of the
+    /// last line alone, however large the space.
+    fn raise(self, bounds: &mut FloatExclusion, mac: bool) {
+        const LAST_LINE_OVERLAP_PX: f64 = 1.0;
+        if (self.paragraph_bottom..self.paragraph_bottom + self.space_after).contains(&bounds.top) {
+            let raised = bounds.top - self.space_after.max(0.0);
+            bounds.top = if mac {
+                raised.max(self.paragraph_bottom - LAST_LINE_OVERLAP_PX)
+            } else {
+                raised
+            };
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19102,10 +19119,8 @@ where
         if edited && self.styles_part.is_none() && properties.mark_run_properties.is_none() {
             return Err(());
         }
-        let props = Self::merge_numbering_run_props(
-            numbering_part
-                .get_level_info(num_id, level)
-                .and_then(|info| info.run_props.clone()),
+        let props = Self::numbering_label_run_props(
+            numbering_part.get_level_info(num_id, level),
             self.paragraph_numbering_fallback_props(paragraph).as_ref(),
         );
         let style = self.resolve_applied_run_style_cached(props.as_ref());
@@ -27813,8 +27828,8 @@ where
                             }
                         }
 
-                        let mut numbering_run_props = Self::merge_numbering_run_props(
-                            level_info.as_ref().and_then(|info| info.run_props.clone()),
+                        let mut numbering_run_props = Self::numbering_label_run_props(
+                            level_info,
                             paragraph_fallback_run_props.as_ref(),
                         );
                         windows_tall_label = paragraph_style.word_platform
@@ -27860,7 +27875,7 @@ where
                         }
 
                         let tab_base_x = x;
-                        let origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
+                        let mut origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
                             x,
                             paragraph_style.first_line_indent,
                             props.indent.as_ref(),
@@ -27869,6 +27884,14 @@ where
                             paragraph_style.bidi,
                             indent_char_unit,
                         );
+                        if numbering.list_id().is_none() {
+                            // Off every list, the paragraph has its own
+                            // indents already, a hanging of characters too.
+                            let applied = origin.x - x;
+                            origin.x -= applied;
+                            origin.number_x -= applied;
+                            origin.body_start -= applied;
+                        }
                         x = origin.x;
                         let level_alignment =
                             level_info.as_ref().and_then(|info| info.lvl_jc.as_deref());
@@ -29652,11 +29675,19 @@ where
         let float_line_bottom_leading =
             if mac {
                 // Word for Mac 16.118 sets the extra of a line multiple below
-                // the text, where it may reach over any kind of drawing.
+                // the text, where it may reach over any kind of drawing from
+                // mode 15 on. Modes 12 and 14 need room for all of the line.
                 paragraph_style
                     .word_proportional_line_sizing
                     .map(|sizing| sizing.multiple())
-                    .filter(|multiple| *multiple > 1.0)
+                    .filter(|multiple| {
+                        *multiple > 1.0
+                            && paragraph_style
+                                .east_asian_rules
+                                .compatibility_mode
+                                .unwrap_or(15)
+                                >= 15
+                    })
                     .map_or(0.0, |multiple| line_height - line_height / multiple)
             } else if paragraph_style
                 .east_asian_rules
@@ -29683,8 +29714,12 @@ where
             } else {
                 0.0
             };
-        let table_space_after =
-            self.floating_table_space_after(paragraph, body_element_index, line_height_points);
+        let table_space_after = self.float_space_after(
+            paragraph,
+            body_element_index,
+            line_height_points,
+            &current_float_exclusions,
+        );
         // Word for Mac 16 lets an empty paragraph stand in a gap beside a table
         // where its mark fits, and the mark hangs left of the indent.
         let float_content_left = if mac && layout_text.is_empty() {
@@ -30160,13 +30195,15 @@ where
                 numbering_ascent,
             );
             let paragraph_bottom = self.current_y + natural_height + bottom_border;
+            let within_space_after = |bounds: &FloatExclusion| {
+                bounds.top >= paragraph_bottom && bounds.top < paragraph_bottom + table_space_after
+            };
             let table_spacing = (table_space_after > 0.0
-                && self.active_float_exclusions.iter().any(|entry| {
-                    entry.is_table
+                && (self.active_float_exclusions.iter().any(|entry| {
+                    (mac || entry.is_table)
                         && entry.page_number == self.current_page_number
-                        && entry.bounds.top >= paragraph_bottom
-                        && entry.bounds.top < paragraph_bottom + table_space_after
-                }))
+                        && within_space_after(&entry.bounds)
+                }) || mac && current_float_exclusions.iter().any(within_space_after)))
             .then_some(FloatTableSpacing {
                 paragraph_bottom,
                 space_after: table_space_after,
@@ -33504,6 +33541,33 @@ where
             }
         }
         aggregate
+    }
+
+    /// The run properties of a list label. Word for Mac 16.118 sets one whose
+    /// number is enclosed in the East Asian face, whatever its `w:hint`.
+    fn numbering_label_run_props(
+        level: Option<&NumberingLevel>,
+        fallback: Option<&RunProperties>,
+    ) -> Option<RunProperties> {
+        let props = Self::merge_numbering_run_props(
+            level.and_then(|level| level.run_props.clone()),
+            fallback,
+        );
+        let enclosed = level.is_some_and(|level| {
+            matches!(
+                level.num_fmt.as_deref(),
+                Some("decimalEnclosedCircle" | "decimalEnclosedParen" | "decimalEnclosedFullstop")
+            )
+        });
+        if !enclosed
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            return props;
+        }
+        let mut props = props.unwrap_or_default();
+        props.fonts.get_or_insert_with(Default::default).hint = Some(FontHint::EastAsia);
+        Some(props)
     }
 
     fn merge_numbering_run_props(
@@ -44797,7 +44861,7 @@ where
                 .and_then(|props| props.language.as_deref()),
         );
         let display_props =
-            Self::merge_numbering_run_props(level_info.run_props.clone(), fallback_props.as_ref());
+            Self::numbering_label_run_props(Some(level_info), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
         let suffix_space = level_info.suffix.as_deref() == Some("space");
         let display_text =
@@ -55390,28 +55454,32 @@ where
     }
 
     /// Legacy Word includes paragraph-after spacing in wrap eligibility while
-    /// retaining the table's actual frame. Windows does this in modes 12 and 14.
-    fn floating_table_space_after(
+    /// retaining the object's actual frame. Windows does this beside tables in
+    /// modes 12 and 14, Word for Mac 16.118 beside drawings (`current` holds the
+    /// paragraph's own) as well.
+    fn float_space_after(
         &self,
         paragraph: &Paragraph,
         body_element_index: usize,
         line_height_points: f32,
+        current: &[FloatExclusion],
     ) -> f64 {
-        let mode = self.document_east_asian_rules.compatibility_mode;
-        let legacy_spacing = mode == Some(14)
-            || mode == Some(12)
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        let legacy_spacing = matches!(
+            self.document_east_asian_rules.compatibility_mode,
+            Some(12 | 14)
+        );
         if !legacy_spacing
             || self.pageless_mode
             || self.rendering_header_footer_story
             || self.rendering_note_story
-            || !self.active_float_exclusions.iter().any(|entry| {
-                entry.is_table
+            || !(self.active_float_exclusions.iter().any(|entry| {
+                (mac || entry.is_table)
                     && entry.page_number == self.current_page_number
                     && entry.bounds.top >= self.current_y
                     && entry.bounds.bottom > self.current_y
-            })
+            }) || mac && !current.is_empty())
             || self.contextual_suppresses_spacing_after(body_element_index)
             || paragraph
                 .runs
@@ -55457,6 +55525,8 @@ where
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         let current_page_number = self.current_page_number;
         let multiple_columns = self.column_layout.count() > 1;
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         // A table reaching the foot of the page still narrows the last line
         // that fits above it. The lines after that continue on a page the
         // table is not on.
@@ -55477,12 +55547,8 @@ where
             .filter(|entry| entry.page_number == self.current_page_number)
             .map(|entry| {
                 let mut bounds = entry.bounds.clone();
-                if let Some(spacing) = table_spacing.filter(|spacing| {
-                    entry.is_table
-                        && bounds.top >= spacing.paragraph_bottom
-                        && bounds.top < spacing.paragraph_bottom + spacing.space_after
-                }) {
-                    bounds.top -= spacing.space_after.max(0.0);
+                if let Some(spacing) = table_spacing.filter(|_| mac || entry.is_table) {
+                    spacing.raise(&mut bounds, mac);
                 }
                 if let Some(bottom) = table_wrap_bottom
                     .filter(|bottom| entry.is_table && (bounds.top..bounds.bottom).contains(bottom))
@@ -55492,7 +55558,13 @@ where
                 bounds
             })
             .collect::<Vec<_>>();
+        let first_current = exclusions.len();
         exclusions.extend_from_slice(current);
+        if let Some(spacing) = table_spacing.filter(|_| mac) {
+            for bounds in &mut exclusions[first_current..] {
+                spacing.raise(bounds, mac);
+            }
+        }
         keep_space_before_below_drawings(
             &mut exclusions,
             first_line_top,
@@ -96166,6 +96238,7 @@ mod tests {
             compatibility_mode: None,
             space_for_underline: false,
             word97_line_breaks: false,
+            ignores_gpos_kerning: false,
             alternative_kinsoku: false,
             wraps_like_word_6: false,
         };
@@ -96229,6 +96302,7 @@ mod tests {
             compatibility_mode: None,
             space_for_underline: false,
             word97_line_breaks: false,
+            ignores_gpos_kerning: false,
             alternative_kinsoku: false,
             wraps_like_word_6: false,
         };
@@ -96378,7 +96452,7 @@ mod tests {
                 false,
                 InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: jade_docx_layout::line_wrap::WidthNote::None,
                     space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
@@ -96401,7 +96475,7 @@ mod tests {
                 false,
                 InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: jade_docx_layout::line_wrap::WidthNote::None,
                     space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
@@ -96480,7 +96554,7 @@ mod tests {
             false,
             InlineClusterLayout {
                 character_border_edges: 0,
-                proportional_mark: false,
+                width_note: jade_docx_layout::line_wrap::WidthNote::None,
                 space_average_width: 0.0,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
@@ -96610,7 +96684,7 @@ mod tests {
         };
         let latin_layout = InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
@@ -96624,7 +96698,7 @@ mod tests {
         };
         let east_asia_layout = InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::EastAsia,
             font_slot: ResolvedFontSlot::EastAsia,
@@ -99797,54 +99871,33 @@ mod tests {
             let expected = jade_docx_layout::text_extract::spacing_after_px(&paragraph, 11.0);
             assert!(expected > 0.0);
             assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
+                renderer.float_space_after(&paragraph, 0, 11.0, &[]),
                 expected
             );
             for mode in [None, Some(13), Some(15), Some(16)] {
                 renderer.document_east_asian_rules.compatibility_mode = mode;
-                assert_eq!(
-                    renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                    0.0
-                );
+                assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             }
             renderer.document_east_asian_rules.compatibility_mode = Some(14);
             renderer.pageless_mode = true;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.pageless_mode = false;
             renderer.rendering_header_footer_story = true;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.rendering_header_footer_story = false;
             renderer.rendering_note_story = true;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.rendering_note_story = false;
             renderer.spacing_scan_from_story = true;
             renderer.contextual_suppress_after.insert(0);
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.contextual_suppress_after = ElementIndexSet::default();
             renderer.spacing_scan_from_story = false;
             paragraph.runs[0].text.push_str(PAGE_BREAK_STR);
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             paragraph.runs[0].text = "body".into();
             renderer.active_float_exclusions[0].is_table = false;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
         }
         jade_docx_layout::line_metrics::set_word_layout_platform(previous);
     }

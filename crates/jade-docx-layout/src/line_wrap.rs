@@ -1748,6 +1748,9 @@ pub struct EastAsianLineBreakingRules {
     /// `w:compat/w:useWord97LineBreakRules`: Word for Mac leaves the advances
     /// of a synthesized bold face at their plain width.
     pub word97_line_breaks: bool,
+    /// Whether `w:kern` finds no pairs in a face that has them only in GPOS:
+    /// see [`crate::line_metrics::word_mac_face_lacks_kern_table`].
+    pub ignores_gpos_kerning: bool,
     /// `w:compat/w:useAltKinsokuLineBreakRules`: see
     /// [`mac_hangs_blank_half`].
     pub alternative_kinsoku: bool,
@@ -1790,6 +1793,7 @@ impl EastAsianLineBreakingRules {
             compatibility_mode: settings.compatibility_mode,
             space_for_underline: settings.space_for_underline,
             word97_line_breaks: false,
+            ignores_gpos_kerning: false,
             alternative_kinsoku: false,
             wraps_like_word_6: false,
         }
@@ -1800,6 +1804,14 @@ impl EastAsianLineBreakingRules {
     pub fn from_document(document: &jade_docx_reader::document::Document) -> Self {
         let mut rules = Self::from_settings(&document.east_asian_line_breaking);
         rules.word97_line_breaks = document.compat.option("useWord97LineBreakRules");
+        let compat = &document.compat;
+        rules.ignores_gpos_kerning = crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Mac
+            && if compat.setting("enableOpenTypeFeatures").is_some() {
+                !compat.setting_on("enableOpenTypeFeatures")
+            } else {
+                rules.compatibility_mode.is_none_or(|mode| mode < 15)
+            };
         rules.alternative_kinsoku = document.compat.option("useAltKinsokuLineBreakRules");
         rules.wraps_like_word_6 = document.compat.option("lineWrapLikeWord6");
         rules.no_auto_space = document
@@ -4993,14 +5005,6 @@ fn fixed_punctuation_pair_adjustment(
         return None;
     }
     let previous = state.prev_grapheme.as_deref()?;
-    if let Some(adjustment) =
-        crate::line_metrics::word_mac_cjk_pair_kerning_px(font_descriptor, previous, grapheme)
-    {
-        if paragraph_style.kinsoku_enabled() {
-            return Some(0.0);
-        }
-        return Some(adjustment);
-    }
     // The pair shares the blank on its touching sides: a closing mark's
     // trailing half and an opening mark's leading half, so 。）, ）、, 、「 and （「
     // each lose half an em. An opening mark followed by a closing one has no
@@ -5385,6 +5389,9 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         )
     {
         let prev_grapheme = state.prev_grapheme.as_deref().unwrap_or_default();
+        let platform_is_mac = paragraph_style.is_some_and(|style| {
+            style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+        });
         let word_pair_adjustment = if prev_grapheme.len() == 1
             && grapheme.len() == 1
             && prev_grapheme.is_ascii()
@@ -5400,15 +5407,17 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                 let modern_word_layout = paragraph_style
                     .and_then(|style| style.east_asian_rules.compatibility_mode)
                     .is_none_or(|mode| mode >= 15);
-                style
-                    .ascii_pair_kerning_px(left, right, modern_word_layout)
-                    .or_else(|| {
-                        crate::line_metrics::word_mac_legacy_space_kerning_px(
-                            font_descriptor,
-                            left,
-                            right,
-                        )
-                    })
+                (paragraph_style.is_some_and(|style| style.east_asian_rules.ignores_gpos_kerning)
+                    && crate::line_metrics::word_mac_face_lacks_kern_table(font_descriptor))
+                .then_some(0.0)
+                .or_else(|| style.ascii_pair_kerning_px(left, right, modern_word_layout))
+                .or_else(|| {
+                    crate::line_metrics::word_mac_legacy_space_kerning_px(
+                        font_descriptor,
+                        left,
+                        right,
+                    )
+                })
             } else if style.enable_pair_kerning {
                 if (left == b' ' || right == b' ')
                     && (windows_balanced_distinct_script_face(style)
@@ -5455,7 +5464,13 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         };
         let raw_adjustment = if let Some(adjustment) = word_pair_adjustment {
             adjustment
-        } else if requested_face_width.is_some() {
+        } else if requested_face_width.is_some()
+            || platform_is_mac
+                && matches!(single_char(prev_grapheme), Some('\u{2460}'..='\u{2473}'))
+        {
+            // Word for Mac 16.118 kerns nothing after a circled number, whose
+            // own width may not be the host's.
+            //
             // Windows Word's plain-text path retains nominal Yu Mincho
             // advances even with w:kern. OpenType-feature runs retain their
             // shaping path (the Word-made encrypted original contracts W/o).
@@ -7234,7 +7249,7 @@ impl WrappedLine {
                     && !last
                         .layout
                         .as_ref()
-                        .is_some_and(|layout| layout.proportional_mark)
+                        .is_some_and(|layout| layout.width_note == WidthNote::ProportionalMark)
             })
     }
 
@@ -8657,7 +8672,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
         let script = classify_script(&cluster.text);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: WidthNote::None,
             space_average_width: 0.0,
             script,
             font_slot: style.font_slot_for_grapheme(&cluster.text, script),
@@ -8872,7 +8887,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
             {
                 cluster.layout = Some(InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: WidthNote::None,
                     space_average_width: 0.0,
                     script,
                     font_slot: style.font_slot_for_grapheme(grapheme, script),
@@ -9068,7 +9083,7 @@ pub fn layout_section_text_vertically_on_grid<C: LineWrapContext>(
                 );
                 cluster.layout = Some(InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: WidthNote::None,
                     space_average_width: 0.0,
                     script,
                     font_slot: style.font_slot_for_grapheme(&cluster.text, script),
@@ -9333,7 +9348,7 @@ pub fn layout_cell_text_vertically<C: LineWrapContext>(
             let glyph_width = cluster.width;
             let layout = cluster.layout.get_or_insert(InlineClusterLayout {
                 character_border_edges: 0,
-                proportional_mark: false,
+                width_note: WidthNote::None,
                 space_average_width: 0.0,
                 script,
                 font_slot: style.font_slot_for_grapheme(&cluster.text, script),
@@ -9667,15 +9682,27 @@ impl InlineCluster {
     }
 }
 
+/// See [`InlineClusterLayout::width_note`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WidthNote {
+    #[default]
+    None,
+    /// A punctuation mark whose face sets it narrower than an ideograph, or
+    /// of a proportional Japanese face: Meiryo UI has full-width brackets.
+    /// Word for Mac 16.118 never compresses one.
+    ProportionalMark,
+    /// A space that `w:balanceSingleByteDoubleByteWidth` has widened.
+    WidenedSpace,
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineClusterLayout {
     /// Bit 0/1 mark the shared left/right character-border extent. This byte
     /// fits existing layout padding; repair can remove and reapply edge space.
     pub character_border_edges: u8,
-    /// A punctuation mark whose face sets it narrower than an ideograph, or
-    /// of a proportional Japanese face: Meiryo UI has full-width brackets.
-    /// Word for Mac 16.118 never compresses one.
-    pub proportional_mark: bool,
+    /// What sets the width of a mark or a space on Word for Mac apart. One
+    /// byte, which fits existing layout padding.
+    pub width_note: WidthNote,
     /// The average character width of an ASCII space's face, 0.0 where it is
     /// not known: see [`mac_word_space`].
     pub space_average_width: f32,
@@ -10559,7 +10586,7 @@ impl InlineCluster {
             let raise = points_to_px(position);
             self.layout = Some(InlineClusterLayout {
                 character_border_edges: 0,
-                proportional_mark: false,
+                width_note: WidthNote::None,
                 space_average_width: 0.0,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
@@ -14173,7 +14200,25 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 );
                 break InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark,
+                    width_note: if proportional_mark {
+                        WidthNote::ProportionalMark
+                    } else if grapheme == " "
+                        && paragraph_style.word_platform
+                            == crate::line_metrics::WordLayoutPlatform::Mac
+                        && {
+                            // The face that stands in for the font has a space
+                            // of another width than Word lays out.
+                            let face = style
+                                .ascii_metrics_for_descriptor(font_desc)
+                                .and_then(|metrics| metrics.advance_px(b' '))
+                                .unwrap_or(computed.measured_glyph_width);
+                            computed.advance.adjusted_glyph_width > face + 0.05
+                        }
+                    {
+                        WidthNote::WidenedSpace
+                    } else {
+                        WidthNote::None
+                    },
                     space_average_width: if grapheme == " "
                         && (mac_squeeze_enabled(paragraph_style)
                             || paragraph_style.word_platform
@@ -14356,8 +14401,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         }
     }
 
+    let reconciles_kerning =
+        paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows;
     let initial_soft_starts: Vec<usize> = lines
         .windows(2)
+        .filter(|_| reconciles_kerning)
         .filter(|pair| pair[0].break_kind == LineBreakKind::Soft)
         .filter_map(|pair| pair[1].clusters.first().map(|cluster| cluster.start))
         .collect();
@@ -14448,8 +14496,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             &mut snap_to_chars_cell_width_cache,
         )?;
     }
-    reconcile_mac_cjk_wrap_kerning(ctx, paragraph_style, &initial_soft_starts, &mut lines)?;
-    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+    if reconciles_kerning {
         reconcile_windows_ascii_wrap_kerning(
             ctx,
             paragraph_style,
@@ -14997,7 +15044,12 @@ fn mac_word_space(
         }
     } else {
         let glyph = space.layout.as_ref().map_or(width, |layout| {
-            layout.measured_glyph_width + width - layout.adjusted_glyph_width
+            let glyph = layout.measured_glyph_width + width - layout.adjusted_glyph_width;
+            if layout.width_note == WidthNote::WidenedSpace {
+                glyph
+            } else {
+                glyph.max(width)
+            }
         });
         MacWordSpace {
             shrink: if narrows { width * 0.25 } else { 0.0 },
@@ -15157,7 +15209,10 @@ fn punctuation_side(cluster: &InlineCluster) -> Option<PunctuationSide<'_>> {
     cluster.layout.as_ref().map(|layout| {
         (
             cluster.text.as_str(),
-            compressed_mark_script(layout.script, layout.proportional_mark),
+            compressed_mark_script(
+                layout.script,
+                layout.width_note == WidthNote::ProportionalMark,
+            ),
             mark_cell_width(
                 &cluster.text,
                 layout.script,
@@ -15912,7 +15967,7 @@ fn compress_mac_punctuation_on_completed_line(
     let last = line.clusters[..content].last();
     let proportional = last
         .and_then(|last| last.layout.as_ref())
-        .is_some_and(|layout| layout.proportional_mark);
+        .is_some_and(|layout| layout.width_note == WidthNote::ProportionalMark);
     let hangs_whole = |last: &InlineCluster| {
         last.can_hang_line_end && style.allows_hanging_punctuation_at(line.break_kind)
     };
@@ -16284,7 +16339,7 @@ fn is_widened_space(cluster: &InlineCluster) -> bool {
         && cluster
             .layout
             .as_ref()
-            .is_some_and(|layout| layout.adjusted_glyph_width > layout.measured_glyph_width + 0.05)
+            .is_some_and(|layout| layout.width_note == WidthNote::WidenedSpace)
 }
 
 /// Whether a justified line may narrow this space. Word for Mac 16.118 leaves
@@ -19155,90 +19210,6 @@ fn drop_line_start_auto_space(
         first.auto_space_leading = 0.0;
         dropped.push((first.start, gap));
     }
-}
-
-// Kinsoku and final width repair can move a cluster across a soft break after
-// its pair kerning was measured. Reconcile only adjacencies changed by the
-// repair, keeping the other leading advances (such as the grid) intact.
-fn reconcile_mac_cjk_wrap_kerning<C: LineWrapContext>(
-    ctx: &C,
-    paragraph_style: &ParagraphStyle,
-    initial_soft_starts: &[usize],
-    lines: &mut [WrappedLine],
-) -> Result<(), C::Error> {
-    if initial_soft_starts.is_empty() {
-        return Ok(());
-    }
-    let adjust = |previous: &InlineCluster,
-                  current: &mut InlineCluster,
-                  segments: &[TextSegment],
-                  direction: f64|
-     -> Result<(), C::Error> {
-        let (Some(left), Some(right)) = (&previous.layout, &mut current.layout) else {
-            return Ok(());
-        };
-        if previous.end != current.start
-            || right.script != ScriptCategory::EastAsia
-            || left.font_descriptor_hash != right.font_descriptor_hash
-            || paragraph_style
-                .oracle_advance_px_by_text_offset
-                .as_ref()
-                .is_some_and(|advances| advances.contains_key(&current.start))
-        {
-            return Ok(());
-        }
-        let Some(segment) = segments
-            .iter()
-            .find(|segment| segment.start <= current.start && current.end <= segment.end)
-        else {
-            return Ok(());
-        };
-        let style = ctx.resolve_run_style(segment.properties.as_deref())?;
-        if style.enable_pair_kerning && !(paragraph_style.kinsoku_enabled()) {
-            let descriptor = style.descriptor_for_slot(right.font_slot);
-            if let Some(kern) = crate::line_metrics::word_mac_cjk_pair_kerning_px(
-                descriptor,
-                previous.text.as_str(),
-                current.text.as_str(),
-            ) {
-                let delta = direction * kern * style.text_scale_x.max(0.01);
-                right.leading_advance += delta;
-                current.width += delta;
-            }
-        }
-        Ok(())
-    };
-    for index in 0..lines.len() {
-        let (before, remaining) = lines.split_at_mut(index);
-        let line = &mut remaining[0];
-        let (Some(first), Some(last)) = (line.clusters.first(), line.clusters.last()) else {
-            continue;
-        };
-        let (first_start, last_start) = (first.start, last.start);
-        let next_start = initial_soft_starts.partition_point(|start| *start <= first_start);
-        if next_start == 0 || initial_soft_starts[next_start - 1] != first_start {
-            if let Some(previous) = before
-                .last()
-                .filter(|line| line.break_kind == LineBreakKind::Soft)
-                .and_then(|line| line.clusters.last())
-            {
-                adjust(previous, &mut line.clusters[0], &line.segments, -1.0)?;
-            }
-        }
-        for &removed_start in initial_soft_starts[next_start..]
-            .iter()
-            .take_while(|start| **start <= last_start)
-        {
-            if let Ok(cluster_index) = line
-                .clusters
-                .binary_search_by_key(&removed_start, |cluster| cluster.start)
-            {
-                let (left, right) = line.clusters.split_at_mut(cluster_index);
-                adjust(&left[cluster_index - 1], &mut right[0], &line.segments, 1.0)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 // The Latin-to-CJK auto space belongs only between characters on the same
@@ -25277,7 +25248,7 @@ mod tests {
             let space = lines[0].clusters.iter_mut().find(|c| c.is_whitespace);
             space.expect("blank").layout = Some(InlineClusterLayout {
                 character_border_edges: 0,
-                proportional_mark: false,
+                width_note: WidthNote::None,
                 space_average_width: 0.0,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
@@ -25400,7 +25371,7 @@ mod tests {
         let mut text_cluster = InlineCluster::grapheme(3, 4, 10.0, "A", false, false, false);
         text_cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
@@ -26426,7 +26397,7 @@ mod tests {
         let mut cluster = InlineCluster::grapheme(0, 1, 10.0, "A", false, false, false);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: crate::font_resolver::ResolvedFontSlot::LatinAscii,
@@ -29507,6 +29478,41 @@ mod tests {
         assert_eq!(first(short, 152.0, 15), "aa bb cc dd ee");
     }
 
+    /// The face that stands in for Yu Mincho may have a narrower space. The one
+    /// Word lays out still gives up a quarter of its width.
+    #[test]
+    fn mac_spaces_narrow_as_words_font_sets_them_whatever_the_stand_in() {
+        crate::line_metrics::set_word_layout_platform(crate::line_metrics::WordLayoutPlatform::Mac);
+        let style = ParagraphStyle {
+            alignment: "both".into(),
+            ..mac_punctuation_test_style()
+        };
+        let descriptor = "10.50pt 'Yu Mincho', serif";
+        let first = |text: &str, stand_in: f64, width: f64| {
+            let mut ctx = CountingKerningContext::new(false);
+            ctx.glyph_width = stand_in;
+            ctx.style = ResolvedRunStyle::new(
+                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, false, None,
+            );
+            let run = [make_run(text)];
+            let lines = wrap_text_into_lines(&ctx, text, &run, 0.0, &style, 0, width).unwrap();
+            let natural = lines[0].clusters.iter().map(|cluster| cluster.width);
+            let natural: f64 = natural.sum();
+            let text = collect_line_infos(&lines)[0].text.trim_end().to_string();
+            (text, natural)
+        };
+        let words = "aa bb cc dd eeeee";
+        // The four spaces give up 2px of some 4px each.
+        let width = first(words, 8.0, 1000.0).1 - 2.0;
+        let text = "aa bb cc dd eeeee ff";
+        let expected = first(text, 8.0, width);
+        assert_eq!(expected.0, words);
+        assert_eq!(first(text, 2.0, width), expected);
+        crate::line_metrics::set_word_layout_platform(
+            crate::line_metrics::WordLayoutPlatform::Windows,
+        );
+    }
+
     #[test]
     fn mac_legacy_spaces_narrow_only_with_punctuation_compression() {
         let first = |control: Option<&str>, width| {
@@ -29533,34 +29539,82 @@ mod tests {
         );
     }
 
+    /// Word for Mac 16.118 with `w:kern`: kana keep their full cell, and faces
+    /// that have pairs only in GPOS are kerned with OpenType features alone,
+    /// which are on from compatibility mode 15.
     #[test]
-    fn mac_yu_mincho_kana_pairs_are_kerned_only_without_kinsoku() {
+    fn mac_yu_faces_kern_latin_pairs_alone_and_with_opentype_features() {
         let previous = crate::line_metrics::word_layout_platform();
         crate::line_metrics::set_word_layout_platform(crate::line_metrics::WordLayoutPlatform::Mac);
-        let descriptor = "10.50pt 'Yu Mincho', serif";
-        let mut ctx = TestContext::new(14.0);
-        ctx.style = ResolvedRunStyle::new(
-            descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, true, None,
-        );
-        let width = |kinsoku| {
+        let kern = |family: &str, text: &str, (mode, features), kinsoku| {
+            let mut document = jade_docx_reader::document::Document::default();
+            document.east_asian_line_breaking.compatibility_mode = mode;
+            let features: Option<&str> = features;
+            document.compat.settings = features
+                .map(|value| ("enableOpenTypeFeatures".into(), value.into()))
+                .into_iter()
+                .collect();
+            let descriptor = format!("10.50pt '{family}', serif");
+            let mut ctx = CountingKerningContext::new(true);
+            ctx.glyph_width = 14.0;
+            ctx.pair_adjustment = -1.0;
+            ctx.style = ResolvedRunStyle::new(
+                descriptor.as_str(),
+                descriptor.as_str(),
+                descriptor.as_str(),
+                descriptor.as_str(),
+                0.0,
+                1.0,
+                true,
+                None,
+            );
             let style = ParagraphStyle {
                 enable_line_break_rules: true,
                 word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
                 east_asian_rules: EastAsianLineBreakingRules {
                     kinsoku: Some(kinsoku),
-                    ..EastAsianLineBreakingRules::default()
+                    ..EastAsianLineBreakingRules::from_document(&document)
                 },
                 ..ParagraphStyle::default()
             };
-            let text = "あす。";
-            let lines =
-                wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 400.0).unwrap();
-            lines[0].clusters.iter().map(|c| c.width).sum::<f64>()
+            let mut kern = 0.0;
+            walk_text_advance_steps(
+                &ctx,
+                text,
+                &ctx.style,
+                Some(&style),
+                &TextAdvanceState::default(),
+                None,
+                &mut FxHashMap::default(),
+                |step| {
+                    kern += step.advance.kerning_adjustment;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            kern
         };
-        let (with, without) = (width(true), width(false));
+        for (mode, features, kerns) in [
+            (None, None, false),
+            (Some(12), None, false),
+            (Some(12), Some("1"), true),
+            (Some(14), None, false),
+            (Some(14), Some("1"), true),
+            (Some(15), None, true),
+            (Some(15), Some("0"), false),
+        ] {
+            let mode = (mode, features);
+            for text in ["す。", "て、", "メー", "って"] {
+                assert_eq!(kern("Yu Mincho", text, mode, true), 0.0, "{text} {mode:?}");
+                assert_eq!(kern("Yu Mincho", text, mode, false), 0.0, "{text} {mode:?}");
+            }
+            for family in ["Yu Mincho", "Yu Gothic", "游ゴシック Light"] {
+                let kerned = kern(family, "Wo", mode, true) < 0.0;
+                assert_eq!(kerned, kerns, "{family} {mode:?}");
+            }
+            assert!(kern("Meiryo", "Wo", mode, true) < 0.0, "{mode:?}");
+        }
         crate::line_metrics::set_word_layout_platform(previous);
-        assert!((with - 42.0).abs() < 1e-9, "{with}");
-        assert!(without < 41.9, "{without}");
     }
 
     #[test]

@@ -320,3 +320,43 @@ fn an_autofit_column_holds_the_drawing_in_its_cell() {
     assert_near(next_cell(150, -200, 15) - next_cell(150, 0, 15), 0.0);
     assert_near(next_cell(150, -200, 14) - next_cell(150, 0, 14), -10.0);
 }
+
+/// Modes 12 and 14 need room above a drawing for the extra of a line multiple,
+/// and below the last line for the space after the paragraph.
+#[test]
+fn a_line_above_a_drawing_needs_room_for_its_spacing_before_word_2013() {
+    let above = |mode: u32, spacing: &str, lines: &str, from_top: i64| {
+        let drawing = floating_box(0, (400, 40), "Q")
+            .replace(
+                r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+                "<wp:wrapTopAndBottom/>",
+            )
+            .replace(
+                r#"relativeFrom="paragraph"><wp:posOffset>0<"#,
+                &format!(
+                    r#"relativeFrom="paragraph"><wp:posOffset>{}<"#,
+                    from_top * 12_700
+                ),
+            );
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing {spacing}/></w:pPr>{drawing}<w:r><w:t>{lines}</w:t></w:r></w:p>"#
+        );
+        let found = styled_origins(Mac, &body, "", "", Some(mode), "QME");
+        let of = |index: usize| found[index].1 < found[0].1;
+        (of(1), of(2))
+    };
+    let multiple = r#"w:line="480" w:lineRule="auto""#;
+    let after = r#"w:after="600""#;
+    let two_lines = "M</w:t><w:br/><w:t>E";
+    for mode in [12, 14] {
+        assert_eq!(above(mode, multiple, "ME", 18), (false, false), "{mode}");
+        assert_eq!(above(mode, multiple, "ME", 36), (true, true), "{mode}");
+        assert_eq!(above(mode, after, "ME", 18), (false, false), "{mode}");
+        assert_eq!(above(mode, after, "ME", 50), (true, true), "{mode}");
+        // The space counts for the last line alone.
+        assert_eq!(above(mode, after, two_lines, 36), (true, false), "{mode}");
+    }
+    assert_eq!(above(15, multiple, "ME", 18), (true, true));
+    assert_eq!(above(15, after, "ME", 18), (true, true));
+    assert_eq!(above(15, after, two_lines, 36), (true, true));
+}
