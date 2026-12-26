@@ -206,7 +206,8 @@ Lines and fonts:
 | `w:charSpace` on half-width characters | Added whole; half with `balanceSingleByteDoubleByteWidth` |
 | `w:w` on MS Mincho and MS Gothic | Applied in steps of 1/128 |
 | Missing face with a Japanese name | Yu Gothic, whatever the font table says of it |
-| Circled number in Times New Roman or Arial | Cambria Math |
+| Circled number in Times New Roman, Arial or Century | Cambria Math, not kerned |
+| List label with a number in a circle, parentheses or before a full stop (`①`, `⑴`, `⒈`) | The East Asian face, whatever its `w:hint` |
 | Synthetic bold | Widens SimSun and Nova Mono by 1/50 em, and nothing under `useWord97LineBreakRules` |
 | Half-width voicing mark | A character of its own |
 | Fraction of a twip in a paragraph or page length | Dropped |
@@ -228,6 +229,9 @@ Line breaking:
 | Bracket under `useAltKinsokuLineBreakRules`, and any mark in a cell | Hangs by no more than its blank half; the bracket rule holds below mode 15 |
 | Left tab | The line is filled after it. The tab moves down only when the first character or word after it has no room |
 | Centred, right or decimal tab without room | The text starts beside the text before it. A field without a number ends at a decimal stop |
+| Text after the last right or centered tab stop | Drawn back until it ends within the line. Beside a drawing, the words that fit are, when not all do |
+| Tab beside a drawing | Goes to the far side with the word after it when the near side cannot hold that word |
+| Inline drawing after a centered, right or decimal stop | Counts in the text that the stop aligns |
 | Tab before a final mark | Gives up as much as half of the mark |
 | Automatic hyphen | The part of the word before it may narrow the justified spaces by a sixth. Word's US English points differ from the TeX ones for a few words |
 | Half-width `(` below mode 15 | Has to fit whole before a letter or digit, and by half before kana |
@@ -256,6 +260,11 @@ Spacing and justification:
 | Auto space of a justified line | Widens beside U+3300–33FF as elsewhere; it is a quarter em after proportional kana |
 | Two ASCII spaces with `balanceSingleByteDoubleByteWidth` and East Asian text in Calibri or Times New Roman | Each as wide as the average character of the run's face; in Times New Roman the one beside East Asian text keeps its own width |
 | Automatic number under `w:kern` | Not kerned |
+| Kana under `w:kern` | Not kerned, with kinsoku or without: `す。` in 10.5pt Yu Mincho is 10.5pt apart |
+| Text at a right or centered tab | Aligned without its trailing space, which hangs past the stop |
+| Face with its pairs in GPOS alone (Yu Mincho, Yu Gothic) | Kerned with `enableOpenTypeFeatures`, on by default from mode 15. Faces with a `kern` table are always kerned |
+| Justified line with a footnote mark | From mode 15 on the other word spaces grow by half their width first, below it to the average character width of their font. Then each side of the mark, a space there included, takes a share as they do |
+| Justified line without a space right of a drawing | Set flush with the end of the line |
 
 Tables and drawings:
 
@@ -272,6 +281,16 @@ Tables and drawings:
 | Drawing beside a floating table with `w:tblOverlap="never"` | Moves beside the table (one document, no probe) |
 | Gap beside a square drawing | Holds text from 18pt on. Word was seen to use 25.8pt; 18pt is the limit in table cells. A word too wide for it starts below a drawing with text on both sides, in mode 15 (one document, no probe) |
 | Line on both sides of a drawing | An inline picture in one part lowers the baseline of both (one document, no probe) |
+| Low drawing in a line of text | The line is at least as tall as a line of the font its run is set in. The rest goes above the text, and a line multiple counts it |
+| Extra of a line multiple | Stands below the text, and in mode 15 may reach over a drawing. In modes 12 and 14 the line needs room for it too |
+| Space after a paragraph above a drawing | In modes 12 and 14 the last line needs room for it above the drawing, or goes below. In mode 15 it may reach over the drawing |
+| Drawing anchored in a paragraph that breaks | Painted on the page of its anchor's line, from the top of the paragraph's part there |
+| Drawing that reaches out of its table cell | Cut off at the cell |
+| Text box in a drawing group that starts below the page | Its text is left out, even when turning the box brings it back (a turned box alone was measured) |
+| Rules of a floating table, mode 15 | Stand inside the place of the table. A table without a right rule keeps 0.75pt for one |
+| Text right of a floating table, mode 15 | Keeps the clearance that Word for Windows does |
+| Drawing moved beside a table with `w:tblOverlap="never"` | Starts where text beside the table does |
+| Autofit table with a width | A column grows to its unbreakable words, drawings and nested tables with their indents, and takes the width from the others. Where they do not all fit, the table grows. Below mode 15 a negative left indent offsets a right one |
 | Floating table without `w:horzAnchor` | Placed as with `w:horzAnchor="text"`, not from the page (one document, no probe) |
 | `w:hRule="atLeast"` row that breaks | The rest is at least that high again, up to the room on its page |
 | Table floating in a cell, mode 15 | Placed from the edges of the cell's text. The text runs beside it and the row holds it |
@@ -301,7 +320,7 @@ Pages, lists and fields:
 | Toggle property in a based-on chain | The nearest style decides |
 | `w:numStyleLink` | The levels are those of the definition whose `w:styleLink` names the style |
 | Omitted `w:start` | 0. The label for 0 is empty for letters and Roman numerals, and a kanji zero for the kanji formats |
-| `w:numId w:val="0"` on a paragraph | Takes away the style's left, first-line and hanging indent |
+| `w:numId w:val="0"` on a paragraph | Takes away the style's left, first-line and hanging indent, and leaves the paragraph's own |
 | `w:firstLineChars="0"` alone | Leaves the list level's indent in place |
 | `w:divId` | Adds the left margin of the `div` to the paragraph's indent |
 | `EQ \o` with two strings | As wide as the wider one; `\ad` spreads both, the others align the narrower |
