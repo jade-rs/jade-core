@@ -94,7 +94,107 @@ fn accepts_scalar_argument_without_intersection(
     argument: &Node,
     array_context: bool,
 ) -> bool {
-    indirect_intersects_range(kind, argument) || (*kind == Function::Value && array_context)
+    indirect_intersects_range(kind, argument)
+        || (array_context
+            && matches!(
+                kind,
+                Function::Abs
+                    | Function::Acos
+                    | Function::Acosh
+                    | Function::Asin
+                    | Function::Asinh
+                    | Function::Atan
+                    | Function::Atanh
+                    | Function::Ceiling
+                    | Function::Char
+                    | Function::Clean
+                    | Function::Cos
+                    | Function::Cosh
+                    | Function::Date
+                    | Function::Day
+                    | Function::Degrees
+                    | Function::ErrorType
+                    | Function::Even
+                    | Function::Exact
+                    | Function::Exp
+                    | Function::Find
+                    | Function::Findb
+                    | Function::Floor
+                    | Function::Hour
+                    | Function::Int
+                    | Function::Isblank
+                    | Function::Iserr
+                    | Function::Iserror
+                    | Function::Islogical
+                    | Function::Isna
+                    | Function::Isnontext
+                    | Function::Isnumber
+                    | Function::Istext
+                    | Function::Left
+                    | Function::Leftb
+                    | Function::Len
+                    | Function::Lenb
+                    | Function::Ln
+                    | Function::Log
+                    | Function::Log10
+                    | Function::Lower
+                    | Function::Mid
+                    | Function::Midb
+                    | Function::Minute
+                    | Function::Mod
+                    | Function::Month
+                    | Function::Not
+                    | Function::Numbervalue
+                    | Function::Odd
+                    | Function::Power
+                    | Function::Proper
+                    | Function::Radians
+                    | Function::Replace
+                    | Function::Replaceb
+                    | Function::Rept
+                    | Function::Right
+                    | Function::Rightb
+                    | Function::Round
+                    | Function::Rounddown
+                    | Function::Roundup
+                    | Function::Search
+                    | Function::Searchb
+                    | Function::Second
+                    | Function::Sign
+                    | Function::Sin
+                    | Function::Sinh
+                    | Function::Sqrt
+                    | Function::Substitute
+                    | Function::Tan
+                    | Function::Tanh
+                    | Function::Text
+                    | Function::Time
+                    | Function::Trim
+                    | Function::Type
+                    | Function::Trunc
+                    | Function::Unichar
+                    | Function::Unicode
+                    | Function::Upper
+                    | Function::Value
+                    | Function::Year
+            ))
+}
+
+fn type_intersects_choice(node: &Node) -> bool {
+    let Node::FunctionKind {
+        kind: Function::Choose,
+        args,
+    } = node
+    else {
+        return false;
+    };
+    let Some(Node::NumberKind(index)) = args.first() else {
+        return false;
+    };
+    *index >= 1.0
+        && args.get(*index as usize).is_some_and(|choice| {
+            !matches!(run_static_analysis_on_node(choice), StaticResult::Scalar)
+        })
 }
 
 fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_array: bool) {
@@ -225,7 +325,9 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
                         &args[index],
                         coordinate_array,
                     )
-                    && if *kind == Function::If {
+                    && if *kind == Function::Type {
+                        true
+                    } else if *kind == Function::If {
                         // The condition is scalar in legacy formulas. A branch
                         // keeps its reference when the caller expects an array.
                         index == 0 || add
@@ -240,6 +342,14 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
                     child_add,
                     coordinate_array_argument(kind, index, coordinate_array),
                 );
+                // A scalar CHOOSE selector can return an entire reference or
+                // array. In an ordinary TYPE formula, Excel intersects that result.
+                if child_add && *kind == Function::Type && type_intersects_choice(&args[index]) {
+                    args[index] = Node::ImplicitIntersection {
+                        automatic: true,
+                        child: Box::new(args[index].clone()),
+                    };
+                }
             }
             // There are some function that will never add an automatic II:
             let new_function = matches!(kind, Function::Let | Function::Lambda);
@@ -743,15 +853,9 @@ fn args_signature_sumif(arg_count: usize) -> Vec<Signature> {
 }
 
 fn args_signature_hlookup(arg_count: usize) -> Vec<Signature> {
-    if arg_count == 3 {
-        vec![Signature::Vector, Signature::Vector, Signature::Scalar]
-    } else if arg_count == 4 {
-        vec![
-            Signature::Vector,
-            Signature::Vector,
-            Signature::Scalar,
-            Signature::Vector,
-        ]
+    // Preserve the selector reference origin until the lookup scalarizes it.
+    if (3..=4).contains(&arg_count) {
+        vec![Signature::Vector; arg_count]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -1192,7 +1296,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Istext => args_signature_scalars(arg_count, 1, 0),
         Function::Na => args_signature_no_args(arg_count),
         Function::Sheet | Function::Sheets => args_signature_one_vector(arg_count),
-        Function::Type => args_signature_one_vector(arg_count),
+        Function::Type => args_signature_scalars(arg_count, 1, 0),
         Function::Address => args_signature_address(arg_count),
         Function::Areas => args_signature_one_vector(arg_count),
         Function::Choosecols => args_signature_choosecols(arg_count),
@@ -1254,7 +1358,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Regexextract => args_signature_scalars(arg_count, 2, 1),
         Function::Regexreplace => args_signature_scalars(arg_count, 3, 0),
         Function::Regextest => args_signature_scalars(arg_count, 2, 0),
-        Function::T => args_signature_scalars(arg_count, 1, 0),
+        Function::T => args_signature_one_vector(arg_count),
         Function::Text => args_signature_scalars(arg_count, 2, 0),
         Function::Textafter => args_signature_textafter(arg_count),
         Function::Textbefore => args_signature_textafter(arg_count),
@@ -1509,7 +1613,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
                 vec![Signature::Error; arg_count]
             }
         }
-        Function::N => args_signature_scalars(arg_count, 1, 0),
+        Function::N => args_signature_one_vector(arg_count),
         Function::Cell => match arg_count {
             1 => vec![Signature::Scalar],
             2 => vec![Signature::Scalar, Signature::Vector],
@@ -1812,7 +1916,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Ifs => not_implemented(args),
         Function::Lambda => StaticResult::Unknown,
         Function::Let => StaticResult::Unknown,
-        Function::Not => StaticResult::Scalar,
+        Function::Not => scalar_arguments(args),
         Function::Or => StaticResult::Scalar,
         Function::Switch => not_implemented(args),
         Function::True => StaticResult::Scalar,
@@ -1872,7 +1976,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Choosecols => StaticResult::Unknown,
         Function::Chooserows => StaticResult::Unknown,
         Function::Expand => StaticResult::Unknown,
-        Function::Hlookup => not_implemented(args),
+        Function::Hlookup => StaticResult::Scalar,
         Function::Hstack => StaticResult::Unknown,
         Function::Index => static_analysis_index(args),
         Function::Indirect => static_analysis_indirect(args),
@@ -1881,7 +1985,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Offset => static_analysis_offset(args),
         Function::Row => static_analysis_coordinates(args, true),
         Function::Rows => not_implemented(args),
-        Function::Vlookup => not_implemented(args),
+        Function::Vlookup => StaticResult::Scalar,
         Function::Vstack => StaticResult::Unknown,
         Function::Wrapcols => StaticResult::Unknown,
         Function::Wraprows => StaticResult::Unknown,
@@ -1947,14 +2051,14 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Dollar => scalar_arguments(args),
         Function::Findb => not_implemented(args),
         Function::Fixed => scalar_arguments(args),
-        Function::Leftb => not_implemented(args),
-        Function::Lenb => not_implemented(args),
-        Function::Midb => not_implemented(args),
+        Function::Leftb => scalar_arguments(args),
+        Function::Lenb => scalar_arguments(args),
+        Function::Midb => scalar_arguments(args),
         Function::Numbervalue => scalar_arguments(args),
         Function::Proper => scalar_arguments(args),
         Function::Replace => scalar_arguments(args),
-        Function::Replaceb => not_implemented(args),
-        Function::Rightb => not_implemented(args),
+        Function::Replaceb => scalar_arguments(args),
+        Function::Rightb => scalar_arguments(args),
         Function::Searchb => not_implemented(args),
         Function::Upper => scalar_arguments(args),
         Function::Value => scalar_arguments(args),

@@ -120,16 +120,8 @@ pub fn math_block_line_box(
         // Reserve the full formula before grid rounding, including when
         // explicit auto/at-least spacing suppresses the ordinary implicit floor.
         if let Some(sizing) =
-            WordGridLineSizing::new(spacing, snap, grid, section_content_height_pt, font_size_pt)
-                .or_else(|| {
-                    WordGridLineSizing::new(
-                        None,
-                        snap,
-                        grid,
-                        section_content_height_pt,
-                        font_size_pt,
-                    )
-                })
+            WordGridLineSizing::new(spacing, snap, grid, section_content_height_pt)
+                .or_else(|| WordGridLineSizing::new(None, snap, grid, section_content_height_pt))
         {
             height = height.max(sizing.line_height_px(Some(natural_height), height));
         }

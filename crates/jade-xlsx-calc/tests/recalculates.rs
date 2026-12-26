@@ -3116,6 +3116,7 @@ fn numbervalue_broadcasts_text_and_separator_arrays_with_element_errors() {
 fn numbervalue_array_defaults_and_invalid_separators_stay_per_element() {
     assert_formulas(
         &[
+            "ARRAYTOTEXT(NUMBERVALUE({\"1,234.5\",\"2.5\"}),1)",
             "ARRAYTOTEXT(NUMBERVALUE({\"1,234.5\",\"2.5\"},,),1)",
             "ARRAYTOTEXT(NUMBERVALUE({\"1·5\",\"2点5\"},{\"·more\",\"点more\"},\" \"),1)",
             "ARRAYTOTEXT(NUMBERVALUE(\"1.5\",{\".\",\"\",#N/A},\",\"),1)",
@@ -3123,6 +3124,7 @@ fn numbervalue_array_defaults_and_invalid_separators_stay_per_element() {
         ],
         &[
             CellValue::Text("{1234.5,2.5}".into()),
+            CellValue::Text("{#VALUE!,#VALUE!}".into()),
             CellValue::Text("{1.5,2.5}".into()),
             CellValue::Text("{1.5,#VALUE!,#N/A}".into()),
             CellValue::Text("{1.5,#VALUE!,#N/A}".into()),
@@ -3991,8 +3993,8 @@ fn numbervalue_obeys_documented_empty_space_separator_and_percent_rules() {
             CellValue::Error("#VALUE!".into()),
             CellValue::Number(123.0),
             CellValue::Error("#VALUE!".into()),
-            CellValue::Number(1234.5),
-            CellValue::Number(1234.5),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Number(1234.5),
         ],
         false,

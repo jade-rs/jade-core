@@ -26,6 +26,9 @@ pub struct FontDeclaration {
     /// `w:family`: the authored generic design classification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    /// `w:charset`: the Windows character set in hexadecimal; `80` is Shift JIS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
     /// `w:embedRegular` / `w:embedBold` / `w:embedItalic` /
     /// `w:embedBoldItalic`: font files the author embedded for this family
     /// (see [`crate::embedded_font`]).
@@ -117,6 +120,13 @@ impl FontTablePart {
                         b"panose1" => {
                             if let Some(current) = current.as_mut() {
                                 current.panose = attr_value(e, b"w:val")
+                                    .map(|value| value.trim().to_string())
+                                    .filter(|value| !value.is_empty());
+                            }
+                        }
+                        b"charset" => {
+                            if let Some(current) = current.as_mut() {
+                                current.charset = attr_value(e, b"w:val")
                                     .map(|value| value.trim().to_string())
                                     .filter(|value| !value.is_empty());
                             }

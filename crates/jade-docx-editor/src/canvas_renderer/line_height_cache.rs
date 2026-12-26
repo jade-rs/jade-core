@@ -15,8 +15,9 @@ struct Inputs {
     fallback: f64,
     grid: Option<WordGridLineSizing>,
     proportional: Option<WordProportionalLineSizing>,
-    windows_empty_end_line_height_px: Option<f64>,
+    empty_end_line_height_px: Option<f64>,
     windows_empty_break_line_multiple: Option<f64>,
+    windows_auto_line_sizing: Option<u64>,
     mark: Option<(f64, f64)>,
     label: Option<f64>,
     first_band_end: usize,
@@ -88,8 +89,12 @@ impl LineHeightPlanCache {
             fallback,
             grid: style.word_grid_line_sizing,
             proportional: style.word_proportional_line_sizing,
-            windows_empty_end_line_height_px: style.windows_empty_end_line_height_px,
+            empty_end_line_height_px: style.empty_end_line_height_px,
             windows_empty_break_line_multiple: style.windows_empty_break_line_multiple,
+            windows_auto_line_sizing: style
+                .windows_auto_line_sizing
+                .as_ref()
+                .map(jade_docx_layout::line_wrap::WindowsAutoLineSizing::cache_key),
             mark,
             label,
             first_band_end: (1..lines.len())
@@ -165,7 +170,7 @@ mod tests {
         };
         let style = ParagraphStyle {
             word_platform: WordLayoutPlatform::Windows,
-            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None, 12.0),
+            word_grid_line_sizing: WordGridLineSizing::new(None, true, Some(&grid), None),
             ..Default::default()
         };
         let text = "ab\ncd";

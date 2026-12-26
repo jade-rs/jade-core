@@ -10,10 +10,10 @@
 //! `w:doNotHyphenateCaps` a word in capitals is left whole.
 
 use super::{
-    classify_script, detach_leading_cluster, detach_trailing_cluster,
-    prepend_cluster_to_line_preserving_rules, InlineCluster, InlineClusterKind, LineBreakKind,
-    LineHyphen, LineWrapContext, ParagraphHyphenation, ParagraphStyle, TextSegment, WrappedLine,
-    WRAP_FIT_TOLERANCE_PX,
+    classify_script, detach_leading_cluster, detach_trailing_cluster, is_justified_alignment,
+    justified_word_space_shrink_capacity, prepend_cluster_to_line_preserving_rules, InlineCluster,
+    InlineClusterKind, LineBreakKind, LineHyphen, LineWrapContext, ParagraphHyphenation,
+    ParagraphStyle, TextSegment, WrappedLine, WRAP_FIT_TOLERANCE_PX,
 };
 
 /// An authored soft hyphen is a preferred break within a word when its
@@ -80,6 +80,131 @@ pub(super) fn show_discretionary_hyphens<C: LineWrapContext>(
         index += 1;
     }
     Ok(())
+}
+
+/// Word for Windows ends a line of Western text at an authored soft hyphen
+/// only where its dash still fits. A word that offers no such place goes to
+/// the line's last other break, and what a line can then no longer hold
+/// moves down, line by line.
+pub(super) fn show_windows_discretionary_hyphens<C: LineWrapContext>(
+    ctx: &C,
+    lines: &mut Vec<WrappedLine>,
+    paragraph_style: &ParagraphStyle,
+    base_available: f64,
+) -> Result<(), C::Error> {
+    let fit = |index, line: &WrappedLine| {
+        paragraph_style.available_width_for_wrapped_line(base_available, index, line)
+            + WRAP_FIT_TOLERANCE_PX
+    };
+    let hangs = |cluster: &InlineCluster| cluster.is_whitespace && !cluster.joins_word;
+    let ends_line = |cluster: &InlineCluster| {
+        cluster.kind != InlineClusterKind::Grapheme || hangs(cluster) || cluster.ends_word
+    };
+    // A soft hyphen typed as text joins its word like a non-breaking hyphen.
+    let is_soft = |cluster: &InlineCluster| cluster.text == "\u{ad}" && !cluster.joins_word;
+    let mut received = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let was_received = std::mem::take(&mut received);
+        if was_received {
+            let line = &lines[index];
+            let limit = fit(index, line);
+            let mut used = 0.0;
+            let fitting = line
+                .clusters
+                .iter()
+                .take_while(|cluster| {
+                    used += cluster.width;
+                    used <= limit
+                })
+                .count()
+                .max(1);
+            let keep = fitting
+                + line
+                    .clusters
+                    .iter()
+                    .skip(fitting)
+                    .take_while(|cluster| hangs(cluster))
+                    .count();
+            if keep < line.clusters.len() {
+                move_suffix_to_next_line(lines, index, keep);
+                received = true;
+            }
+        }
+        if index + 1 == lines.len() || lines[index].break_kind != LineBreakKind::Soft {
+            index += 1;
+            continue;
+        }
+        let line = &lines[index];
+        let splits_word = line.clusters.last().is_some_and(|last| !ends_line(last))
+            && lines[index + 1]
+                .clusters
+                .first()
+                .is_some_and(|first| first.kind == InlineClusterKind::Grapheme && !hangs(first));
+        if splits_word {
+            let word_start = line
+                .clusters
+                .iter()
+                .rposition(ends_line)
+                .map_or(0, |position| position + 1);
+            let limit = fit(index, line);
+            let mut prefix: f64 = line.clusters.iter().map(|cluster| cluster.width).sum();
+            let mut has_soft = false;
+            let mut shown = None;
+            for position in (word_start..line.clusters.len()).rev() {
+                let cluster = &line.clusters[position];
+                if is_soft(cluster) && position > word_start {
+                    has_soft = true;
+                    let properties = segment_of(line, cluster.start)
+                        .and_then(|segment| segment.properties.as_deref());
+                    let width = measure_hyphen(ctx, properties)?;
+                    if prefix + width <= limit {
+                        shown = Some((position, width));
+                        break;
+                    }
+                }
+                prefix -= cluster.width;
+            }
+            let keep = match shown {
+                Some((position, _)) => Some(position + 1),
+                None if (has_soft || was_received) && word_start > 0 => Some(word_start),
+                None => None,
+            };
+            if let Some(keep) = keep {
+                if keep < lines[index].clusters.len() {
+                    let (head, tail) = lines.split_at_mut(index + 1);
+                    move_discretionary_suffix(&mut head[index], &mut tail[0], keep);
+                    received = true;
+                }
+                if let Some((_, width)) = shown {
+                    mark_hyphen(&mut lines[index], width);
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Moves the clusters from `keep` on to the next line, which a line ending
+/// the paragraph or at an explicit break gets first.
+fn move_suffix_to_next_line(lines: &mut Vec<WrappedLine>, index: usize, keep: usize) {
+    if lines[index].break_kind != LineBreakKind::Soft || index + 1 == lines.len() {
+        let line = &mut lines[index];
+        let next = WrappedLine {
+            segments: Vec::new(),
+            break_kind: std::mem::replace(&mut line.break_kind, LineBreakKind::Soft),
+            break_range: line.break_range.take(),
+            break_properties: line.break_properties.take(),
+            leaders: Vec::new(),
+            tab_stops: Vec::new(),
+            clusters: Vec::new(),
+            hyphen: None,
+        };
+        lines.insert(index + 1, next);
+    }
+    let (head, tail) = lines.split_at_mut(index + 1);
+    move_discretionary_suffix(&mut head[index], &mut tail[0], keep);
 }
 
 fn discretionary_break<C: LineWrapContext>(
@@ -275,9 +400,19 @@ pub(super) fn hyphenate_lines<C: LineWrapContext>(
     paragraph_style: &ParagraphStyle,
     base_available: f64,
 ) -> Result<(), C::Error> {
-    let Some(settings) = paragraph_style.hyphenation else {
+    let Some(mut settings) = paragraph_style.hyphenation else {
         return Ok(());
     };
+    // Word for Windows 16.0.19127.20936 ignores the zone from compatibility
+    // mode 15 on: 0, 18, 36 and 72pt end the same lines.
+    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph_style
+            .east_asian_rules
+            .compatibility_mode
+            .is_some_and(|mode| mode >= 15)
+    {
+        settings.zone_px = 0.0;
+    }
     if lines.len() < 2 || !paragraph_style.float_line_segments.is_empty() || paragraph_style.bidi {
         return Ok(());
     }
@@ -297,15 +432,7 @@ pub(super) fn hyphenate_lines<C: LineWrapContext>(
         let limited = settings
             .consecutive_limit
             .is_some_and(|limit| consecutive >= limit);
-        if !limited
-            && hyphenate_at_wrap(
-                ctx,
-                lines,
-                index,
-                &available,
-                settings,
-                paragraph_style.word_platform,
-            )?
+        if !limited && hyphenate_at_wrap(ctx, lines, index, &available, settings, paragraph_style)?
         {
             reflow_after(lines, index + 1, &available);
         }
@@ -322,7 +449,7 @@ fn hyphenate_at_wrap<C: LineWrapContext>(
     index: usize,
     available: &impl Fn(usize, &WrappedLine) -> f64,
     settings: ParagraphHyphenation,
-    platform: crate::line_metrics::WordLayoutPlatform,
+    paragraph_style: &ParagraphStyle,
 ) -> Result<bool, C::Error> {
     let width = available(index, &lines[index]);
     if hyphenate_line_end(
@@ -332,11 +459,11 @@ fn hyphenate_at_wrap<C: LineWrapContext>(
         width,
         settings.zone_px,
         settings.hyphenate_caps,
-        platform,
+        paragraph_style,
     )? {
         return Ok(true);
     }
-    if platform == crate::line_metrics::WordLayoutPlatform::Mac
+    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
         && (hyphenate_split_word(
             ctx,
             lines,
@@ -361,8 +488,9 @@ fn hyphenate_line_end<C: LineWrapContext>(
     available: f64,
     zone_px: f64,
     hyphenate_caps: bool,
-    platform: crate::line_metrics::WordLayoutPlatform,
+    paragraph_style: &ParagraphStyle,
 ) -> Result<bool, C::Error> {
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let (head, tail) = lines.split_at_mut(index + 1);
     let line = &mut head[index];
     let next = &mut tail[0];
@@ -419,7 +547,7 @@ fn hyphenate_line_end<C: LineWrapContext>(
     let language = properties
         .as_deref()
         .and_then(|properties| properties.language.as_deref());
-    let points = if platform == crate::line_metrics::WordLayoutPlatform::Mac {
+    let points = if mac {
         crate::hyphenation::word_mac_hyphenation_points(&word, language)
     } else {
         crate::hyphenation::hyphenation_points(&word, language)
@@ -428,7 +556,16 @@ fn hyphenate_line_end<C: LineWrapContext>(
         return Ok(false);
     }
     let hyphen = measure_hyphen(ctx, properties.as_deref())?;
-    let room = available - used;
+    // Word for Mac 16.118 narrows the spaces of a justified line for the part
+    // before the hyphen as it does for a whole word.
+    let narrowing = if mac && is_justified_alignment(&paragraph_style.alignment) {
+        let mut clusters = line.clusters.clone();
+        clusters.push(next.clusters[0].clone());
+        justified_word_space_shrink_capacity(&clusters, paragraph_style)
+    } else {
+        0.0
+    };
+    let room = available - used + narrowing;
     let Some(kept) = points
         .iter()
         .rev()
@@ -948,6 +1085,88 @@ mod tests {
     }
 
     #[test]
+    fn windows_ignores_the_hyphenation_zone_from_compatibility_mode_15() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let text = "The quick hyphenation test text goes here";
+        let first = |word_platform, compatibility_mode| {
+            let style = ParagraphStyle {
+                word_platform,
+                hyphenation: on(70.0),
+                east_asian_rules: crate::line_wrap::EastAsianLineBreakingRules {
+                    compatibility_mode: Some(compatibility_mode),
+                    ..Default::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            let run = RunStyle {
+                start: 0,
+                end: text.len(),
+                properties: None,
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            let lines =
+                wrap_text_into_lines(&Fixed::new(), text, &[run], 0.0, &style, 0, 150.0).unwrap();
+            lines[0].hyphen.is_some()
+        };
+        // 60px are left after "The quick", less than the zone.
+        assert!(first(Windows, 15));
+        assert!(!first(Windows, 14));
+        assert!(!first(Mac, 15));
+    }
+
+    #[test]
+    fn windows_soft_hyphen_breaks_where_its_dash_fits_or_the_word_moves() {
+        let windows = |text: &str, width: f64| {
+            let style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let run = RunStyle {
+                start: 0,
+                end: text.len(),
+                properties: None,
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            wrap_text_into_lines(&Fixed::new(), text, &[run], 0.0, &style, 0, width)
+                .unwrap()
+                .iter()
+                .map(|line| {
+                    let mut text: String = line
+                        .segments
+                        .iter()
+                        .map(|segment| segment.text.as_str())
+                        .collect();
+                    if line.hyphen.is_some() {
+                        text.push('-');
+                    }
+                    text
+                })
+                .collect::<Vec<_>>()
+        };
+        // "b2" fits the first line but its dash does not: the line ends at
+        // the soft hyphen before it. Digits belong to the word.
+        assert_eq!(
+            windows("s a1\u{ad}b2\u{ad}c3\u{ad}d4", 60.0),
+            ["s a1\u{ad}-", "b2\u{ad}c3\u{ad}d4"]
+        );
+        // Each following line ends at its last soft hyphen that fits.
+        assert_eq!(
+            windows("x a1\u{ad}b2\u{ad}c3\u{ad}d4\u{ad}e5", 50.0),
+            ["x a1\u{ad}-", "b2\u{ad}c3\u{ad}-", "d4\u{ad}e5"]
+        );
+        // No dash fits after "bb": the word starts the next line whole and
+        // pushes "dd" down.
+        assert_eq!(
+            windows("aaaa bb\u{ad}cccc dd", 70.0),
+            ["aaaa ", "bb\u{ad}cccc ", "dd"]
+        );
+    }
+
+    #[test]
     fn discretionary_hyphen_must_fit_and_reflows_the_following_lines() {
         assert_eq!(lines("ab\u{ad}cdef", 25.0, None), ["ab\u{ad}", "cd", "ef"]);
         assert_eq!(lines("ab\u{ad}cdef", 40.0, None), ["ab\u{ad}-", "cdef"]);
@@ -955,6 +1174,38 @@ mod tests {
             lines("abcde\u{ad}fghi", 30.0, None),
             ["abc", "de\u{ad}-", "fgh", "i"],
         );
+    }
+
+    /// Word for Mac 16.118 sets `tem-` 5.2pt past the edge of a justified
+    /// 10.5pt line, which its thirteen spaces give up by a sixth of theirs.
+    #[test]
+    fn mac_narrows_the_spaces_of_a_justified_line_for_a_hyphen() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let first = |word_platform, alignment: &str| {
+            let text = "a b c d e tempor a";
+            let style = ParagraphStyle {
+                hyphenation: on(10.0),
+                word_platform,
+                alignment: alignment.into(),
+                ..ParagraphStyle::default()
+            };
+            let run = RunStyle {
+                start: 0,
+                end: text.len(),
+                properties: None,
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            let lines =
+                wrap_text_into_lines(&Fixed::new(), text, &[run], 0.0, &style, 0, 133.0).unwrap();
+            let width: f64 = lines[0].clusters.iter().map(|cluster| cluster.width).sum();
+            (lines[0].hyphen.is_some(), width)
+        };
+        let (hyphen, width) = first(Mac, "both");
+        assert!(hyphen && (width - 133.0).abs() < 1e-6, "{width}");
+        assert!(!first(Mac, "left").0);
+        assert!(!first(Windows, "both").0);
     }
 
     #[test]

@@ -31,9 +31,9 @@ mod parse;
 mod xml;
 
 pub use diff::{
-    diff_presentations, ChangeKind, DiffOptions, DiffSummary, ParagraphChange, PresentationDiff,
-    Segment, SegmentKind, ShapeDiff, SlideDiff, SlideSize, Status, TableCellChange, TableDiff,
-    TableRowChange, DIFF_SCHEMA_VERSION,
+    diff_presentations, diff_presentations_with_ruri, ChangeKind, DiffOptions, DiffSummary,
+    ParagraphChange, PresentationDiff, Segment, SegmentKind, ShapeDiff, SlideDiff, SlideSize,
+    Status, TableCellChange, TableDiff, TableRowChange, DIFF_SCHEMA_VERSION,
 };
 pub use ir::{
     FormatSpanIr, Frame, ImageIr, ParagraphIr, Placeholder, PresentationIr, ShapeIr, ShapeKind,
@@ -66,4 +66,20 @@ pub fn diff_files(
         &new,
         options,
     ))
+}
+
+/// Read and compare two PPTX files with ruri-30m assistance.
+pub fn diff_files_with_ruri(
+    old: &Path,
+    new: &Path,
+    limits: &Limits,
+    options: &DiffOptions,
+) -> anyhow::Result<PresentationDiff> {
+    diff_presentations_with_ruri(
+        &old.display().to_string(),
+        &new.display().to_string(),
+        &load_presentation_file(old, limits)?,
+        &load_presentation_file(new, limits)?,
+        options,
+    )
 }

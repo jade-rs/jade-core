@@ -1,0 +1,666 @@
+//! Enter, its undo and formatting in lazy mode resume at the first visible page. Every
+//! visible page must then look as it does when the document is laid out from its start.
+use super::*;
+use jade_painter::recording::{Op, RecordingPainter};
+use proptest::prelude::*;
+
+const HOST_PAGES: usize = 120;
+
+/// Where Enter lands: a paragraph counted from the first one that starts on
+/// the visible window, and how far into its text, in quarters.
+#[derive(Clone, Copy, Debug)]
+struct Enter {
+    paragraph: usize,
+    quarter: usize,
+    then_undo: bool,
+}
+
+fn numbering() -> NumberingPart {
+    NumberingPart::from_xml(r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#).unwrap()
+}
+
+fn paragraphs(document: &mut Document) -> &mut Vec<BodyElement> {
+    &mut document.body.as_mut().unwrap().elements
+}
+
+fn paragraph(document: &mut Document, index: usize) -> &mut Paragraph {
+    let BodyElement::Paragraph(paragraph) = &mut paragraphs(document)[index] else {
+        unreachable!("the test document has only paragraphs")
+    };
+    paragraph
+}
+
+/// Paragraphs of one to about thirty lines, so that pages break both between
+/// paragraphs and inside them; every third one is numbered.
+fn document() -> Document {
+    let texts: Vec<_> = (0..90)
+        .map(|index| format!("paragraph {index} ").repeat([1, 40, 3, 120, 8][index % 5]))
+        .collect();
+    let mut document =
+        doc_with_paragraph_texts(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    for index in (0..texts.len()).step_by(3) {
+        paragraph(&mut document, index).properties = Some(ParagraphProperties {
+            numbering: Some(Numbering {
+                id: Some("1".into()),
+                level: Some(0),
+            }),
+            ..Default::default()
+        });
+    }
+    document
+}
+
+fn painted(page: &RecordingPainter) -> Vec<Op> {
+    page.ops()
+        .into_iter()
+        .filter(|op| {
+            matches!(
+                op,
+                Op::FillText(..) | Op::FillShapedText(..) | Op::FillRect(..)
+            )
+        })
+        .collect()
+}
+
+struct Editor {
+    document: Document,
+    numbering: NumberingPart,
+    options: Options,
+    renderer: CanvasRenderer<RecordingPainter>,
+    pages: Vec<RecordingPainter>,
+    /// What each page shows: its last painting, which an edit that leaves the
+    /// page as it was does not repeat.
+    shown: Vec<Vec<Op>>,
+    window: std::ops::RangeInclusive<usize>,
+    /// What the edits paint themselves; the rest is fetched page by page.
+    paint: Option<Paint>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Paint {
+    EditedPage,
+    Nothing,
+}
+
+/// Every way a lazy edit may split its painting with the host's page fetch.
+const PAINTS: [Option<Paint>; 3] = [None, Some(Paint::EditedPage), Some(Paint::Nothing)];
+
+impl Editor {
+    fn new(visible: usize, paint: Option<Paint>) -> Self {
+        let options = Options {
+            show_crop_marks: false,
+            ..options_for_seek_tests()
+        };
+        let numbering = numbering();
+        let document = document();
+        let (host, pages) = PerPageRecordingHost::new(HOST_PAGES);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer
+            .render_with_numbering(&document, &options, Some(&numbering), None, None, None)
+            .unwrap();
+        renderer.clear_dirty_regions();
+        let shown = pages.iter().map(painted).collect();
+        let window = visible..=visible + 2;
+        renderer.set_visible_page_range(Some(window.clone()));
+        Self {
+            document,
+            numbering,
+            options,
+            renderer,
+            pages,
+            shown,
+            window,
+            paint,
+        }
+    }
+
+    fn first_visible_paragraph(&mut self) -> usize {
+        (0..paragraphs(&mut self.document).len())
+            .find(|&index| {
+                self.renderer
+                    .cached_paragraph_start_page(index)
+                    .is_some_and(|page| page >= *self.window.start())
+            })
+            .expect("a paragraph starts in the window")
+    }
+
+    fn is_numbered(&mut self, index: usize) -> bool {
+        paragraph(&mut self.document, index)
+            .properties
+            .as_ref()
+            .is_some_and(|properties| properties.numbering.is_some())
+    }
+
+    fn enter(&mut self, edited: usize, quarter: usize) {
+        let height = self.renderer.cached_paragraph_height(edited);
+        let mut second = paragraph(&mut self.document, edited).clone();
+        let text = &mut paragraph(&mut self.document, edited).runs[0].text;
+        let offset = text.len() * quarter / 4;
+        second.runs[0].text = text.split_off(offset);
+        let at_end = second.runs[0].text.is_empty();
+        paragraphs(&mut self.document).insert(edited + 1, BodyElement::from_paragraph(second));
+
+        self.renderer.set_incremental_dirty_from(edited);
+        if self.is_numbered(edited) {
+            self.renderer
+                .apply_paragraph_break_cache_shift_batch(edited, 1);
+            self.renderer
+                .invalidate_layout_from_keep_render_cache(edited);
+            let after: Vec<_> = (edited..paragraphs(&mut self.document).len()).collect();
+            self.renderer
+                .invalidate_paragraph_render_cache_indices(&after);
+            self.renderer.invalidate_paragraph_wrap_cache_from(edited);
+        } else {
+            self.renderer
+                .set_paragraph_break_optimizations(edited, at_end, height);
+        }
+    }
+
+    fn undo_enter(&mut self, edited: usize) {
+        let BodyElement::Paragraph(second) = paragraphs(&mut self.document).remove(edited + 1)
+        else {
+            unreachable!("the test document has only paragraphs")
+        };
+        paragraph(&mut self.document, edited).runs[0]
+            .text
+            .push_str(&second.runs[0].text);
+        self.renderer.set_incremental_dirty_from(edited);
+        self.renderer
+            .set_band_redraw_suppressed_for_structural_edit(true);
+        self.renderer.mark_paragraph_dirty(edited);
+        self.renderer.invalidate_layout_from(edited);
+        self.renderer.invalidate_paragraph_wrap_cache_from(edited);
+    }
+
+    /// Repaints each visible page not in `current` on its own, as the worker
+    /// does for a bitmap fetch after an edit.
+    fn fetch_pages(&mut self, current: &[usize]) {
+        for page in self.window.clone() {
+            if current.contains(&page) {
+                continue;
+            }
+            self.pages[page - 1].clear();
+            self.renderer.set_visible_page_range(Some(page..=page));
+            self.renderer.set_layout_page_limit(Some(page));
+            self.renderer.prefer_visible_window_seek_once();
+            self.renderer
+                .mark_dirty_rect(jade_docx_layout::layout_cache::DirtyRect::new(
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    page - 1,
+                ));
+            self.renderer.freeze_selection_for_pixel_rerender();
+            self.renderer.skip_change_detection_once();
+            self.renderer.rerender_with_cached_state().unwrap();
+            self.renderer.clear_dirty_regions();
+        }
+        self.renderer
+            .set_visible_page_range(Some(self.window.clone()));
+        self.renderer
+            .set_layout_page_limit(Some(*self.window.end()));
+    }
+
+    /// Renders the edit from the first visible page and compares the pages
+    /// from the edited one on with a layout from the start.
+    fn render_and_compare(&mut self, edited: usize, anchor: usize, label: &str) {
+        let resumes = |renderer: &CanvasRenderer<RecordingPainter>| {
+            let (exact, earlier, _) = renderer.window_seek_stats();
+            exact + earlier + renderer.span_seek_consumed.get()
+        };
+        for page in &self.pages {
+            page.clear();
+        }
+        let before = resumes(&self.renderer);
+        let end = *self.window.end();
+        self.renderer.prefer_visible_window_seek_once();
+        self.renderer
+            .mark_dirty_from_paragraph_to_end_bounded(edited, end);
+        self.renderer.set_layout_page_limit(Some(end));
+        if let Some(paint) = self.paint {
+            self.renderer.paint_lazy_edit_once(match paint {
+                Paint::EditedPage => LazyEditPaint::Page(anchor),
+                Paint::Nothing => LazyEditPaint::Nothing,
+            });
+        }
+        self.renderer
+            .render_with_numbering(
+                &self.document,
+                &self.options,
+                Some(&self.numbering),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        self.renderer.clear_dirty_regions();
+        assert!(
+            resumes(&self.renderer) > before,
+            "{label}: walked from the start"
+        );
+        if let Some(paint) = self.paint {
+            let edited_pages = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, page)| !painted(page).is_empty())
+                .map(|(index, _)| index + 1)
+                .collect::<Vec<_>>();
+            match paint {
+                Paint::Nothing => assert!(edited_pages.is_empty(), "{label}"),
+                Paint::EditedPage => assert!(edited_pages.len() <= 1, "{label}"),
+            }
+            self.fetch_pages(&edited_pages);
+        }
+
+        let (host, expected) = PerPageRecordingHost::new(HOST_PAGES);
+        let mut fresh = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        fresh.set_visible_page_range(Some(self.window.clone()));
+        fresh.set_layout_page_limit(Some(end));
+        fresh
+            .render_with_numbering(
+                &self.document,
+                &self.options,
+                Some(&self.numbering),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        for (page, shown) in self.pages.iter().zip(&mut self.shown) {
+            // A page that was started again may have come out blank.
+            if !page.ops().is_empty() {
+                *shown = painted(page);
+            }
+        }
+        for page in anchor..=end {
+            assert_eq!(
+                self.shown[page - 1],
+                painted(&expected[page - 1]),
+                "{label}: paragraph {edited}, page {page}"
+            );
+        }
+        // Paragraphs past the window keep the page of an earlier layout.
+        for index in 0..paragraphs(&mut self.document).len() {
+            let Some(page) = fresh.cached_paragraph_start_page(index) else {
+                continue;
+            };
+            assert_eq!(
+                self.renderer.cached_paragraph_start_page(index),
+                Some(page),
+                "{label}: start page of paragraph {index}"
+            );
+        }
+    }
+}
+
+/// Formatting of the paragraphs `paragraph..=paragraph + more`, counted from the
+/// first one that starts on the visible window.
+#[derive(Clone, Copy, Debug)]
+struct Formatting {
+    paragraph: usize,
+    more: usize,
+    kind: FormattingKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FormattingKind {
+    Bold,
+    Size(f32),
+    Centered,
+    Indent(f32),
+    /// Line spacing, and space before and after.
+    Spacing(f32, f32),
+    KeepNext,
+    /// Adds the list to an unnumbered paragraph and takes it from a numbered
+    /// one, so every later item is renumbered.
+    ToggleList,
+}
+
+impl Editor {
+    fn format(&mut self, from: usize, to: usize, kind: FormattingKind) {
+        let height = self.renderer.cached_paragraph_height(from);
+        let mut inline = false;
+        for index in from..=to {
+            let paragraph = paragraph(&mut self.document, index);
+            match kind {
+                FormattingKind::Bold | FormattingKind::Size(_) => {
+                    inline = true;
+                    for run in &mut paragraph.runs {
+                        let properties = run.properties.get_or_insert_with(Default::default);
+                        match kind {
+                            FormattingKind::Size(size) => properties.font_size = Some(size),
+                            _ => properties.bold = Some(properties.bold != Some(true)),
+                        }
+                    }
+                }
+                FormattingKind::Centered => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .alignment = Some("center".into());
+                }
+                FormattingKind::Indent(left) => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .indent = Some(crate::document::Indent {
+                        left: Some(left),
+                        ..Default::default()
+                    });
+                }
+                FormattingKind::Spacing(line, around) => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .spacing = Some(crate::document::Spacing {
+                        line: Some(line),
+                        before: Some(around),
+                        after: Some(around),
+                        ..Default::default()
+                    });
+                }
+                FormattingKind::KeepNext => {
+                    paragraph
+                        .properties
+                        .get_or_insert_with(Default::default)
+                        .keep_next = Some(true);
+                }
+                FormattingKind::ToggleList => {
+                    let properties = paragraph.properties.get_or_insert_with(Default::default);
+                    properties.numbering = match properties.numbering {
+                        Some(_) => None,
+                        None => Some(Numbering {
+                            id: Some("1".into()),
+                            level: Some(0),
+                        }),
+                    };
+                }
+            }
+        }
+        self.renderer
+            .invalidate_paragraph_render_cache_range(from, to);
+        if !inline {
+            self.renderer
+                .set_band_redraw_suppressed_for_structural_edit(true);
+        }
+        let retained = height
+            .filter(|_| inline && from == to)
+            .map(|height| (from, height));
+        let end = *self.window.end();
+        self.renderer
+            .prepare_lazy_in_place_edit(from..=to, end, retained);
+    }
+}
+
+fn check_formatting(visible: usize, paint: Option<Paint>, history: &[Formatting]) {
+    let mut editor = Editor::new(visible, paint);
+    for (step, formatting) in history.iter().enumerate() {
+        let from = editor.first_visible_paragraph() + formatting.paragraph;
+        let last = paragraphs(&mut editor.document).len() - 1;
+        let to = (from + formatting.more).min(last);
+        let Some(anchor) = editor
+            .renderer
+            .cached_paragraph_start_page(from)
+            .filter(|page| from <= last && editor.window.contains(page))
+        else {
+            continue;
+        };
+        editor.format(from, to, formatting.kind);
+        editor.render_and_compare(from, anchor, &format!("step {step} {formatting:?}"));
+    }
+}
+
+#[test]
+fn formatting_one_or_several_paragraphs_matches_a_full_layout() {
+    use FormattingKind::*;
+    for paragraph in [0, 1, 4] {
+        for more in [0, 2] {
+            let history = [
+                Bold,
+                Size(6.0),
+                Size(20.0),
+                Centered,
+                Indent(48.0),
+                ToggleList,
+                Spacing(24.0, 12.0),
+                KeepNext,
+                ToggleList,
+                Bold,
+            ]
+            .map(|kind| Formatting {
+                paragraph,
+                more,
+                kind,
+            });
+            for paint in PAINTS {
+                check_formatting(6, paint, &history);
+            }
+        }
+    }
+}
+
+/// The font size of one paragraph changes in a group that Word keeps on one
+/// page.
+#[test]
+fn resizing_a_paragraph_kept_with_the_next_matches_a_full_layout() {
+    for paint in PAINTS {
+        for (paragraph, more) in [(2, 3), (3, 3), (1, 2)] {
+            for resized in paragraph..=paragraph + more {
+                for size in [8.0, 20.0, 30.0] {
+                    check_formatting(
+                        6,
+                        paint,
+                        &[
+                            Formatting {
+                                paragraph,
+                                more,
+                                kind: FormattingKind::KeepNext,
+                            },
+                            Formatting {
+                                paragraph: resized,
+                                more: 0,
+                                kind: FormattingKind::Size(size),
+                            },
+                        ],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A band repaints one paragraph, so formatting several must not take it: the
+/// others would keep their old look.
+#[test]
+fn only_formatting_one_paragraph_repaints_a_band() {
+    let kind_after = |more: usize| {
+        let mut editor = Editor::new(6, None);
+        editor.renderer.set_band_redraw_enabled(true);
+        // The short paragraph after the first one that starts in the window.
+        let from = (editor.first_visible_paragraph()..)
+            .find(|index| index % 5 == 2 && index % 3 != 0)
+            .unwrap();
+        let anchor = editor.renderer.cached_paragraph_start_page(from).unwrap();
+        editor.format(from, from + more, FormattingKind::Bold);
+        editor
+            .renderer
+            .set_layout_page_limit(Some(*editor.window.end()));
+        editor
+            .renderer
+            .render_with_numbering(
+                &editor.document,
+                &editor.options,
+                Some(&editor.numbering),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(editor.window.contains(&anchor));
+        editor.renderer.band_redraw_taken.get()
+    };
+    assert_eq!(kind_after(0), 1);
+    assert_eq!(kind_after(1), 0);
+}
+
+fn check(visible: usize, paint: Option<Paint>, history: &[Enter]) {
+    let mut editor = Editor::new(visible, paint);
+    for (step, enter) in history.iter().enumerate() {
+        let edited = editor.first_visible_paragraph() + enter.paragraph;
+        let page_of = |editor: &Editor| {
+            editor
+                .renderer
+                .cached_paragraph_start_page(edited)
+                .filter(|page| editor.window.contains(page))
+        };
+        let Some(anchor) = page_of(&editor) else {
+            continue;
+        };
+        editor.enter(edited, enter.quarter);
+        editor.render_and_compare(edited, anchor, &format!("step {step} {enter:?}"));
+        if enter.then_undo {
+            let anchor = page_of(&editor).expect("the split paragraph stays in the window");
+            editor.undo_enter(edited);
+            editor.render_and_compare(edited, anchor, &format!("step {step} undo of {enter:?}"));
+        }
+    }
+}
+
+#[test]
+fn enter_at_the_start_middle_and_end_matches_a_full_layout() {
+    for paragraph in [0, 1, 4] {
+        for then_undo in [false, true] {
+            let history = [0, 2, 4, 0].map(|quarter| Enter {
+                paragraph,
+                quarter,
+                then_undo,
+            });
+            for paint in PAINTS {
+                check(6, paint, &history);
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn formatting_histories_match_a_full_layout(
+        visible in 2usize..12,
+        paint in proptest::sample::select(&PAINTS[..]),
+        history in proptest::collection::vec(
+            (0usize..8, 0usize..4, prop_oneof![
+                Just(FormattingKind::Bold),
+                (6.0f32..24.0).prop_map(FormattingKind::Size),
+                Just(FormattingKind::Centered),
+                (0.0f32..120.0).prop_map(FormattingKind::Indent),
+                (12.0f32..40.0, 0.0f32..24.0)
+                    .prop_map(|(line, around)| FormattingKind::Spacing(line, around)),
+                Just(FormattingKind::KeepNext),
+                Just(FormattingKind::ToggleList),
+            ]).prop_map(|(paragraph, more, kind)| Formatting { paragraph, more, kind }),
+            1..6,
+        ),
+    ) {
+        check_formatting(visible, paint, &history);
+    }
+
+    #[test]
+    fn enter_histories_match_a_full_layout(
+        visible in 2usize..12,
+        paint in proptest::sample::select(&PAINTS[..]),
+        history in proptest::collection::vec(
+            (0usize..8, 0usize..=4, any::<bool>()).prop_map(|(paragraph, quarter, then_undo)| Enter {
+                paragraph,
+                quarter,
+                then_undo,
+            }),
+            1..6,
+        ),
+    ) {
+        check(visible, paint, &history);
+    }
+}
+
+/// A table goes in before a paragraph and moves the ones after it. Its cells
+/// need a start page even when the edit left the painting to the host: the next
+/// edit in a cell lays out and paints the pages around it.
+#[test]
+fn an_inserted_table_matches_a_full_layout() {
+    for paint in PAINTS {
+        for more in [0, 1, 4] {
+            let mut editor = Editor::new(6, paint);
+            let at = editor.first_visible_paragraph() + more;
+            let anchor = editor.renderer.cached_paragraph_start_page(at).unwrap();
+            paragraphs(&mut editor.document).insert(at, band_table_with_cell_paragraphs(3));
+            editor
+                .renderer
+                .invalidate_paragraph_render_cache_range(at, at);
+            editor
+                .renderer
+                .set_band_redraw_suppressed_for_structural_edit(true);
+            let end = *editor.window.end();
+            editor
+                .renderer
+                .prepare_lazy_in_place_edit(at..=at, end, None);
+            editor.render_and_compare(at, anchor, &format!("{paint:?} table at {more}"));
+            for cell in at..at + 3 {
+                assert!(
+                    editor.renderer.cached_paragraph_start_page(cell).is_some(),
+                    "{paint:?} table at {more}: cell paragraph {cell}"
+                );
+            }
+        }
+    }
+}
+
+/// A table that starts before the visible pages gains and loses a row, and one
+/// of its cells more text. The render resumes no later than the page the table
+/// starts on, and the visible pages of the table and after it must follow.
+#[test]
+fn an_edited_table_that_starts_before_the_window_matches_a_full_layout() {
+    fn rows(editor: &mut Editor, at: usize) -> &mut Vec<jade_docx_reader::document::TableRow> {
+        let BodyElement::Table(table) = &mut paragraphs(&mut editor.document)[at] else {
+            unreachable!("the table goes in at {at}")
+        };
+        &mut table.rows
+    }
+    fn edit(editor: &mut Editor, at: usize, label: &str) {
+        let (start, end) = (*editor.window.start(), *editor.window.end());
+        editor
+            .renderer
+            .set_band_redraw_suppressed_for_structural_edit(true);
+        editor
+            .renderer
+            .prepare_lazy_in_place_edit(at..=at, end, None);
+        editor.render_and_compare(at, start, label);
+    }
+    for paint in PAINTS {
+        let mut editor = Editor::new(6, paint);
+        let at = editor.first_visible_paragraph() - 2;
+        let BodyElement::Table(mut table) = band_table_with_cell_paragraphs(2) else {
+            unreachable!("a table")
+        };
+        table.rows = vec![table.rows[0].clone(); 60];
+        paragraphs(&mut editor.document).insert(at, BodyElement::Table(table));
+        edit(&mut editor, at, &format!("{paint:?} table"));
+
+        let row = rows(&mut editor, at)[40].clone();
+        rows(&mut editor, at).insert(40, row);
+        edit(&mut editor, at, &format!("{paint:?} row added"));
+
+        let BodyElement::Paragraph(cell) = &mut rows(&mut editor, at)[45].cells[0].blocks[0] else {
+            unreachable!("the cells hold paragraphs")
+        };
+        cell.runs[0].text = "more text in the cell ".repeat(30);
+        edit(&mut editor, at, &format!("{paint:?} cell filled"));
+
+        rows(&mut editor, at).remove(10);
+        edit(&mut editor, at, &format!("{paint:?} row removed"));
+
+        paragraphs(&mut editor.document).remove(at);
+        edit(&mut editor, at, &format!("{paint:?} table removed"));
+    }
+}

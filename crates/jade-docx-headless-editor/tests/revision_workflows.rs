@@ -286,6 +286,21 @@ fn lg_ids(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn lg_row_revision_ids(bytes: &[u8]) -> Vec<String> {
+    let xml = part(bytes, "word/document.xml");
+    let document = roxmltree::Document::parse(&xml).unwrap();
+    document
+        .descendants()
+        .filter(|node| {
+            node.attribute((NS, "author")) == Some("LAWGUE")
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.has_tag_name((NS, "trPr")))
+        })
+        .filter_map(|node| node.attribute((NS, "id")).map(str::to_owned))
+        .collect()
+}
+
 fn assert_other_author(bytes: &[u8]) {
     let xml = part(bytes, "word/document.xml");
     let document = roxmltree::Document::parse(&xml).unwrap();
@@ -702,6 +717,7 @@ proptest! {
                     if !n.has_tag_name((NS, "del")) || n.attribute((NS, "author")) != Some("LAWGUE") { return false; }
                     let parent = n.parent().unwrap();
                     if parent.has_tag_name((NS, "trPr")) { flags.0 }
+                    else if block.has_tag_name((NS, "tbl")) { false }
                     else if parent.has_tag_name((NS, "rPr")) && parent.parent().is_some_and(|p| p.has_tag_name((NS, "pPr"))) { flags.1 }
                     else { flags.2 }
                 }).filter_map(|n| n.attribute((NS, "id")).map(str::to_owned))
@@ -744,6 +760,7 @@ proptest! {
                 }
             }
             if !invalid {
+                let mut unjoined = vec![false; model.len()];
                 // Join backwards before removing table placeholders so that
                 // selected block indices are independent of engine IDs.
                 for i in (0..model.len()).rev() {
@@ -755,10 +772,23 @@ proptest! {
                             runs.extend(right_runs);
                             *runs = normalize_heading_runs(std::mem::take(runs));
                             *deleted_break = right_break;
+                            unjoined[i] = unjoined[next];
                             remove.push(next);
+                        } else {
+                            unjoined[i] = true;
                         }
                     }
                 }
+                // A reviewed empty paragraph above a table disappears unless
+                // it separates two tables.
+                let empty_headings: Vec<_> = (0..model.len()).filter(|i| unjoined[*i] && !remove.contains(i)).filter(|&i| {
+                    let before = (0..i).rev().find(|j| !remove.contains(j)).map(|j| &expected[j]);
+                    let after = (i+1..expected.len()).find(|j| !remove.contains(j)).map(|j| &expected[j]);
+                    matches!(&expected[i], HeadingTableBlock::Paragraph { runs, .. } if runs.is_empty())
+                        && matches!(after, Some(HeadingTableBlock::Table { .. }))
+                        && !matches!(before, Some(HeadingTableBlock::Table { .. }))
+                }).collect();
+                remove.extend(empty_headings);
                 remove.sort_unstable(); remove.dedup();
                 for i in remove.into_iter().rev() { expected.remove(i); }
             }
@@ -812,12 +842,17 @@ fn whole_table_ranges_ignore_only_deleted_text_at_cell_edges() {
         let input = fixture(&format!(
             "<w:r><w:t>HEAD</w:t></w:r></w:p>{table}<w:p><w:r><w:t>TAIL</w:t></w:r>"
         ));
-        for tracked in [false, true] {
+        for (tracked, range) in [false, true].into_iter().flat_map(|tracked| {
+            [
+                (tracked, range_delete(0, "HEAD".len(), 2, "CD".len())),
+                (tracked, range_delete(1, "旧".len(), 3, 0)),
+            ]
+        }) {
             let mut commands = vec![];
             if tracked {
                 commands.push(tracking());
             }
-            commands.push(range_delete(1, "旧".len(), 2, 2));
+            commands.push(range);
             let output = edit(&input, commands);
             if hidden {
                 assert_eq!(table_shape(&output), tracked.then_some((1, 2)), "{tag}");
@@ -840,8 +875,8 @@ fn whole_table_ranges_ignore_only_deleted_text_at_cell_edges() {
     }
 }
 
-// Independent visible-grid model with foreign deleted/moved text at the two
-// selection boundaries. Each operation exports, then the next reloads it.
+// Independent visible-grid model with foreign deleted/moved text at the start
+// of the range and at the end of the selected table.
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
@@ -863,7 +898,7 @@ proptest! {
         for (step, (kind, tracked)) in actions.into_iter().enumerate() {
             let invalid = kind == 4 || (kind <= 1 && !exists);
             let command = match kind {
-                0 | 1 if exists => range_delete(1, prefix.len(), 2, "乙CD".len()),
+                0 | 1 if exists => range_delete(1, prefix.len(), 3, 0),
                 2 | 3 => decide(kind == 2, lg_ids(&bytes)),
                 5 if exists => range_delete(1, prefix.len(), 1, prefix.len()),
                 5 => range_delete(0, 0, 0, 0),
@@ -904,7 +939,7 @@ proptest! {
 }
 
 #[test]
-fn range_deletion_removes_multiple_and_nested_tables_but_keeps_partial_cells() {
+fn range_deletion_removes_multiple_and_nested_tables_and_preserves_cell_grids() {
     let one = range_table("AB", "CD");
     let nested = range_table(&format!("A</w:t></w:r></w:p>{one}<w:p><w:r><w:t>B"), "CD");
     for table in [format!("{one}{one}"), nested] {
@@ -937,9 +972,12 @@ fn range_deletion_removes_multiple_and_nested_tables_but_keeps_partial_cells() {
     let input = fixture(&format!(
         "<w:r><w:t>HEAD</w:t></w:r></w:p>{one}<w:p><w:r><w:t>TAIL</w:t></w:r>"
     ));
-    let partial = edit(&input, vec![range_delete(1, 1, 2, 1)]);
+    let partial = edit(&input, vec![range_delete(1, 1, 1, 2)]);
     assert_eq!(table_shape(&partial), Some((1, 2)));
-    assert_eq!(final_text(&partial), "HEADADTAIL");
+    assert_eq!(final_text(&partial), "HEADACDTAIL");
+    let rectangle = edit(&input, vec![range_delete(1, 1, 2, 1)]);
+    assert_eq!(table_shape(&rectangle), Some((1, 2)));
+    assert_eq!(final_text(&rectangle), "HEADTAIL");
 }
 
 #[test]
@@ -990,19 +1028,18 @@ proptest! {
                 },
                 1 if !expected.is_empty() => {
                     let table = index as usize % expected.len();
-                    let end = expected[table].1[1].len();
                     if !tracked || expected[table].0 == 1 { expected.remove(table); }
                     else { expected[table].0 = 2; }
-                    // To select a table with an empty final cell, extend past
-                    // that cell's paragraph boundary into the next paragraph.
-                    let end_paragraph = 2 + table * 2 + usize::from(end == 0);
-                    range_delete(1 + table * 2, 0, end_paragraph, end)
+                    // Include the boundary after the table to select its grid.
+                    range_delete(1 + table * 2, 0, 3 + table * 2, 0)
                 },
                 2 if !expected.is_empty() => {
                     let table = index as usize % expected.len();
                     let end = usize::from(!expected[table].1[0].is_empty());
-                    expected[table].1[0].replace_range(..end, "");
-                    // A partial cell edit never removes the grid, even if empty.
+                    if expected[table].0 != 2 {
+                        expected[table].1[0].replace_range(..end, "");
+                    }
+                    // A partial edit keeps the grid and skips pending deletions.
                     let command = range_delete(1 + table * 2, 0, 1 + table * 2, end);
                     let output = apply_headless_commands(&bytes, &HeadlessEditRequest { commands: vec![HeadlessCommand::StopChangeTracking, command] });
                     prop_assert!(output.is_ok(), "partial cell step {}: {:?}", step, output.as_ref().err());
@@ -1029,7 +1066,7 @@ proptest! {
                 let state = row.children().find(|n| n.has_tag_name((NS, "trPr"))).map_or(0, |p| {
                     if p.children().any(|n| n.has_tag_name((NS, "ins"))) { 1 } else if p.children().any(|n| n.has_tag_name((NS, "del"))) { 2 } else { 0 }
                 });
-                let cells: Vec<String> = row.children().filter(|n| n.has_tag_name((NS, "tc"))).map(|c| c.descendants().filter(|n| n.has_tag_name((NS, "t"))).filter_map(|n| n.text()).collect()).collect();
+                let cells: Vec<String> = row.children().filter(|n| n.has_tag_name((NS, "tc"))).map(|c| c.descendants().filter(|n| n.has_tag_name((NS, "t")) || n.has_tag_name((NS, "delText"))).filter_map(|n| n.text()).collect()).collect();
                 (state, cells)
             }).collect();
             let expected: Vec<_> = model.iter().map(|(state, cells)| (*state, cells.to_vec())).collect();
@@ -1511,7 +1548,7 @@ fn deleting_another_authors_tracked_row_preserves_independent_revisions() {
         insertion.attribute((NS, "date")),
         Some("2025-01-01T00:00:00Z")
     );
-    let deletion_ids = lg_ids(&deleted);
+    let deletion_ids = lg_row_revision_ids(&deleted);
     assert_eq!(deletion_ids.len(), 1);
     // Each author can decide their revision independently, even after saving.
     let restored = edit(&deleted, vec![decide(false, deletion_ids.clone())]);
@@ -2364,21 +2401,22 @@ fn whole_table_revision_ids_remain_stable_after_reload() {
         ],
     );
     for bytes in [&inserted, &deleted] {
-        let ids = lg_ids(bytes);
+        let ids = lg_row_revision_ids(bytes);
         assert_eq!(ids.len(), 3);
         assert_eq!(
             ids.iter().collect::<std::collections::HashSet<_>>().len(),
             3,
             "each row revision needs its own ID"
         );
+        let reopened = edit(bytes, vec![HeadlessCommand::StopChangeTracking]);
         assert_eq!(
-            lg_ids(&edit(bytes, vec![HeadlessCommand::StopChangeTracking])),
-            ids,
+            lg_ids(&reopened),
+            lg_ids(bytes),
             "reopening must not renumber IDs"
         );
         // A saved revision ID must still target exactly that row after reopening.
         let decided = edit(bytes, vec![decide(false, vec![ids[1].clone()])]);
-        let remaining = lg_ids(&decided);
+        let remaining = lg_row_revision_ids(&decided);
         assert_eq!(remaining.len(), 2);
         assert!(!remaining.contains(&ids[1]));
     }

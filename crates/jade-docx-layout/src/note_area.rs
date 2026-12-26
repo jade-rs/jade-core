@@ -138,12 +138,65 @@ pub fn note_line_overflows(
     lines_placed > 0 && cursor + line_height > area_bottom + EPSILON
 }
 
+/// Whether a note paragraph of `lines` lines may continue on the next page
+/// after its first `kept` lines when widow and orphan control applies to it.
+///
+/// Word for Windows 16.0.19127 leaves neither a note's first line alone at a
+/// page's foot nor its last line alone on the next page: a two-line or
+/// three-line note is never split, and a note of four to six lines breaks
+/// only where at least two lines stay and two move. A reference whose note
+/// has room for one line only moves to the next page with it; with
+/// `w:widowControl` off every line may end the page. `resumed` marks the
+/// rest of a paragraph a previous page began, which has no first line left
+/// to keep company.
+pub fn note_paragraph_break_allowed(kept: usize, lines: usize, resumed: bool) -> bool {
+    kept == 0 || kept >= lines || ((kept >= 2 || resumed) && lines - kept >= 2)
+}
+
+/// How many lines from line `index` (zero-based) on stay on one page under
+/// [`note_paragraph_break_allowed`]: up to the next place the paragraph may
+/// break.
+pub fn note_paragraph_lines_kept_together(index: usize, lines: usize, resumed: bool) -> usize {
+    (index + 1..=lines)
+        .find(|&kept| note_paragraph_break_allowed(kept, lines, resumed))
+        .map_or(1, |kept| kept - index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LINE: f64 = 15.0;
     const SEPARATOR: f64 = 16.0;
+
+    #[test]
+    fn note_paragraphs_break_where_two_lines_stay_and_two_move() {
+        let breaks = |lines: usize, resumed| -> Vec<usize> {
+            (1..lines)
+                .filter(|&kept| note_paragraph_break_allowed(kept, lines, resumed))
+                .collect()
+        };
+        assert!(breaks(2, false).is_empty());
+        assert!(breaks(3, false).is_empty());
+        assert_eq!(breaks(4, false), [2]);
+        assert_eq!(breaks(6, false), [2, 3, 4]);
+        // What a previous page left has no first line to protect.
+        assert_eq!(breaks(3, true), [1]);
+        assert_eq!(breaks(5, true), [1, 2, 3]);
+        for lines in 1..8 {
+            assert!(note_paragraph_break_allowed(0, lines, false));
+            assert!(note_paragraph_break_allowed(lines, lines, false));
+        }
+        let groups = |lines: usize, resumed| -> Vec<usize> {
+            (0..lines)
+                .map(|index| note_paragraph_lines_kept_together(index, lines, resumed))
+                .collect()
+        };
+        assert_eq!(groups(1, false), [1]);
+        assert_eq!(groups(3, false), [3, 2, 1]);
+        assert_eq!(groups(6, false), [2, 1, 1, 1, 2, 1]);
+        assert_eq!(groups(4, true), [1, 1, 2, 1]);
+    }
 
     #[test]
     fn note_fragments_use_complete_measured_lines_including_spacing() {

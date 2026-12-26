@@ -572,12 +572,20 @@ impl<'a> Walk<'a> {
     }
 
     fn check_prefix(&mut self, name: &'a str) {
-        let Some(colon) = name.as_bytes().iter().position(|&byte| byte == b':') else {
+        // Nearly every name has a prefix checked before, and no prefix holds a
+        // colon, so this needs no search for the colon.
+        let bytes = name.as_bytes();
+        if self.checked.iter().any(|prefix| {
+            bytes.get(prefix.len()) == Some(&b':') && bytes.starts_with(prefix.as_bytes())
+        }) {
+            return;
+        }
+        let Some(colon) = bytes.iter().position(|&byte| byte == b':') else {
             return;
         };
         // ASCII ':' is a UTF-8 boundary, including in non-ASCII names.
         let prefix = &name[..colon];
-        if prefix == "xml" || prefix == "xmlns" || self.checked.contains(&prefix) {
+        if prefix == "xml" || prefix == "xmlns" {
             return;
         }
         if self.scope.contains(&prefix) {

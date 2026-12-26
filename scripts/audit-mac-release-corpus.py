@@ -366,8 +366,18 @@ def audit(source: Path, exported: Path) -> list[str]:
                     full_export_errors.append(f"changed {attribute} run attributes")
             remove_new_tracked_insertion(before, after, "Z")
             remove_run_typed_beside_object(after, "Z")
-            if Counter(structural_sequence(before, source=True)) != Counter(structural_sequence(after)):
-                failures.append("changed non-text document structure or attributes")
+            exported_structure = Counter(structural_sequence(after))
+            if Counter(structural_sequence(before, source=True)) != exported_structure:
+                # The reader copies run properties when it splits drawing runs
+                # or lifts text alternatives. Check the exact normalized source
+                # in addition to the original; all other checks use the original.
+                normalized = exported.with_suffix(".runs.xml")
+                if (
+                    not normalized.is_file()
+                    or Counter(structural_sequence(ET.parse(normalized).getroot(), source=True))
+                    != exported_structure
+                ):
+                    failures.append("changed non-text document structure or attributes")
             if structural_sequence(before, False, source=True) != structural_sequence(after, False):
                 failures.append("changed non-text document order outside run properties")
             failures.extend(full_export_errors)

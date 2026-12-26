@@ -506,7 +506,7 @@ fn datevalue_epoch_bounds_survive_edits_and_save() {
 }
 
 #[test]
-fn days_ranges_preserve_fractional_numbers_and_text_semantics_through_save() {
+fn days_ranges_count_whole_days_for_numbers_and_text_through_save() {
     for date1904 in [false, true] {
         let mut book = empty_book(date1904);
         let name = "売上サマリ";
@@ -525,18 +525,22 @@ fn days_ranges_preserve_fractional_numbers_and_text_semantics_through_save() {
             book.set(name, at, input).unwrap();
         }
         assert_eq!(book.cell(name, "F1").unwrap().number, Some(1.0));
-        assert_eq!(book.cell(name, "F2").unwrap().number, Some(1.5));
+        assert_eq!(book.cell(name, "F2").unwrap().number, Some(1.0));
         assert_eq!(book.cell(name, "F3").unwrap().display, "#N/A");
         assert_eq!(book.cell(name, "F4").unwrap().display, "#VALUE!");
         book.set(name, "B1", CellInput::Text("bad".into())).unwrap();
         assert_eq!(book.cell(name, "F1").unwrap().display, "#VALUE!");
-        assert_eq!(book.cell(name, "F2").unwrap().number, Some(1.5));
+        assert_eq!(book.cell(name, "F2").unwrap().number, Some(1.0));
         book.undo().unwrap();
         assert_eq!(book.cell(name, "F1").unwrap().number, Some(1.0));
         book.redo().unwrap();
-        book.set(name, "C2", CellInput::Formula("DATE(2024,1,1)+0.5".into()))
-            .unwrap();
-        assert_eq!(book.cell(name, "F2").unwrap().number, Some(1.25));
+        book.set(
+            name,
+            "C2",
+            CellInput::Formula("DATE(2023,12,31)+0.5".into()),
+        )
+        .unwrap();
+        assert_eq!(book.cell(name, "F2").unwrap().number, Some(2.0));
         book.undo().unwrap();
         let saved = book.save_bytes().unwrap();
         for reopened in [
@@ -544,7 +548,7 @@ fn days_ranges_preserve_fractional_numbers_and_text_semantics_through_save() {
             HeadlessWorkbook::open_for_editing(&saved).unwrap(),
         ] {
             assert_eq!(reopened.cell(name, "F1").unwrap().display, "#VALUE!");
-            assert_eq!(reopened.cell(name, "F2").unwrap().number, Some(1.5));
+            assert_eq!(reopened.cell(name, "F2").unwrap().number, Some(1.0));
             assert_eq!(reopened.cell(name, "F3").unwrap().display, "#N/A");
             assert_eq!(reopened.cell(name, "F4").unwrap().display, "#VALUE!");
             assert_eq!(reopened.cell(name, "I1").unwrap().number, Some(4.0));
@@ -754,7 +758,7 @@ fn date_time_text_ranges_keep_error_spills_through_history_and_save() {
         assert_eq!(book.cell(name, "D1").unwrap().display, "#VALUE!");
         assert_eq!(book.cell(name, "D2").unwrap().number, Some(0.5));
         assert_eq!(book.cell(name, "G1").unwrap().number, Some(4.0));
-        assert_eq!(book.cell(name, "H1").unwrap().number, Some(64.0));
+        assert_eq!(book.cell(name, "H1").unwrap().number, Some(1.0));
         for at in ["A3", "D3"] {
             assert_eq!(book.cell(name, at).unwrap().display, "#N/A");
         }

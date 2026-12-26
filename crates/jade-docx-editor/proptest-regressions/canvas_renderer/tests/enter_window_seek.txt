@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9225e64f313e7a22ad7aa489971e110626ada3ec41004b034eb9da70f30d3282 # shrinks to visible = 2, paint = Some(EditedPage), history = [Formatting { paragraph: 5, more: 0, kind: Bold }]
+cc c055217a0be554add034c472cd2f92beb06d9fc0d14ae28ce162cb82212f105d # shrinks to visible = 2, paint = Some(EditedPage), history = [Enter { paragraph: 1, quarter: 0, then_undo: false }]

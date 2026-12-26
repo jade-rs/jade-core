@@ -1104,8 +1104,8 @@ fn fill_range_continues_a_run_and_reports_what_it_wrote() {
     let rows = &structured(&read)["rows"];
     assert_eq!(rows[0][0]["display"], "30");
     assert_eq!(rows[1][0]["display"], "40");
-    // G1:G2 is "Item 1" over a blank: a pattern, repeated.
-    assert_eq!(rows[0][1]["display"], "Item 1");
+    // The text number advances once per repeated two-row pattern.
+    assert_eq!(rows[0][1]["display"], "Item 2");
     assert_eq!(rows[1][1]["display"], "");
 
     // The fill is one undo step.

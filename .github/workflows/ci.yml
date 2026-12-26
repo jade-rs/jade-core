@@ -105,6 +105,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
+      # The workspace tests and release audit each open and save the full DOCX corpus.
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -142,6 +145,9 @@ jobs:
 
       - name: Verify macOS Skia acquisition
         run: python3 -m unittest discover -s scripts/ci -p test_prepare_macos_skia.py
+
+      - name: Verify which CI jobs are run again
+        run: python3 -m unittest discover -s scripts/ci -p test_rerun_unstarted_jobs.py
 
       - name: Verify Word inline-space probe inputs
         run: python3 -m unittest discover -s tests/word-oracle/mac-probes-20261019/generators -p test_object_spaces_probe.py
@@ -367,9 +373,10 @@ jobs:
         # GitHub runs explicit bash with -e -o pipefail. An earlier Python
         # assertion must fail the step even if a later command would pass.
         shell: bash
-    # All versioned originals are mandatory; the expanded corpus also runs
-    # border, print and editing gates after the four-plane font comparisons.
-    timeout-minutes: 105
+    # A hosted Windows run takes from an hour and a half to two and a half
+    # hours to build the renderer and compare the original Word corpus,
+    # depending on the runner it gets.
+    timeout-minutes: 210
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-word-baselines
       RUSTUP_TOOLCHAIN: stable
@@ -483,7 +490,8 @@ jobs:
         id: windows-picture-tab-regressions
         run: |
           python -m unittest discover -s scripts/word-oracle -p test_windows_picture_tab_selection.py
-          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions only --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
+          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions only --jobs 4 --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
+          python scripts/word-oracle/check_windows_picture_tab_interior_space.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-picture-tab-regressions
       - name: Upload failed Word picture-tab regression output
         if: ${{ failure() && steps.windows-picture-tab-regressions.outcome == 'failure' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -638,7 +646,7 @@ jobs:
           python scripts/word-oracle/check_zwnj_table_coordinates.py --platform windows --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-zwnj-table-coordinates
       - name: Assert versioned Windows page breaks in paragraphs and tables
         run: |
-          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions skip --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
+          python scripts/word-oracle/check_windows_manual_page_breaks.py --picture-tab-regressions skip --jobs 4 --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-manual-page-breaks
           cargo test --manifest-path crates/jade-docx-native-render/Cargo.toml --locked --test manual_page_break --test nested_table_resize
       - name: Assert versioned Windows Word coordinates for column flow and aligned tabs
         run: |
@@ -653,6 +661,10 @@ jobs:
           python scripts/word-oracle/check_windows_table_spacing_margins.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-table-spacing-margins
       - name: Assert versioned Windows section endnote printing
         run: python scripts/word-oracle/check_windows_section_endnotes.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-endnotes
+      - name: Assert versioned Windows Word section header stories
+        run: python scripts/word-oracle/check_windows_section_header_stories.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-section-header-stories
+      - name: Assert versioned Windows Word page-layout features
+        run: python scripts/word-oracle/check_windows_layout_features.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-layout-features
       - name: Assert versioned Windows section footer unlink printing
         run: python scripts/word-oracle/check_windows_footer_unlink.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-footer-unlink
       - name: Assert versioned Windows metafile picture frames

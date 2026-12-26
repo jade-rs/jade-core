@@ -17,6 +17,7 @@ use calamine::{
 };
 use clap::{Parser, ValueEnum};
 use html_escape::encode_text;
+use jade_diff_align::{Ruri30m, RuriEmbedding, ruri_score};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::{BytesStart as XmlStart, Event as XmlEvent};
 use rust_xlsxwriter::{Color, Format, Workbook, XlsxError};
@@ -145,6 +146,9 @@ pub enum ReportLayout {
 #[derive(Debug, Parser)]
 #[command(author, version, about = "Diff xlsx files with row/column alignment")]
 struct Cli {
+    /// Use local ruri-30m embeddings to align rows with rewritten Japanese text.
+    #[arg(long = "ruri-30m")]
+    ruri_30m: bool,
     /// Old xlsx file.
     old: PathBuf,
     /// New xlsx file.
@@ -480,7 +484,12 @@ pub fn run_cli() -> Result<()> {
     };
     options.validate()?;
     let (old_book, new_book) = load_workbook_pair_with_options(&cli.old, &cli.new, &options)?;
-    let diff = diff_workbooks_with_options(&cli.old, &cli.new, &old_book, &new_book, &options)?;
+    let compare = if cli.ruri_30m {
+        diff_workbooks_with_ruri
+    } else {
+        diff_workbooks_with_options
+    };
+    let diff = compare(&cli.old, &cli.new, &old_book, &new_book, &options)?;
     let outputs = cli_output_paths(&cli);
     ensure_output_directories(&outputs)?;
 
@@ -1852,10 +1861,48 @@ pub fn diff_workbooks_with_options(
     new_book: &WorkbookIr,
     options: &DiffOptions,
 ) -> Result<WorkbookDiff> {
+    diff_workbooks_internal(old_path, new_path, old_book, new_book, options, false)
+}
+
+/// Compare workbooks with ruri-30m assistance for changed Japanese row text.
+pub fn diff_workbooks_with_ruri(
+    old_path: &Path,
+    new_path: &Path,
+    old_book: &WorkbookIr,
+    new_book: &WorkbookIr,
+    options: &DiffOptions,
+) -> Result<WorkbookDiff> {
+    diff_workbooks_internal(old_path, new_path, old_book, new_book, options, true)
+}
+
+fn diff_workbooks_internal(
+    old_path: &Path,
+    new_path: &Path,
+    old_book: &WorkbookIr,
+    new_book: &WorkbookIr,
+    options: &DiffOptions,
+    ruri: bool,
+) -> Result<WorkbookDiff> {
     options.validate()?;
     validate_workbook_ir(old_book, &options.limits, "old")?;
     validate_workbook_ir(new_book, &options.limits, "new")?;
     let sheet_matches = match_sheets(old_book, new_book, options)?;
+    let embeddings = if ruri {
+        let old_rows = sheet_matches.iter().filter_map(|op| match op {
+            MatchOp::Match(old, _, _) => Some(&old_book.sheets[*old].rows),
+            _ => None,
+        });
+        let new_rows = sheet_matches.iter().filter_map(|op| match op {
+            MatchOp::Match(_, new, _) => Some(&new_book.sheets[*new].rows),
+            _ => None,
+        });
+        Ruri30m::load(
+            old_rows.flatten().map(|row| row_ruri_text(row)),
+            new_rows.flatten().map(|row| row_ruri_text(row)),
+        )?
+    } else {
+        Ruri30m::default()
+    };
     let mut workbook_mapper = WorkbookCoordinateMapper::default();
     let mut preliminary_areas = HashMap::new();
     for op in &sheet_matches {
@@ -1868,6 +1915,7 @@ pub fn diff_workbooks_with_options(
                 (old_sheet.start_row - 1, old_sheet.start_col - 1),
                 (new_sheet.start_row - 1, new_sheet.start_col - 1),
                 options,
+                &embeddings,
             )?;
             workbook_mapper.sheets.insert(
                 normalize_sheet_name(&old_sheet.name),
@@ -1900,6 +1948,7 @@ pub fn diff_workbooks_with_options(
                         old_offset: (old_sheet.start_row - 1, old_sheet.start_col - 1),
                         new_offset: (new_sheet.start_row - 1, new_sheet.start_col - 1),
                         workbook_mapper: Some(&workbook_mapper),
+                        embeddings: None,
                         style_defaults: StyleDefaults {
                             old: &old_book.default_style_signature,
                             new: &new_book.default_style_signature,
@@ -2526,6 +2575,7 @@ struct AreaContext<'a> {
     new_offset: (usize, usize),
     workbook_mapper: Option<&'a WorkbookCoordinateMapper>,
     style_defaults: StyleDefaults<'a>,
+    embeddings: Option<&'a Ruri30m>,
 }
 
 #[cfg(test)]
@@ -2546,6 +2596,7 @@ fn diff_area(
             new_offset,
             workbook_mapper,
             style_defaults: StyleDefaults::default(),
+            embeddings: None,
         },
         true,
     )
@@ -2557,6 +2608,7 @@ fn align_area(
     old_offset: (usize, usize),
     new_offset: (usize, usize),
     options: &DiffOptions,
+    embeddings: &Ruri30m,
 ) -> Result<AreaDiff> {
     diff_area_internal(
         old_rows,
@@ -2565,6 +2617,7 @@ fn align_area(
         AreaContext {
             old_offset,
             new_offset,
+            embeddings: Some(embeddings),
             ..Default::default()
         },
         false,
@@ -2580,8 +2633,14 @@ fn diff_area_internal(
 ) -> Result<AreaDiff> {
     let old_offset = context.old_offset;
     let new_offset = context.new_offset;
-    let old_profiles: Vec<_> = old_rows.iter().map(|row| RowProfile::new(row)).collect();
-    let new_profiles: Vec<_> = new_rows.iter().map(|row| RowProfile::new(row)).collect();
+    let old_profiles: Vec<_> = old_rows
+        .iter()
+        .map(|row| RowProfile::new(row, context.embeddings))
+        .collect();
+    let new_profiles: Vec<_> = new_rows
+        .iter()
+        .map(|row| RowProfile::new(row, context.embeddings))
+        .collect();
     let row_alignment = align_sequences(
         &old_profiles,
         &new_profiles,
@@ -4108,6 +4167,14 @@ fn column_index(column: &str) -> Option<usize> {
     Some(index)
 }
 
+fn row_ruri_text(row: &[CellIr]) -> String {
+    row.iter()
+        .filter(|cell| cell.value_kind == CellValueKind::String && cell.formula.is_none())
+        .map(|cell| cell.value.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Cache row features only when exact anchors cannot settle a pairing. A
 /// changed region may compare each row hundreds of times; rebuilding signatures
 /// and value-count trees for every candidate dominated alignment time.
@@ -4117,6 +4184,7 @@ struct RowProfile<'a> {
     // Keep exact-anchor rows small; allocate the richer cache only for rows
     // participating in scored comparisons.
     features: OnceLock<Box<RowFeatures<'a>>>,
+    embedding: Option<&'a RuriEmbedding>,
 }
 
 struct RowFeatures<'a> {
@@ -4126,11 +4194,14 @@ struct RowFeatures<'a> {
 }
 
 impl<'a> RowProfile<'a> {
-    fn new(row: &'a [CellIr]) -> Self {
+    fn new(row: &'a [CellIr], embeddings: Option<&'a Ruri30m>) -> Self {
         Self {
             row,
             signature: exact_row_signature(row),
             features: OnceLock::new(),
+            embedding: embeddings
+                .filter(|embeddings| !embeddings.is_empty())
+                .and_then(|embeddings| embeddings.get(&row_ruri_text(row))),
         }
     }
 
@@ -4162,7 +4233,8 @@ impl<'a> RowProfile<'a> {
         } else {
             0.0
         };
-        (positional * 0.35 + bag * 0.55 + shape * 0.35 + key_bonus).min(1.0)
+        let structural = (positional * 0.35 + bag * 0.55 + shape * 0.35 + key_bonus).min(1.0);
+        structural.max(shape * ruri_score(self.embedding, other.embedding))
     }
 }
 
@@ -4485,6 +4557,7 @@ fn diff_table_regions(
                             ),
                             workbook_mapper,
                             style_defaults,
+                            embeddings: None,
                         },
                         true,
                     )?;
@@ -6640,6 +6713,7 @@ mod tests {
     #[test]
     fn cli_out_dir_generates_all_report_paths() {
         let cli = Cli {
+            ruri_30m: false,
             old: PathBuf::from("old.xlsx"),
             new: PathBuf::from("new.xlsx"),
             json: None,
@@ -8498,8 +8572,8 @@ mod tests {
             }).collect::<Vec<_>>();
             let old = cells(old);
             let new = cells(new);
-            let before = RowProfile::new(&old);
-            let after = RowProfile::new(&new);
+            let before = RowProfile::new(&old, None);
+            let after = RowProfile::new(&new, None);
             let expected = row_similarity(&old, &new);
             prop_assert_eq!(before.similarity(&after), expected);
             // A second lookup exercises cached features.

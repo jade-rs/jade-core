@@ -2,7 +2,7 @@
 //! Usage: word_coordinates document.docx output.json [mac|windows] [vector.pdf]
 //! [--unclipped-tables | --painted-table-headers] [--password-file file]
 //! [--fonts-directory directory] [--line-details] [--without-formatting-marks]
-//! [--final-view] [--without-page-image] [--word-pdf-patterns]
+//! [--final-view|--original-view] [--without-page-image] [--word-pdf-patterns]
 use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
 use jade_docx_native_render::{
     system_fonts, FontFace, NativeDocument, PdfExportOptions, PdfRenderingMode,
@@ -10,6 +10,61 @@ use jade_docx_native_render::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+
+/// The text Word for Windows records for each soft or non-breaking hyphen
+/// of the body lines, by line, fragment and glyph index. The body's hyphens
+/// are matched in order with those of the main document part; a body that
+/// does not show exactly the part's hyphens keeps the model's characters.
+fn word_hyphen_records(
+    package: &[u8],
+    body_lines: &[jade_docx_layout::selection::LayoutLineDebug],
+) -> std::collections::HashMap<(usize, usize, usize), &'static str> {
+    let mut shown = Vec::new();
+    for (line_index, line) in body_lines.iter().enumerate() {
+        for (fragment_index, fragment) in line.fragments.iter().enumerate() {
+            for (glyph_index, glyph) in fragment.glyphs.iter().enumerate() {
+                let mut characters = glyph.text.chars();
+                if let (Some(character @ ('\u{ad}' | '\u{2011}')), None) =
+                    (characters.next(), characters.next())
+                {
+                    shown.push((
+                        (line.paragraph, glyph.start),
+                        character,
+                        (line_index, fragment_index, glyph_index),
+                    ));
+                }
+            }
+        }
+    }
+    if shown.is_empty() {
+        return Default::default();
+    }
+    shown.sort_by_key(|&(source_order, ..)| source_order);
+    let mut part = String::new();
+    let read = zip::ZipArchive::new(std::io::Cursor::new(package))
+        .ok()
+        .and_then(|mut archive| {
+            let mut file = archive.by_name("word/document.xml").ok()?;
+            std::io::Read::read_to_string(&mut file, &mut part).ok()
+        });
+    if read.is_none() {
+        return Default::default();
+    }
+    let sources = jade_docx_native_render::word_hyphen_records::hyphen_sources(&part);
+    if sources.len() != shown.len()
+        || sources
+            .iter()
+            .zip(&shown)
+            .any(|(source, &(_, character, _))| source.character() != character)
+    {
+        return Default::default();
+    }
+    sources
+        .iter()
+        .zip(shown)
+        .map(|(source, (_, _, glyph))| (glyph, source.word_record()))
+        .collect()
+}
 
 #[cfg(windows)]
 fn main() {
@@ -55,10 +110,16 @@ fn collect_coordinates() {
     args.retain(|arg| arg != "--without-formatting-marks");
     let final_view = args.iter().any(|arg| arg == "--final-view");
     args.retain(|arg| arg != "--final-view");
+    let original_view = args.iter().any(|arg| arg == "--original-view");
+    args.retain(|arg| arg != "--original-view");
+    assert!(!(final_view && original_view), "choose one revision view");
     let word_pdf_patterns = args.iter().any(|arg| arg == "--word-pdf-patterns");
     args.retain(|arg| arg != "--word-pdf-patterns");
     let without_page_image = args.iter().any(|arg| arg == "--without-page-image");
     args.retain(|arg| arg != "--without-page-image");
+    // Keeps the editable format characters Word paints no glyph for.
+    let editable_controls = args.iter().any(|arg| arg == "--editable-controls");
+    args.retain(|arg| arg != "--editable-controls");
     let unclipped_tables = args.iter().any(|arg| arg == "--unclipped-tables");
     args.retain(|arg| arg != "--unclipped-tables");
     let painted_table_headers = args.iter().any(|arg| arg == "--painted-table-headers");
@@ -68,10 +129,11 @@ fn collect_coordinates() {
         "choose one table glyph projection"
     );
     assert!(args.len() >= 3, "document.docx output.json [mac|windows]");
-    set_word_layout_platform(if args.get(3).map(String::as_str) == Some("mac") {
-        WordLayoutPlatform::Mac
-    } else {
+    let windows = args.get(3).map(String::as_str) != Some("mac");
+    set_word_layout_platform(if windows {
         WordLayoutPlatform::Windows
+    } else {
+        WordLayoutPlatform::Mac
     });
     let input = std::fs::read(&args[1]).unwrap();
     let input_sha256 = format!("{:x}", Sha256::digest(&input));
@@ -123,8 +185,8 @@ fn collect_coordinates() {
         system_fonts::word_document_faces(&bytes, &fallback)
     };
     let mut doc = NativeDocument::open_with_font_faces(&bytes, 816.0, 1056.0, &faces).unwrap();
-    if final_view {
-        doc.set_revision_display(false, false, Default::default())
+    if final_view || original_view {
+        doc.set_revision_display(false, original_view, Default::default())
             .unwrap();
     }
     if without_formatting_marks {
@@ -140,13 +202,33 @@ fn collect_coordinates() {
     };
     assert!(snapshot.complete, "incomplete glyph capture");
     let mut lines = snapshot.body_lines;
+    let hyphen_records = if windows {
+        word_hyphen_records(&bytes, &lines)
+    } else {
+        Default::default()
+    };
     lines.extend(snapshot.auxiliary_lines.into_iter().map(|entry| entry.line));
     let detailed_lines = line_details.then(|| serde_json::to_value(&lines).unwrap());
     let mut glyphs = Vec::new();
-    for line in lines {
-        for fragment in line.fragments {
-            for glyph in fragment.glyphs {
+    for (line_index, line) in lines.into_iter().enumerate() {
+        for (fragment_index, fragment) in line.fragments.into_iter().enumerate() {
+            for (glyph_index, mut glyph) in fragment.glyphs.into_iter().enumerate() {
                 if glyph.text.is_empty() || glyph.text.chars().all(char::is_control) {
+                    continue;
+                }
+                if let Some(record) = hyphen_records.get(&(line_index, fragment_index, glyph_index))
+                {
+                    if glyph.width > 0.0 {
+                        glyph.text = (*record).to_owned();
+                    }
+                }
+                // Word for Windows paints no glyph for a zero-width space
+                // or for an optional hyphen its line does not break at: its
+                // EMF holds none.
+                if windows
+                    && !editable_controls
+                    && (glyph.text == "\u{200b}" || glyph.text == "\u{ad}" && glyph.width <= 0.0)
+                {
                     continue;
                 }
                 glyphs.push(json!([
@@ -158,6 +240,15 @@ fn collect_coordinates() {
             }
         }
     }
+    // Word's EMF and PDF hold the hyphens its automatic hyphenation adds.
+    glyphs.extend(snapshot.line_hyphens.iter().map(|hyphen| {
+        json!([
+            hyphen.page + 1,
+            "-",
+            hyphen.x * 0.75,
+            hyphen.baseline * 0.75
+        ])
+    }));
     let mut result = json!({"input_sha256": input_sha256, "render_input_sha256": render_input_sha256, "password_provided": password_file.is_some(), "page_count": doc.page_count(), "table_glyph_projection": if unclipped_tables {"unclipped"} else if painted_table_headers {"painted-headers"} else {"visible"}, "glyphs": glyphs, "fonts": faces.iter().map(|f| json!({"family": f.family, "path": f.path, "index": f.index, "weight": f.weight, "italic": f.italic})).collect::<Vec<_>>()});
     if let Some(lines) = detailed_lines {
         result["line_details"] = lines;

@@ -19,7 +19,8 @@ use crate::line_wrap::{
 };
 use crate::units::points_to_px;
 use jade_docx_reader::document::{
-    FrameAlign, FrameAnchor, FrameHeightRule, FrameWrap, Indent, ParagraphFrame, WrapTextSide,
+    DropCapKind, FrameAlign, FrameAnchor, FrameHeightRule, FrameWrap, Indent, ParagraphFrame,
+    WrapTextSide,
 };
 
 /// Twentieths of a point to CSS pixels at 96 dpi.
@@ -244,6 +245,85 @@ pub fn paragraph_frame_wrap_exclusion(
     })
 }
 
+/// How far a drop cap's wrap region reaches below its frame, in CSS px: half
+/// a twentieth of a point. Word still wraps a line that starts exactly at the
+/// bottom of the drop cap's line (a 552-twip cap indents three 276-twip
+/// lines), and so writes a three-line cap one twip short of three lines.
+const DROP_CAP_WRAP_OVERHANG_PX: f64 = 0.5 / 15.0;
+
+/// The frame Word for Windows lays a drop cap paragraph out in: the paragraph
+/// that holds only the enlarged letters, at its flow position, with the text
+/// after it wrapping around. `authored` is the geometry on the paragraph's
+/// `w:framePr`; only its distances from the text apply.
+pub fn drop_cap_paragraph_frame(authored: Option<&ParagraphFrame>) -> ParagraphFrame {
+    ParagraphFrame {
+        h_anchor: Some(FrameAnchor::Text),
+        v_anchor: Some(FrameAnchor::Text),
+        wrap: Some(FrameWrap::Around),
+        h_space_twips: authored.and_then(|frame| frame.h_space_twips),
+        v_space_twips: authored.and_then(|frame| frame.v_space_twips),
+        ..ParagraphFrame::default()
+    }
+}
+
+/// Width of a frame Word for Windows sizes to its text, as it does a drop
+/// cap: exactly the advance of the widest line (`natural_content_width`),
+/// within the text column.
+pub fn resolve_frame_text_width(column_width: f64, natural_content_width: f64) -> f64 {
+    natural_content_width.clamp(1.0, column_width.max(1.0))
+}
+
+/// Width of an auto-width frame (`w:framePr` without `w:w`) in Word for
+/// Windows. A frame that holds a single line is exactly as wide as that
+/// line. One that holds more — several paragraphs, a line break, text too
+/// long for one line — takes the whole text column, whatever its alignment.
+pub fn resolve_windows_auto_frame_width(
+    column_width: f64,
+    natural_content_width: f64,
+    lines: usize,
+) -> f64 {
+    let column_width = column_width.max(1.0);
+    if lines > 1 || natural_content_width > column_width {
+        column_width
+    } else {
+        resolve_frame_text_width(column_width, natural_content_width)
+    }
+}
+
+/// Places a drop cap frame. A dropped cap starts at the text column's left
+/// edge; a cap in the margin ends `w:hSpace` before it, so the text beside
+/// it keeps the whole column.
+pub fn resolve_drop_cap_frame_rect(
+    kind: DropCapKind,
+    frame: &ParagraphFrame,
+    boxes: &FrameReferenceBoxes,
+    width: f64,
+    height: f64,
+) -> ParagraphFrameRect {
+    let left = match kind {
+        DropCapKind::Drop => boxes.column_left,
+        DropCapKind::Margin => {
+            boxes.column_left - width - frame.h_space_twips.map_or(0.0, frame_twips_to_px)
+        }
+    };
+    ParagraphFrameRect {
+        left,
+        top: boxes.anchor_top,
+        width,
+        height,
+    }
+}
+
+/// The region text wraps around beside a drop cap frame.
+pub fn drop_cap_frame_wrap_exclusion(
+    frame: &ParagraphFrame,
+    rect: &ParagraphFrameRect,
+) -> Option<FloatExclusion> {
+    let mut exclusion = paragraph_frame_wrap_exclusion(frame, rect)?;
+    exclusion.bottom += DROP_CAP_WRAP_OVERHANG_PX;
+    Some(exclusion)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +525,65 @@ mod tests {
             ..ParagraphFrame::default()
         };
         assert!(paragraph_frame_wrap_exclusion(&none, &rect).is_none());
+    }
+
+    #[test]
+    fn drop_cap_frames_take_the_letter_width_and_wrap_one_more_line_at_their_edge() {
+        let authored = ParagraphFrame {
+            h_anchor: Some(FrameAnchor::Page),
+            wrap: Some(FrameWrap::Around),
+            h_space_twips: Some(284),
+            ..ParagraphFrame::default()
+        };
+        let frame = drop_cap_paragraph_frame(Some(&authored));
+        assert_eq!(frame.h_anchor, Some(FrameAnchor::Text));
+        assert_eq!(frame.h_space_twips, Some(284));
+        assert_eq!(frame.width_twips, None);
+
+        // The advance is not rounded up to a pixel as an auto-width frame is.
+        let width = resolve_frame_text_width(624.0, 56.33);
+        assert_eq!(width, 56.33);
+        let space = 284.0 / 15.0;
+        let dropped = resolve_drop_cap_frame_rect(DropCapKind::Drop, &frame, &boxes(), width, 36.8);
+        assert_eq!((dropped.left, dropped.top), (96.0, 200.0));
+        let margin =
+            resolve_drop_cap_frame_rect(DropCapKind::Margin, &frame, &boxes(), width, 36.8);
+        assert!((margin.left - (96.0 - 56.33 - space)).abs() < 1e-9);
+
+        // A cap exactly two 18.4px lines tall indents three lines; one a
+        // twentieth of a point short of three lines indents three as well.
+        for (height, wrapped) in [(36.8, 3), (55.2 - 1.0 / 15.0, 3), (55.2, 4)] {
+            let rect = ParagraphFrameRect { height, ..dropped };
+            let exclusion = drop_cap_frame_wrap_exclusion(&frame, &rect).unwrap();
+            let segments =
+                plan_usable_line_segments_around_floats(200.0, 18.4, 6, 96.0, 720.0, &[exclusion]);
+            let beside = segments
+                .iter()
+                .filter(|segment| segment.start_x > 96.0)
+                .count();
+            assert_eq!(beside, wrapped, "height {height}");
+            assert!((segments[0].start_x - (96.0 + 56.33 + space)).abs() < 1e-9);
+        }
+
+        // The cap in the margin leaves the text its whole column.
+        let rect = ParagraphFrameRect {
+            height: 36.8,
+            ..margin
+        };
+        let exclusion = drop_cap_frame_wrap_exclusion(&frame, &rect).unwrap();
+        let segments =
+            plan_usable_line_segments_around_floats(200.0, 18.4, 3, 96.0, 720.0, &[exclusion]);
+        assert!(segments
+            .iter()
+            .all(|segment| segment.start_x == 96.0 && segment.width == 624.0));
+    }
+
+    #[test]
+    fn windows_auto_width_is_one_line_of_text_or_the_whole_column() {
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 127.04, 1), 127.04);
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 127.04, 2), 624.0);
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 9_000.0, 1), 624.0);
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 0.0, 1), 1.0);
     }
 
     #[test]

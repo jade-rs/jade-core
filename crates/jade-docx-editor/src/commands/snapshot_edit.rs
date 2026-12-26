@@ -13,6 +13,7 @@
 //! run of paragraphs, so they keep those paragraphs, the package parts (small
 //! next to the body) and a journal of the round-trip XML instead.
 
+use super::body_element_undo::BodyElementUndo;
 use super::paragraph_undo::ParagraphRangeUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::{WordDocument, WordDocumentSnapshot};
@@ -31,6 +32,9 @@ pub enum EditScope {
     /// revision id counter and the body paragraphs in this inclusive range
     /// (none for `None`) — without adding or removing paragraphs.
     Paragraphs(Option<(usize, usize)>),
+    /// The package parts, the round-trip XML and the top-level body element
+    /// at this index, which it can remove or add elements next to.
+    BodyElement(usize),
 }
 
 /// A document mutation made undoable by keeping the state it can change. The
@@ -41,13 +45,94 @@ pub struct SnapshotEditCommand {
     name: &'static str,
     scope: EditScope,
     mutate: DocumentMutation,
-    undo: Option<EditUndo>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
-enum EditUndo {
+/// The state an edit can change, kept while it runs and for its undo.
+pub(crate) enum EditCheckpoint {
     Snapshot(Box<WordDocumentSnapshot>),
-    Paragraphs(ParagraphRangeUndo),
+    Paragraphs {
+        undo: Box<ParagraphRangeUndo>,
+        paragraph_count: usize,
+    },
+    BodyElement(Box<BodyElementUndo>),
+}
+
+impl EditCheckpoint {
+    /// Keeps what `scope` covers. The journal can only roll back XML that
+    /// exists, and only `document.xml`: a document whose round-trip XML is not
+    /// prepared yet keeps a snapshot instead, and so do a range with a note
+    /// paragraph, whose XML is in its own part, and a range past the last
+    /// paragraph, so the edit reports that itself.
+    pub(crate) fn begin(ctx: &mut CommandContext<'_>, scope: EditScope) -> CommandResult<Self> {
+        let paragraph_count = ctx.document.paragraph_count();
+        match scope {
+            EditScope::Paragraphs(range)
+                if ctx.document.raw_document.is_some()
+                    && range.is_none_or(|(start, end)| {
+                        end < paragraph_count
+                            && !(start..=end)
+                                .any(|index| ctx.document.is_note_paragraph_surface(index))
+                    }) =>
+            {
+                Ok(Self::Paragraphs {
+                    undo: Box::new(ParagraphRangeUndo::begin_with_package(ctx, range)?),
+                    paragraph_count,
+                })
+            }
+            EditScope::BodyElement(index) if ctx.document.raw_document.is_some() => Ok(
+                Self::BodyElement(Box::new(BodyElementUndo::begin(ctx, index)?)),
+            ),
+            _ => Ok(Self::Snapshot(Box::new(
+                ctx.document
+                    .snapshot_including_package()
+                    .ok_or(CommandError::DocumentUnavailable)?,
+            ))),
+        }
+    }
+
+    /// Ends a successful edit; the checkpoint is then its undo.
+    pub(crate) fn finish(mut self, ctx: &mut CommandContext<'_>) -> Self {
+        match &mut self {
+            Self::Snapshot(_) => {}
+            Self::Paragraphs {
+                undo,
+                paragraph_count,
+            } => {
+                undo.finish(ctx);
+                debug_assert_eq!(
+                    ctx.document.paragraph_count(),
+                    *paragraph_count,
+                    "an edit changed the paragraph count outside its scope"
+                );
+            }
+            Self::BodyElement(undo) => undo.finish(ctx),
+        }
+        self
+    }
+
+    /// Puts the document back after an edit that failed part-way.
+    pub(crate) fn abort(self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        match self {
+            Self::Snapshot(snapshot) => ctx.document.restore_snapshot(*snapshot),
+            Self::Paragraphs { undo, .. } => undo.abort(ctx),
+            Self::BodyElement(undo) => return undo.abort(ctx),
+        }
+        Ok(())
+    }
+
+    /// Undoes the edit [`Self::finish`] ended.
+    pub(crate) fn undo(self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        match self {
+            Self::Snapshot(snapshot) => {
+                ctx.document.restore_snapshot(*snapshot);
+                Ok(())
+            }
+            Self::Paragraphs { undo, .. } => undo.undo(ctx),
+            Self::BodyElement(undo) => undo.undo(ctx),
+        }
+    }
 }
 
 impl SnapshotEditCommand {
@@ -106,63 +191,19 @@ impl Command for SnapshotEditCommand {
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.undo = None;
         let previous_selection = *ctx.selection;
-        // The journal can only roll back XML that exists; a document whose
-        // round-trip XML is not prepared yet keeps the snapshot instead, and
-        // so does a range past the last paragraph, so the mutation reports
-        // that itself.
-        let paragraph_count = ctx.document.paragraph_count();
-        let scope = match self.scope {
-            EditScope::Paragraphs(range)
-                if ctx.document.raw_document.is_some()
-                    && range.is_none_or(|(_, end)| end < paragraph_count) =>
-            {
-                EditScope::Paragraphs(range)
+        let checkpoint = EditCheckpoint::begin(ctx, self.scope)?;
+        // Keep the undo data only once the mutation succeeded: a failed
+        // command must leave neither the document changed nor a history entry
+        // behind.
+        let undo = match (self.mutate)(ctx.document) {
+            Ok(true) => checkpoint.finish(ctx),
+            Ok(false) => {
+                checkpoint.abort(ctx)?;
+                return Ok(());
             }
-            _ => EditScope::Document,
-        };
-        // Keep the state first and the undo data only once the mutation
-        // succeeded: a failed command must leave neither the document changed
-        // nor a history entry behind.
-        let undo = match scope {
-            EditScope::Paragraphs(range) => {
-                let mut checkpoint = ParagraphRangeUndo::begin_with_package(ctx, range)?;
-                match (self.mutate)(ctx.document) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        checkpoint.abort(ctx);
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        checkpoint.abort(ctx);
-                        return Err(CommandError::Custom(error));
-                    }
-                }
-                checkpoint.finish(ctx);
-                debug_assert_eq!(
-                    ctx.document.paragraph_count(),
-                    paragraph_count,
-                    "{} changed the paragraph count outside its edit scope",
-                    self.name
-                );
-                EditUndo::Paragraphs(checkpoint)
-            }
-            EditScope::Document => {
-                let snapshot = ctx
-                    .document
-                    .snapshot_including_package()
-                    .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
-                match (self.mutate)(ctx.document) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        ctx.document.restore_snapshot(snapshot);
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        ctx.document.restore_snapshot(snapshot);
-                        return Err(CommandError::Custom(error));
-                    }
-                }
-                EditUndo::Snapshot(Box::new(snapshot))
+            Err(error) => {
+                checkpoint.abort(ctx)?;
+                return Err(CommandError::Custom(error));
             }
         };
         self.undo = Some(undo);
@@ -171,14 +212,10 @@ impl Command for SnapshotEditCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        match self
-            .undo
+        self.undo
             .take()
             .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?
-        {
-            EditUndo::Snapshot(snapshot) => ctx.document.restore_snapshot(*snapshot),
-            EditUndo::Paragraphs(checkpoint) => checkpoint.undo(ctx)?,
-        }
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
@@ -277,16 +314,16 @@ fn clamp_caret(document: &WordDocument, caret: TextPosition) -> Option<TextPosit
 /// say) is never mistaken for an orphan.
 pub struct PackageSnapshotCommand {
     inner: Box<dyn Command>,
-    /// Whether the inner command's own undo restores everything it changed,
+    /// What the inner command can change. `None`: its own undo restores that,
     /// so only the comment clean-up needs keeping; see
     /// [`Self::wrapping_exact_undo`].
-    inner_undo_is_exact: bool,
+    scope: Option<EditScope>,
     undo: Option<PackageUndo>,
     previous_selection: Option<SelectionRange>,
 }
 
 enum PackageUndo {
-    Snapshot(Box<WordDocumentSnapshot>),
+    Checkpoint(EditCheckpoint),
     /// What deleting the orphaned comments changed, if there were any; the
     /// inner command undoes the rest.
     Comments(Option<ParagraphRangeUndo>),
@@ -294,9 +331,14 @@ enum PackageUndo {
 
 impl PackageSnapshotCommand {
     pub fn wrapping(inner: Box<dyn Command>) -> Self {
+        Self::wrapping_in(EditScope::Document, inner)
+    }
+
+    /// Wraps a command that changes no more than `scope`.
+    pub fn wrapping_in(scope: EditScope, inner: Box<dyn Command>) -> Self {
         Self {
             inner,
-            inner_undo_is_exact: false,
+            scope: Some(scope),
             undo: None,
             previous_selection: None,
         }
@@ -309,41 +351,43 @@ impl PackageSnapshotCommand {
     /// paragraphs took.
     pub fn wrapping_exact_undo(inner: Box<dyn Command>) -> Self {
         Self {
-            inner_undo_is_exact: true,
+            scope: None,
             ..Self::wrapping(inner)
         }
     }
 
     fn run(&mut self, ctx: &mut CommandContext<'_>, redo: bool) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
-        let snapshot = if self.inner_undo_is_exact {
-            None
-        } else {
-            Some(
-                ctx.document
-                    .snapshot_including_package()
-                    .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?,
-            )
-        };
+        let checkpoint = self
+            .scope
+            .map(|scope| EditCheckpoint::begin(ctx, scope))
+            .transpose()?;
         let before = (!ctx.document.comments.is_empty()).then(|| ctx.document.comment_anchor_ids());
 
-        if redo {
-            self.inner.redo(ctx)?;
+        let applied = if redo {
+            self.inner.redo(ctx)
         } else {
-            self.inner.apply(ctx)?;
+            self.inner.apply(ctx)
+        };
+        if let Err(error) = applied {
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.abort(ctx)?;
+                *ctx.selection = previous_selection;
+            }
+            return Err(error);
         }
 
         let orphaned = before.as_ref().map_or_else(Vec::new, |before| {
             before.removed_after(&ctx.document.comment_anchor_ids())
         });
-        let undo = match snapshot {
-            Some(snapshot) => {
+        let undo = match checkpoint {
+            Some(checkpoint) => {
                 if let Err(error) = delete_orphaned_comments(ctx.document, &orphaned) {
-                    ctx.document.restore_snapshot(snapshot);
+                    checkpoint.abort(ctx)?;
                     *ctx.selection = previous_selection;
                     return Err(CommandError::Custom(error));
                 }
-                PackageUndo::Snapshot(Box::new(snapshot))
+                PackageUndo::Checkpoint(checkpoint.finish(ctx))
             }
             None if orphaned.is_empty() => PackageUndo::Comments(None),
             None => {
@@ -411,7 +455,7 @@ impl Command for PackageSnapshotCommand {
     }
 
     fn should_record_history(&self) -> bool {
-        !self.inner_undo_is_exact
+        self.scope.is_some()
             || self.inner.should_record_history()
             || matches!(self.undo, Some(PackageUndo::Comments(Some(_))))
     }
@@ -422,7 +466,7 @@ impl Command for PackageSnapshotCommand {
             .take()
             .ok_or_else(|| CommandError::Custom("package snapshot is missing".into()))?
         {
-            PackageUndo::Snapshot(snapshot) => ctx.document.restore_snapshot(*snapshot),
+            PackageUndo::Checkpoint(checkpoint) => checkpoint.undo(ctx)?,
             PackageUndo::Comments(comments) => {
                 if let Some(comments) = comments {
                     comments.undo(ctx)?;
@@ -443,7 +487,9 @@ mod tests {
     use crate::word_document::RevisionSession;
     use crate::Options;
     use futures::executor;
-    use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
+    use jade_docx_headless_api::{
+        HeadlessCommand, HeadlessEditRequest, HeadlessTableCellSelection,
+    };
     use std::path::PathBuf;
 
     fn load(name: &str) -> WordDocument {
@@ -787,6 +833,168 @@ mod tests {
         );
     }
 
+    /// A table edit keeps its table rather than a copy of the whole document.
+    #[test]
+    fn table_edits_undo_exactly() {
+        let table = 0;
+        let edits = [
+            HeadlessCommand::SetTableCellShading {
+                table_order_index: table,
+                row: 0,
+                column: 0,
+                color: Some("#ffee00".into()),
+            },
+            HeadlessCommand::SetTableAlignment {
+                table_order_index: table,
+                alignment: "center".into(),
+            },
+            HeadlessCommand::SetTableCellVerticalAlignment {
+                table_order_index: table,
+                row: 0,
+                column: 0,
+                alignment: "bottom".into(),
+            },
+            HeadlessCommand::DeleteTableRow {
+                table_order_index: table,
+                row_index: 0,
+            },
+            HeadlessCommand::DeleteTableColumn {
+                table_order_index: table,
+                column_index: 0,
+            },
+            HeadlessCommand::DeleteTableCell {
+                table_order_index: table,
+                row: 0,
+                column: 0,
+                direction: jade_docx_headless_api::HeadlessTableCellDeleteDirection::ShiftLeft,
+            },
+            HeadlessCommand::InsertTableCell {
+                table_order_index: table,
+                row: 0,
+                column: 0,
+                direction: jade_docx_headless_api::HeadlessTableCellInsertDirection::ShiftRight,
+            },
+            HeadlessCommand::DeleteTable {
+                table_order_index: table,
+            },
+        ];
+        // A plain table, merged cells, and one that holds another.
+        for name in [
+            "table-cell-preferred-widths.docx",
+            "table-complex-merged-continuations.docx",
+            "table-nested.docx",
+        ] {
+            for edit in &edits {
+                // A comment and a bookmark in the first cell go with it.
+                let mut doc = load(name);
+                let cell = doc.first_paragraph_of_table_order(table).expect("a table");
+                if !text(&doc, cell).is_empty() {
+                    let end = text(&doc, cell).len();
+                    run(
+                        &mut doc,
+                        &mut CommandExecutor::new(),
+                        add_comment((cell, 0), (cell, end)),
+                    );
+                }
+                doc.create_bookmark_at_paragraph(cell, "in_cell")
+                    .expect("bookmark");
+                assert_undo_round_trips(&mut doc, edit.clone());
+            }
+        }
+    }
+
+    /// Row, column and merge edits rebuild the table's XML, so undoing one has
+    /// to give back the elements the undo of the edit before it refers to.
+    #[test]
+    fn consecutive_table_edits_undo_exactly() {
+        let table_order_index = 0;
+        let cells = |columns: std::ops::Range<usize>| {
+            columns
+                .map(|column| HeadlessTableCellSelection {
+                    row: 0,
+                    column,
+                    column_span: 1,
+                })
+                .collect::<Vec<_>>()
+        };
+        let edits = [
+            HeadlessCommand::SetTableCellShading {
+                table_order_index,
+                row: 0,
+                column: 0,
+                color: Some("#ffee00".into()),
+            },
+            HeadlessCommand::SetTableAlignment {
+                table_order_index,
+                alignment: "right".into(),
+            },
+            HeadlessCommand::SetTableColumnWidths {
+                table_order_index,
+                widths: vec![60.0, 90.0],
+            },
+            HeadlessCommand::InsertTableRow {
+                table_order_index,
+                row_index: 1,
+                template_row: Some(0),
+            },
+            HeadlessCommand::InsertTableColumn {
+                table_order_index,
+                column_index: 1,
+                width: None,
+                template_column: Some(0),
+            },
+            HeadlessCommand::DeleteTableRow {
+                table_order_index,
+                row_index: 0,
+            },
+            HeadlessCommand::MergeTableCells {
+                table_order_index,
+                selected_cells: cells(0..2),
+            },
+            HeadlessCommand::SplitTableCell {
+                table_order_index,
+                row: 0,
+                column: 0,
+                columns: 2,
+                rows: 1,
+            },
+        ];
+        for first in &edits {
+            for second in &edits {
+                let mut doc = load("table2x2.docx");
+                let mut executor = CommandExecutor::new();
+                let mut states = vec![state(&doc)];
+                for edit in [first, second] {
+                    let request = HeadlessEditRequest {
+                        commands: vec![edit.clone()],
+                    };
+                    // The first edit can leave nothing for the second to do.
+                    let applied = apply_headless_commands_with_executor_to_document(
+                        &mut doc,
+                        &mut executor,
+                        None,
+                        &request,
+                    );
+                    if applied.is_ok() && executor.undo_depth() == states.len() {
+                        states.push(state(&doc));
+                    }
+                }
+                assert!(states.len() > 1, "{first:?} applies");
+                for before in states.iter().rev().skip(1) {
+                    let mut selection = None;
+                    let undone = executor
+                        .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                        .unwrap_or_else(|error| panic!("{first:?}, {second:?}: {error}"));
+                    assert!(undone);
+                    assert!(
+                        state(&doc) == *before,
+                        "{first:?}, {second:?}: undo restores the document and its node ids"
+                    );
+                }
+            }
+        }
+    }
+
     /// The review commands keep the paragraphs they touch rather than a copy
     /// of the whole document, which on a long document was most of their time.
     #[test]
@@ -804,7 +1012,10 @@ mod tests {
             let mut selection = None;
             let mut ctx = CommandContext::new(&mut doc, &mut selection);
             command.apply(&mut ctx).expect("decide");
-            assert!(matches!(command.undo, Some(EditUndo::Paragraphs(_))));
+            assert!(matches!(
+                command.undo,
+                Some(EditCheckpoint::Paragraphs { .. })
+            ));
             command.undo(&mut ctx).expect("undo");
         }
     }

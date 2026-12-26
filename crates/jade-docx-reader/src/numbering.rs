@@ -1,4 +1,4 @@
-pub use jade_number_format::{canonical_number_format, format_number_value, CUSTOM_FORMAT_PREFIX};
+pub use jade_number_format::{canonical_number_format, CUSTOM_FORMAT_PREFIX};
 pub(crate) use jade_number_format::{
     is_english_language, to_english_cardinal, to_english_ordinal, to_english_ordinal_text, to_hex,
     to_letter, to_roman,
@@ -14,6 +14,39 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Formats a list, page or note number as the Word platform laid out for
+/// writes it: [`jade_number_format::format_number_value`], except for the
+/// counters of [`jade_number_format::format_windows_number_value`].
+pub fn format_number_value(format: &str, value: u32, language: Option<&str>) -> String {
+    use crate::word_platform::{word_layout_platform, WordLayoutPlatform};
+    // Every format that differs is an East Asian one; decimal is the usual.
+    if !format.starts_with("decimal") && word_layout_platform() == WordLayoutPlatform::Windows {
+        if let Some(number) = jade_number_format::format_windows_number_value(format, value) {
+            return number;
+        }
+    }
+    jade_number_format::format_number_value(format, value, language)
+}
+
+/// The list label Word for Mac 16.118 writes for zero where it is not the
+/// format's ordinary decimal fallback.
+fn mac_word_zero_label(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "lowerLetter" | "upperLetter" | "lowerRoman" | "upperRoman" | "chicago" => "",
+        "japaneseCounting"
+        | "japaneseDigitalTenThousand"
+        | "japaneseLegal"
+        | "ideographDigital"
+        | "chineseCountingThousand" => "〇",
+        "chineseCounting" => "○",
+        "koreanDigital" | "koreanCounting" => "영",
+        "ordinal" => "0th",
+        "cardinalText" => "Zero",
+        "ordinalText" => "Zeroth",
+        _ => return None,
+    })
+}
 
 type ParseResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -90,7 +123,22 @@ pub struct NumberingLevel {
     pub is_legal: bool,
 }
 
+/// The number a level without `w:start` begins at: 0 on Word for Mac, as
+/// ECMA-376 Part 1 §17.9.25 has it. Word for Windows is not measured and keeps
+/// counting from one.
+pub fn omitted_level_start() -> u32 {
+    let mac = crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Mac;
+    u32::from(!mac)
+}
+
 impl NumberingLevel {
+    fn first_value(&self) -> Option<u32> {
+        // `None` lets a counter that has not started begin at one.
+        self.start
+            .or_else(|| Some(omitted_level_start()).filter(|start| *start == 0))
+    }
+
     fn valid_restart(&self) -> Option<u32> {
         self.restart
             .filter(|restart| *restart <= self.ilvl && *restart <= 7)
@@ -103,6 +151,9 @@ impl NumberingLevel {
 pub struct NumberingIndent {
     pub left: Option<f32>,
     pub hanging: Option<f32>,
+    /// `w:firstLine` of the level's `w:ind`, in points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<f32>,
 }
 
 /// Associates a numbering instance with its referenced abstract definition.
@@ -164,7 +215,59 @@ impl NumberingPart {
     pub fn from_xml(xml: &str) -> ParseResult<Self> {
         let mut part = Self::new();
         part.parse(xml)?;
+        // A linked definition has no levels, so few parts need the search.
+        if part
+            .abstract_nums
+            .values()
+            .any(|definition| definition.levels.is_empty())
+        {
+            part.resolve_list_style_links(xml);
+        }
         Ok(part)
+    }
+
+    /// An abstract definition with a `w:numStyleLink` has no levels of its own:
+    /// it takes those of the definition the list style names (`w:styleLink`).
+    fn resolve_list_style_links(&mut self, xml: &str) {
+        if !xml.contains("numStyleLink") {
+            return;
+        }
+        let mut reader = Reader::from_str(xml);
+        let mut current = None;
+        let (mut links, mut definitions) = (Vec::new(), HashMap::new());
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                    b"w:abstractNum" => {
+                        current = attr_value(e, b"w:abstractNumId").map(|id| id.into_owned());
+                    }
+                    name @ (b"w:numStyleLink" | b"w:styleLink") => {
+                        let style = attr_value(e, b"w:val").map(|style| style.into_owned());
+                        if let (Some(id), Some(style)) = (current.clone(), style) {
+                            if name == b"w:numStyleLink" {
+                                links.push((id, style));
+                            } else {
+                                definitions.insert(style, id);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        for (id, style) in links {
+            let levels = definitions
+                .get(&style)
+                .and_then(|definition| self.abstract_nums.get(definition))
+                .map(|definition| definition.levels.clone());
+            if let (Some(levels), Some(linked)) = (levels, self.abstract_nums.get_mut(&id)) {
+                if linked.levels.is_empty() {
+                    linked.levels = levels;
+                }
+            }
+        }
     }
 
     /// The `w:numPicBullet`s of a numbering part.
@@ -464,17 +567,20 @@ impl NumberingPart {
                         let mut indent = level.indent.clone().unwrap_or(NumberingIndent {
                             left: None,
                             hanging: None,
+                            first_line: None,
                         });
 
-                        if let Some(val) = attr_value(e, b"w:left") {
-                            if let Ok(parsed) = val.parse::<f32>() {
-                                indent.left = Some(parsed / 20.0);
-                            }
-                        }
-
-                        if let Some(val) = attr_value(e, b"w:hanging") {
-                            if let Ok(parsed) = val.parse::<f32>() {
-                                indent.hanging = Some(parsed / 20.0);
+                        let [left, start, hanging, first_line] =
+                            attr_values(e, [b"w:left", b"w:start", b"w:hanging", b"w:firstLine"]);
+                        for (value, side) in [
+                            (left.or(start), &mut indent.left),
+                            (hanging, &mut indent.hanging),
+                            (first_line, &mut indent.first_line),
+                        ] {
+                            if let Some(parsed) =
+                                value.and_then(|value| crate::styles::parse_twips(&value))
+                            {
+                                *side = Some(parsed / 20.0);
                             }
                         }
 
@@ -610,12 +716,12 @@ impl NumberingPart {
                 if *in_level_run_props {
                     if let Some(level) = current_level.as_mut() {
                         if let Some(val) = attr_value(e, b"w:val") {
-                            if let Ok(parsed) = val.parse::<f32>() {
+                            if let Some(size) = crate::styles::parse_half_points(&val) {
                                 let props = ensure_run_props(level);
                                 if e.name().as_ref() == b"w:szCs" {
-                                    props.font_size_complex = Some(parsed / 2.0);
+                                    props.font_size_complex = Some(size);
                                 } else {
-                                    props.font_size = Some(parsed / 2.0);
+                                    props.font_size = Some(size);
                                 }
                             }
                         }
@@ -955,6 +1061,7 @@ impl NumberingPart {
                 indent: Some(NumberingIndent {
                     left: Some(36.0),
                     hanging: Some(18.0),
+                    first_line: None,
                 }),
                 paragraph_style: None,
                 paragraph_props: None,
@@ -1061,7 +1168,7 @@ impl NumberingPart {
             }
         }
         self.abstract_level_info(num_id, level)
-            .and_then(|level| level.start)
+            .and_then(NumberingLevel::first_value)
     }
 
     fn abstract_level_info(&self, num_id: &str, level: u32) -> Option<&NumberingLevel> {
@@ -1083,7 +1190,7 @@ impl NumberingPart {
     /// `%1.%2.`). The method depends on the [`NumberingCounter`] to provide
     /// per-level counter values.
     pub fn format_number(&self, num_id: &str, level: u32, counters: &NumberingCounter) -> String {
-        self.format_number_with_offsets(num_id, level, counters, None)
+        self.format_label(num_id, level, counters, None, None)
     }
 
     pub fn format_number_with_offsets(
@@ -1092,6 +1199,31 @@ impl NumberingPart {
         level: u32,
         counters: &NumberingCounter,
         offsets: Option<&HashMap<String, Vec<u32>>>,
+    ) -> String {
+        self.format_label(num_id, level, counters, offsets, None)
+    }
+
+    /// The label of a numbered paragraph whose mark has the effective
+    /// language `language`. Word for Windows words `ordinal`, `cardinalText`
+    /// and `ordinalText` numbers in that language, not in the level's own.
+    pub fn format_paragraph_number(
+        &self,
+        num_id: &str,
+        level: u32,
+        counters: &NumberingCounter,
+        offsets: Option<&HashMap<String, Vec<u32>>>,
+        language: Option<&str>,
+    ) -> String {
+        self.format_label(num_id, level, counters, offsets, Some(language))
+    }
+
+    fn format_label(
+        &self,
+        num_id: &str,
+        level: u32,
+        counters: &NumberingCounter,
+        offsets: Option<&HashMap<String, Vec<u32>>>,
+        paragraph_language: Option<Option<&str>>,
     ) -> String {
         if !self.has_instance(num_id) {
             return String::new();
@@ -1136,7 +1268,19 @@ impl NumberingPart {
                         if counters.counter_value(num_id, placeholder_level).is_none()
                             && self.get_level_info(num_id, placeholder_level).is_some()
                         {
-                            value = self.start_value(num_id, placeholder_level).unwrap_or(1);
+                            // A level whose start override is still unused
+                            // shows the shared list's value when it has one.
+                            value = self
+                                .has_start_override(num_id, placeholder_level)
+                                .then(|| {
+                                    counters.shared_value(
+                                        self.abstract_num_id(num_id)?,
+                                        placeholder_level,
+                                    )
+                                })
+                                .flatten()
+                                .or_else(|| self.start_value(num_id, placeholder_level))
+                                .unwrap_or(1);
                         }
                         if let Some(offsets) = offsets {
                             if let Some(level_offsets) = offsets.get(num_id) {
@@ -1160,7 +1304,12 @@ impl NumberingPart {
                         let formatted = if legal && !hidden {
                             value.to_string()
                         } else {
-                            self.format_counter_value(num_id, placeholder_level, value)
+                            self.format_counter_value(
+                                num_id,
+                                placeholder_level,
+                                value,
+                                paragraph_language,
+                            )
                         };
                         result.push_str(&formatted);
                         continue;
@@ -1186,29 +1335,121 @@ impl NumberingPart {
         result
     }
 
-    fn format_counter_value(&self, num_id: &str, level: u32, value: u32) -> String {
+    fn format_counter_value(
+        &self,
+        num_id: &str,
+        level: u32,
+        value: u32,
+        paragraph_language: Option<Option<&str>>,
+    ) -> String {
         let level_info = self.get_level_info(num_id, level);
         let format = level_info
             .and_then(|info| info.num_fmt.as_deref())
             .unwrap_or("decimal");
 
-        // Decimal formats represent zero directly. Preserve the existing
-        // one-based fallback for alphabetic and other numbering systems.
-        let value = if matches!(
-            format,
-            "decimal"
-                | "decimalHalfWidth"
-                | "decimalFullWidth"
-                | "decimalFullWidth2"
-                | "decimalZero"
-        ) {
+        let windows = crate::word_platform::word_layout_platform()
+            == crate::word_platform::WordLayoutPlatform::Windows;
+        if value == 0 && !windows {
+            if let Some(zero) = mac_word_zero_label(format) {
+                return zero.to_owned();
+            }
+        }
+        // Decimal formats represent zero directly. Word for Windows is not
+        // measured for the others, which count from one there.
+        let value = if !windows
+            || matches!(
+                format,
+                "decimal"
+                    | "decimalHalfWidth"
+                    | "decimalFullWidth"
+                    | "decimalFullWidth2"
+                    | "decimalZero"
+            ) {
             value
         } else {
             value.max(1)
         };
         let language = level_info.and_then(|info| info.language.as_deref());
+        let worded = matches!(format, "ordinal" | "cardinalText" | "ordinalText");
+        // Word for Windows takes the language from the paragraph mark and
+        // ignores the level's. Callers that know no paragraph keep the level's.
+        let language = match paragraph_language {
+            Some(paragraph) if windows && worded => paragraph,
+            _ => language,
+        };
+        // Word writes the English forms when no language is named, and for
+        // Japanese, which has no ordinal figures or number words of its own.
+        let japanese = |language: &str| {
+            language
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ja"))
+        };
+        let language = match language {
+            None if format == "ordinal" || (windows && worded) => Some("en"),
+            Some(language) if japanese(language) && (format == "ordinal" || windows && worded) => {
+                Some("en")
+            }
+            language => language,
+        };
+        if windows && worded {
+            if format == "ordinal" {
+                if let Some(ordinal) =
+                    language.and_then(|language| windows_ordinal(value, language))
+                {
+                    return ordinal;
+                }
+            } else if let Some(words) =
+                language.and_then(|language| windows_number_words(format, value, language))
+            {
+                // Word for Windows starts the number words with a capital.
+                let mut letters = words.chars();
+                return match letters.next() {
+                    Some(first) => first.to_uppercase().chain(letters).collect(),
+                    None => words,
+                };
+            }
+        }
         format_number_value(format, value, language)
     }
+}
+
+/// The number words Word for Windows writes for `cardinalText` and
+/// `ordinalText` in English, German and French, whatever the region. It
+/// writes nothing from one million on. `None` for languages not covered.
+fn windows_number_words(format: &str, value: u32, language: &str) -> Option<String> {
+    let ordinal = format == "ordinalText";
+    let primary = language.split(['-', '_']).next().unwrap_or(language);
+    let words = match primary.to_ascii_lowercase().as_str() {
+        "en" if value >= 1_000_000 => None,
+        "en" if ordinal => Some(to_english_ordinal_text(value)),
+        "en" => Some(to_english_cardinal(value)),
+        "de" if ordinal => jade_number_format::to_german_ordinal_text(value),
+        "de" => jade_number_format::to_german_cardinal(value),
+        "fr" if ordinal => jade_number_format::to_french_ordinal_text(value),
+        "fr" => jade_number_format::to_french_cardinal(value),
+        _ => return None,
+    };
+    Some(words.unwrap_or_default())
+}
+
+/// The ordinal figure Word for Windows writes in a language other than
+/// English: `1er`/`2e` in French, `1.` in German, `1º` in Spanish and
+/// Portuguese, `1°` in Italian, `1e` in Dutch, `1:a`/`3:e` in Swedish and
+/// `1-й` in Russian. `None` for English and for languages not covered.
+fn windows_ordinal(value: u32, language: &str) -> Option<String> {
+    let primary = language.split(['-', '_']).next().unwrap_or(language);
+    let suffix = match primary.to_ascii_lowercase().as_str() {
+        "fr" if value == 1 => "er",
+        "fr" | "nl" => "e",
+        "de" => ".",
+        "es" | "pt" => "\u{ba}",
+        "it" => "\u{b0}",
+        "sv" if matches!(value % 10, 1 | 2) && !matches!(value % 100, 11 | 12) => ":a",
+        "sv" => ":e",
+        "ru" => "-\u{439}",
+        _ => return None,
+    };
+    Some(format!("{value}{suffix}"))
 }
 
 fn multilevel_preset_levels(preset: MultilevelListPreset) -> Vec<NumberingLevel> {
@@ -1260,6 +1501,7 @@ fn multilevel_preset_levels(preset: MultilevelListPreset) -> Vec<NumberingLevel>
                 indent: Some(NumberingIndent {
                     left: Some(36.0 * (ilvl + 1) as f32),
                     hanging: Some(hanging),
+                    first_line: None,
                 }),
                 paragraph_style: None,
                 paragraph_props: None,
@@ -1307,14 +1549,51 @@ fn attr_value<'a>(e: &'a BytesStart<'_>, key: &[u8]) -> Option<Cow<'a, str>> {
             None => return None,
         }
     };
-    Some(
-        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            .unwrap_or_else(|_| Cow::Owned(String::from_utf8_lossy(&attr.value).into_owned())),
-    )
+    Some(normalized_attr_value(&attr))
+}
+
+fn normalized_attr_value<'a>(attr: &quick_xml::events::attributes::Attribute<'a>) -> Cow<'a, str> {
+    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .unwrap_or_else(|_| Cow::Owned(String::from_utf8_lossy(&attr.value).into_owned()))
+}
+
+/// [`attr_value`] for several keys in one pass over the attributes. A
+/// malformed, duplicate or long list takes the per-key lookups.
+fn attr_values<'a, const N: usize>(
+    e: &'a BytesStart<'_>,
+    keys: [&[u8]; N],
+) -> [Option<Cow<'a, str>>; N] {
+    let mut values: [Option<Cow<'a, str>>; N] = std::array::from_fn(|_| None);
+    let mut seen = [b"".as_slice(); 8];
+    let mut attributes = e.attributes();
+    attributes.with_checks(false);
+    for (seen_len, attr) in attributes.enumerate() {
+        let attr = match attr {
+            Ok(attr)
+                if seen_len < seen.len() && !seen[..seen_len].contains(&attr.key.into_inner()) =>
+            {
+                attr
+            }
+            _ => return keys.map(|key| attr_value(e, key)),
+        };
+        seen[seen_len] = attr.key.into_inner();
+        if let Some(index) = keys.iter().position(|key| attr.key.as_ref() == *key) {
+            values[index] = Some(normalized_attr_value(&attr));
+        }
+    }
+    values
 }
 
 fn ensure_run_props(level: &mut NumberingLevel) -> &mut RunProperties {
     level.run_props.get_or_insert_with(RunProperties::default)
+}
+
+/// Word for Windows 16.0.19127 applies a num's `w:startOverride` once and then
+/// continues the list all nums of the definition share. Word for Mac keeps the
+/// overridden num on a counter of its own.
+fn start_override_joins_shared_list() -> bool {
+    crate::word_platform::word_layout_platform()
+        == crate::word_platform::WordLayoutPlatform::Windows
 }
 
 /// Keeps track of numbering counters for every numbering instance and level.
@@ -1413,12 +1692,13 @@ impl NumberingCounter {
                 // An overridden level restarts this num alone; seeding it
                 // must not move the definition's shared list (a num that
                 // restarts chapter 7 but only numbers articles leaves the
-                // chapters where they were).
-                if let Some(start) = level_override.and_then(|value| value.start) {
-                    concrete[index] = Some(start);
-                } else {
+                // chapters where they were). It stays unused until the num
+                // numbers it, and a label that names it shows the shared list.
+                if level_override.is_none_or(|value| value.start.is_none()) {
                     concrete[index] = Some(shared[index].unwrap_or_else(|| {
-                        abstract_level.and_then(|level| level.start).unwrap_or(1)
+                        abstract_level
+                            .and_then(NumberingLevel::first_value)
+                            .unwrap_or(1)
                     }));
                     shared[index] = concrete[index];
                 }
@@ -1497,10 +1777,24 @@ impl NumberingCounter {
             // continues it after whichever num advanced it last. A level the
             // definition has tracked, even one a parent reset, is the list's
             // state; only an untracked one keeps the num's own.
+            //
+            // In Word for Windows a start override takes effect where the num
+            // first numbers the level, and again after the num's own parent
+            // level advances. In between the num follows the shared list like
+            // any other, and restarts with it from the definition's start.
             let shared = abstract_levels.get(level as usize).copied();
-            let previous = match shared {
-                Some(shared) if !has_start_override => shared,
-                _ => *counter,
+            let (previous, start) = match shared {
+                Some(shared) if !has_start_override => (shared, start),
+                Some(shared) if counter.is_some() && start_override_joins_shared_list() => (
+                    shared,
+                    match numbering {
+                        Some(part) if shared.is_none() => part
+                            .abstract_level_info(num_id, level)
+                            .and_then(NumberingLevel::first_value),
+                        _ => start,
+                    },
+                ),
+                _ => (*counter, start),
             };
             let value = previous.map_or_else(|| start.unwrap_or(1), |previous| previous + 1);
             *counter = Some(value);
@@ -1549,6 +1843,14 @@ impl NumberingCounter {
 
     pub fn get_counter(&self, num_id: &str, level: u32) -> u32 {
         self.counter_value(num_id, level).unwrap_or(0)
+    }
+
+    fn shared_value(&self, abstract_num_id: &str, level: u32) -> Option<u32> {
+        self.abstract_counters
+            .get(abstract_num_id)
+            .and_then(|counters| counters.get(level as usize))
+            .copied()
+            .flatten()
     }
 
     fn counter_value(&self, num_id: &str, level: u32) -> Option<u32> {
@@ -1701,6 +2003,8 @@ mod additional_word_number_format_tests {
 
     #[test]
     fn stems_branches_and_the_sexagenary_cycle() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(format_at_start("ideographTraditional", 1), "甲");
         assert_eq!(format_at_start("ideographTraditional", 10), "癸");
         assert_eq!(format_at_start("ideographTraditional", 11), "甲");
@@ -1840,6 +2144,8 @@ mod additional_word_number_format_tests {
 
     #[test]
     fn japanese_legal_uses_financial_digits_and_units() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(format_at_start("japaneseLegal", 1), "壱");
         assert_eq!(format_at_start("japaneseLegal", 2), "弐");
         assert_eq!(format_at_start("japaneseLegal", 3), "参");
@@ -1848,6 +2154,36 @@ mod additional_word_number_format_tests {
         assert_eq!(format_at_start("japaneseLegal", 11), "拾壱");
         assert_eq!(format_at_start("japaneseLegal", 20), "弐拾");
         assert_eq!(format_at_start("japaneseLegal", 10_000), "壱萬");
+    }
+
+    #[test]
+    fn windows_word_writes_some_east_asian_numbers_its_own_way() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let windows = [
+            ("japaneseLegal", 4, "四"),
+            ("japaneseLegal", 10, "壱拾"),
+            ("japaneseLegal", 111, "壱百壱拾壱"),
+            ("japaneseLegal", 1_995, "壱阡九百九拾伍"),
+            ("japaneseLegal", 20_010, "弐萬壱拾"),
+            ("ideographTraditional", 10, "癸"),
+            ("ideographTraditional", 11, "11"),
+            ("ideographZodiac", 11, "\u{620d}"),
+            ("ideographZodiac", 12, "亥"),
+            ("ideographZodiac", 13, "13"),
+            ("ideographZodiacTraditional", 11, "甲\u{620d}"),
+            ("ideographZodiacTraditional", 61, "甲子"),
+            ("chineseCountingThousand", 15, "十五"),
+            ("chineseCountingThousand", 1_010, "一千〇一十"),
+            ("japaneseCounting", 1_010, "千十"),
+        ]
+        .map(|(format, value, label)| (format_at_start(format, value), label));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (written, label) in windows {
+            assert_eq!(written, label);
+        }
+        assert_eq!(format_at_start("ideographTraditional", 11), "甲");
+        assert_eq!(format_at_start("ideographZodiac", 11), "\u{620c}");
     }
 
     #[test]
@@ -1955,14 +2291,117 @@ mod additional_word_number_format_tests {
             );
         }
 
-        // The OOXML format follows the run language. Until another locale is
-        // implemented, retain the existing decimal fallback instead of
-        // emitting an incorrect English suffix in a Japanese numbering level.
-        assert_eq!(format_at_start_with_language("ordinal", 1, "ja-JP"), "1");
+        // Word paints the English suffixes for a Japanese numbering level
+        // and for a level without a language.
+        assert_eq!(format_at_start_with_language("ordinal", 1, "ja-JP"), "1st");
+        assert_eq!(format_at_start_with_language("ordinal", 22, "ja"), "22nd");
+        let numbering = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/>
+              <w:numFmt w:val="ordinal"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        )
+        .expect("parse numbering xml");
+        let mut counter = NumberingCounter::new();
+        for expected in ["1st", "2nd", "3rd", "4th"] {
+            counter.increment("1", "1", 0, numbering.start_value("1", 0), false);
+            assert_eq!(numbering.format_number("1", 0, &counter), expected);
+        }
+        // Languages without a known form keep the figure.
+        assert_eq!(format_at_start_with_language("ordinal", 1, "pl-PL"), "1");
+    }
+
+    /// Word for Windows 16.0.19127 words a number in the language of the
+    /// paragraph mark, whatever the level's own language, and starts number
+    /// words with a capital.
+    #[test]
+    fn windows_words_numbers_in_the_paragraph_language() {
+        let label = |format: &str, value: u32, level: &str, paragraph: Option<&str>| {
+            let xml = format!(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="{value}"/>
+                  <w:numFmt w:val="{format}"/><w:lvlText w:val="%1)"/>
+                  <w:rPr><w:lang w:val="{level}"/></w:rPr></w:lvl></w:abstractNum>
+                  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+            );
+            let numbering = NumberingPart::from_xml(&xml).expect("parse numbering xml");
+            let mut counter = NumberingCounter::new();
+            counter.increment("1", "1", 0, numbering.start_value("1", 0), false);
+            numbering.format_paragraph_number("1", 0, &counter, None, paragraph)
+        };
+        assert_eq!(label("ordinal", 1, "fr-FR", Some("en-US")), "1st)");
+        assert_eq!(label("ordinal", 1, "en-US", Some("fr-FR")), "1er)");
+        assert_eq!(label("ordinal", 2, "en-US", Some("fr-CA")), "2e)");
+        assert_eq!(label("ordinal", 21, "en-US", Some("fr-FR")), "21e)");
+        assert_eq!(label("ordinal", 100, "en-US", Some("de-DE")), "100.)");
+        assert_eq!(label("ordinal", 3, "en-US", Some("es-ES")), "3\u{ba})");
+        assert_eq!(label("ordinal", 3, "en-US", Some("pt-BR")), "3\u{ba})");
+        assert_eq!(label("ordinal", 3, "en-US", Some("it-IT")), "3\u{b0})");
+        assert_eq!(label("ordinal", 1, "en-US", Some("nl-NL")), "1e)");
+        assert_eq!(label("ordinal", 7, "en-US", Some("ru-RU")), "7-\u{439})");
+        for (value, expected) in [(1, "1:a)"), (2, "2:a)"), (3, "3:e)"), (11, "11:e)")] {
+            assert_eq!(label("ordinal", value, "en-US", Some("sv-SE")), expected);
+        }
+        assert_eq!(label("ordinal", 12, "en-US", Some("sv-SE")), "12:e)");
+        assert_eq!(label("ordinal", 22, "en-US", Some("sv-SE")), "22:a)");
+        // No language and Japanese take the English forms.
+        assert_eq!(label("ordinal", 3, "de-DE", None), "3rd)");
+        assert_eq!(label("ordinal", 2, "de-DE", Some("ja-JP")), "2nd)");
+        assert_eq!(label("cardinalText", 21, "de-DE", None), "Twenty-one)");
+        assert_eq!(
+            label("cardinalText", 1_001, "fr-FR", Some("en-GB")),
+            "One thousand one)"
+        );
+        assert_eq!(
+            label("ordinalText", 22, "fr-FR", Some("ja-JP")),
+            "Twenty-second)"
+        );
+        assert_eq!(
+            label("ordinalText", 1_000, "fr-FR", Some("en-US")),
+            "One thousandth)"
+        );
+        // German and French number words, whatever the region.
+        for (format, value, language, expected) in [
+            ("cardinalText", 19, "fr-FR", "Dix-neuf)"),
+            ("cardinalText", 21, "fr-CA", "Vingt et un)"),
+            ("ordinalText", 1, "fr-BE", "Premier)"),
+            ("ordinalText", 80, "fr-CH", "Quatre-vingti\u{e8}me)"),
+            ("cardinalText", 100, "de-DE", "Hundert)"),
+            ("cardinalText", 1, "de-AT", "Eins)"),
+            ("ordinalText", 7, "de-CH", "Siebente)"),
+        ] {
+            assert_eq!(label(format, value, "en-US", Some(language)), expected);
+        }
+        // Word writes no words from one million on.
+        for language in ["en-US", "de-DE", "fr-FR"] {
+            for format in ["cardinalText", "ordinalText"] {
+                assert_eq!(label(format, 1_000_000, "en-US", Some(language)), ")");
+            }
+        }
+        // Number words of other languages are not covered: the figure stays.
+        assert_eq!(label("cardinalText", 19, "en-US", Some("es-ES")), "19)");
+
+        // Word for Mac keeps the level's language and lower-case words.
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Mac,
+        );
+        let mac = (
+            label("ordinal", 1, "en-US", Some("fr-FR")),
+            label("cardinalText", 21, "en-US", Some("fr-FR")),
+            label("ordinal", 1, "de-DE", Some("en-US")),
+        );
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Windows,
+        );
+        assert_eq!(mac, ("1st)".into(), "twenty-one)".into(), "1)".into()));
     }
 
     #[test]
     fn english_cardinal_and_ordinal_text_follow_word_wording() {
+        // The lower-case words of Word for Mac; Windows capitalises them.
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Mac,
+        );
         for (value, expected) in [
             (1, "one"),
             (21, "twenty-one"),
@@ -2005,6 +2444,17 @@ mod additional_word_number_format_tests {
         assert_eq!(
             format_at_start_with_language("ordinalText", 21, "ja-JP"),
             "21"
+        );
+        crate::word_platform::set_word_layout_platform(
+            crate::word_platform::WordLayoutPlatform::Windows,
+        );
+        assert_eq!(
+            format_at_start_with_language("cardinalText", 21, "en-US"),
+            "Twenty-one"
+        );
+        assert_eq!(
+            format_at_start_with_language("ordinalText", 21, "ja-JP"),
+            "Twenty-first"
         );
     }
 }
@@ -2110,10 +2560,18 @@ mod tests {
         let state = counter.state_for("a", "0");
         counter.initialize_ancestor_levels(Some(&numbering), "a", 2);
         assert!(counter.matches_state("a", "0", &state));
-        counter.initialize_ancestor_levels(Some(&numbering), "b", 2);
-        assert_eq!(counter.counter_value("b", 0), Some(9));
-        assert_eq!(counter.counter_value("b", 1), Some(7));
-        assert_eq!(counter.increment("b", "0", 0, Some(9), true), 10);
+        // Word for Windows 16.0.19127 and Word for Mac 16.118: the overridden
+        // level stays unused until the num numbers it, and then starts at the
+        // override.
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            let mut counter = counter.clone();
+            counter.initialize_ancestor_levels(Some(&numbering), "b", 2);
+            assert_eq!(counter.counter_value("b", 0), None, "{platform:?}");
+            assert_eq!(counter.counter_value("b", 1), Some(7), "{platform:?}");
+            assert_eq!(counter.increment("b", "0", 0, Some(9), true), 9);
+        }
     }
 
     #[test]
@@ -2784,6 +3242,76 @@ mod tests {
         assert_eq!(number("21", 2), "1");
     }
 
+    /// Word for Mac 16.118 numbers such a list 0, 1, 2; a Roman 0 is empty.
+    #[test]
+    fn a_level_without_a_start_counts_from_zero() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%2."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let mut counter = NumberingCounter::new();
+        let mut label = |level: u32| {
+            counter.increment_with(
+                Some(&part),
+                "1",
+                "0",
+                level,
+                part.start_value("1", level),
+                part.has_start_override("1", level),
+            );
+            part.format_number("1", level, &counter)
+        };
+        assert_eq!(
+            [label(0), label(0), label(1), label(1)],
+            ["0.", "1.", ".", "I."]
+        );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut counter = NumberingCounter::new();
+        let mut label = |level: u32| {
+            counter.increment_with(
+                Some(&part),
+                "1",
+                "0",
+                level,
+                part.start_value("1", level),
+                part.has_start_override("1", level),
+            );
+            part.format_number("1", level, &counter)
+        };
+        assert_eq!(
+            [label(0), label(0), label(1), label(1)],
+            ["1.", "2.", "I.", "II."]
+        );
+    }
+
+    #[test]
+    fn mac_word_writes_zero_by_the_number_format() {
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        for (format, zero) in [
+            ("upperLetter", ""),
+            ("aiueoFullWidth", "0"),
+            ("japaneseCounting", "〇"),
+            ("chineseCounting", "○"),
+            ("koreanDigital", "영"),
+            ("ordinal", "0th"),
+            ("cardinalText", "Zero"),
+            ("numberInDash", "- 0 -"),
+            ("decimalZero", "00"),
+        ] {
+            let part = NumberingPart::from_xml(&format!(
+                r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="0"/><w:numFmt w:val="{format}"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ))
+            .unwrap();
+            let mut counter = NumberingCounter::new();
+            counter.increment_with(Some(&part), "1", "0", 0, Some(0), false);
+            assert_eq!(part.format_number("1", 0, &counter), zero, "{format}");
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+    }
+
     #[test]
     fn parses_escaped_numeric_attributes_and_preserves_invalid_values() {
         let xml = r#"<w:numbering xmlns:w="urn:w">
@@ -2818,6 +3346,32 @@ mod tests {
         assert_eq!(fonts.ascii.as_deref(), Some("A&B"));
         assert_eq!(fonts.east_asia.as_deref(), Some("&unknown;"));
         assert_eq!(part.numbering_instances["1"].overrides[&0].start, Some(0));
+    }
+
+    #[test]
+    fn a_list_style_link_takes_the_levels_of_the_linked_definition() {
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Alpha"/></w:abstractNum>
+            <w:abstractNum w:abstractNumId="1"><w:styleLink w:val="Alpha"/>
+            <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1)"/><w:pPr><w:ind w:left="960" w:hanging="960"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let level = part.get_level_info("2", 0).unwrap();
+        assert_eq!(level.lvl_text.as_deref(), Some("%1)"));
+        assert_eq!(level.indent.as_ref().unwrap().left, Some(48.0));
+    }
+
+    #[test]
+    fn reads_the_start_indent_of_a_level() {
+        let part = NumberingPart::from_xml(
+            r#"<w:numbering xmlns:w="urn:w"><w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0"><w:pPr><w:ind w:start="720" w:hanging="360"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        )
+        .unwrap();
+        let level = part.get_level_info("1", 0).unwrap();
+        assert_eq!(level.indent.as_ref().unwrap().left, Some(36.0));
     }
 
     #[test]
@@ -2901,6 +3455,185 @@ mod tests {
             numbering.format_number(second_num_id, second_level, &counter),
             "第2条"
         );
+    }
+
+    #[test]
+    fn attribute_values_read_together_match_the_single_lookups() {
+        use super::{attr_value, attr_values};
+        use quick_xml::events::BytesStart;
+        let keys: [&[u8]; 3] = [b"w:left", b"w:hanging", b"w:firstLine"];
+        for attributes in [
+            "",
+            r#"w:left="720" w:hanging="360""#,
+            r#"w:firstLine="&#51;60" w:right="1" w:left="720""#,
+            r#"w:left="1" w:left="2" w:hanging="3""#,
+            r#"w:left="1" broken w:hanging="3""#,
+            r#"w:left="&bad;" w:hanging=3"#,
+            r#"a="" b="" c="" d="" e="" f="" g="" h="" i="" w:left="7" w:left="8" w:hanging="9""#,
+        ] {
+            let element = BytesStart::from_content(format!("w:ind {attributes}"), 5);
+            assert_eq!(
+                attr_values(&element, keys),
+                keys.map(|key| attr_value(&element, key)),
+                "{attributes}"
+            );
+        }
+    }
+
+    /// Word for Windows 16.0.19127.20936, nums sharing one definition. A
+    /// `w:startOverride` starts its num where the num first numbers the
+    /// level and again after the num's own parent advances; otherwise every
+    /// num continues the one shared list.
+    #[test]
+    fn start_override_applies_once_then_follows_the_shared_list() {
+        fn labels(level_1_text: &str, nums: &str, order: &[(&str, u32)]) -> Vec<String> {
+            let xml = format!(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="0">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+                <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="{level_1_text}"/></w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>{nums}</w:numbering>"#
+            );
+            let numbering = NumberingPart::from_xml(&xml).expect("parse numbering xml");
+            let mut counter = NumberingCounter::new();
+            order
+                .iter()
+                .map(|&(num_id, level)| {
+                    counter.initialize_ancestor_levels(Some(&numbering), num_id, level);
+                    counter.increment_with(
+                        Some(&numbering),
+                        num_id,
+                        numbering.abstract_num_id(num_id).unwrap_or_default(),
+                        level,
+                        numbering.start_value(num_id, level),
+                        numbering.has_start_override(num_id, level),
+                    );
+                    numbering.format_number(num_id, level, &counter)
+                })
+                .collect()
+        }
+        fn over(num_id: u32, level: u32, start: u32) -> String {
+            format!(
+                r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#
+            )
+        }
+
+        assert_eq!(
+            labels(
+                "%2)",
+                &over(2, 0, 5),
+                &[
+                    ("1", 0),
+                    ("1", 0),
+                    ("1", 1),
+                    ("2", 0),
+                    ("2", 0),
+                    ("2", 1),
+                    ("1", 0),
+                    ("1", 1),
+                    ("2", 0),
+                ],
+            ),
+            ["1.", "2.", "a)", "5.", "6.", "a)", "7.", "a)", "8."]
+        );
+        // A later start below the shared value still moves the list.
+        assert_eq!(
+            labels(
+                "%2)",
+                &(over(2, 0, 5) + &over(3, 0, 2)),
+                &[
+                    ("2", 0),
+                    ("2", 0),
+                    ("3", 0),
+                    ("2", 0),
+                    ("3", 0),
+                    ("1", 0),
+                    ("2", 0),
+                ],
+            ),
+            ["5.", "6.", "2.", "3.", "4.", "5.", "6."]
+        );
+        // After another num's parent restarts the level, the used override
+        // restarts from the definition's start.
+        assert_eq!(
+            labels(
+                "%2)",
+                &over(2, 1, 5),
+                &[
+                    ("1", 0),
+                    ("1", 1),
+                    ("1", 1),
+                    ("2", 1),
+                    ("2", 1),
+                    ("1", 1),
+                    ("2", 1),
+                    ("1", 0),
+                    ("2", 1),
+                    ("1", 1),
+                    ("2", 1),
+                ],
+            ),
+            ["1.", "a)", "b)", "e)", "f)", "g)", "h)", "2.", "a)", "b)", "c)"]
+        );
+        // The num's own parent advancing applies the override again.
+        assert_eq!(
+            labels(
+                "%1%2)",
+                &over(2, 1, 5),
+                &[
+                    ("2", 0),
+                    ("2", 1),
+                    ("2", 1),
+                    ("2", 0),
+                    ("2", 1),
+                    ("1", 0),
+                    ("1", 1),
+                    ("2", 1),
+                    ("2", 0),
+                    ("2", 1),
+                ],
+            ),
+            ["1.", "1e)", "1f)", "2.", "2e)", "3.", "3a)", "3b)", "4.", "4e)"]
+        );
+        // An overridden parent the num has not numbered shows the shared
+        // list; the override starts the num's first item of that level.
+        assert_eq!(
+            labels(
+                "%1%2)",
+                &over(2, 0, 9),
+                &[
+                    ("1", 0),
+                    ("2", 1),
+                    ("2", 1),
+                    ("2", 0),
+                    ("2", 1),
+                    ("1", 0),
+                    ("2", 0),
+                    ("2", 1),
+                ],
+            ),
+            ["1.", "1a)", "1b)", "9.", "9a)", "10.", "11.", "11a)"]
+        );
+
+        // Word for Mac keeps an overridden num on its own counter.
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = labels(
+            "%2)",
+            &over(2, 0, 5),
+            &[("1", 0), ("1", 0), ("2", 0), ("1", 0), ("2", 0)],
+        );
+        // Until it numbers the overridden level, its labels show the shared
+        // list there too (Word for Mac 16.118).
+        let unused_parent = labels(
+            "%1.%2)",
+            &over(2, 0, 1),
+            &[("1", 0), ("1", 1), ("1", 0), ("2", 1), ("2", 0)],
+        );
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(mac, ["1.", "2.", "5.", "6.", "6."]);
+        assert_eq!(unused_parent, ["1.", "1.a)", "2.", "2.a)", "1."]);
     }
 }
 
@@ -3052,22 +3785,26 @@ mod level_replacement_tests {
             Some("decimal")
         );
         assert_eq!(part.find_instance_by_format("bullet"), Some("8"));
-        let mut counters = NumberingCounter::new();
-        for (id, expected) in [
-            ("5", "1."),
-            ("6", "Article IV) "),
-            ("7", "8)"),
-            ("6", "Article V) "),
+        // Word for Windows 16.0.19127: once started, a num follows the
+        // definition's shared list (1, 4, 8, 9).
+        use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, last) in [
+            (WordLayoutPlatform::Mac, "Article V) "),
+            (WordLayoutPlatform::Windows, "Article IX) "),
         ] {
-            counters.increment_with(
-                Some(&part),
-                id,
-                "4",
-                0,
-                part.start_value(id, 0),
-                part.has_start_override(id, 0),
-            );
-            assert_eq!(part.format_number(id, 0, &counters), expected);
+            set_word_layout_platform(platform);
+            let mut counters = NumberingCounter::new();
+            for (id, expected) in [("5", "1."), ("6", "Article IV) "), ("7", "8)"), ("6", last)] {
+                counters.increment_with(
+                    Some(&part),
+                    id,
+                    "4",
+                    0,
+                    part.start_value(id, 0),
+                    part.has_start_override(id, 0),
+                );
+                assert_eq!(part.format_number(id, 0, &counters), expected);
+            }
         }
     }
 }
@@ -3123,7 +3860,7 @@ mod word_restart_compatibility_tests {
             ),
         ] {
             let xml = format!(
-                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:lvlText w:val="%2."/></w:lvl><w:lvl w:ilvl="2"><w:start w:val="3"/><w:lvlText w:val="%3."/>{restart}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:lvlText w:val="%2."/></w:lvl><w:lvl w:ilvl="2"><w:start w:val="3"/><w:lvlText w:val="%3."/>{restart}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
             );
             assert_eq!(
                 labels(&xml, &[(1, 2), (1, 1), (1, 2), (1, 0), (1, 2)]),
@@ -3135,7 +3872,7 @@ mod word_restart_compatibility_tests {
 
     #[test]
     fn word_ignores_start_and_restart_inside_concrete_level() {
-        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="3"/><w:lvlRestart w:val="0"/><w:lvlText w:val="%2."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:start w:val="9"/><w:lvlRestart w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%2)"/></w:lvl></w:lvlOverride></w:num></w:numbering>"#;
+        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="3"/><w:lvlRestart w:val="0"/><w:lvlText w:val="%2."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:start w:val="9"/><w:lvlRestart w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%2)"/></w:lvl></w:lvlOverride></w:num></w:numbering>"#;
         let part = NumberingPart::from_xml(xml).unwrap();
         assert_eq!(part.format_number("1", 1, &NumberingCounter::new()), "III)");
         assert_eq!(
@@ -3190,7 +3927,7 @@ mod legal_word_compatibility_tests {
             (r#"<w:isLgl w:val="off"/>"#, "III.01"),
         ] {
             let xml = format!(
-                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/>{flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/>{flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
             );
             assert_eq!(labels(&xml, &[(1, 0), (1, 1)]), ["III", expected], "{flag}");
             // Implicit ancestors use their initial value; legal decimal keeps zero.
@@ -3206,11 +3943,11 @@ mod legal_word_compatibility_tests {
             ("<w:isLgl/>", r#"<w:isLgl w:val="0"/>"#, "III.a"),
         ] {
             let xml = format!(
-                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/><w:lvlText w:val="%2"/>{abstract_flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2"/>{replacement_flag}</w:lvl></w:lvlOverride></w:num></w:numbering>"#
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2"/>{abstract_flag}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:lvl w:ilvl="1"><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2"/>{replacement_flag}</w:lvl></w:lvlOverride></w:num></w:numbering>"#
             );
             assert_eq!(labels(&xml, &[(1, 0), (1, 1)]), ["III", expected]);
         }
-        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="none"/><w:lvlText w:val="%1"/><w:isLgl/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/><w:isLgl/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#;
+        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="none"/><w:lvlText w:val="%1"/><w:isLgl/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%1.%2"/><w:isLgl/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#;
         assert_eq!(labels(xml, &[(1, 0), (1, 1)]), ["", ".1"]);
         let xml = xml.replace(
             r#"<w:numFmt w:val="none"/>"#,

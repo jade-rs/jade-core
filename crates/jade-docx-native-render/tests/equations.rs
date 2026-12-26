@@ -81,7 +81,12 @@ fn mac_display_integral_uses_the_fallback_math_variant() {
     for (platform, bytes, faces, prepared) in [
         (WordLayoutPlatform::Mac, &display, &faces[..], 1),
         (WordLayoutPlatform::Mac, &inline, &faces[..], 0),
-        (WordLayoutPlatform::Mac, &display, &faces_with_authored[..], 0),
+        (
+            WordLayoutPlatform::Mac,
+            &display,
+            &faces_with_authored[..],
+            0,
+        ),
         (WordLayoutPlatform::Windows, &display, &faces[..], 0),
     ] {
         set_word_layout_platform(platform);
@@ -487,6 +492,32 @@ fn display_and_inline_equations_are_replaced_through_the_command() {
         .collect();
     assert!(texts.iter().any(|t| t == "𝑧=2"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "𝑤"), "{texts:?}");
+}
+
+/// Windows layout keeps an aligned overstrike as math, and draws the second
+/// string of a distributed one over the first.
+#[test]
+fn windows_overstrikes_draw_both_strings() {
+    use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+    set_word_layout_platform(WordLayoutPlatform::Windows);
+    let open = |align: &str| {
+        common::open_bytes(&docx(&format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> EQ \o\{align}(ab,xyz) </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        )))
+    };
+    let aligned = open("al");
+    let zones = aligned.renderer().math_zones();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].plan.text, "abxyz");
+    let distributed = open("ad").capture_full_layout_debug().unwrap();
+    let drawn = |text: &str| {
+        distributed
+            .body_lines
+            .iter()
+            .chain(distributed.auxiliary_lines.iter().map(|entry| &entry.line))
+            .any(|line| line.text == text)
+    };
+    assert!(drawn("ab") && drawn("xyz"));
 }
 
 #[test]

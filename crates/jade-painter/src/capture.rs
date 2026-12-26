@@ -516,6 +516,10 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         self.inner.measure_upright_vertical_advance(text)
     }
 
+    fn measure_upright_vertical_origin(&self, text: &str) -> Result<Option<f64>, Self::Error> {
+        self.inner.measure_upright_vertical_origin(text)
+    }
+
     fn measure_text_metrics(&self, text: &str) -> Result<TextMetrics, Self::Error> {
         self.inner.measure_text_metrics(text)
     }

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use pptx_diff::{diff_files, load_presentation_file, DiffOptions, Limits};
+use pptx_diff::{diff_files, diff_files_with_ruri, load_presentation_file, DiffOptions, Limits};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,13 +19,21 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let [old, new] = args.as_slice() else {
-        eprintln!("usage: pptx-diff <old.pptx> <new.pptx>");
-        eprintln!("       pptx-diff --ir <deck.pptx>");
-        std::process::exit(2);
+    let (old, new, ruri) = match args.as_slice() {
+        ["--ruri-30m", old, new] | [old, new, "--ruri-30m"] => (old, new, true),
+        [old, new] => (old, new, false),
+        _ => {
+            eprintln!("usage: pptx-diff [--ruri-30m] <old.pptx> <new.pptx>");
+            eprintln!("       pptx-diff --ir <file.pptx>");
+            std::process::exit(2);
+        }
     };
-
-    let diff = diff_files(
+    let compare = if ruri {
+        diff_files_with_ruri
+    } else {
+        diff_files
+    };
+    let diff = compare(
         &PathBuf::from(old),
         &PathBuf::from(new),
         &Limits::default(),

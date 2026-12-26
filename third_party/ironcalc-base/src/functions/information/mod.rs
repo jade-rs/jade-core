@@ -301,8 +301,6 @@ impl<'a> Model<'a> {
         })
     }
 
-    // Excel believes for some reason that TYPE(A1:A7) is an array formula
-    // Although we evaluate the same as Excel we cannot, ATM import this from excel
     pub(crate) fn fn_type(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);

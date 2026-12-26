@@ -13,6 +13,9 @@ pub(super) fn hash_windows_source_controls<H: Hasher>(run: &Run, start: usize, h
     let Some(controls) = run.text_controls.as_ref() else {
         return;
     };
+    if controls.in_field_result {
+        (0x4649_454c_4452_5355_u64, start).hash(hasher);
+    }
     // `w:clear` moves lines on every platform.
     for &(offset, clear) in &controls.break_clears {
         (start + offset, clear).hash(hasher);
@@ -23,7 +26,7 @@ pub(super) fn hash_windows_source_controls<H: Hasher>(run: &Run, start: usize, h
         return;
     }
     for &offset in &controls.literal_soft_hyphens {
-        if run.is_literal_soft_hyphen(offset) {
+        if run.is_font_hyphen(offset) {
             0x534f_5552_4345_00ad_u64.hash(hasher);
             (start + offset).hash(hasher);
         }
@@ -88,6 +91,10 @@ pub(super) fn windows_key_impl<const INCLUDE_LANGUAGES: bool>(
         1_u8.hash(&mut hasher);
         let flags = boolean_flags(props);
         flags.hash(&mut hasher);
+        if props.small_caps_reduced {
+            // Ordinary style keys stay unchanged.
+            0x534d_414c_4c43_4150_u64.hash(&mut hasher);
+        }
         if props.literal_soft_hyphen {
             // Ordinary style keys stay unchanged; the source-aware slice
             // needs a distinct paint-cache identity.
@@ -119,7 +126,7 @@ pub(super) fn windows_key_impl<const INCLUDE_LANGUAGES: bool>(
             ruby.raise_half_points.hash(&mut hasher);
             ruby.fonts.hash(&mut hasher);
             format!("{:?}", ruby.guide_runs).hash(&mut hasher);
-            ruby.continuation.hash(&mut hasher);
+            (ruby.continuation, ruby.overstrike).hash(&mut hasher);
         }
         if let Some(border) = props.border.as_ref() {
             present |= 1 << 7;

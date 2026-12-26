@@ -33,13 +33,17 @@
 pub mod document;
 pub mod system_fonts;
 mod tagging;
+pub mod word_hyphen_records;
 pub use document::{
     CaretAffinity, CaretRect, CharacterFormat, FaceSpec, FontFace, NativeDocument, ObjectHit,
     PdfExportOptions, PdfRenderingMode, SearchHit, TableCell,
 };
 pub use jade_skia_painter::{RasterBuffer, RasterUpdate};
 
-use jade_docx_editor::render_host::{ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping};
+use jade_docx_editor::render_host::{
+    ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping, SubstituteLineBoxMeasurer,
+    TextWidthMeasurer,
+};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
 use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOptions};
@@ -539,7 +543,13 @@ impl CanvasRenderHost for SkiaRenderHost {
         let index = self.current_page.get().min(pages.len().saturating_sub(1));
         let painter = pages[index].clone();
         #[cfg(target_os = "windows")]
-        let painter = painter.with_positioned_glyph_batch(self.band_retry_painting);
+        let painter = painter.with_positioned_glyph_batch(
+            self.band_retry_painting
+                || self
+                    .raster_band
+                    .as_ref()
+                    .is_some_and(RasterBandCapture::is_active),
+        );
         painter
     }
 
@@ -672,10 +682,25 @@ impl CanvasRenderHost for SkiaRenderHost {
         Ok(width)
     }
 
+    fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
+        use jade_docx_layout::layout_cache::TextMeasurer;
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |text, font| {
+            measurer.measure_text(text, font).ok()
+        }))
+    }
+
     fn arabic_cluster_measurer(&self) -> Option<ArabicClusterMeasurer> {
         let measurer = Rc::clone(&self.measurer);
         Some(Rc::new(move |text, font| {
             measurer.measure_arabic_clusters(text, font)
+        }))
+    }
+
+    fn substitute_line_box_measurer(&self) -> Option<SubstituteLineBoxMeasurer> {
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |grapheme, font| {
+            measurer.substitute_line_box(grapheme, font)
         }))
     }
 

@@ -10,15 +10,16 @@ use crate::{
 
 impl<'a> Model<'a> {
     pub(crate) fn fn_not(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 1 {
-            match self.get_boolean(&args[0], cell) {
-                Ok(f) => return CalcResult::Boolean(!f),
-                Err(s) => {
-                    return s;
-                }
-            };
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
         }
-        CalcResult::new_args_number_error(cell)
+
+        self.map_scalar_values(&args[0], cell, |model, value| {
+            match model.cast_to_bool(value, cell) {
+                Ok(value) => CalcResult::Boolean(!value),
+                Err(error) => error,
+            }
+        })
     }
 
     pub(crate) fn fn_and(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

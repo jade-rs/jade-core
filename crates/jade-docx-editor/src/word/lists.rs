@@ -199,7 +199,7 @@ impl ListLevel {
             start: lvl
                 .child_val("w:start")
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(1),
+                .unwrap_or_else(crate::numbering::omitted_level_start),
             alignment: lvl.child_val("w:lvlJc").unwrap_or_else(|| "left".into()),
             indent: points("w:left")
                 .or_else(|| points("w:start"))
@@ -1786,6 +1786,13 @@ mod numbering_format_round_trip_tests {
         .to_xml();
         let numbering = crate::numbering::NumberingPart::from_xml(&xml).unwrap();
         let mut counters = crate::numbering::NumberingCounter::new();
+        // The preview words a level in the level's own language, as the
+        // reader does in Mac mode. In Windows mode the paragraph decides.
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let platform = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         for level in 0..3 {
             counters.increment_with(
                 Some(&numbering),
@@ -1800,6 +1807,7 @@ mod numbering_format_round_trip_tests {
                 definition.preview(level as usize)
             );
         }
+        set_word_layout_platform(platform);
     }
 }
 

@@ -14,6 +14,8 @@ use crate::{
 
 use crate::functions::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
+use super::ascii_word_order;
+
 #[derive(PartialEq)]
 pub(in crate::functions) enum SearchMode {
     FirstToLast = 1,
@@ -79,6 +81,7 @@ pub(in crate::functions) struct MatchVector {
 struct LegacyMatchVector {
     vector: MatchVector,
     typed_positions: Option<[Vec<usize>; 3]>,
+    ascii_words: Option<bool>,
 }
 
 impl LegacyMatchVector {
@@ -86,6 +89,7 @@ impl LegacyMatchVector {
         Self {
             vector,
             typed_positions: None,
+            ascii_words: None,
         }
     }
 
@@ -103,7 +107,26 @@ impl LegacyMatchVector {
             }
             positions
         })[kind];
-        let compare = |position: usize| compare_lookup_values(&keys[position].1 .0, lookup_value);
+        let ascii_target = match lookup_value {
+            CalcResult::String(text)
+                if ascii_word_order::supports(text)
+                    && *self.ascii_words.get_or_insert_with(|| {
+                        positions
+                            .iter()
+                            .all(|&position| match &keys[position].1 .0 {
+                                CalcResult::String(key) => ascii_word_order::supports(key),
+                                _ => false,
+                            })
+                    }) =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        let compare = |position: usize| match (ascii_target, &keys[position].1 .0) {
+            (Some(text), CalcResult::String(key)) => ascii_word_order::compare(key, text) as i32,
+            (_, key) => compare_lookup_values(key, lookup_value),
+        };
         let boundary = positions.partition_point(|&position| {
             if descending {
                 compare(position) > 0

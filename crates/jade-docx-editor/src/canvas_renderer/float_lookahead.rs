@@ -1033,11 +1033,13 @@ where
                     .drawing_collision
                     .is_some_and(|options| !options.allow_overlap)
             })
+            && self.tables_forbidding_overlap().next().is_none()
         {
             return resolved;
         }
         let mut frames: Vec<_> = previous()
             .filter_map(DrawingOverlapFrame::from_region)
+            .chain(self.tables_forbidding_overlap())
             .collect();
         for (drawing, allow) in eligible_current() {
             let run_index = drawing.run_index();
@@ -1123,7 +1125,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         section: usize,
     ) -> Result<Option<Vec<FloatExclusion>>, JsValue> {
         let natural_end = self.current_y + natural_height + bottom_border;
@@ -1241,7 +1243,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         section: usize,
     ) -> Result<Option<usize>, JsValue> {
         if !(lookahead.modern
@@ -1336,7 +1338,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         section: usize,
     ) -> Result<bool, JsValue> {
         let Some(document) = self.last_document.clone() else {
