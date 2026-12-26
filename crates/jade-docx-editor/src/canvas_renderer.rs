@@ -6190,6 +6190,8 @@ where
     force_prefix_replay_all: bool,
     /// Whether the current document has any footnotes or endnotes.
     document_has_notes: bool,
+    /// `document_has_notes` of the pass before this one.
+    notes_before_pass: bool,
     /// Whether any rendered story contains comment anchors. Orphan package
     /// definitions have no geometry and must not disable paged seek/replay.
     /// Anchors without definitions still require the conservative path.
@@ -13192,6 +13194,7 @@ where
             last_completed_pagination_edit_preserved: false,
             force_prefix_replay_all: false,
             document_has_notes: false,
+            notes_before_pass: false,
             document_has_comments: false,
             last_document_comment_anchors: None,
             last_document_deleted_runs: None,
@@ -21087,7 +21090,7 @@ where
         // references. They do not participate in note layout and must not
         // disable visible-window seek or local redraw while typing. Keep
         // unknown note types conservative, including notes with empty bodies.
-        self.document_has_notes = document
+        let has_notes = document
             .footnotes
             .values()
             .chain(document.endnotes.values())
@@ -21097,6 +21100,7 @@ where
                     Some("separator" | "continuationSeparator" | "continuationNotice")
                 )
             });
+        self.notes_before_pass = std::mem::replace(&mut self.document_has_notes, has_notes);
         let cached_comment_anchors = self
             .last_document
             .as_ref()
@@ -24236,11 +24240,29 @@ where
         let section_geometry_changed = self.section_seek_geometry != section_seek_geometry;
         if section_geometry_changed {
             // Earlier sections determine every later anchor's cumulative Y and
-            // page number. A changed section invalidates all recorded seeks.
-            self.page_start_seek_cache.borrow_mut().clear();
-            self.page_start_seek_cache_by_page.borrow_mut().clear();
-            self.page_column_seek_cache.borrow_mut().clear();
-            self.paragraph_seek_cache.borrow_mut().clear();
+            // page number, so an anchor holds only when the edit starts after
+            // it and its section and the ones before kept their geometry. A
+            // section break leaves the anchors before it.
+            let unchanged_sections = self
+                .section_seek_geometry
+                .iter()
+                .zip(&section_seek_geometry)
+                .take_while(|(old, new)| old == new)
+                .count();
+            let dirty_from = self.forced_dirty_from;
+            let holds = |anchor: &PageStartSeekSnapshot| {
+                anchor.section_index < unchanged_sections
+                    && dirty_from.is_some_and(|dirty| anchor.paragraph_index <= dirty)
+            };
+            for cache in [&self.page_start_seek_cache, &self.paragraph_seek_cache] {
+                cache.borrow_mut().retain(|_, anchor| holds(anchor));
+            }
+            self.page_start_seek_cache_by_page
+                .borrow_mut()
+                .retain(|_, anchor| holds(anchor));
+            self.page_column_seek_cache
+                .borrow_mut()
+                .retain(|_, anchor| holds(anchor));
             self.forced_seek_snapshot = None;
         }
         self.section_seek_geometry = section_seek_geometry;
@@ -24468,7 +24490,11 @@ where
         // The first pass compares against nothing laid out.
         if (note_settings_changed && !endnote_positions_before.is_empty()) || separators_changed {
             self.bump_note_settings_epoch();
-            self.invalidate_layout_from(0);
+            // Without notes the settings lay nothing out. A section break
+            // changes them too, as each section has its own.
+            if self.document_has_notes || self.notes_before_pass {
+                self.invalidate_layout_from(0);
+            }
         }
 
         // Resolve fallback and section-owned margin line numbering.
@@ -60939,6 +60965,7 @@ mod tests {
         assert_eq!(actual, "見出し 😀ABCDx\u{a0}é\u{200d}終");
     }
 
+    mod cell_break_run_tests;
     mod cell_highlight_tests;
     mod completed_pagination_objects;
     mod decoration_histories;

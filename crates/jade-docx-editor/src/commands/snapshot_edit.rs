@@ -221,6 +221,76 @@ impl Command for SnapshotEditCommand {
     }
 }
 
+/// A document mutation that must not run twice, because it reads the clock, the
+/// layout or the host. Undo and redo exchange the document with the state on
+/// the other side of the edit.
+pub struct RunOnceEditCommand {
+    name: &'static str,
+    mutate: Option<RunOnceMutation>,
+    /// The document before the edit, or after it once it is undone.
+    other: Option<Box<WordDocumentSnapshot>>,
+    previous_selection: Option<SelectionRange>,
+}
+
+type RunOnceMutation = Box<dyn FnOnce(&mut WordDocument) -> Result<(), String>>;
+
+impl RunOnceEditCommand {
+    pub fn new(
+        name: &'static str,
+        mutate: impl FnOnce(&mut WordDocument) -> Result<(), String> + 'static,
+    ) -> Self {
+        Self {
+            name,
+            mutate: Some(Box::new(mutate)),
+            other: None,
+            previous_selection: None,
+        }
+    }
+
+    fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let other = self
+            .other
+            .take()
+            .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?;
+        self.other = Some(Box::new(
+            ctx.document
+                .exchange_snapshot(*other)
+                .ok_or(CommandError::DocumentUnavailable)?,
+        ));
+        Ok(())
+    }
+}
+
+impl Command for RunOnceEditCommand {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let Some(mutate) = self.mutate.take() else {
+            self.previous_selection = *ctx.selection;
+            return self.exchange(ctx);
+        };
+        let before = ctx
+            .document
+            .snapshot_including_package()
+            .ok_or(CommandError::DocumentUnavailable)?;
+        if let Err(error) = mutate(ctx.document) {
+            ctx.document.restore_snapshot(before);
+            return Err(CommandError::Custom(error));
+        }
+        self.other = Some(Box::new(before));
+        self.previous_selection = *ctx.selection;
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.exchange(ctx)?;
+        *ctx.selection = self.previous_selection;
+        Ok(())
+    }
+}
+
 /// Applies a pre-parsed package edit only if its source has not changed.
 /// The normal command executor owns undo/redo; browser imports do not reset it.
 ///
@@ -831,6 +901,45 @@ mod tests {
                 date: Some("2026-10-05T00:00:00Z".into()),
             },
         );
+    }
+
+    /// Undo and redo exchange the document instead of running the edit again.
+    #[test]
+    fn an_edit_that_runs_once_undoes_and_redoes_exactly() {
+        let mut doc = load("contract.docx");
+        let k = text_paragraphs(&doc);
+        let insert = HeadlessCommand::InsertText {
+            paragraph: k,
+            offset: 0,
+            text: "once".into(),
+        };
+        let comment = add_comment(at(&doc, k + 1, 0), at(&doc, k + 1, 2));
+        let before = state(&doc);
+        let mut executor = CommandExecutor::new();
+        let mut selection = None;
+        let mut ctx = CommandContext::new(&mut doc, &mut selection);
+        let edit = RunOnceEditCommand::new("word_test", move |document| {
+            for command in [insert, comment] {
+                run(document, &mut CommandExecutor::new(), command);
+            }
+            Ok(())
+        });
+        executor.execute(Box::new(edit), &mut ctx).expect("edit");
+        let after = state(ctx.document);
+        assert!(after.0 != before.0);
+        for _ in 0..2 {
+            assert!(executor.undo(&mut ctx).expect("undo"));
+            assert!(state(ctx.document) == before);
+            assert!(executor.redo(&mut ctx).expect("redo"));
+            assert!(state(ctx.document) == after);
+        }
+
+        let failing = RunOnceEditCommand::new("word_test", |document| {
+            document.create_bookmark_at_paragraph(0, "left_behind")?;
+            Err("no".into())
+        });
+        assert!(executor.execute(Box::new(failing), &mut ctx).is_err());
+        assert!(state(ctx.document) == after);
     }
 
     /// A table edit keeps its table rather than a copy of the whole document.

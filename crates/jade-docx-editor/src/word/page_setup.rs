@@ -16,7 +16,9 @@ use jade_docx_headless_api::{
 };
 
 use super::page::Paper;
-use super::WordSession;
+use super::{SelectionRange, WordSession};
+use crate::commands::insert_manual_page_break::InsertManualPageBreakCommand;
+use crate::word_document::WordDocument;
 
 /// Millimetres in a point.
 pub const MM_PER_POINT: f32 = 25.4 / 72.0;
@@ -1253,6 +1255,26 @@ pub enum PageBreak {
     TextWrapping,
 }
 
+impl PageBreak {
+    /// The character that is this break in a run.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Page => "\u{000C}",
+            Self::Column => COLUMN_BREAK,
+            Self::TextWrapping => "\n",
+        }
+    }
+
+    /// Whether the break goes in a paragraph of its own, as in Windows Word.
+    pub(crate) fn takes_own_paragraph(
+        self,
+        document: &WordDocument,
+        range: SelectionRange,
+    ) -> bool {
+        self == Self::Page && InsertManualPageBreakCommand::supports(document, range)
+    }
+}
+
 /// The 行番号 menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineNumbersPreset {
@@ -1549,19 +1571,12 @@ pub trait WordPageSetup: WordSession {
     /// 改ページ, 段区切り and 文字列の折り返し at the caret, over the
     /// selection.
     fn insert_page_break(&mut self, kind: PageBreak) -> Result<(), String> {
-        use crate::commands::insert_manual_page_break::InsertManualPageBreakCommand;
         let range = self.selection_range().ok_or("no caret")?;
-        if kind == PageBreak::Page
-            && InsertManualPageBreakCommand::supports(self.word_document(), range)
-        {
+        if kind.takes_own_paragraph(self.word_document(), range) {
             return self.execute_command(Box::new(InsertManualPageBreakCommand::new(range)), false);
         }
         let (start, end) = range.normalized();
-        let text = match kind {
-            PageBreak::Page => "\u{000C}",
-            PageBreak::Column => COLUMN_BREAK,
-            PageBreak::TextWrapping => "\n",
-        };
+        let text = kind.text();
         let command = if start == end {
             HeadlessCommand::InsertText {
                 paragraph: start.paragraph,

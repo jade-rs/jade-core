@@ -277,7 +277,8 @@ fn headless_command_inserts_from(command: &HeadlessCommand, caret: usize) -> boo
             ..
         }
         | HeadlessCommand::InsertText { paragraph, .. }
-        | HeadlessCommand::InsertParagraphBreak { paragraph, .. } => *paragraph >= caret,
+        | HeadlessCommand::InsertParagraphBreak { paragraph, .. }
+        | HeadlessCommand::InsertSectionBreak { paragraph, .. } => *paragraph >= caret,
         _ => false,
     }
 }
@@ -10230,7 +10231,10 @@ impl OffscreenDocumentView {
                 && matches!(scope, InlineEditScope::Selection)
                 && matches!(
                     command.name(),
-                    "insert_hyperlink" | "remove_hyperlink" | "create_bookmark"
+                    "insert_hyperlink"
+                        | "remove_hyperlink"
+                        | "create_bookmark"
+                        | "insert_manual_page_break"
                 );
             let history_before = command_executor.history_revision();
             let command_result = {

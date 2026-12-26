@@ -14229,6 +14229,26 @@ impl WordDocument {
         self.rebuild_paragraph_surfaces();
     }
 
+    /// [`Self::restore_snapshot`] that returns the state it replaces, as
+    /// [`Self::snapshot_including_package`] would have copied it. The body and
+    /// the round-trip XML move, so undo and redo can pass them back and forth.
+    pub(crate) fn exchange_snapshot(
+        &mut self,
+        snapshot: WordDocumentSnapshot,
+    ) -> Option<WordDocumentSnapshot> {
+        let package_state = self.package_state();
+        let replaced = WordDocumentSnapshot {
+            source_package: None,
+            source_archive: None,
+            document: Rc::unwrap_or_clone(self.document.take()?),
+            raw_document: self.raw_document.take(),
+            next_revision_id: self.next_revision_id,
+            package_state: Some(package_state),
+        };
+        self.restore_snapshot(snapshot);
+        Some(replaced)
+    }
+
     pub fn set_revision_session(&mut self, session: Option<RevisionSession>) {
         self.revision_session = session;
     }

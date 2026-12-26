@@ -6,12 +6,12 @@
 //! A model action runs on a detached session over the document: the view's
 //! selection and what the last layout knew (cells, tables, pages, links) go
 //! in, the action's commands run on a private executor, and the whole action
-//! is one [`SnapshotEditCommand`] — one undo step, as one OK in a Word
+//! is one [`RunOnceEditCommand`] — one undo step, as one OK in a Word
 //! dialog is — after which the view repaints the document.
 
 use super::*;
 use crate::canvas_renderer::HyperlinkRegion;
-use crate::commands::snapshot_edit::SnapshotEditCommand;
+use crate::commands::snapshot_edit::RunOnceEditCommand;
 use crate::word::{CellLayout, WordSession};
 use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
 use std::cell::RefCell;
@@ -349,8 +349,10 @@ where
 /// The dirty regions of a lazy-mode edit's payload, which the main thread
 /// fetches bitmaps for on demand: the pass's own, the pages
 /// [`settle_drawn_pages`] draws again, and the `kept` pages earlier
-/// unreported passes settled. Clears them, but for kept pages past where a
-/// bounded pass stopped. Should settling fail, `kept` is left as it was.
+/// unreported passes settled. A pass that repaints everything lists no region
+/// of its own, so it reports every laid out page whole. Clears them, but for kept pages
+/// past where a bounded pass stopped. Should settling fail, `kept` is left as
+/// it was.
 pub(super) fn take_lazy_payload_dirty_regions<P>(
     renderer: &mut CanvasRenderer<P>,
     kept: &mut KeptPages,
@@ -359,7 +361,18 @@ where
     P: jade_painter::Painter,
     P::Error: jade_canvas_painter::PainterError,
 {
-    settle_drawn_pages(renderer)?;
+    let settled = settle_drawn_pages(renderer)?;
+    if renderer.needs_full_repaint() {
+        let mut pages = take_reportable_kept_pages(renderer, kept);
+        pages.extend(settled.pages);
+        // Not only the visible range: the edit moved that to its first change,
+        // which can be far from the pages on screen. Pages past where a
+        // bounded pass stopped are not laid out to report; the host fetches
+        // those on screen again as their layout generation is old.
+        pages.extend(0..renderer.page_count());
+        renderer.clear_dirty_regions();
+        return Ok(whole_page_rects(renderer, &pages));
+    }
     report_kept_pages(renderer, kept);
     renderer.coalesce_dirty_regions();
     let dirty_regions = renderer.dirty_regions();
@@ -610,31 +623,19 @@ impl OffscreenDocumentView {
                 .ensure_roundtrip_xml()
                 .map_err(|error| JsValue::from_str(&error.to_string()))?;
         }
-        let action = RefCell::new(Some(action));
         let outcome: Rc<RefCell<Option<Outcome<T>>>> = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
-        // The document as the action left it: a redo restores it rather
-        // than running the action (which may read the clock or the layout)
-        // again.
-        let after: RefCell<Option<crate::word_document::WordDocumentSnapshot>> = RefCell::new(None);
         let payload = self.apply_document_command_at(anchor, move |_| {
-            Box::new(SnapshotEditCommand::new(name, move |document| {
-                let Some(action) = action.borrow_mut().take() else {
-                    if let Some(snapshot) = after.borrow().clone() {
-                        document.restore_snapshot(snapshot);
-                    }
-                    return Ok(());
-                };
+            Box::new(RunOnceEditCommand::new(name, move |document| {
                 let mut session = DetachedSession {
                     document,
                     selection: Some(selection),
                     executor: CommandExecutor::new(),
-                    facts: Rc::clone(&facts),
+                    facts,
                     cells_selected: None,
                 };
                 let result = action(&mut session)?;
                 *sink.borrow_mut() = Some((session.selection, result));
-                *after.borrow_mut() = document.snapshot_including_package();
                 Ok(())
             }))
         })?;
