@@ -13624,6 +13624,26 @@ where
         }
     }
 
+    /// Every page (0-indexed) the just-completed edit render painted whole.
+    /// Empty when it painted a band, or reported no page: only a full paint of
+    /// the edited page vouches for the others the same walk cleared and drew.
+    pub fn last_edit_fully_painted_pages(&self) -> Vec<usize> {
+        if !matches!(
+            self.last_edit_full_page_valid,
+            Some((_, EditRenderKind::Full))
+        ) {
+            return Vec::new();
+        }
+        let mut pages: Vec<usize> = self
+            .edit_render_painted_pages
+            .iter()
+            .map(|page| page.saturating_sub(1))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
     fn record_edit_render_page(
         &mut self,
         edited_paragraph: Option<usize>,
@@ -70923,6 +70943,53 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_painted_after_a_replayed_one_keeps_its_own_colour() {
+        use jade_painter::recording::Op;
+        // Paged: a pageless host re-activates its canvas per line, which
+        // resets the tracker and hides the leak.
+        let painter = jade_painter::recording::RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(NonCanvasHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        let document = doc_with_paragraph_texts(&["first", "second", "third"]);
+        let options = Options {
+            show_formatting_marks: true,
+            ..Options::default()
+        };
+        let text_colours = |ops: Vec<Op>| {
+            let mut fill = String::new();
+            let mut saved = Vec::new();
+            let mut drawn = Vec::new();
+            for op in ops {
+                match op {
+                    Op::Save => saved.push(fill.clone()),
+                    Op::Restore => fill = saved.pop().unwrap_or_default(),
+                    Op::SetFillStyle(value) => fill = value,
+                    Op::FillText(text, _, _) if text != "↵" => drawn.push((text, fill.clone())),
+                    _ => {}
+                }
+            }
+            drawn
+        };
+        renderer.render(&document, &options).expect("first render");
+        let expected = text_colours(painter.ops());
+        assert!(!expected.is_empty());
+
+        // Paint the first and third paragraphs, and replay the second.
+        renderer.invalidate_paragraph_render_cache_indices(&[0, 2]);
+        renderer.reset_paragraph_render_cache_stats();
+        renderer.mark_full_repaint();
+        painter.clear();
+        renderer.render(&document, &options).expect("mixed repaint");
+        assert!(renderer.paragraph_render_cache_stats().hits > 0);
+        assert_eq!(text_colours(painter.ops()), expected);
+    }
+
+    #[test]
     fn windows_manual_break_trailing_spaces_keep_content_positions_and_carets() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
@@ -97862,6 +97929,13 @@ mod tests {
             Some((3, EditRenderKind::Full)),
             "the forced full repaint validates the edited paragraph's page"
         );
+
+        renderer.edit_render_painted_pages.extend([5, 4]);
+        assert_eq!(renderer.last_edit_fully_painted_pages(), [3, 4]);
+        renderer.last_edit_full_page_valid = Some((3, EditRenderKind::Band));
+        assert!(renderer.last_edit_fully_painted_pages().is_empty());
+        renderer.last_edit_full_page_valid = None;
+        assert!(renderer.last_edit_fully_painted_pages().is_empty());
     }
 
     #[test]
