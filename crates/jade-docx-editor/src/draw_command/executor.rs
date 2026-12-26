@@ -2743,12 +2743,14 @@ fn control_mark_font(
             ""
         };
         let family = extract_font_family(source);
-        let scaled = format!("{prefix}{scaled_size:0.2}pt {family}");
-        let scaled: Rc<str> = if paragraph_mark {
-            Rc::from(super::paragraph_mark_font_descriptor(&scaled))
+        // The paragraph mark names faces that carry it ahead of the run's;
+        // one format keeps a cache miss to a single allocation.
+        let faces = if paragraph_mark {
+            super::PARAGRAPH_MARK_FAMILIES
         } else {
-            Rc::from(scaled)
+            ""
         };
+        let scaled: Rc<str> = Rc::from(format!("{prefix}{scaled_size:0.2}pt {faces}{family}"));
         cache.previous = cache.recent.replace(ControlMarkFont {
             source: Rc::clone(source),
             size_bits,

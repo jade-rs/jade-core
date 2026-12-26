@@ -42,7 +42,7 @@ pub(crate) const PARAGRAPH_MARK_SYMBOL: &str = "\u{21B5}";
 /// naming it first draws the same mark without the search. Segoe UI Symbol
 /// carries it on Windows. Where neither is installed, the run's faces and the
 /// browser's fallback apply as before.
-const PARAGRAPH_MARK_FAMILIES: &str = "'Lucida Grande', 'Segoe UI Symbol', ";
+pub(crate) const PARAGRAPH_MARK_FAMILIES: &str = "'Lucida Grande', 'Segoe UI Symbol', ";
 
 /// `descriptor` (`"[style ]<size>pt <families>"`) with
 /// [`PARAGRAPH_MARK_FAMILIES`] ahead of its families. A descriptor without a
