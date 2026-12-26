@@ -2693,6 +2693,19 @@ impl<'a, P: Painter> TableLineWrapContext<'a, P> {
     }
 }
 
+/// Whether `text` holds only page or column breaks. A cell keeps them in its
+/// text for editing, but they have no glyph and no width, so there is no text,
+/// underline or highlight to paint.
+fn is_page_or_column_break(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|ch| {
+            matches!(
+                ch,
+                jade_docx_reader::PAGE_BREAK_CHAR | jade_docx_reader::COLUMN_BREAK_CHAR
+            )
+        })
+}
+
 // Hash serialized inputs directly into the key without building a JSON buffer.
 struct TableWrapHashWriter(jade_docx_layout::key_hasher::CacheKeyHasher);
 
@@ -7698,6 +7711,7 @@ where
             let mut consumed_before = column.first().map_or(0.0, |line| line.left_inset);
 
             for line in column {
+                let draw_enabled = draw_enabled && !is_page_or_column_break(&line.text);
                 let turned_angle = turned_angle.filter(|_| {
                     !mixed_orientation || !windows_upright_table_glyph(direction, &line.text)
                 });
@@ -9811,6 +9825,9 @@ where
                 .and_then(|index| paragraph.styled_runs.get(index));
             // Inline pictures and math are painted as objects, not as a glyph.
             if range.is_some_and(|range| range.inline_object.is_some()) {
+                continue;
+            }
+            if is_page_or_column_break(&paragraph.text[span.start..span.end]) {
                 continue;
             }
             let run_props = range.and_then(|range| range.properties.as_ref());

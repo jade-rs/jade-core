@@ -60516,6 +60516,7 @@ mod tests {
         assert_eq!(actual, "見出し 😀ABCDx\u{a0}é\u{200d}終");
     }
 
+    mod cell_break_run_tests;
     mod cell_highlight_tests;
     mod completed_pagination_objects;
     mod decoration_histories;
