@@ -99923,8 +99923,12 @@ mod tests {
             paragraph.runs[0].text.push_str(PAGE_BREAK_STR);
             assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             paragraph.runs[0].text = "body".into();
+            // Word for Mac counts it above a drawing too.
             renderer.active_float_exclusions[0].is_table = false;
-            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
+            assert_eq!(
+                renderer.float_space_after(&paragraph, 0, 11.0, &[]),
+                if platform == Mac { expected } else { 0.0 }
+            );
         }
         jade_docx_layout::line_metrics::set_word_layout_platform(previous);
     }

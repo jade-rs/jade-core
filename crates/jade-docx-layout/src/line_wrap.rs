@@ -4663,8 +4663,9 @@ pub struct InlineObject {
     pub descent: f64,
     /// For a picture or text box, the line height of the face its run is set
     /// in, which line wrapping fills in where Word for Mac counts it: see
-    /// [`InlineObject::ascent_beside_text`]. `None` for an equation.
-    pub face_height: Option<f64>,
+    /// [`InlineObject::ascent_beside_text`]. `None` for an equation. Single
+    /// precision keeps every cluster as small as without it.
+    pub face_height: Option<f32>,
 }
 
 impl InlineObject {
@@ -4674,7 +4675,7 @@ impl InlineObject {
     /// goes above the text: a 5pt picture in 20pt Arial beside 10pt Cambria
     /// makes a 23pt line that keeps Cambria's descent.
     pub fn ascent_beside_text(&self, text_descent: f64) -> f64 {
-        (self.face_height.unwrap_or(0.0) - text_descent.max(0.0)).max(0.0)
+        (f64::from(self.face_height.unwrap_or(0.0)) - text_descent.max(0.0)).max(0.0)
     }
 }
 
@@ -6412,7 +6413,7 @@ impl WrappedLine {
     pub fn object_face_height_px(&self) -> f64 {
         self.clusters
             .iter()
-            .filter_map(|cluster| cluster.inline_object?.face_height)
+            .filter_map(|cluster| cluster.inline_object?.face_height.map(f64::from))
             .fold(0.0, f64::max)
     }
 
@@ -6502,7 +6503,7 @@ impl WrappedLine {
             extent =
                 Some(extent.map_or((a, d), |(ascent, descent)| (ascent.max(a), descent.max(d))));
         }
-        if include_objects && visible_text {
+        if mac && include_objects && visible_text {
             if let Some((ascent, descent)) = extent.as_mut() {
                 for object in self.clusters.iter().filter_map(|c| c.inline_object) {
                     *ascent = ascent.max(object.ascent_beside_text(*descent));
@@ -12024,7 +12025,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     crate::line_metrics::word_latin_font_line_height_pt(
                         &face.font_descriptor_latin_ascii,
                     )
-                    .map_or(0.0, points_to_px),
+                    .map_or(0.0, |height| points_to_px(height) as f32),
                 );
             }
             let object_width = object.width.max(1.0);
@@ -32675,6 +32676,11 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<Option<InlineClusterLayout>>(),
             std::mem::size_of::<Option<PreviousInlineClusterLayout>>()
+        );
+        // An object's face height takes no more than the tag beside its sizes.
+        assert_eq!(
+            std::mem::size_of::<Option<InlineObject>>(),
+            std::mem::size_of::<[f64; 4]>()
         );
     }
 
