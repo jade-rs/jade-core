@@ -5,7 +5,7 @@ use crate::draw_command::{
     DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle, TextStyle as CmdTextStyle,
 };
 use crate::number_format::{format_note_marker, format_number};
-use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingPart};
+use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingLevel, NumberingPart};
 use crate::render_host::{BoxedRenderHost, DomRenderHost, ImageCropMapping};
 use crate::theme::ThemePart;
 use crate::word_document::{
@@ -1542,6 +1542,46 @@ pub struct AuxiliaryStoryLineDebug {
     pub story: &'static str,
     pub page: usize,
     pub line: LayoutLineDebug,
+    /// Where the drawings around the line put its points when they turn or
+    /// flip it: `(x, y)` is painted at `(a x + c y + e, b x + d y + f)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform: Option<[f64; 6]>,
+    /// The part of the page, `[left, top, right, bottom]`, that the table cell
+    /// around the drawing lets it paint in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<[f64; 4]>,
+}
+
+impl AuxiliaryStoryLineDebug {
+    /// The page point the painter puts the line's point `(x, y)` at.
+    pub fn painted_point(&self, x: f64, y: f64) -> (f64, f64) {
+        self.transform.map_or((x, y), |[a, b, c, d, e, f]| {
+            (a * x + c * y + e, b * x + d * y + f)
+        })
+    }
+
+    /// Whether any of the line's box from `left` to `right` is painted, and
+    /// whether all of it is.
+    pub fn paints_between(&self, left: f64, right: f64) -> (bool, bool) {
+        let Some([x0, y0, x1, y1]) = self.clip else {
+            return (true, true);
+        };
+        let (top, bottom) = (self.line.top, self.line.top + self.line.height);
+        let corners = [(left, top), (right, top), (left, bottom), (right, bottom)]
+            .map(|(x, y)| self.painted_point(x, y));
+        let span = |values: [f64; 4]| {
+            (
+                values.into_iter().fold(f64::INFINITY, f64::min),
+                values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+            )
+        };
+        let (min_x, max_x) = span(corners.map(|(x, _)| x));
+        let (min_y, max_y) = span(corners.map(|(_, y)| y));
+        (
+            max_x > x0 && min_x < x1 && max_y > y0 && min_y < y1,
+            min_x >= x0 && max_x <= x1 && min_y >= y0 && max_y <= y1,
+        )
+    }
 }
 
 /// A hyphen automatic hyphenation painted at the end of a line. It has no
@@ -2024,8 +2064,20 @@ struct DeferredTextAnchoredPicture<'a> {
     resolved: Option<(usize, FloatingObjectTransform)>,
 }
 
+/// A drawing of Word for Mac waiting for the line that holds its anchor.
+struct LineAnchoredDrawing<'a> {
+    object: FloatingPaintObject<'a>,
+    sequence: Option<usize>,
+    column: Option<(f64, f64)>,
+    resolved: Option<(usize, FloatingObjectTransform)>,
+}
+
 struct TextRelativePictures<'a> {
     pictures: Vec<DeferredTextAnchoredPicture<'a>>,
+    drawings: Vec<LineAnchoredDrawing<'a>>,
+    /// The page and column the paragraph is in, and its top there.
+    flow_top: ((usize, usize), f64),
+    render_changes: bool,
     paragraph_top: f64,
     line_height: f64,
     column: Option<(f64, f64)>,
@@ -5767,6 +5819,23 @@ type AppliedRunStyleIdentityCache =
 struct FloatTableSpacing {
     paragraph_bottom: f64,
     space_after: f64,
+}
+
+impl FloatTableSpacing {
+    /// Raises an object that starts within the space below the paragraph, so
+    /// that the last line has no room above it. Word for Mac asks this of the
+    /// last line alone, however large the space.
+    fn raise(self, bounds: &mut FloatExclusion, mac: bool) {
+        const LAST_LINE_OVERLAP_PX: f64 = 1.0;
+        if (self.paragraph_bottom..self.paragraph_bottom + self.space_after).contains(&bounds.top) {
+            let raised = bounds.top - self.space_after.max(0.0);
+            bounds.top = if mac {
+                raised.max(self.paragraph_bottom - LAST_LINE_OVERLAP_PX)
+            } else {
+                raised
+            };
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -10114,6 +10183,8 @@ where
                     tab_leaders: Vec::new(),
                     tab_stops: Vec::new(),
                 },
+                transform: None,
+                clip: None,
             });
         Ok(())
     }
@@ -10588,6 +10659,8 @@ where
                             story: "endnote",
                             page: line.page,
                             line,
+                            transform: None,
+                            clip: None,
                         }),
                 );
             }
@@ -19049,10 +19122,8 @@ where
         if edited && self.styles_part.is_none() && properties.mark_run_properties.is_none() {
             return Err(());
         }
-        let props = Self::merge_numbering_run_props(
-            numbering_part
-                .get_level_info(num_id, level)
-                .and_then(|info| info.run_props.clone()),
+        let props = Self::numbering_label_run_props(
+            numbering_part.get_level_info(num_id, level),
             self.paragraph_numbering_fallback_props(paragraph).as_ref(),
         );
         let style = self.resolve_applied_run_style_cached(props.as_ref());
@@ -27783,8 +27854,8 @@ where
                             }
                         }
 
-                        let mut numbering_run_props = Self::merge_numbering_run_props(
-                            level_info.as_ref().and_then(|info| info.run_props.clone()),
+                        let mut numbering_run_props = Self::numbering_label_run_props(
+                            level_info,
                             paragraph_fallback_run_props.as_ref(),
                         );
                         windows_tall_label = paragraph_style.word_platform
@@ -27830,7 +27901,7 @@ where
                         }
 
                         let tab_base_x = x;
-                        let origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
+                        let mut origin = jade_docx_layout::line_wrap::numbered_paragraph_origin(
                             x,
                             paragraph_style.first_line_indent,
                             props.indent.as_ref(),
@@ -27839,6 +27910,14 @@ where
                             paragraph_style.bidi,
                             indent_char_unit,
                         );
+                        if numbering.list_id().is_none() {
+                            // Off every list, the paragraph has its own
+                            // indents already, a hanging of characters too.
+                            let applied = origin.x - x;
+                            origin.x -= applied;
+                            origin.number_x -= applied;
+                            origin.body_start -= applied;
+                        }
                         x = origin.x;
                         let level_alignment =
                             level_info.as_ref().and_then(|info| info.lvl_jc.as_deref());
@@ -28340,6 +28419,7 @@ where
                         width: plan.metrics.width.max(1.0),
                         height: plan.metrics.ascent.max(1.0),
                         descent: plan.metrics.descent.max(0.0),
+                        face_height: None,
                     }),
                 });
                 inline_maths.insert(start_pos, (run_index, Rc::new(plan)));
@@ -28400,6 +28480,7 @@ where
                         width: plan.metrics.width.max(1.0),
                         height: ascent.max(1.0),
                         descent: descent.max(0.0),
+                        face_height: None,
                     }),
                 });
                 inline_maths.insert(start_pos, (run_index, Rc::new(plan)));
@@ -28438,10 +28519,17 @@ where
                     layout_text.push('\u{fffc}');
                     current_pos = layout_text.len();
                     let width = text_box.width_px.unwrap_or(200.0).max(1.0);
-                    let saved_height = text_box
-                        .height_px
-                        .unwrap_or(line_height * 2.0)
-                        .max(line_height);
+                    let saved_height = text_box.height_px.unwrap_or(line_height * 2.0).max(
+                        // On Word for Mac the text beside a low text box sizes
+                        // the line, not the box.
+                        if paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                        {
+                            1.0
+                        } else {
+                            line_height
+                        },
+                    );
                     let height = self
                         .fitted_text_box_height(text_box, run.node_id)
                         .unwrap_or(saved_height)
@@ -28457,6 +28545,7 @@ where
                             width,
                             height,
                             descent: 0.0,
+                            face_height: Some(0.0),
                         }),
                     });
                     continue;
@@ -28487,6 +28576,7 @@ where
                             width,
                             height,
                             descent: 0.0,
+                            face_height: Some(0.0),
                         }),
                     });
                     continue;
@@ -29609,12 +29699,27 @@ where
         // float, not the extra line leading below it. Resolve only faces that
         // actually occur in this paragraph, preserving the Mac and legacy paths.
         let float_line_bottom_leading =
-            if !mac
-                && paragraph_style
-                    .east_asian_rules
-                    .compatibility_mode
-                    .unwrap_or(15)
-                    >= 15
+            if mac {
+                // Word for Mac 16.118 sets the extra of a line multiple below
+                // the text, where it may reach over any kind of drawing from
+                // mode 15 on. Modes 12 and 14 need room for all of the line.
+                paragraph_style
+                    .word_proportional_line_sizing
+                    .map(|sizing| sizing.multiple())
+                    .filter(|multiple| {
+                        *multiple > 1.0
+                            && paragraph_style
+                                .east_asian_rules
+                                .compatibility_mode
+                                .unwrap_or(15)
+                                >= 15
+                    })
+                    .map_or(0.0, |multiple| line_height - line_height / multiple)
+            } else if paragraph_style
+                .east_asian_rules
+                .compatibility_mode
+                .unwrap_or(15)
+                >= 15
                 && paragraph_style.word_grid_line_sizing.is_none()
                 && spacing_ref
                     .and_then(|spacing| spacing.line_rule.as_deref())
@@ -29635,8 +29740,12 @@ where
             } else {
                 0.0
             };
-        let table_space_after =
-            self.floating_table_space_after(paragraph, body_element_index, line_height_points);
+        let table_space_after = self.float_space_after(
+            paragraph,
+            body_element_index,
+            line_height_points,
+            &current_float_exclusions,
+        );
         // Word for Mac 16 lets an empty paragraph stand in a gap beside a table
         // where its mark fits, and the mark hangs left of the indent.
         let float_content_left = if mac && layout_text.is_empty() {
@@ -30112,13 +30221,15 @@ where
                 numbering_ascent,
             );
             let paragraph_bottom = self.current_y + natural_height + bottom_border;
+            let within_space_after = |bounds: &FloatExclusion| {
+                bounds.top >= paragraph_bottom && bounds.top < paragraph_bottom + table_space_after
+            };
             let table_spacing = (table_space_after > 0.0
-                && self.active_float_exclusions.iter().any(|entry| {
-                    entry.is_table
+                && (self.active_float_exclusions.iter().any(|entry| {
+                    (mac || entry.is_table)
                         && entry.page_number == self.current_page_number
-                        && entry.bounds.top >= paragraph_bottom
-                        && entry.bounds.top < paragraph_bottom + table_space_after
-                }))
+                        && within_space_after(&entry.bounds)
+                }) || mac && current_float_exclusions.iter().any(within_space_after)))
             .then_some(FloatTableSpacing {
                 paragraph_bottom,
                 space_after: table_space_after,
@@ -30270,6 +30381,7 @@ where
                         float_lookahead_applied = Some(float_lookahead::FloatLookaheadApplied {
                             anchor_element: lookahead.anchor_element(),
                             natural_height,
+                            planned_growth: None,
                             pin_anchor: !lookahead.crosses_section(),
                         });
                     }
@@ -30287,6 +30399,26 @@ where
                     table_spacing,
                     float_line_bottom_leading,
                 );
+                if let Some(applied) = float_lookahead_applied.as_mut().filter(|_| mac) {
+                    let lines = self.wrap_text_into_lines_cached(
+                        &layout_text,
+                        &run_styles,
+                        x,
+                        &paragraph_style,
+                        paragraph_offset,
+                        column_right,
+                    )?;
+                    applied.planned_growth = Some(
+                        WrappedLine::physical_height_px(
+                            &lines,
+                            &paragraph_style,
+                            line_height,
+                            paragraph_mark_font_box,
+                            object_line_extra_px,
+                            numbering_ascent,
+                        ) - applied.natural_height,
+                    );
+                }
             }
         }
         if self.page_drawing_wrap.is_measuring()
@@ -30393,6 +30525,12 @@ where
         // numbers before capture so equal relativeHeight draws keep run order.
         let mut text_anchored_pictures = TextRelativePictures {
             pictures: Vec::new(),
+            drawings: Vec::new(),
+            flow_top: (
+                (self.current_page_number, self.column_index),
+                float_anchor_top,
+            ),
+            render_changes,
             paragraph_top: float_anchor_top,
             line_height,
             column: float_anchor_column,
@@ -30404,8 +30542,17 @@ where
                 matches!(object, FloatingPaintObject::Image { image, .. }
                          if Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
             });
+        // Word for Mac 16.118 paints a drawing on the page of the line that
+        // holds its anchor, from the top of the paragraph's part there.
+        let anchors_to_lines = mac
+            && !layout_text.is_empty()
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.unplaced_footnote_refs.is_empty()
+            && early_picture_anchor.is_none();
         for object in floating_paint_objects {
-            let sequence = defer_text_anchors
+            let sequence = (defer_text_anchors || anchors_to_lines)
                 .then(|| self.reserve_float_sequence(object.layout()))
                 .flatten();
             if let FloatingPaintObject::Image {
@@ -30436,6 +30583,23 @@ where
                         });
                     continue;
                 }
+            }
+            if anchors_to_lines
+                && self.page_layers_hold_drawing(object.layout().behind_doc)
+                && !text_anchored_picture_exclusions.contains_key(&object.run_index())
+            {
+                let column =
+                    column_for_anchor(object.anchor_offset(), object.layout(), &self.column_layout);
+                let resolved = collision_transforms
+                    .get(&object.run_index())
+                    .map(|&transform| (float_anchor_page, transform));
+                text_anchored_pictures.drawings.push(LineAnchoredDrawing {
+                    object,
+                    sequence,
+                    column,
+                    resolved,
+                });
+                continue;
             }
             immediate_objects.push((object, sequence));
         }
@@ -31096,7 +31260,9 @@ where
                     && self.current_page_number == lines_start.0
                     && self.column_index == lines_start.2
             }) {
-                let growth = self.current_y - lines_start.1 - applied.natural_height;
+                let growth = applied
+                    .planned_growth
+                    .unwrap_or(self.current_y - lines_start.1 - applied.natural_height);
                 if growth > 0.01 {
                     self.float_lookahead_pin = Some(float_lookahead::FloatLookaheadPin {
                         element: applied.anchor_element,
@@ -31422,9 +31588,16 @@ where
             Some(&mut cache_hyperlink_regions),
         )?;
 
-        for (object, sequence) in immediate_objects.into_iter().filter(|(object, _)| {
-            !object.layout().behind_doc && earlier_object_page(object).is_none()
-        }) {
+        let unplaced = std::mem::take(&mut text_anchored_pictures.drawings)
+            .into_iter()
+            .map(|drawing| (drawing.object, drawing.sequence));
+        for (object, sequence) in immediate_objects
+            .into_iter()
+            .filter(|(object, _)| {
+                !object.layout().behind_doc && earlier_object_page(object).is_none()
+            })
+            .chain(unplaced)
+        {
             let drawing_column =
                 column_for_anchor(object.anchor_offset(), object.layout(), &self.column_layout);
             let layer = self.begin_float_layer_in_order(object.layout(), sequence);
@@ -33394,6 +33567,33 @@ where
             }
         }
         aggregate
+    }
+
+    /// The run properties of a list label. Word for Mac 16.118 sets one whose
+    /// number is enclosed in the East Asian face, whatever its `w:hint`.
+    fn numbering_label_run_props(
+        level: Option<&NumberingLevel>,
+        fallback: Option<&RunProperties>,
+    ) -> Option<RunProperties> {
+        let props = Self::merge_numbering_run_props(
+            level.and_then(|level| level.run_props.clone()),
+            fallback,
+        );
+        let enclosed = level.is_some_and(|level| {
+            matches!(
+                level.num_fmt.as_deref(),
+                Some("decimalEnclosedCircle" | "decimalEnclosedParen" | "decimalEnclosedFullstop")
+            )
+        });
+        if !enclosed
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        {
+            return props;
+        }
+        let mut props = props.unwrap_or_default();
+        props.fonts.get_or_insert_with(Default::default).hint = Some(FontHint::EastAsia);
+        Some(props)
     }
 
     fn merge_numbering_run_props(
@@ -37285,8 +37485,17 @@ where
                     .word_proportional_line_sizing
                     .map(|sizing| sizing.multiple())
                     .filter(|multiple| has_inline_object && *multiple >= 1.0)
-                    .map(|multiple| line_height - line_height / multiple)
+                    .map(|multiple| {
+                        (line_height - line_height / multiple)
+                            .max(wrapped_line.object_face_height_px() * (multiple - 1.0))
+                    })
             };
+            if has_inline_object && !prepared_segments.is_empty() && max_bottom_offset.is_finite() {
+                for object in wrapped_line.clusters.iter().filter_map(|c| c.inline_object) {
+                    min_top_offset =
+                        min_top_offset.min(-object.ascent_beside_text(max_bottom_offset));
+                }
+            }
             let tall_picture = tall_minimum_picture(-object_top);
             if paragraph_mark_font_box.is_some() && !tall_picture {
                 if let Some((ascent, descent)) =
@@ -37448,6 +37657,13 @@ where
                 match object_line_extra {
                     Some(extra) if prepared_segments.is_empty() || content_height > line_height => {
                         content_height + extra
+                    }
+                    // Also of an object lower than the spaced text line.
+                    Some(extra)
+                        if paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac =>
+                    {
+                        line_height.max(content_height + extra)
                     }
                     _ => {
                         // The extra of a multiple above single spacing stays
@@ -38962,16 +39178,18 @@ where
                 } else {
                     0.0
                 };
-                let distributed_east_asian_extra =
-                    if justify_line && paragraph_style.enable_line_break_rules {
-                        distribute_justification_to_east_asian_gaps(
-                            prepared_segments.as_mut_slice(),
-                            wrapped_line,
-                            (extra_total - distributed_space_extra).max(0.0),
-                        )
-                    } else {
-                        0.0
-                    };
+                let distributed_east_asian_extra = if justify_line
+                    && (paragraph_style.enable_line_break_rules
+                        || wrapped_line.mac_justification(paragraph_style).is_some())
+                {
+                    distribute_justification_to_east_asian_gaps(
+                        prepared_segments.as_mut_slice(),
+                        wrapped_line,
+                        (extra_total - distributed_space_extra).max(0.0),
+                    )
+                } else {
+                    0.0
+                };
                 let remaining_extra =
                     (extra_total - distributed_space_extra - distributed_east_asian_extra).max(0.0);
                 // Word leaves a line without a gap it may widen at its natural
@@ -38989,6 +39207,20 @@ where
                 } else {
                     0.0
                 };
+
+                // Right of a drawing, though, Word for Mac sets it flush with
+                // the end of the line.
+                if justify
+                    && distributed_space_extra + distributed_east_asian_extra <= f64::EPSILON
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                    && !paragraph_style.bidi
+                    && wrapped_line.tab_stops.is_empty()
+                    && paragraph_style.line_shares_float_band(line_index)
+                {
+                    cursor_x += remaining_extra;
+                    line_layout.start_x = cursor_x;
+                }
 
                 let picture_field_tab = wrapped_line
                     .tab_stops
@@ -40194,6 +40426,26 @@ where
         mut hyperlinks: Option<&mut Vec<CachedHyperlinkRegion>>,
     ) -> Result<(), JsValue> {
         let source_range = line.and_then(SelectionLineLayout::logical_source_range);
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        if let Some(line) = line.filter(|_| mac) {
+            let flow = (self.current_page_number, self.column_index);
+            if anchors.flow_top.0 != flow {
+                anchors.flow_top = (flow, line.top);
+                // A facing page or another column has its own edges.
+                let column = Some((self.current_column_x(), self.current_column_width()));
+                anchors.column = anchors.column.and(column);
+                for drawing in &mut anchors.drawings {
+                    drawing.column = drawing.column.and(column);
+                }
+            }
+            self.paint_line_anchored_drawings(
+                paragraph_index,
+                anchors,
+                line,
+                hyperlinks.as_deref_mut(),
+            )?;
+        }
         for picture in anchors
             .pictures
             .iter_mut()
@@ -40225,7 +40477,11 @@ where
                 paragraph_index,
                 picture.run_index,
                 FloatingImageAnchors {
-                    paragraph_top: anchors.paragraph_top,
+                    paragraph_top: if mac {
+                        anchors.flow_top.1
+                    } else {
+                        anchors.paragraph_top
+                    },
                     line_height: anchors.line_height,
                     column: anchors.column,
                     text: text_anchor,
@@ -40239,6 +40495,51 @@ where
             self.end_float_layer(layer);
             rendered?;
             picture.painted = true;
+        }
+        Ok(())
+    }
+
+    fn paint_line_anchored_drawings(
+        &mut self,
+        paragraph_index: usize,
+        anchors: &mut TextRelativePictures<'_>,
+        line: &SelectionLineLayout,
+        hyperlinks: Option<&mut Vec<CachedHyperlinkRegion>>,
+    ) -> Result<(), JsValue> {
+        let end = line
+            .logical_source_range()
+            .map(|(_, end)| end)
+            .max(line.break_range.map(|(_, end)| end));
+        let Some(end) = end else {
+            return Ok(());
+        };
+        let mut unused = Vec::new();
+        let hyperlinks = hyperlinks.unwrap_or(&mut unused);
+        let mut index = 0;
+        while let Some(drawing) = anchors.drawings.get(index) {
+            let held = self.page_layers_hold_drawing(drawing.object.layout().behind_doc);
+            if drawing.object.anchor_offset() > end || !held {
+                index += 1;
+                continue;
+            }
+            let drawing = anchors.drawings.remove(index);
+            self.paint_floating_object_on_current_page(
+                &drawing.object,
+                drawing.sequence,
+                paragraph_index,
+                FloatingImageAnchors {
+                    paragraph_top: anchors.flow_top.1,
+                    line_height: anchors.line_height,
+                    column: drawing.column,
+                    text: None,
+                    resolved: drawing
+                        .resolved
+                        .filter(|(page, _)| *page == self.current_page_number)
+                        .map(|(_, transform)| transform),
+                },
+                anchors.render_changes,
+                hyperlinks,
+            )?;
         }
         Ok(())
     }
@@ -43403,6 +43704,7 @@ where
         transform: FloatingObjectTransform,
         _render_changes: bool,
     ) -> Result<Option<f64>, JsValue> {
+        let first_captured_line = self.auxiliary_story_debug_lines.len();
         let draw_x = transform.x;
         let draw_y = transform.y;
         let width = transform.width;
@@ -43727,9 +44029,20 @@ where
             self.auxiliary_story_debug_lines
                 .extend(lines.into_iter().map(|line| AuxiliaryStoryLineDebug {
                     story: "text_box",
-                    page: line.page,
+                    // The page it is painted on, which a line above or below the
+                    // sheet is outside of.
+                    page: self.current_page_number.max(1) - 1,
                     line,
+                    transform: None,
+                    clip: None,
                 }));
+            self.transform_captured_story_lines(
+                first_captured_line,
+                (draw_x + width / 2.0, draw_y + height / 2.0),
+                transform.rotation_deg,
+                false,
+                false,
+            );
         }
 
         if draw_enabled {
@@ -44083,6 +44396,7 @@ where
                         width: plan.metrics.width.max(1.0),
                         height: plan.metrics.ascent.max(1.0),
                         descent: plan.metrics.descent.max(0.0),
+                        face_height: None,
                     }),
                 });
                 inline_maths.insert(start, (run_index, Rc::new(plan)));
@@ -44106,6 +44420,7 @@ where
                         width: image.width_px.unwrap_or(1.0).max(1.0),
                         height: image.height_px.unwrap_or(1.0).max(1.0),
                         descent: 0.0,
+                        face_height: Some(0.0),
                     }),
                 });
                 pictures.insert(start, (run_index, image));
@@ -44572,7 +44887,7 @@ where
                 .and_then(|props| props.language.as_deref()),
         );
         let display_props =
-            Self::merge_numbering_run_props(level_info.run_props.clone(), fallback_props.as_ref());
+            Self::numbering_label_run_props(Some(level_info), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
         let suffix_space = level_info.suffix.as_deref() == Some("space");
         let display_text =
@@ -45718,6 +46033,57 @@ where
         context.translate(-center_x, -center_y)
     }
 
+    /// Notes on the drawings' lines captured since `first` that the cell at `clip`,
+    /// `[left, top, right, bottom]`, cut them off at its edges.
+    fn clip_captured_story_lines(&mut self, first: usize, clip: [f64; 4]) {
+        for entry in self.auxiliary_story_debug_lines[first..]
+            .iter_mut()
+            .filter(|entry| entry.story == "text_box")
+        {
+            entry.clip = Some(entry.clip.map_or(clip, |[left, top, right, bottom]| {
+                [
+                    left.max(clip[0]),
+                    top.max(clip[1]),
+                    right.min(clip[2]),
+                    bottom.min(clip[3]),
+                ]
+            }));
+        }
+    }
+
+    /// Notes on the lines captured since `first` that they were painted inside
+    /// [`Self::apply_centered_transform`] with the same arguments.
+    fn transform_captured_story_lines(
+        &mut self,
+        first: usize,
+        (center_x, center_y): (f64, f64),
+        rotation_deg: f64,
+        flip_horizontal: bool,
+        flip_vertical: bool,
+    ) {
+        if rotation_deg.abs() <= f64::EPSILON && !flip_horizontal && !flip_vertical {
+            return;
+        }
+        let (sin, cos) = rotation_deg.to_radians().sin_cos();
+        let flip = |flipped: bool| if flipped { -1.0 } else { 1.0 };
+        let (flip_x, flip_y) = (flip(flip_horizontal), flip(flip_vertical));
+        let [a, b, c, d] = [cos * flip_x, sin * flip_x, -sin * flip_y, cos * flip_y];
+        let e = center_x - a * center_x - c * center_y;
+        let f = center_y - b * center_x - d * center_y;
+        for entry in &mut self.auxiliary_story_debug_lines[first..] {
+            let [ia, ib, ic, id, ie, if_] =
+                entry.transform.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            entry.transform = Some([
+                a * ia + c * ib,
+                b * ia + d * ib,
+                a * ic + c * id,
+                b * ic + d * id,
+                a * ie + c * if_ + e,
+                b * ie + d * if_ + f,
+            ]);
+        }
+    }
+
     fn draw_image_bitmap_with_transform(
         context: &CanvasRenderingContext2d,
         bitmap: &ImageBitmap,
@@ -46261,8 +46627,12 @@ where
             self.auxiliary_story_debug_lines
                 .extend(lines.into_iter().map(|line| AuxiliaryStoryLineDebug {
                     story: "text_box",
-                    page: line.page,
+                    // The page it is painted on, which a line above or below the
+                    // sheet is outside of.
+                    page: self.current_page_number.max(1) - 1,
                     line,
+                    transform: None,
+                    clip: None,
                 }));
         }
         self.grouped_shape_text_regions
@@ -46296,6 +46666,12 @@ where
     ) -> Result<(), JsValue> {
         let mac_layout = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        // Word for Mac 16.118 leaves out the text of a grouped box that starts
+        // below the page before it is turned, even when turning brings some of
+        // it back onto the page.
+        if mac_layout && !self.pageless_mode && y >= self.page_height {
+            return Ok(());
+        }
         // Word for Mac measures a grouped box like a stand-alone one: its text
         // rectangle leaves room for the outline, and the group scales the box
         // but not its insets. Windows Word is not measured yet.
@@ -46395,15 +46771,27 @@ where
             Ok((count, lines))
         })?;
         context.restore();
+        let first_captured_line = self.auxiliary_story_debug_lines.len();
         self.auxiliary_story_debug_lines
             .extend(lines.into_iter().map(|mut line| {
                 line.paragraph += first_paragraph;
                 AuxiliaryStoryLineDebug {
                     story: "text_box",
-                    page: line.page,
+                    // The page it is painted on, which a line above or below the
+                    // sheet is outside of.
+                    page: self.current_page_number.max(1) - 1,
                     line,
+                    transform: None,
+                    clip: None,
                 }
             }));
+        self.transform_captured_story_lines(
+            first_captured_line,
+            (x + width / 2.0, y + height / 2.0),
+            0.0,
+            mac_layout && mirrored,
+            false,
+        );
         self.grouped_shape_text_regions
             .borrow_mut()
             .push(GroupedShapeTextDebugInfo {
@@ -46429,6 +46817,7 @@ where
         {
             return Ok(());
         }
+        let first_captured_line = self.auxiliary_story_debug_lines.len();
         let context = self.host.painter();
         context.save();
         let group_center_x = draw_spec.x + draw_spec.width / 2.0;
@@ -46452,6 +46841,13 @@ where
             draw_spec,
             &[],
         )?;
+        self.transform_captured_story_lines(
+            first_captured_line,
+            (group_center_x, group_center_y),
+            draw_spec.rotation_deg,
+            draw_spec.flip_horizontal,
+            draw_spec.flip_vertical,
+        );
         Self::apply_line_dash(&context, &[]).map_err(PainterError::into_js_value)?;
         context.restore();
         Ok(())
@@ -46475,6 +46871,7 @@ where
         let mirrored = mirrored ^ group.flip_horizontal ^ group.flip_vertical;
         let scale_x = group_width / group.child_extent_width;
         let scale_y = group_height / group.child_extent_height;
+        let first_captured_line = self.auxiliary_story_debug_lines.len();
         let context = self.host.painter();
         context.save();
         let group_center_x = group_x + group_width / 2.0;
@@ -46629,6 +47026,7 @@ where
                 )
                 .map_err(PainterError::into_js_value)?;
             }
+            let first_child_line = self.auxiliary_story_debug_lines.len();
             // `bodyPr` insets are parsed into CSS px, while grouped child
             // coordinates are DrawingML EMUs. Convert the authored inset back
             // into the group's coordinate space before applying chExt scaling.
@@ -46645,6 +47043,13 @@ where
                 group_path,
                 child_index,
             )?;
+            self.transform_captured_story_lines(
+                first_child_line,
+                (child_x + child_width / 2.0, child_y + child_height / 2.0),
+                shape.rotation_deg,
+                shape.flip_horizontal,
+                shape.flip_vertical,
+            );
             if let Some(border) = shape
                 .border
                 .as_ref()
@@ -46693,6 +47098,13 @@ where
             }
             context.restore();
         }
+        self.transform_captured_story_lines(
+            first_captured_line,
+            (group_center_x, group_center_y),
+            group.rotation_deg,
+            group.flip_horizontal,
+            group.flip_vertical,
+        );
         Self::apply_line_dash(&context, &[]).map_err(PainterError::into_js_value)?;
         context.restore();
         // The group's text sets fonts inside this save.
@@ -50919,6 +51331,8 @@ where
                         tab_leaders: Vec::new(),
                         tab_stops: Vec::new(),
                     },
+                    transform: None,
+                    clip: None,
                 });
         }
         Ok(plan.width)
@@ -51658,6 +52072,8 @@ where
                     tab_leaders: Vec::new(),
                     tab_stops: Vec::new(),
                 },
+                transform: None,
+                clip: None,
             });
     }
 
@@ -52790,6 +53206,8 @@ where
                         story: "footnote",
                         page: line.page,
                         line,
+                        transform: None,
+                        clip: None,
                     });
                 } else {
                     body_lines.push(line);
@@ -54427,7 +54845,22 @@ where
             .filter(move |table| {
                 mac && table.prevents_overlap && table.page_number == self.current_page_number
             })
-            .map(DrawingOverlapFrame::from_table)
+            .map(|table| {
+                // The drawing clears the table's rules as text beside it does.
+                let right = self
+                    .active_float_exclusions
+                    .iter()
+                    .filter(|entry| {
+                        entry.is_table
+                            && entry.page_number == table.page_number
+                            && entry.bounds.top <= table.top
+                            && entry.bounds.bottom >= table.bottom
+                    })
+                    .map(|entry| entry.bounds.right)
+                    .find(|right| *right >= table.right)
+                    .unwrap_or(table.right);
+                DrawingOverlapFrame::from_table(&table::FloatingTableFrame { right, ..*table })
+            })
     }
 
     fn windows_drawing_anchor_offset(drawing: &FloatingPaintObject<'_>) -> Option<usize> {
@@ -55047,28 +55480,32 @@ where
     }
 
     /// Legacy Word includes paragraph-after spacing in wrap eligibility while
-    /// retaining the table's actual frame. Windows does this in modes 12 and 14.
-    fn floating_table_space_after(
+    /// retaining the object's actual frame. Windows does this beside tables in
+    /// modes 12 and 14, Word for Mac 16.118 beside drawings (`current` holds the
+    /// paragraph's own) as well.
+    fn float_space_after(
         &self,
         paragraph: &Paragraph,
         body_element_index: usize,
         line_height_points: f32,
+        current: &[FloatExclusion],
     ) -> f64 {
-        let mode = self.document_east_asian_rules.compatibility_mode;
-        let legacy_spacing = mode == Some(14)
-            || mode == Some(12)
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        let legacy_spacing = matches!(
+            self.document_east_asian_rules.compatibility_mode,
+            Some(12 | 14)
+        );
         if !legacy_spacing
             || self.pageless_mode
             || self.rendering_header_footer_story
             || self.rendering_note_story
-            || !self.active_float_exclusions.iter().any(|entry| {
-                entry.is_table
+            || !(self.active_float_exclusions.iter().any(|entry| {
+                (mac || entry.is_table)
                     && entry.page_number == self.current_page_number
                     && entry.bounds.top >= self.current_y
                     && entry.bounds.bottom > self.current_y
-            })
+            }) || mac && !current.is_empty())
             || self.contextual_suppresses_spacing_after(body_element_index)
             || paragraph
                 .runs
@@ -55114,6 +55551,8 @@ where
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         let current_page_number = self.current_page_number;
         let multiple_columns = self.column_layout.count() > 1;
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
         // A table reaching the foot of the page still narrows the last line
         // that fits above it. The lines after that continue on a page the
         // table is not on.
@@ -55134,12 +55573,8 @@ where
             .filter(|entry| entry.page_number == self.current_page_number)
             .map(|entry| {
                 let mut bounds = entry.bounds.clone();
-                if let Some(spacing) = table_spacing.filter(|spacing| {
-                    entry.is_table
-                        && bounds.top >= spacing.paragraph_bottom
-                        && bounds.top < spacing.paragraph_bottom + spacing.space_after
-                }) {
-                    bounds.top -= spacing.space_after.max(0.0);
+                if let Some(spacing) = table_spacing.filter(|_| mac || entry.is_table) {
+                    spacing.raise(&mut bounds, mac);
                 }
                 if let Some(bottom) = table_wrap_bottom
                     .filter(|bottom| entry.is_table && (bounds.top..bounds.bottom).contains(bottom))
@@ -55149,7 +55584,13 @@ where
                 bounds
             })
             .collect::<Vec<_>>();
+        let first_current = exclusions.len();
         exclusions.extend_from_slice(current);
+        if let Some(spacing) = table_spacing.filter(|_| mac) {
+            for bounds in &mut exclusions[first_current..] {
+                spacing.raise(bounds, mac);
+            }
+        }
         keep_space_before_below_drawings(
             &mut exclusions,
             first_line_top,
@@ -55202,8 +55643,10 @@ where
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         exclusions.retain(|bounds| self.float_affects_current_column(bounds));
         if line_bottom_leading.is_finite() && line_bottom_leading > 0.0 {
+            let mac = jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
             for bounds in &mut exclusions {
-                if bounds.left == f64::NEG_INFINITY && bounds.right == f64::INFINITY {
+                if mac || bounds.left == f64::NEG_INFINITY && bounds.right == f64::INFINITY {
                     // Eligibility only: bottom clearance and the actual floating
                     // object's geometry retain their original coordinates.
                     bounds.top += line_bottom_leading;
@@ -56698,7 +57141,13 @@ where
                     self.layout_debug_lines()
                         .into_iter()
                         .filter(|line| !text_box_line_keys.contains(&(line.paragraph, line.line)))
-                        .map(|line| AuxiliaryStoryLineDebug { story, page, line }),
+                        .map(|line| AuxiliaryStoryLineDebug {
+                            story,
+                            page,
+                            line,
+                            transform: None,
+                            clip: None,
+                        }),
                 );
             }
         }
@@ -80067,6 +80516,7 @@ mod tests {
                     width,
                     height,
                     descent: 0.0,
+                    face_height: Some(0.0),
                 }),
             }];
             renderer
@@ -80116,6 +80566,7 @@ mod tests {
                     width: 100.0,
                     height: 40.0,
                     descent: 0.0,
+                    face_height: Some(0.0),
                 }),
             }];
             let lines = renderer
@@ -95814,6 +96265,7 @@ mod tests {
             compatibility_mode: None,
             space_for_underline: false,
             word97_line_breaks: false,
+            ignores_gpos_kerning: false,
             alternative_kinsoku: false,
             wraps_like_word_6: false,
         };
@@ -95877,6 +96329,7 @@ mod tests {
             compatibility_mode: None,
             space_for_underline: false,
             word97_line_breaks: false,
+            ignores_gpos_kerning: false,
             alternative_kinsoku: false,
             wraps_like_word_6: false,
         };
@@ -96026,7 +96479,7 @@ mod tests {
                 false,
                 InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: jade_docx_layout::line_wrap::WidthNote::None,
                     space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
@@ -96049,7 +96502,7 @@ mod tests {
                 false,
                 InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: jade_docx_layout::line_wrap::WidthNote::None,
                     space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
@@ -96128,7 +96581,7 @@ mod tests {
             false,
             InlineClusterLayout {
                 character_border_edges: 0,
-                proportional_mark: false,
+                width_note: jade_docx_layout::line_wrap::WidthNote::None,
                 space_average_width: 0.0,
                 script: ScriptCategory::Latin,
                 font_slot: ResolvedFontSlot::LatinAscii,
@@ -96258,7 +96711,7 @@ mod tests {
         };
         let latin_layout = InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
@@ -96272,7 +96725,7 @@ mod tests {
         };
         let east_asia_layout = InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::EastAsia,
             font_slot: ResolvedFontSlot::EastAsia,
@@ -99445,53 +99898,36 @@ mod tests {
             let expected = jade_docx_layout::text_extract::spacing_after_px(&paragraph, 11.0);
             assert!(expected > 0.0);
             assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
+                renderer.float_space_after(&paragraph, 0, 11.0, &[]),
                 expected
             );
             for mode in [None, Some(13), Some(15), Some(16)] {
                 renderer.document_east_asian_rules.compatibility_mode = mode;
-                assert_eq!(
-                    renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                    0.0
-                );
+                assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             }
             renderer.document_east_asian_rules.compatibility_mode = Some(14);
             renderer.pageless_mode = true;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.pageless_mode = false;
             renderer.rendering_header_footer_story = true;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.rendering_header_footer_story = false;
             renderer.rendering_note_story = true;
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.rendering_note_story = false;
             renderer.spacing_scan_from_story = true;
             renderer.contextual_suppress_after.insert(0);
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             renderer.contextual_suppress_after = ElementIndexSet::default();
             renderer.spacing_scan_from_story = false;
             paragraph.runs[0].text.push_str(PAGE_BREAK_STR);
-            assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
-            );
+            assert_eq!(renderer.float_space_after(&paragraph, 0, 11.0, &[]), 0.0);
             paragraph.runs[0].text = "body".into();
+            // Word for Mac counts it above a drawing too.
             renderer.active_float_exclusions[0].is_table = false;
             assert_eq!(
-                renderer.floating_table_space_after(&paragraph, 0, 11.0),
-                0.0
+                renderer.float_space_after(&paragraph, 0, 11.0, &[]),
+                if platform == Mac { expected } else { 0.0 }
             );
         }
         jade_docx_layout::line_metrics::set_word_layout_platform(previous);

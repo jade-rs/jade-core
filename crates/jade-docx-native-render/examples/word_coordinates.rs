@@ -207,9 +207,21 @@ fn collect_coordinates() {
     } else {
         Default::default()
     };
-    lines.extend(snapshot.auxiliary_lines.into_iter().map(|entry| entry.line));
+    // Drawings turn and flip the text in them.
+    let body_line_count = lines.len();
+    let auxiliary_lines = snapshot.auxiliary_lines;
+    lines.extend(auxiliary_lines.iter().map(|entry| {
+        let mut line = entry.line.clone();
+        line.page = entry.page;
+        line
+    }));
     let detailed_lines = line_details.then(|| serde_json::to_value(&lines).unwrap());
     let mut glyphs = Vec::new();
+    // Indices of the glyphs whose baseline a drawing turned.
+    let mut turned_glyphs = Vec::new();
+    // Indices of the glyphs whose box a table cell cuts: whether their ink
+    // shows is not known here.
+    let mut cut_glyphs = Vec::new();
     for (line_index, line) in lines.into_iter().enumerate() {
         for (fragment_index, fragment) in line.fragments.into_iter().enumerate() {
             for (glyph_index, mut glyph) in fragment.glyphs.into_iter().enumerate() {
@@ -231,12 +243,31 @@ fn collect_coordinates() {
                 {
                     continue;
                 }
-                glyphs.push(json!([
-                    line.page + 1,
-                    glyph.text,
-                    (fragment.x + glyph.x - 2.0 * line.report_x_offset) * 0.75,
-                    fragment.baseline * 0.75
-                ]));
+                let origin = (
+                    fragment.x + glyph.x - 2.0 * line.report_x_offset,
+                    fragment.baseline,
+                );
+                let story = line_index
+                    .checked_sub(body_line_count)
+                    .map(|index| &auxiliary_lines[index]);
+                // A cell cuts off what of a drawing reaches past it.
+                let (painted, whole) = story.map_or((true, true), |story| {
+                    story.paints_between(origin.0, origin.0 + glyph.width.max(0.0))
+                });
+                if !painted {
+                    continue;
+                }
+                if !whole {
+                    cut_glyphs.push(glyphs.len());
+                }
+                let (x, y) = story.map_or(origin, |story| story.painted_point(origin.0, origin.1));
+                if story
+                    .and_then(|story| story.transform)
+                    .is_some_and(|[a, b, ..]| b.abs() > 1e-6 || a < 0.0)
+                {
+                    turned_glyphs.push(glyphs.len());
+                }
+                glyphs.push(json!([line.page + 1, glyph.text, x * 0.75, y * 0.75]));
             }
         }
     }
@@ -249,7 +280,7 @@ fn collect_coordinates() {
             hyphen.baseline * 0.75
         ])
     }));
-    let mut result = json!({"input_sha256": input_sha256, "render_input_sha256": render_input_sha256, "password_provided": password_file.is_some(), "page_count": doc.page_count(), "table_glyph_projection": if unclipped_tables {"unclipped"} else if painted_table_headers {"painted-headers"} else {"visible"}, "glyphs": glyphs, "fonts": faces.iter().map(|f| json!({"family": f.family, "path": f.path, "index": f.index, "weight": f.weight, "italic": f.italic})).collect::<Vec<_>>()});
+    let mut result = json!({"input_sha256": input_sha256, "render_input_sha256": render_input_sha256, "password_provided": password_file.is_some(), "page_count": doc.page_count(), "table_glyph_projection": if unclipped_tables {"unclipped"} else if painted_table_headers {"painted-headers"} else {"visible"}, "glyphs": glyphs, "turned_glyphs": turned_glyphs, "cut_glyphs": cut_glyphs, "fonts": faces.iter().map(|f| json!({"family": f.family, "path": f.path, "index": f.index, "weight": f.weight, "italic": f.italic})).collect::<Vec<_>>()});
     if let Some(lines) = detailed_lines {
         result["line_details"] = lines;
     }

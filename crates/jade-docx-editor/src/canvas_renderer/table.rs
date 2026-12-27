@@ -487,6 +487,7 @@ impl CellInlineObject {
                 width: plan.metrics.width.max(1.0),
                 height: plan.metrics.ascent.max(1.0),
                 descent: plan.metrics.descent.max(0.0),
+                face_height: None,
             }),
         }
     }
@@ -522,6 +523,7 @@ impl CellPicture {
             width,
             height,
             descent: 0.0,
+            face_height: Some(0.0),
         }
     }
 }
@@ -1963,12 +1965,10 @@ impl NestedTableLayout {
 /// body: half of the leading and of the trailing rule, which is how far the
 /// grid moves in from each side.
 fn windows_nested_border_halves(table: &Table, modern: bool) -> [f64; 2] {
-    if !modern
-        || table.bidi_visual
-        || table_floats(table)
-        || jade_docx_layout::line_metrics::word_layout_platform()
-            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-    {
+    // Word for Mac 16.118 does so in every mode.
+    let mac = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+    if !(modern || mac) || table.bidi_visual || table_floats(table) {
         return [0.0; 2];
     }
     [
@@ -3620,7 +3620,11 @@ where
         .flatten();
         let mut floating_paint_shift =
             windows_modern_floating_table_paint_shift(table, compatibility_mode);
-        if let Some(alignment) = floating_cell_text_alignment {
+        let mac = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+        if let Some(alignment) = floating_cell_text_alignment.filter(|_| mac) {
+            floating_paint_shift = mac_floating_table_rule_shift(table, alignment);
+        } else if let Some(alignment) = floating_cell_text_alignment {
             if alignment != FloatingCellTextAlignment::Leading {
                 floating_paint_shift -= leading_cell_border_half_px(table, false);
             }
@@ -6159,7 +6163,7 @@ where
                             displaced_by_overlap,
                         )
                     } else {
-                        floating_table_text_exclusion(table, frame)
+                        mac_floating_table_text_exclusion(table, frame, compatibility_mode)
                     },
                 });
                 self.floating_table_frames.push(frame);
@@ -6920,6 +6924,13 @@ where
             }
         };
         let mut clip_guard = cell_clip(x_start, cell_width);
+        let captured_clip = [
+            x_start,
+            clip_top,
+            x_start + cell_width,
+            clip_top + clip_height,
+        ];
+        let mut first_captured_line = self.auxiliary_story_debug_lines.len();
         // Offset the content downward for `w:vAlign="center"/"bottom"`. The
         // leftover space is the cell's inner height minus the total content
         // height; `vertical_align_share` decides how much of it sits above the
@@ -7139,7 +7150,9 @@ where
                             block_top + paragraph.spacing_before,
                         ) {
                             if placement.object.layout().behind_doc {
+                                self.clip_captured_story_lines(first_captured_line, captured_clip);
                                 self.paint_cell_floating_object(&placement, true)?;
+                                first_captured_line = self.auxiliary_story_debug_lines.len();
                             } else {
                                 front_floats.push(placement);
                             }
@@ -7475,6 +7488,7 @@ where
         }
 
         drop(clip_guard);
+        self.clip_captured_story_lines(first_captured_line, captured_clip);
         for placement in &front_floats {
             self.paint_cell_floating_object(placement, true)?;
         }
@@ -8703,6 +8717,8 @@ where
                                     tab_leaders: Vec::new(),
                                     tab_stops: Vec::new(),
                                 },
+                                transform: None,
+                                clip: None,
                             });
                         // The repeated copy is clipped by its physical header
                         // cell too. Keep its visible capture separate from the
@@ -8772,6 +8788,8 @@ where
                                         story: "table_header_clip_projection",
                                         page,
                                         line: clipped,
+                                        transform: None,
+                                        clip: None,
                                     });
                             }
                         }
@@ -9376,6 +9394,8 @@ where
                     tab_leaders: Vec::new(),
                     tab_stops: Vec::new(),
                 },
+                transform: None,
+                clip: None,
             });
     }
 
@@ -13268,8 +13288,11 @@ fn windows_floating_cell_text_alignment(
     mode: Option<u32>,
 ) -> Option<FloatingCellTextAlignment> {
     use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-    if word_layout_platform() != WordLayoutPlatform::Windows
-        || !matches!(mode, Some(12 | 14..))
+    let modes = match word_layout_platform() {
+        WordLayoutPlatform::Windows => matches!(mode, Some(12 | 14..)),
+        WordLayoutPlatform::Mac => mode.is_some_and(|mode| mode >= 15),
+    };
+    if !modes
         || !table_floats(table)
         || table.bidi_visual
         || table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
@@ -13292,6 +13315,22 @@ fn windows_floating_cell_text_alignment(
             Some(FloatingCellTextAlignment::Trailing)
         }
         _ => None,
+    }
+}
+
+/// Word for Mac 16.118, mode 15: the outside of a floating table's side rules
+/// stands where the table is placed. A table without a right rule keeps 0.75pt
+/// for one.
+fn mac_floating_table_rule_shift(table: &Table, alignment: FloatingCellTextAlignment) -> f64 {
+    let leading = leading_cell_border_half_px(table, false);
+    let trailing = match trailing_cell_border_half_px(table) {
+        half if half > 0.0 => half,
+        _ => points_to_px(0.75),
+    };
+    match alignment {
+        FloatingCellTextAlignment::Leading => leading,
+        FloatingCellTextAlignment::Center => (leading - trailing) * 0.5,
+        FloatingCellTextAlignment::Trailing => -trailing,
     }
 }
 
@@ -13566,6 +13605,24 @@ fn floating_table_text_exclusion(table: &Table, frame: FloatingTableFrame) -> Fl
         square_drawing: false,
         polygon: None,
     }
+}
+
+/// Word for Mac 16.118 keeps the clearance of Word for Windows right of a
+/// floating table; text left of it runs up to the table.
+fn mac_floating_table_text_exclusion(
+    table: &Table,
+    frame: FloatingTableFrame,
+    compatibility_mode: Option<u32>,
+) -> FloatExclusion {
+    let mut bounds = floating_table_text_exclusion(table, frame);
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        && compatibility_mode.is_some_and(|mode| mode >= 15)
+    {
+        bounds.right =
+            windows_floating_table_text_exclusion(table, frame, compatibility_mode, false).right;
+    }
+    bounds
 }
 
 fn windows_floating_table_text_exclusion(
@@ -15069,6 +15126,19 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
     ) {
         return Ok((table_width, content_widths.natural_paragraph_layouts));
     }
+    if mac_fits_columns_to_floors(table) {
+        let floors: Vec<f64> = content_widths
+            .unbreakable
+            .iter()
+            .zip(&content_widths.minimums)
+            .map(|(word, minimum)| word.max(*minimum))
+            .collect();
+        if let Some(table_width) =
+            word_mac_fit_columns_to_floors(column_widths, available_width, &floors)
+        {
+            return Ok((table_width, content_widths.natural_paragraph_layouts));
+        }
+    }
     if !content_widths.natural_paragraph_layouts.nested.is_empty() {
         if let Some(declared) = absolute_table_width(table) {
             let floors: Vec<_> = content_widths
@@ -15196,6 +15266,93 @@ fn word_mac_shrink_autofit_to_words(
         *width -= deficit * (*width - floor) / capacity;
     }
     Some(column_widths.iter().sum())
+}
+
+/// Whether Word for Mac gives each column of `table` at least what its cells
+/// cannot do without, taking the width from the other columns: an autofit
+/// table with an absolute `w:tblW`.
+fn mac_fits_columns_to_floors(table: &Table) -> bool {
+    jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        && absolute_table_width(table).is_some()
+        && matches!(resolve_table_layout_mode(table), TableLayoutMode::Autofit)
+}
+
+/// What a table nested in a cell takes under Word for Mac 16.118: its indent,
+/// its width and one rule. A negative indent gives nothing back.
+fn mac_nested_table_floor_px(table: &Table) -> f64 {
+    let Some(width) = absolute_table_width(table).filter(|_| !table_floats(table)) else {
+        return 0.0;
+    };
+    table_leading_indent(table).0.unwrap_or(0.0).max(0.0)
+        + width
+        + leading_cell_border_half_px(table, false)
+        + trailing_cell_border_half_px(table)
+}
+
+/// The widest drawing of a paragraph that Word for Mac 16.118 makes room for
+/// in its cell: one in the line, or one text wraps around, wherever on the
+/// page it stands. Not one without wrapping or with `layoutInCell` off.
+fn mac_paragraph_object_floor_px(paragraph: &Paragraph) -> f64 {
+    paragraph
+        .runs
+        .iter()
+        .filter_map(|run| {
+            let (layout, width) = match (&run.image, &run.text_box) {
+                (Some(image), _) => (&image.layout, image.width_px),
+                (None, Some(text_box)) => (&text_box.layout, text_box.width_px),
+                (None, None) => return None,
+            };
+            let takes_room = matches!(layout.kind, RunImageKind::Inline)
+                || layout.wrap != WrapMode::None && layout.options().layout_in_cell != Some(false);
+            width.filter(|_| takes_room && !layout.hidden())
+        })
+        .fold(0.0, f64::max)
+}
+
+/// Word for Mac 16.118 widens each column of an absolute-width autofit table
+/// to its floor. The others give up width in proportion to how much wider
+/// than their own floors they are. Where all floors together pass the table's
+/// width, every column takes its floor and the table grows, up to the space
+/// it has: there all shrink by the same share. `None` where no column is
+/// below its floor.
+fn word_mac_fit_columns_to_floors(
+    column_widths: &mut [f64],
+    available_width: f64,
+    floors: &[f64],
+) -> Option<f64> {
+    if floors.len() != column_widths.len()
+        || !column_widths
+            .iter()
+            .zip(floors)
+            .any(|(width, floor)| *floor > width + 0.01)
+    {
+        return None;
+    }
+    let table_width: f64 = column_widths.iter().sum();
+    let floor_total: f64 = floors.iter().sum();
+    if floor_total >= table_width {
+        let scale = (available_width / floor_total).min(1.0);
+        for (width, floor) in column_widths.iter_mut().zip(floors) {
+            *width = floor * scale;
+        }
+        return Some(floor_total * scale);
+    }
+    let columns = || column_widths.iter().zip(floors);
+    let demand: f64 = columns()
+        .map(|(width, floor)| (floor - width).max(0.0))
+        .sum();
+    let capacity: f64 = columns()
+        .map(|(width, floor)| (width - floor).max(0.0))
+        .sum();
+    for (width, floor) in column_widths.iter_mut().zip(floors) {
+        *width = if *floor > *width {
+            *floor
+        } else {
+            *width - demand * (*width - floor) / capacity
+        };
+    }
+    Some(table_width)
 }
 
 /// Whether Word for Mac sizes an autofit table from its content alone: its
@@ -15745,6 +15902,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
     } else {
         Vec::new()
     };
+    let mac_floors = mac_fits_columns_to_floors(table);
     let row_count = table
         .rows
         .iter()
@@ -15791,8 +15949,15 @@ fn autofit_content_widths<C: TableAutofitContext>(
             let mut east_asian_unit = 0.0_f64;
             let mut nested_padding = 0.0;
             let mut demand = (0.0_f64, 0.0_f64);
-            for block in &cell.blocks {
+            let mac_config =
+                config.filter(|_| mac_floors && cell_has_absolute_preferred_width(cell));
+            for (block_index, block) in cell.blocks.iter().enumerate() {
                 if let BodyElement::Table(child) = block {
+                    if mac_config.is_some() {
+                        let floor = mac_nested_table_floor_px(child);
+                        natural_content_width = natural_content_width.max(floor);
+                        unbreakable_content_width = unbreakable_content_width.max(floor);
+                    }
                     if shaped_minimum && resolve_cell_spacing_px(row, table) == 0.0 {
                         if let Some(measured) = measure_windows_nested_autofit(
                             context,
@@ -15837,6 +16002,23 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     field_value_for,
                     math_config.is_some(),
                 );
+                let indents = mac_config.map_or(0.0, |config| {
+                    let (left, style) = config.paragraph_style(paragraph);
+                    if config.word_modern_border_insets {
+                        left.max(0.0) + style.right_indent.max(0.0)
+                    } else {
+                        // Before Word 2013 a negative indent gives its width back.
+                        (left + style.right_indent).max(0.0)
+                    }
+                });
+                if mac_config.is_some() {
+                    let object = mac_paragraph_object_floor_px(paragraph);
+                    let last = block_index + 1 == cell.blocks.len();
+                    if object > 0.0 || text.is_empty() && !last {
+                        natural_content_width = natural_content_width.max(object + indents);
+                        unbreakable_content_width = unbreakable_content_width.max(object + indents);
+                    }
+                }
                 if text.is_empty() {
                     continue;
                 }
@@ -15897,7 +16079,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     &run_styles,
                     &styled_runs,
                     !shaped_minimum,
-                )?;
+                )? + indents;
                 if let Some(config) = config.filter(|_| cell_has_absolute_preferred_width(cell)) {
                     east_asian_unit = east_asian_unit.max(mac_widest_east_asian_unit(
                         config, paragraph, &natural, &text,
@@ -24001,7 +24183,13 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
                     descent.max(layout.font_descent.unwrap_or(0.0)),
                 )
             });
-        let baseline = object_ascent.max(text_ascent);
+        let baseline = line
+            .clusters
+            .iter()
+            .filter_map(|cluster| cluster.inline_object)
+            .filter(|_| text_ascent > 0.0)
+            .map(|object| object.ascent_beside_text(text_descent))
+            .fold(object_ascent.max(text_ascent), f64::max);
         (Some(baseline), baseline + text_descent.max(object_descent))
     } else {
         (None, 0.0)
@@ -24770,9 +24958,16 @@ fn apply_mac_cell_picture_line_spacing<P: Painter<Error: PainterError>>(
     for line in Rc::make_mut(&mut layout.lines) {
         let mut has_picture = false;
         let mut has_math = false;
+        let mut face_height = single;
         while objects.peek().is_some_and(|run| run.start < line.end) {
             let Some(run) = objects.next() else { break };
             if run.start >= line.start {
+                if matches!(run.inline_object, Some(CellInlineObject::Picture(_))) {
+                    let face = context.resolve_run_style(run.properties.as_ref())?;
+                    face_height = word_latin_font_line_height_pt(&face.font_descriptor_latin_ascii)
+                        .map(points_to_px)
+                        .map_or(face_height, |height| height.max(face_height));
+                }
                 has_picture |= matches!(run.inline_object, Some(CellInlineObject::Picture(_)));
                 has_math |= matches!(run.inline_object, Some(CellInlineObject::Math(_)));
             }
@@ -24794,11 +24989,12 @@ fn apply_mac_cell_picture_line_spacing<P: Painter<Error: PainterError>>(
             // single line box. A tall picture establishes its own baseline.
             baseline = baseline.max(single);
             advance = advance.max(baseline);
+            face_height = single;
         }
         if let Some(multiple) = multiple {
             // Automatic spacing adds only the mark's extra leading below
             // the line, leaving the picture's baseline in place.
-            advance += single * (multiple - 1.0);
+            advance += face_height * (multiple - 1.0);
         }
         if let Some(minimum) = minimum {
             // The minimum contributes the unused space above the picture.
@@ -29223,7 +29419,7 @@ mod tests {
                     InlineCluster::grapheme(index, index + 1, 10.0, text, false, false, false);
                 cluster.layout = Some(InlineClusterLayout {
                     character_border_edges: 0,
-                    proportional_mark: false,
+                    width_note: jade_docx_layout::line_wrap::WidthNote::None,
                     space_average_width: 0.0,
                     script: ScriptCategory::Latin,
                     font_slot: ResolvedFontSlot::LatinAscii,
@@ -29449,7 +29645,7 @@ mod tests {
         let mut cluster = InlineCluster::grapheme(0, 1, 10.0, "A", false, false, false);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
-            proportional_mark: false,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
             space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,

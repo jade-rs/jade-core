@@ -467,6 +467,29 @@ fn a_centred_label_moves_with_its_text() {
     assert!(lines[0][2].1 - lines[0][0].1 < 20.0);
 }
 
+/// A circled number is an East Asian character in a label. In a run it takes
+/// Cambria Math beside a Western face, and nothing after it is kerned.
+#[test]
+fn a_circled_label_takes_the_east_asian_face() {
+    let western = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="MS Mincho"/><w:kern w:val="2"/><w:sz w:val="20"/></w:rPr>"#;
+    let level = format!(r#"<w:suff w:val="nothing"/>{western}"#);
+    let numbering = list(1, &level).replace("decimal", "decimalEnclosedCircle");
+    let numbering = numbering.replace("%1.", "%1") + &instances(&[1]);
+    let body = format!(
+        "<w:p><w:pPr>{}</w:pPr><w:r>{western}<w:t>A</w:t></w:r></w:p><w:p><w:r>{western}<w:t>①A</w:t></w:r></w:p>",
+        item(1)
+    );
+    let lines = lines(Parts {
+        body: &body,
+        numbering: &numbering,
+        ..Parts::default()
+    });
+    assert_eq!(texts(&lines), ["①A", "①A"]);
+    let advance = |line: &Line| line[1].1 - line[0].1;
+    assert!((advance(&lines[0]) - 10.0).abs() < 0.05, "{lines:?}");
+    assert!((advance(&lines[1]) - 12.007).abs() < 0.05, "{lines:?}");
+}
+
 #[test]
 fn a_hidden_list_item_shows_no_label() {
     let hidden = "<w:rPr><w:vanish/></w:rPr>";
@@ -558,6 +581,29 @@ fn a_character_hanging_replaces_the_left_indent() {
     assert_at(&lines[3], 0, 20.0);
     assert_at(&lines[4], 0, 15.0);
     assert_at(&lines[5], 0, 30.0);
+}
+
+/// A paragraph taken off its list with `w:numId w:val="0"` keeps a hanging in
+/// characters as its own.
+#[test]
+fn a_paragraph_off_its_list_hangs_by_its_characters() {
+    let numbering = list(1, "") + &instances(&[1]);
+    let starts = |number: &str| {
+        let properties =
+            format!(r#"{number}<w:ind w:left="210" w:hanging="210" w:hangingChars="100"/>"#);
+        lines(Parts {
+            body: &paragraph(&properties, &"あ".repeat(60)),
+            numbering: &numbering,
+            ..Parts::default()
+        })
+        .iter()
+        .map(|line| line[0].1)
+        .collect::<Vec<_>>()
+    };
+    let plain = starts("");
+    assert_eq!(plain.len(), 2, "{plain:?}");
+    assert!((plain[1] - plain[0] - 10.0).abs() < 0.1, "{plain:?}");
+    assert_eq!(starts(&item(0)), plain);
 }
 
 /// A balanced space is half an em wide beside a symbol its hint sets in the

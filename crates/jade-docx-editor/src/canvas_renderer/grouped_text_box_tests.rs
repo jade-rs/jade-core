@@ -252,3 +252,26 @@ fn grouped_text_box_takes_no_paragraph_surface() {
     assert_eq!(texts, ["", "After"]);
     assert_eq!(model.paragraph_count(), texts.len());
 }
+
+/// Word for Mac 16.118 leaves out the text of a grouped box that starts below
+/// the page.
+#[test]
+fn mac_grouped_box_below_the_page_has_no_text() {
+    let texts = |platform, top: i64| {
+        let area = (0, 0, 100, 60);
+        let shapes = shape((0, 0, 100, 60), "");
+        let drawing = grouped(
+            (100, top, 100, 60),
+            &group("wgp", "", (0, 0, 100, 60), area, &shapes),
+        );
+        let (_, _, ops) = render(platform, &drawing);
+        ops.iter()
+            .filter(|op| {
+                matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text.starts_with('R'))
+            })
+            .count()
+    };
+    assert_eq!(texts(WordLayoutPlatform::Mac, 780), 1);
+    assert_eq!(texts(WordLayoutPlatform::Mac, 793), 0);
+    assert_eq!(texts(WordLayoutPlatform::Windows, 793), 1);
+}
