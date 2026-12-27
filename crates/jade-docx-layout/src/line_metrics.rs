@@ -4255,11 +4255,9 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         "Noto Sans JP" | "NotoSansJP" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((1160.0, 288.0, 1000.0))
         }
-        // Word for Mac 16.118 sets text in this missing face in MS Mincho:
-        // 12pt lines are 15.6pt apart.
-        "Noto Sans CJK JP" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((220.0, 36.0, 256.0))
-        }
+        // Both captured Word installations substitute MS Mincho for this
+        // missing face. Its 12pt lines are 15.6pt apart.
+        "Noto Sans CJK JP" => Some((220.0, 36.0, 256.0)),
         // macOS Hiragino Kaku Gothic ProN and Pro, W3 and W6: hhea 880/-120,
         // 1000 units/em in every weight. Word's East Asian box excludes the
         // face's 500-unit Latin line gap.
@@ -4549,11 +4547,8 @@ fn word_latin_font_vertical_units(
         "Thonburi" if word_layout_platform() == WordLayoutPlatform::Windows => {
             Some((2210.0, 514.0))
         }
-        "Times New Roman" => Some((1825.0 + external_leading(87.0), 443.0)),
-        // Word for Mac 16.118 sets text in this missing face in Times New Roman.
-        "Liberation Serif" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((1825.0 + external_leading(87.0), 443.0))
-        }
+        // Word substitutes Times New Roman when Liberation Serif is absent.
+        "Times New Roman" | "Liberation Serif" => Some((1825.0 + external_leading(87.0), 443.0)),
         "Century" => Some((2019.0, 443.0)),
         // All four original Windows Word Bookman XPS faces retain this hhea
         // box. Keep Mac's existing host-measured line metrics unchanged.
@@ -7919,16 +7914,22 @@ mod tests {
     }
 
     #[test]
-    fn mac_missing_faces_take_the_line_of_the_face_that_replaces_them() {
+    fn missing_faces_take_the_line_of_the_face_that_replaces_them() {
         let previous = word_layout_platform();
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        for (missing, replacement) in [
-            ("Liberation Serif", "Times New Roman"),
-            ("Noto Sans CJK JP", "MS Mincho"),
-        ] {
-            let metrics = |family| word_font_vertical_metrics_px(&format!("12pt '{family}'"));
-            assert!(metrics(missing).is_some(), "{missing}");
-            assert_eq!(metrics(missing), metrics(replacement), "{missing}");
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            set_word_layout_platform(platform);
+            for (missing, replacement) in [
+                ("Liberation Serif", "Times New Roman"),
+                ("Noto Sans CJK JP", "MS Mincho"),
+            ] {
+                let metrics = |family| word_font_vertical_metrics_px(&format!("12pt '{family}'"));
+                assert!(metrics(missing).is_some(), "{missing}");
+                assert_eq!(
+                    metrics(missing),
+                    metrics(replacement),
+                    "{platform:?} {missing}"
+                );
+            }
         }
         set_word_layout_platform(previous);
     }

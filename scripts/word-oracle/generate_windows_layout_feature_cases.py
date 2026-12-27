@@ -427,6 +427,91 @@ def doc_grid_cases():
     yield 'fill-page-350', package(lines(80), grid('lines', 350))
 
 
+def empty_grid_cases():
+    # Compare the advance past an empty paragraph with a visible line and
+    # a table cell. Sizes are half-points and pitches are twips.
+    for size in (20, 24, 28, 32, 36, 42):
+        for pitch in (280, 312, 360):
+            mark = f'<w:rPr><w:sz w:val="{size}"/></w:rPr>'
+            multiple = '<w:spacing w:line="360" w:lineRule="auto"/>'
+            cell = ('<w:tbl><w:tblPr><w:tblW w:w="4680" w:type="dxa"/></w:tblPr>'
+                    '<w:tblGrid><w:gridCol w:w="4680"/></w:tblGrid><w:tr><w:tc>'
+                    '<w:tcPr><w:tcW w:w="4680" w:type="dxa"/></w:tcPr>'
+                    + para('') + '</w:tc></w:tr></w:tbl>')
+            grid = section(f'<w:docGrid w:type="lines" w:linePitch="{pitch}"/>')
+            for kind, middle in (
+                ('blank', para('')),
+                ('mark', para('', mark)),
+                ('multiple', para('', multiple + mark)),
+                ('filled', para('Example')),
+                ('cell', cell),
+            ):
+                parts = package(para('Above') + middle + para('Below'), grid)
+                if kind in ('blank', 'filled', 'cell'):
+                    parts['word/styles.xml'] = parts['word/styles.xml'].replace(
+                        'w:val="24"', f'w:val="{size}"')
+                yield f'{kind}-{size}-{pitch}', parts
+
+
+def story_frame_cases():
+    margins = ('<w:pgMar w:top="1440" w:right="900" w:bottom="850" w:left="1470"'
+               ' w:header="720" w:footer="992" w:gutter="0"/>')
+    for story in ('footer', 'header'):
+        for align in ('center', 'right', 'left'):
+            frame = ('<w:framePr w:wrap="around" w:vAnchor="text" w:hAnchor="margin"'
+                     f' w:xAlign="{align}" w:y="1"/>')
+            for kind, content in (('page', field('PAGE')), ('text', run('Story'))):
+                key = story + '1'
+                body = lines(75, properties='<w:spacing w:line="360" w:lineRule="atLeast"/>')
+                section_xml = section(margins=margins, references=reference(story, key))
+                parts = package(body, section_xml, stories={
+                    key: (story, para(content, frame) + para('')),
+                })
+                yield f'{story}-{align}-{kind}', parts
+
+
+def balanced_number_cases():
+    for size in (18, 20, 21, 22, 24, 28):
+        for family in ('Times New Roman', 'Arial', 'Calibri'):
+            props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="ＭＳ 明朝"/>'
+                     f'<w:sz w:val="{size}"/>')
+            body = ''.join(para(run(text, props), '<w:jc w:val="left"/>') for text in (
+                '第1条第2項第3号', '年123月456日789年', '日1月2日3月4日5月6日' * 5,
+            ))
+            settings = ('<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                        '<w:compatSetting w:name="compatibilityMode"'
+                        ' w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+            yield f'{family.lower().replace(" ", "-")}-{size}', package(body, settings=settings)
+
+
+def substitute_font_cases():
+    for size in (20, 21, 24, 28):
+        for name, content in (('latin', 'Red fox'), ('cjk', '明日の朝'), ('mixed', '東京 123')):
+            props = ('<w:rFonts w:ascii="Liberation Serif" w:hAnsi="Liberation Serif"'
+                     ' w:eastAsia="Noto Sans CJK JP"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            mark = f'<w:rPr>{props}</w:rPr>'
+            yield f'{name}-{size}', package(para(run(content, props), mark) * 5)
+
+
+def generated_label_cases():
+    num = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+    props = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/>'
+             '<w:sz w:val="21"/>')
+    for kind, label in (('digit', '第%1条'), ('latin', '第A%1条'), ('ascii', '(%1)')):
+        numbering = ('<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                     '<w:start w:val="8"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/>'
+                     f'<w:lvlText w:val="{label}　"/><w:lvlJc w:val="left"/>'
+                     f'<w:rPr>{props}</w:rPr></w:lvl></w:abstractNum>'
+                     '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+        for enabled in (0, 1):
+            settings = (f'<w:compat><w:balanceSingleByteDoubleByteWidth w:val="{enabled}"/>'
+                        '<w:useFELayout/><w:compatSetting w:name="compatibilityMode"'
+                        ' w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+            body = para(run('本文の例', props), num + f'<w:rPr>{props}</w:rPr>') * 4
+            yield f'{kind}-{enabled}', package(body, settings=settings, numbering=numbering)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -672,6 +757,11 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-generated-label': ('generated-label-', generated_label_cases),
+    'feature-substitute-font': ('substitute-font-', substitute_font_cases),
+    'feature-balanced-number': ('balanced-number-', balanced_number_cases),
+    'feature-story-frame': ('story-frame-', story_frame_cases),
+    'feature-empty-grid': ('empty-grid-', empty_grid_cases),
     'feature-page-setup': ('page-setup-', page_setup_cases),
     'feature-section-breaks': ('section-', section_break_cases),
     'feature-line-numbering': ('line-numbers-', line_numbering_cases),

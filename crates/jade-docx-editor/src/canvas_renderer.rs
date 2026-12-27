@@ -32355,18 +32355,15 @@ where
     }
 
     /// The positioned `w:framePr` frame of a body, header or footer paragraph.
-    /// Drop caps, notes, vertical sections and, in Word for Windows, headers
-    /// and footers keep the in-flow path. Word for Mac 16.118 centres a framed
-    /// page number on the footer line after it, which then has one line.
+    /// Drop caps, notes and vertical sections keep the in-flow path. Word
+    /// positions a framed page number over the following footer paragraph
+    /// without reserving a second line at the bottom of the body.
     fn body_paragraph_frame(
         &self,
         paragraph: &Paragraph,
         body_element_index: usize,
     ) -> Option<ParagraphFrame> {
         if body_element_index == usize::MAX
-            || (self.rendering_header_footer_story
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
             || self.rendering_note_story
             || self.pageless_mode
             || matches!(
@@ -32905,6 +32902,33 @@ where
             implicit_line_box_pt,
             default_line_spacing_multiplier,
         );
+        // Empty paragraphs bypass the wrapped-line pass. Windows Word still
+        // fits their mark to whole grid pitches and applies the line multiple
+        // to the pitch, just as it does for a visible line.
+        if word_layout_platform() == WordLayoutPlatform::Windows
+            && word_grid_line_box
+            && paragraph.runs.iter().all(|run| {
+                run.text.is_empty()
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+                    && run.math.is_none()
+                    && run.note_separator.is_none()
+            })
+        {
+            if let (Some(single), Some(grid)) = (
+                single_line_pt,
+                jade_docx_layout::line_metrics::WordGridLineSizing::new(
+                    spacing_ref,
+                    snap_to_grid,
+                    current_doc_grid,
+                    section_content_height_pt,
+                ),
+            ) {
+                let height =
+                    grid.line_height_px(Some(points_to_px(single)), points_to_px(line_height));
+                return Ok(((height * 0.75) as f32, None));
+            }
+        }
         if word_font_line_box {
             if let Some(blank_run) = Self::paragraph_blank_line_run_properties(paragraph) {
                 let effective = self.effective_run_properties_rc(paragraph, blank_run);
@@ -92340,11 +92364,9 @@ mod tests {
         document
     }
 
-    /// Word for Mac 16.118 centres a page number framed as its フッター command
-    /// writes it on the line of the paragraph after it, so the footer is one
-    /// line tall.
+    /// Both Word platforms centre a framed page number on the following line.
     #[test]
-    fn mac_framed_footer_paragraph_shares_the_line_after_it() {
+    fn framed_footer_paragraph_shares_the_line_after_it() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
@@ -92403,13 +92425,8 @@ mod tests {
             let [framed, after] = [0, 1].map(|index| layout.paragraphs()[index].lines[0].clone());
             assert_eq!(layout.paragraphs()[0].lines.len(), 1, "{platform:?}");
             let drop = after.absolute_top - framed.absolute_top;
-            if platform == WordLayoutPlatform::Mac {
-                assert!(drop.abs() < 0.2, "{drop}");
-                assert!(framed.start_x > after.start_x + 50.0);
-            } else {
-                assert!((drop - framed.height).abs() < 0.2, "{drop}");
-                assert_eq!(framed.start_x, after.start_x);
-            }
+            assert!(drop.abs() < 0.2, "{platform:?}: {drop}");
+            assert!(framed.start_x > after.start_x + 50.0, "{platform:?}");
         }
     }
 

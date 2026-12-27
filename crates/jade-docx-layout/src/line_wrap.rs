@@ -715,31 +715,27 @@ impl ParagraphStyle {
         self.leading_page_breaks.max(self.break_lines_before_first)
     }
 
-    /// Generated numbering retains grid and boundary spacing, but Word does
-    /// not widen its ASCII digits/symbols with the body's balanced-SBCS rule.
+    /// Both platforms omit automatic spacing inside a generated label.
+    /// Windows also excludes the label from balanced single-byte widening.
     pub fn for_numbering_marker(&self, label: &str) -> Cow<'_, Self> {
-        // Word for Mac leaves a generated label's East Asian text and digits
-        // unspaced: `第1条` is 2.5em wide, where the same typed text takes 3em.
-        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-            if label.is_ascii() {
-                return Cow::Borrowed(self);
-            }
-            let mut marker = self.clone();
-            marker.east_asian_rules.auto_space_de = Some(false);
-            marker.east_asian_rules.auto_space_dn = Some(false);
-            return Cow::Owned(marker);
-        }
-        if !self.enable_line_break_rules
-            || !self.east_asian_rules.balance_single_byte_double_byte_width
-            || !crate::line_metrics::word_widens_balanced_single_byte_glyphs(self.word_platform)
-        {
+        let balanced = self.enable_line_break_rules
+            && self.east_asian_rules.balance_single_byte_double_byte_width
+            && crate::line_metrics::word_widens_balanced_single_byte_glyphs(self.word_platform);
+        let ascii = label.is_ascii();
+        if ascii && !balanced {
             return Cow::Borrowed(self);
         }
         let mut marker = self.clone();
-        marker
-            .east_asian_rules
-            .balance_single_byte_double_byte_width = false;
-        marker.doc_grid_balanced_numbering_marker = true;
+        if !ascii {
+            marker.east_asian_rules.auto_space_de = Some(false);
+            marker.east_asian_rules.auto_space_dn = Some(false);
+        }
+        if balanced {
+            marker
+                .east_asian_rules
+                .balance_single_byte_double_byte_width = false;
+            marker.doc_grid_balanced_numbering_marker = true;
+        }
         Cow::Owned(marker)
     }
 
@@ -3530,6 +3526,20 @@ fn implicit_numeric_east_asian_gap_width_with_style(
             } else {
                 metrics.trailing_gap_px(false)
             };
+        }
+        // With balanceSingleByteDoubleByteWidth Word prints a quarter
+        // Japanese cell before the number, including fractional pixels.
+        // The opposite boundary still uses the following Japanese face.
+        if current_is_digit
+            && paragraph_style
+                .east_asian_rules
+                .balance_single_byte_double_byte_width
+        {
+            if let Some(em) = resolved_style
+                .and_then(|style| style.observed_cjk_em_px(&style.font_descriptor_east_asia))
+            {
+                return em * 0.25;
+            }
         }
         if let Some(em) = fixed_em_px() {
             return em * 0.25;
