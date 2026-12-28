@@ -433,11 +433,11 @@ fn refreshing_the_changed_rows_alone_fits_them_as_the_whole_sheet_would() {
     use jade_xlsx_headless_api::CellInput;
     use jade_xlsx_headless_editor::FormatChange;
     let mut book = wrapped_book();
-    let mut refresh = |book: &mut HeadlessWorkbook| {
+    let refresh = |book: &mut HeadlessWorkbook| {
         book.refresh_automatic_row_heights(&Default::default())
             .unwrap()
     };
-    let mut set = |book: &mut HeadlessWorkbook, at: &str, value: CellInput| {
+    let set = |book: &mut HeadlessWorkbook, at: &str, value: CellInput| {
         book.set_cells("Operations", &[(at.into(), value)]).unwrap();
     };
     set(&mut book, "A2", CellInput::Text("one\ntwo".into()));

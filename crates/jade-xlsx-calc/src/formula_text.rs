@@ -413,8 +413,9 @@ pub fn closed_formula(formula: &str) -> Option<String> {
         Operand,
         Callee,
     }
-    let ended =
-        |text: &str, quote: char| text.chars().count() > 1 && text.matches(quote).count() % 2 == 0;
+    let ended = |text: &str, quote: char| {
+        text.chars().count() > 1 && text.matches(quote).count().is_multiple_of(2)
+    };
     let mut last = Last::Open;
     let mut open = Vec::new();
     let mut previous = "";
