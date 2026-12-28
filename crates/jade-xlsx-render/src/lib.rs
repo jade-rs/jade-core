@@ -1657,9 +1657,10 @@ struct FontWidths {
     widths: std::collections::HashMap<String, f64>,
 }
 
-/// Widths kept per font before they are let go, so a measure kept for the
-/// life of a workbook stays a few megabytes at most.
-const MEASURED_TEXTS_PER_FONT: usize = 1 << 16;
+/// Widths kept per font before they are let go. A sheet with more distinct
+/// texts than this measures all of them again on every layout, so it covers a
+/// large sheet, at a few tens of megabytes for one that fills it.
+const MEASURED_TEXTS_PER_FONT: usize = 1 << 18;
 
 impl<P: Painter> PainterMeasure<P> {
     pub fn new(painter: P) -> Self {

@@ -1484,8 +1484,8 @@ impl HeadlessWorkbook {
             &state.filtered,
         )?;
         let workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
-        self.workbook = workbook;
         self.remember(before);
         self.filter_row_state.insert(sheet.into(), state);
         self.recalculate_after_edit();

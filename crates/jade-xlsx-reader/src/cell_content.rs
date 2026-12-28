@@ -164,6 +164,22 @@ pub(crate) fn worksheet(xml: &str) -> Result<String> {
 /// [`worksheet`], also saying whether the sheet's rows and cells are in
 /// order — what [`WorksheetSource::is_ordered`] would say of the whole sheet.
 pub(crate) fn worksheet_noting_order(xml: &str) -> Result<(String, bool)> {
+    if let Some(plain) = crate::plain_grid::split(xml) {
+        let (around, ordered) = worksheet_interpreted(&plain.around)?;
+        // A grid the sheet does not own was left out with its element.
+        let Some(at) = around.find(crate::plain_grid::EMPTY) else {
+            return Ok((around, ordered));
+        };
+        let at = at + "<sheetData>".len();
+        return Ok((
+            [&around[..at], &plain.rows, &around[at..]].concat(),
+            ordered,
+        ));
+    }
+    worksheet_interpreted(xml)
+}
+/// [`worksheet_noting_order`] with every element interpreted.
+pub(crate) fn worksheet_interpreted(xml: &str) -> Result<(String, bool)> {
     let (grid, source) = project(xml, "worksheet", false, false, None, false, None)?;
     Ok((grid, source.ordered))
 }
