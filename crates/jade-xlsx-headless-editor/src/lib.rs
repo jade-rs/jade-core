@@ -271,6 +271,9 @@ pub struct HeadlessWorkbook {
     /// a view to lay out again only where they are (see
     /// [`Self::take_typed_changes`]).
     typed_changes: Option<TypedChanges>,
+    /// The formula values the last recalculation on its own replaced, with the
+    /// package it found, for fitting only their rows again.
+    recalculated: Option<(Vec<jade_opc::EntryFingerprint>, TypedReversal)>,
     /// The package as it was when a view last asked for the typed changes,
     /// and so laid itself out.
     laid_out: Option<Vec<jade_opc::EntryFingerprint>>,
@@ -529,6 +532,7 @@ impl HeadlessWorkbook {
                 // The engine's model is not copied; the next typing builds it.
                 calc_session: None,
                 typed_changes: None,
+                recalculated: None,
                 laid_out: None,
                 calculation_time_zone: self.calculation_time_zone.clone(),
                 document: self.document.clone(),
@@ -586,6 +590,7 @@ impl HeadlessWorkbook {
             self.workbook = workbook;
         }
         self.automatic_height_base = None;
+        self.recalculated = None;
         Ok(changed)
     }
 
@@ -598,17 +603,22 @@ impl HeadlessWorkbook {
         base: &[u8],
         options: &jade_xlsx_layout::LayoutOptions,
     ) -> Result<Option<RowHeightUpdates>> {
-        let Some((snapshot, reversal)) = self
+        let print = jade_opc::package_fingerprint(&self.source)?;
+        let typed = self
             .history
             .last()
             .and_then(|snapshot| Some((snapshot, snapshot.typed.as_ref()?)))
-        else {
-            return Ok(None);
+            .filter(|(snapshot, reversal)| reversal.after == print && snapshot.bytes == base)
+            .map(|(_, reversal)| reversal);
+        let reversal = match (typed, &self.recalculated) {
+            (Some(reversal), _) => reversal,
+            (None, Some((before, reversal)))
+                if reversal.after == print && jade_opc::package_fingerprint(base)? == *before =>
+            {
+                reversal
+            }
+            _ => return Ok(None),
         };
-        if snapshot.bytes != base || jade_opc::package_fingerprint(&self.source)? != reversal.after
-        {
-            return Ok(None);
-        }
         let changed = reversal.rows();
         let none = BTreeSet::new();
         let current: Vec<Sheet> = self
@@ -1050,6 +1060,7 @@ impl HeadlessWorkbook {
             ordered_sheets,
             calc_session: None,
             typed_changes: None,
+            recalculated: None,
             laid_out: None,
             calculation_time_zone: time_zone.to_string(),
             document: Default::default(),
@@ -3368,12 +3379,29 @@ impl HeadlessWorkbook {
                 written = jade_xlsx_writer::mark_for_recalculation(&written)?;
             }
             let workbook = if in_place {
+                let before = jade_opc::package_fingerprint(&self.source)?;
+                let mut reversal = TypedReversal {
+                    after: jade_opc::package_fingerprint(&written)?,
+                    cells: Vec::new(),
+                    formulas: Vec::with_capacity(updates.len()),
+                    full_calculation_on_load: self.workbook.full_calculation_on_load,
+                    calculation: (
+                        self.workbook.calculation_mode,
+                        self.workbook.calculate_on_save,
+                    ),
+                    styles: None,
+                };
                 let mut workbook = std::mem::take(&mut self.workbook);
                 for (index, reference, value) in updates {
                     if let Some(cell) = workbook.sheets[index].cell_at_mut(reference) {
-                        cell.value = value;
+                        reversal.formulas.push((
+                            index,
+                            reference,
+                            std::mem::replace(&mut cell.value, value),
+                        ));
                     }
                 }
+                self.recalculated = Some((before, reversal));
                 if withdraw {
                     workbook.full_calculation_on_load = false;
                 }
