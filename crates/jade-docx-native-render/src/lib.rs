@@ -33,6 +33,8 @@
 pub mod document;
 pub mod system_fonts;
 mod tagging;
+#[cfg(windows)]
+mod windows_text;
 pub mod word_hyphen_records;
 pub use document::{
     CaretAffinity, CaretRect, CharacterFormat, FaceSpec, FontFace, NativeDocument, ObjectHit,
@@ -542,6 +544,8 @@ impl CanvasRenderHost for SkiaRenderHost {
         height_px: f64,
     ) -> Option<jade_docx_layout::windows_print::PrintPage> {
         let page = jade_docx_layout::windows_print::PrintPage::new(width_px, height_px)?;
+        #[cfg(windows)]
+        let page = page.with_device_metrics(windows_text::advance);
         Some(
             if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
                 page.for_pdf()

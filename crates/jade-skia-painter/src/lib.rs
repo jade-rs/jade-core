@@ -1666,14 +1666,24 @@ impl SkiaPainter {
             })
             .collect();
         let shaped = rustybuzz::shape(&face, &features, buffer);
+        let paint = self.fill_paint();
+        let in_points = self.record_text_in_points(&paint);
+        let mut font = font;
+        let units = if in_points {
+            // Keep the layout's f64 cluster positions until they have
+            // been converted to the PDF's physical coordinate system.
+            font.set_size(font.size() * 0.75);
+            0.75
+        } else {
+            1.0
+        };
         let scale = font.size() / f32::from(face.units_per_em() as u16);
         let infos = shaped.glyph_infos();
         let positions = shaped.glyph_positions();
-        let paint = self.fill_paint();
-        let baseline_y = self.baseline_y(&font, y);
+        let baseline_y = self.baseline_y(&font, y * units);
         let cluster_x = |byte: usize| -> f32 {
             let at = clusters.partition_point(|(start, _)| *start <= byte);
-            clusters[at.saturating_sub(1)].1 as f32
+            (clusters[at.saturating_sub(1)].1 * units) as f32
         };
         let mut builder = skia_safe::TextBlobBuilder::new();
         let (glyphs, points, utf8, blob_clusters) =
@@ -1701,9 +1711,24 @@ impl SkiaPainter {
             return false;
         };
         self.with_canvas(|canvas| {
+            if in_points {
+                canvas.save();
+                canvas.scale((4.0 / 3.0, 4.0 / 3.0));
+            }
             canvas.draw_text_blob(&blob, (0.0, baseline_y), &paint);
+            if in_points {
+                canvas.restore();
+            }
         });
         true
+    }
+
+    fn record_text_in_points(&self, paint: &Paint) -> bool {
+        self.shared.text_output_dpi.get().is_some()
+            && self.shared.style.borrow().text_baseline == TextBaseline::Alphabetic
+            && paint.style() == skia_safe::paint::Style::Fill
+            && paint.image_filter().is_none()
+            && paint.mask_filter().is_none()
     }
 
     /// PNG bytes of everything painted so far.
@@ -2297,15 +2322,11 @@ impl SkiaPainter {
             return;
         }
 
-        let point_origin = self.shared.text_output_dpi.get().is_some()
+        let point_origin = self.record_text_in_points(paint)
             && text
                 .chars()
                 .next()
-                .is_some_and(|c| c.len_utf8() == text.len())
-            && self.shared.style.borrow().text_baseline == TextBaseline::Alphabetic
-            && paint.style() == skia_safe::paint::Style::Fill
-            && paint.image_filter().is_none()
-            && paint.mask_filter().is_none();
+                .is_some_and(|c| c.len_utf8() == text.len());
         let text = jade_painter::bidi::VisualText::new(text);
         let mut segments = text.iter().flat_map(|run| self.segments(run)).peekable();
         let Some(first) = segments.peek() else {

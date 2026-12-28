@@ -4031,7 +4031,7 @@ pub(crate) fn word_mac_face_lacks_kern_table(font_descriptor: &str) -> bool {
 }
 
 /// Whether a CSS font shorthand asks for a bold and an italic face.
-fn font_descriptor_style(font_descriptor: &str) -> (bool, bool) {
+pub(crate) fn font_descriptor_style(font_descriptor: &str) -> (bool, bool) {
     let mut bold = false;
     let mut italic = false;
     for token in font_descriptor.split_whitespace() {

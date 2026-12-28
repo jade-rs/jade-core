@@ -7256,6 +7256,25 @@ where
                                 align,
                             );
 
+                            let printed =
+                                if !matches!(cell.text_direction, Some(TextDirection::LrTbV)) {
+                                    self.windows_cell_line(
+                                        paragraph,
+                                        line,
+                                        CellLinePlacement {
+                                            start_x: text_x,
+                                            top: line_top,
+                                            height: line_height,
+                                        },
+                                        line_index,
+                                        align,
+                                        x_start + pad_left,
+                                        cell_width - pad_horizontal,
+                                    )
+                                } else {
+                                    None
+                                };
+                            let line = printed.as_ref().unwrap_or(line);
                             if draw_enabled && line_index == 0 && !paragraph.is_continuation {
                                 self.draw_cell_numbering(
                                     paragraph,
@@ -8628,6 +8647,24 @@ where
                         cell_width - pad_horizontal,
                         align,
                     );
+                    let printed = if !matches!(cell.text_direction, Some(TextDirection::LrTbV)) {
+                        self.windows_cell_line(
+                            paragraph,
+                            line,
+                            CellLinePlacement {
+                                start_x: text_x,
+                                top: line_top,
+                                height: line_height,
+                            },
+                            line_index,
+                            align,
+                            x_start + pad_left,
+                            cell_width - pad_horizontal,
+                        )
+                    } else {
+                        None
+                    };
+                    let line = printed.as_ref().unwrap_or(line);
                     if line_index == 0 && !paragraph.is_continuation {
                         self.draw_cell_numbering(
                             paragraph,
@@ -9841,6 +9878,126 @@ where
             y += height;
         }
         self.reset_fill_style_state();
+    }
+
+    /// Keep the cached cell lines in document units. Only the page copy
+    /// knows its absolute origin, including split rows and repeated headings.
+    #[allow(clippy::too_many_arguments)]
+    fn windows_cell_line(
+        &self,
+        paragraph: &CellParagraph,
+        line: &LineLayout,
+        placement: CellLinePlacement,
+        line_index: usize,
+        align: TextAlign,
+        cell_start: f64,
+        content_width: f64,
+    ) -> Option<LineLayout> {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        use jade_docx_layout::windows_print::{
+            PrintAlignment, PrintGlyph, PrintLine, PrintSpacing,
+        };
+        if word_layout_platform() != WordLayoutPlatform::Windows
+            || line.glyphs.is_empty()
+            || line.hyphen.is_some()
+            || line.text.contains('\t')
+            || !line.text_alignment_shifts.is_empty()
+        {
+            return None;
+        }
+        let page = self
+            .host
+            .windows_print_page(self.page_width, self.page_height)?
+            .in_column(cell_start, 0.0);
+        let ascent = line.word_baseline_offset?;
+        let spans = line.styled_spans(&paragraph.styled_runs);
+        let mut styles = Vec::with_capacity(spans.len());
+        for span in &spans {
+            let range = span.run_index.and_then(|i| paragraph.styled_runs.get(i));
+            if range.is_some_and(|run| run.inline_object.is_some()) {
+                return None;
+            }
+            let props = range.and_then(|run| run.properties.as_ref());
+            let style = props.map_or_else(default_table_run_style, |props| {
+                resolve_run_style_for_wrap(Some(props), None)
+            });
+            if style.text_scale_x != 1.0
+                || props.is_some_and(|p| {
+                    p.fit_text.is_some()
+                        || p.east_asian_layout
+                            .as_ref()
+                            .is_some_and(|layout| layout.combine)
+                })
+            {
+                return None;
+            }
+            styles.push(style);
+        }
+        let mut glyphs = Vec::with_capacity(line.glyphs.len());
+        let mut previous = None;
+        for glyph in &line.glyphs {
+            let text = paragraph.text.get(glyph.start..glyph.end)?;
+            let i = spans.partition_point(|span| span.end <= glyph.start);
+            let style = styles.get(i)?;
+            let slot = style.font_slot_for_grapheme(text, classify_script(text));
+            let descriptor = style.descriptor_for_slot(slot);
+            glyphs.push(PrintGlyph {
+                text,
+                offset_px: glyph.x,
+                descriptor,
+                starts_run: previous != Some((i, descriptor)),
+                spacing: PrintSpacing::ungridded(
+                    style.letter_spacing_px,
+                    style.joins_characters,
+                    style.enable_pair_kerning,
+                ),
+            });
+            previous = Some((i, descriptor));
+        }
+        let left = cell_start + line.left_inset;
+        let available = content_width - line.left_inset - line.right_inset;
+        let alignment = match align {
+            // The wrapper can already position the first glyph at a decimal
+            // stop, even when there is no explicit tab in the text.
+            _ if line.glyphs.first()?.x.abs() > 1e-5 => PrintAlignment::Start,
+            TextAlign::Left => PrintAlignment::Start,
+            TextAlign::Center => PrintAlignment::Center { left, available },
+            TextAlign::Right => PrintAlignment::Right { left, available },
+        };
+        let last = line.glyphs.last()?;
+        let end = last.x + last.width;
+        let origins = page.glyph_origins(placement.start_x, end, alignment, glyphs.into_iter())?;
+        let mut printed = line.clone();
+        for (i, glyph) in printed.glyphs.iter_mut().enumerate() {
+            glyph.x = origins[i] - placement.start_x;
+            glyph.width = (origins
+                .get(i + 1)
+                .copied()
+                .unwrap_or(placement.start_x + end)
+                - origins[i])
+                .max(0.0);
+        }
+        printed.word_baseline_offset = Some(
+            page.baseline(PrintLine {
+                top_px: placement.top,
+                height_px: placement.height,
+                ascent_px: ascent,
+                descent_px: placement.height - ascent,
+                before_px: if line_index == 0 {
+                    paragraph.spacing_before
+                } else {
+                    0.0
+                },
+                after_px: if line_index + 1 == paragraph.lines.len() {
+                    paragraph.spacing_after
+                } else {
+                    0.0
+                },
+                exact: paragraph.exact_line_spacing,
+                ..Default::default()
+            }) - placement.top,
+        );
+        Some(printed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19061,18 +19218,13 @@ fn normalize_border_style(style: Option<&String>) -> String {
         .unwrap_or_else(|| "single".to_string())
 }
 
-/// The width a visible border reserves. Word for Mac 16.118 draws a single
-/// border with `w:sz="0"` as a hairline that takes no room: 18pt rows with 5pt
-/// margins are 28pt apart.
+/// A single border with `w:sz="0"` is a hairline. Word for Windows and
+/// Mac both reserve no space for it. An absent width still uses the default.
 fn authored_border_width_px(kind: BorderKind, width_px: Option<f64>) -> f64 {
-    use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
     width_px
         .filter(|width| {
             width.is_finite()
-                && (*width > 0.0
-                    || (*width == 0.0
-                        && matches!(kind, BorderKind::Single)
-                        && word_layout_platform() == WordLayoutPlatform::Mac))
+                && (*width > 0.0 || (*width == 0.0 && matches!(kind, BorderKind::Single)))
         })
         .unwrap_or(1.0)
 }
@@ -19185,9 +19337,19 @@ fn resolve_cell_padding(
     default_y: f64,
 ) -> CellPadding {
     let pick = |side: fn(&TableCellMargins) -> Option<f32>, default: f64| -> f64 {
-        resolve_cell_margin_edge_points(cell_margins, row_margins, table_margins, side)
-            .map(points_to_px)
-            .unwrap_or(default)
+        let padding =
+            resolve_cell_margin_edge_points(cell_margins, row_margins, table_margins, side)
+                .map(points_to_px)
+                .unwrap_or(default);
+        // Row heights accumulate both margins independently. A repeated
+        // fractional margin must land on Word's point grid before addition.
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            jade_docx_layout::windows_print::vertical_advance_px(padding)
+        } else {
+            padding
+        }
     };
     let horizontal = |margins: &TableCellMargins, physical_left: bool| {
         if physical_left {

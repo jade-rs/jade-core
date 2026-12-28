@@ -5392,7 +5392,47 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             paragraph_style,
         )
     };
-    let kerning_adjustment = if let Some(adjustment) = punctuation_adjustment {
+    // A plain run keeps full kana cells even with w:kern. When Word
+    // shapes the run for ligatures, the same switch also admits the
+    // Japanese face's GPOS kern pairs. Measure just the delta, so neither
+    // the host's cell width nor its punctuation policy leaks into layout.
+    let kana_pair = !measured_width_is_oracle
+        && style.joins_characters
+        && script == ScriptCategory::EastAsia
+        && state.prev_font_descriptor_hash == Some(font_descriptor_hash)
+        && crate::line_metrics::word_monospace_cell_em(grapheme) == Some(1.0)
+        && state
+            .prev_grapheme
+            .as_deref()
+            .is_some_and(|s| crate::line_metrics::word_monospace_cell_em(s) == Some(1.0))
+        && paragraph_style
+            .is_some_and(|p| p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows)
+        && crate::line_metrics::split_font_descriptor(font_descriptor).is_some_and(
+            |(_, family)| {
+                matches!(
+                    family.trim_matches(['\'', '"']),
+                    "Yu Mincho" | "游明朝" | "YuMincho" | "游明朝体"
+                )
+            },
+        );
+    let kerning_adjustment = if kana_pair
+        && (!style.enable_pair_kerning
+            || !is_full_width_kana(grapheme)
+            || !state
+                .prev_grapheme
+                .as_deref()
+                .is_some_and(|s| is_full_width_kana(s) || s == "ー")
+            || paragraph_style.is_some_and(|p| p.east_asian_rules.ignores_gpos_kerning))
+    {
+        0.0
+    } else if kana_pair {
+        let previous = state.prev_grapheme.as_deref().unwrap_or_default();
+        let pair = format!("{previous}{grapheme}");
+        let with_kern = font_descriptor.replacen("ot:", "ot:kern,", 1);
+        let delta =
+            ctx.measure_text(&pair, &with_kern)? - ctx.measure_text(&pair, font_descriptor)?;
+        delta * style.text_scale_x.max(0.01)
+    } else if let Some(adjustment) = punctuation_adjustment {
         windows_times_space_kerning_adjustment(
             adjustment * style.text_scale_x.max(0.01),
             paragraph_style,

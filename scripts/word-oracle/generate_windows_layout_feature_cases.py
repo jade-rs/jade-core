@@ -1260,6 +1260,247 @@ def consecutive_page_break_cases():
             yield f'{key}-{gap}', package(previous + middle + para('End'), end, settings=settings)
 
 
+def print_indent_cases():
+    props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+             '<w:sz w:val="22"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    for left in (1134, 1418, 1474, 1701, 1440, 567, 870, 1545):
+        end = section(size='<w:pgSz w:w="11906" w:h="16838"/>',
+                      margins=f'<w:pgMar w:top="1418" w:right="1418" w:bottom="1418" w:left="{left}" '
+                              'w:header="851" w:footer="992" w:gutter="0"/>')
+        for kind in ('one', 'two', 'hang', 'first', 'center', 'right'):
+            rows = []
+            for indent in (0, 1, 20, 28, 76, 81, 118, 120, 135, 150, 170, 200, 210, 211, 220, 230, 240, 260, 286, 315, 347, 394, 400, 425, 470, 650, 842, 910):
+                alignment = kind if kind in ('center', 'right') else 'left'
+                spec = {
+                    'two': f'w:left="{indent}" w:firstLine="211"',
+                    'first': f'w:firstLine="{indent}"',
+                    'hang': f'w:left="480" w:hanging="{indent}"',
+                }.get(kind, f'w:left="{indent}"')
+                ppr = (f'<w:spacing w:line="400" w:lineRule="exact"/><w:ind {spec}/>'
+                       f'<w:jc w:val="{alignment}"/><w:rPr>{props}</w:rPr>')
+                rows.append(para(run('印刷位置', props), ppr))
+            yield f'{kind}-{left}', package(''.join(rows), end)
+
+
+def fragment_print_cases():
+    for size in (21, 22, 24):
+        for pitch in (-4251, 0):
+            for kind in ('plain', 'split', 'color', 'underline', 'size', 'latin', 'space', 'change'):
+                rows = []
+                props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                middle = {
+                    'color': props + '<w:color w:val="314ADE"/>',
+                    'underline': props + '<w:u w:val="single"/>',
+                    'size': props.replace(f'"{size}"', '"26"'),
+                    'change': props.replace('ＭＳ 明朝', 'ＭＳ ゴシック'),
+                }.get(kind, props)
+                ppr = ('<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+                       '<w:spacing w:line="360" w:lineRule="exact"/>' + f'<w:rPr>{props}</w:rPr>')
+                for count in (1, 2, 5):
+                    for length in range(1, 8):
+                        a, b, c = '春'*length, {'latin': '3', 'space': ' '}.get(kind, '夏')*count, '秋冬東西南北'
+                        content = run(a + b + c, props) if kind == 'plain' else (
+                            run(a, props) + run(b, middle) + run(c, props))
+                        rows.append(para(content, ppr))
+                end = section(f'<w:docGrid w:type="linesAndChars" w:linePitch="320" w:charSpace="{pitch}"/>')
+                yield f'{kind}-{size}-{pitch+5000}', package(''.join(rows), end)
+
+
+def print_space_cases():
+    for tag, latin, family in [('ms', 'ＭＳ 明朝', 'ＭＳ 明朝'), ('times', 'Times New Roman', 'ＭＳ 明朝'),
+                                ('yu', '游明朝', '游明朝'), ('gothic', 'Arial', 'ＭＳ ゴシック')]:
+        for size in (18, 21, 22, 24):
+            props = (f'<w:rFonts w:ascii="{latin}" w:hAnsi="{latin}" w:eastAsia="{family}"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            ppr = ('<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+                   '<w:spacing w:line="360" w:lineRule="exact"/>' + f'<w:rPr>{props}</w:rPr>')
+            for label, space in [('wide', '　'), ('thin', ' '), ('both', ' 　')]:
+                rows = []
+                for count in (1, 2, 4):
+                    for length in range(7):
+                        rows.append(para(run('春'*length + space*count + '夏秋冬東西南北', props), ppr))
+                yield f'{tag}-{size}-{label}', package(''.join(rows))
+
+
+def print_kana_kerning_cases():
+    for name, family in [('yu', '游明朝'), ('yg', '游ゴシック'), ('ms', 'ＭＳ 明朝')]:
+        for size in (18, 21, 22, 24, 26, 32):
+            for enabled in (False, True):
+                props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}" w:hint="eastAsia"/>'
+                         f'<w:kern w:val="{2 if enabled else 0}"/><w:sz w:val="{size}"/>'
+                         '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                ppr = ('<w:spacing w:line="480" w:lineRule="exact"/>' + f'<w:rPr>{props}</w:rPr>')
+                rows = []
+                for text in ('グマグマグマグマ', 'プログラミングマニュアル', 'キャラクターデザイン', 'アイウエオカキクケコ',
+                             'メッセージカード', 'クリスマスツリー', 'フォントサイズ', 'チームワーク',
+                             'かなとカナの文字間隔', '印刷テスト', '「あいうえお」の行', 'アーキテクチャ'):
+                    rows.append(para(run(text, props), ppr))
+                yield f'{name}-{size}-{int(enabled)}', package(''.join(rows))
+
+
+def print_constant_width_cases():
+    for tag, text in [('full', '印刷'), ('half', 'AB'), ('quarter', '..')]:
+        face = 'Times New Roman' if tag == 'quarter' else 'ＭＳ 明朝'
+        for start in range(4, 84, 10):
+            rows = []
+            for size in range(start, start + 10):
+                props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="ＭＳ 明朝"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                ppr = (f'<w:spacing w:line="1000" w:lineRule="exact"/><w:rPr>{props}</w:rPr>')
+                rows.append(para(run(text, props), ppr))
+            yield f'{tag}-{start}', package(''.join(rows))
+
+
+def print_kana_feature_cases():
+    for name, family in [('yu', '游明朝')]:
+        for size in (21, 22, 24):
+            for mask in range(16):
+                enabled = mask & 1
+                props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}" w:hint="eastAsia"/>'
+                         f'<w:kern w:val="{2 if enabled else 0}"/><w:sz w:val="{size}"/>'
+                         '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                if mask & 2:
+                    props += ('<w14:ligatures xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+                              ' w14:val="standardContextual"/>')
+                settings = ('<w:compat>' + ('<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>' if mask & 4 else '')
+                            + '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+                            + ('<w:compatSetting w:name="enableOpenTypeFeatures" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>' if mask & 8 else '')
+                            + '</w:compat>')
+                ppr = ('<w:spacing w:line="480" w:lineRule="exact"/>' + f'<w:rPr>{props}</w:rPr>')
+                rows = []
+                for text in ('グマグマグマグマ', 'プログラミングマニュアル', 'キャラクターデザイン', 'アイウエオカキクケコ',
+                             'メッセージカード', 'クリスマスツリー', 'フォントサイズ', 'チームワーク',
+                             'かなとカナの文字間隔', '印刷テスト', '「あいうえお」の行', 'アーキテクチャ'):
+                    rows.append(para(run(text, props), ppr))
+                yield f'{name}-{size}-{mask}', package(''.join(rows), settings=settings)
+
+
+def print_numbered_spacing_cases():
+    numbering = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+    for name, face in [('cam', 'Cambria'), ('arial', 'Arial'), ('times', 'Times New Roman'), ('cal', 'Calibri')]:
+        def properties(size):
+            return (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                    f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+        body_style = properties(22)
+        for nsize in (18, 22, 28):
+            nums = ('<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                    '<w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1)"/>'
+                    '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="720"/></w:pPr>'
+                    f'<w:rPr>{properties(nsize)}</w:rPr></w:lvl></w:abstractNum>'
+                    '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+            for line in (180, 220, 222, 240, 259):
+                rows = []
+                for count in (1, 3, 5, 2):
+                    ppr = (numbering + f'<w:spacing w:after="90" w:line="{line}" w:lineRule="auto"/>'
+                           f'<w:ind w:left="720" w:hanging="720"/><w:rPr>{body_style}</w:rPr>')
+                    text = '<w:br/>'.join(f'<w:t>Numbered item {i+1}</w:t>' for i in range(count))
+                    rows.append(para(f'<w:r><w:rPr>{body_style}</w:rPr>{text}</w:r>', ppr))
+                rows.append(para(run('End', body_style), f'<w:rPr>{body_style}</w:rPr>'))
+                yield f'{name}-{nsize}-{line}', package(''.join(rows), numbering=nums)
+
+
+def print_spacing_after_cases():
+    for name, family in [('cam', 'Cambria'), ('arial', 'Arial'), ('ms', 'ＭＳ 明朝'), ('yu', '游明朝')]:
+        for size in (21, 22):
+            props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                     f'<w:sz w:val="{size}"/>')
+            text = '本文の例' if name in ('ms', 'yu') else 'Test case'
+            for rule, pitch in (('auto', 180), ('auto', 220), ('auto', 240), ('auto', 259), ('exact', 360), ('atLeast', 360)):
+                body = []
+                for after in (90, 90, 36, 0, 100, 60, 32, 54, 44, 86, 102, 20, 24, 1, 6, 54, 130, 115, 60, 0):
+                    ppr = (f'<w:spacing w:after="{after}" w:line="{pitch}" w:lineRule="{rule}"/>'
+                           f'<w:rPr>{props}</w:rPr>')
+                    body.append(para(run(text, props), ppr))
+                yield f'{name}-{size}-{rule.lower()}-{pitch}', package(''.join(body))
+
+
+def table_hairline_cases():
+    props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+             '<w:sz w:val="21"/><w:lang w:eastAsia="ja-JP"/>')
+    for source in ('cell', 'table'):
+        for size in (0, 4, 8):
+            for rule, pitch in (('auto', 240), ('exact', 360)):
+                for margin in (0, 100, 135):
+                    ppr = (f'<w:spacing w:line="{pitch}" w:lineRule="{rule}"/>'
+                           f'<w:rPr>{props}</w:rPr>')
+                    edges = ('top', 'left', 'bottom', 'right')
+                    def borders(tag, names):
+                        values = ''.join(f'<w:{name} w:val="single" w:sz="{size}" w:color="auto"/>' for name in names)
+                        return f'<w:{tag}>{values}</w:{tag}>'
+                    frame = borders('tblBorders', edges + ('insideH', 'insideV')) if source == 'table' else ''
+                    local = borders('tcBorders', edges) if source == 'cell' else ''
+                    pad = ''.join(f'<w:{edge} w:w="{margin}" w:type="dxa"/>' for edge in edges)
+                    table = (f'<w:tbl><w:tblPr><w:tblW w:w="7000" w:type="dxa"/>{frame}'
+                             f'<w:tblLayout w:type="fixed"/><w:tblCellMar>{pad}</w:tblCellMar></w:tblPr>'
+                             '<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="4000"/></w:tblGrid>')
+                    for index in range(6):
+                        table += '<w:tr>'
+                        for width, text in ((3000, '見出し'), (4000, '複数行の例')):
+                            content = para(run(text, props), ppr) * (1 + int(width == 4000 and index % 2 == 1))
+                            table += (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>{local}</w:tcPr>'
+                                      f'{content}</w:tc>')
+                        table += '</w:tr>'
+                    table += '</w:tbl>'
+                    body = para(run('表の前', props), ppr) + table + para(run('表の後', props), ppr)
+                    yield f'{source}-{size}-{rule}-{margin}', package(body)
+
+
+def cell_position_cases():
+    for key, face, size, text in (
+        ('ms', 'ＭＳ 明朝', 21, '文字を配置'),
+        ('yu', '游明朝', 25, '印刷例かな'),
+        ('arial', 'Arial', 24, 'Tapestry 1'),
+        ('times', 'Times New Roman', 21, 'Venture 2'),
+    ):
+        props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                 f'<w:sz w:val="{size}"/><w:lang w:eastAsia="ja-JP"/>')
+        for rule, pitch in (('auto', 240), ('exact', 347)):
+            for widths in ((3000, 4200), (3127, 4073)):
+                for pad in (0, 108, 135):
+                    spacing = (f'<w:spacing w:line="{pitch}" w:lineRule="{rule}"/>'
+                               f'<w:rPr>{props}</w:rPr>')
+                    grid = ''.join(f'<w:gridCol w:w="{width}"/>' for width in widths)
+                    edges = ''.join(f'<w:{edge} w:w="{pad}" w:type="dxa"/>' for edge in ('top', 'left', 'bottom', 'right'))
+                    table = ('<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/>'
+                             f'<w:tblLayout w:type="fixed"/><w:tblCellMar>{edges}</w:tblCellMar></w:tblPr>'
+                             f'<w:tblGrid>{grid}</w:tblGrid>')
+                    for align in ('left', 'center', 'right') * 2:
+                        ppr = f'<w:jc w:val="{align}"/>' + spacing
+                        table += '<w:tr>'
+                        for width, content in zip(widths, (run(text, props), run(text, props) + run(text, props + '<w:color w:val="226699"/>'))):
+                            table += (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                                      f'{para(content, ppr)}</w:tc>')
+                        table += '</w:tr>'
+                    body = para(run(text, props), spacing) + table + '</w:tbl>' + para(run(text, props), spacing)
+                    yield f'{key}-{rule}-{widths[0]}-{pad}', package(body)
+
+
+def cell_rounding_cases():
+    face = 'ＭＳ 明朝'
+    props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+             '<w:sz w:val="21"/><w:lang w:eastAsia="ja-JP"/>')
+    for pitch in (325, 327, 333, 345, 346, 347, 349, 353, 357, 361, 365, 371):
+        for pad in (0, 79, 108, 135):
+            widths = (3127, 4073)
+            spacing = (f'<w:spacing w:line="{pitch}" w:lineRule="exact"/>'
+                       f'<w:rPr>{props}</w:rPr>')
+            grid = ''.join(f'<w:gridCol w:w="{width}"/>' for width in widths)
+            edges = ''.join(f'<w:{edge} w:w="{pad}" w:type="dxa"/>' for edge in ('top', 'left', 'bottom', 'right'))
+            table = ('<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/>'
+                     f'<w:tblLayout w:type="fixed"/><w:tblCellMar>{edges}</w:tblCellMar></w:tblPr>'
+                     f'<w:tblGrid>{grid}</w:tblGrid>')
+            for index in range(18):
+                table += '<w:tr>'
+                for width, align in zip(widths, ('right', 'center')):
+                    paragraph = para(run('文字' * (1 + index % 3), props), f'<w:jc w:val="{align}"/>' + spacing)
+                    table += (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                              f'{paragraph}</w:tc>')
+                table += '</w:tr>'
+            body = para(run('前', props), spacing) + table + '</w:tbl>' + para(run('後', props), spacing)
+            yield f'pitch-{pitch}-{pad}', package(body)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -1505,6 +1746,17 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-cell-margins': ('print-cell-margins-', cell_rounding_cases),
+    'feature-print-cell-alignment': ('print-cell-alignment-', cell_position_cases),
+    'feature-print-table-hairlines': ('print-table-hairlines-', table_hairline_cases),
+    'feature-print-space-after': ('print-space-after-', print_spacing_after_cases),
+    'feature-print-numbered-spacing': ('print-numbered-spacing-', print_numbered_spacing_cases),
+    'feature-print-kana-features': ('print-kana-features-', print_kana_feature_cases),
+    'feature-print-uniform-width': ('print-uniform-width-', print_constant_width_cases),
+    'feature-print-kana-kerning': ('print-kana-kerning-', print_kana_kerning_cases),
+    'feature-print-spaces': ('print-spaces-', print_space_cases),
+    'feature-print-run-changes': ('print-run-changes-', fragment_print_cases),
+    'feature-print-indents': ('print-indents-', print_indent_cases),
     'feature-consecutive-page-marks': ('consecutive-page-marks-', consecutive_page_break_cases),
     'feature-paragraph-break-mark': ('paragraph-break-mark-', paragraph_page_break_mark_cases),
     'feature-table-break-mark': ('table-break-mark-', table_page_break_mark_cases),

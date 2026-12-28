@@ -709,11 +709,18 @@ fn paragraph_spacing_px(
     line_height_points: f32,
     grid_pitch_pt: Option<f32>,
 ) -> f64 {
-    match amount {
+    let pixels = match amount {
         ParagraphSpacingAmount::Points(points) => points_to_px(points),
         ParagraphSpacingAmount::Lines(lines) => {
             points_to_px(paragraph_spacing_line_unit_pt(line_height_points, grid_pitch_pt) * lines)
         }
+    };
+    if crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows
+    {
+        crate::windows_print::vertical_advance_px(pixels)
+    } else {
+        pixels
     }
 }
 
