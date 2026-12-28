@@ -1689,6 +1689,95 @@ def grid_punctuation_cases():
                         yield f'{family}-{size}-k{kern}-{key}-{control.lower()}', package(body,final,settings=opts)
 
 
+def hanging_spacing_cases():
+    for size in (20,21,24):
+        props = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/>'
+                 f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        for count in (12,28,38):
+            for mode in (11,14,15):
+                for rule in ('current','word97'):
+                    flag = '<w:useWord97LineBreakRules/>' if rule == 'word97' else ''
+                    opts = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                            f'<w:compat>{flag}<w:useFELayout/>'
+                            f'<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                    body = ''
+                    for more in (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,19,20,22,24,26,28,30,32,35,40,52,66,75,88,91,98,99,100,101,102):
+                        right = 9360 - size*10*count + more
+                        ppr = (f'<w:ind w:right="{right}"/><w:spacing w:line="264" w:lineRule="exact"/>'
+                               f'<w:jc w:val="both"/><w:rPr>{props}</w:rPr>')
+                        text = '見本' + '文'*(count-3) + '。'
+                        body += para(run(text,props),ppr)
+                    yield f's{size}-n{count}-m{mode}-{rule}', package(body,settings=opts)
+
+
+def inline_leading_cases():
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    group_ns = 'http://schemas.microsoft.com/office/word/2010/wordprocessingGroup'
+    def graphic(i, height, kind, props):
+        width = 1524000
+        def child(x):
+            return ('<wps:wsp><wps:cNvSpPr/><wps:spPr>'
+                    f'<a:xfrm><a:off x="{x}" y="0"/><a:ext cx="{width//2}" cy="{height}"/></a:xfrm>'
+                    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+                    '<a:solidFill><a:srgbClr val="3B6E98"/></a:solidFill>'
+                    '<a:ln><a:noFill/></a:ln></wps:spPr><wps:bodyPr/></wps:wsp>')
+        part = child(0)
+        ns = SHAPE_NS
+        if kind == 'group':
+            ns = group_ns
+            part = ('<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm>'
+                    f'<a:off x="0" y="0"/><a:ext cx="{width}" cy="{height}"/>'
+                    f'<a:chOff x="0" y="0"/><a:chExt cx="{width}" cy="{height}"/></a:xfrm>'
+                    f'</wpg:grpSpPr>{part}{child(width//2)}</wpg:wgp>')
+        return (f'<w:r><w:rPr>{props}</w:rPr><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}" xmlns:wpg="{group_ns}">'
+                '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+                f'<wp:extent cx="{width if kind == "group" else width//2}" cy="{height}"/>'
+                '<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+                f'<wp:docPr id="{i}" name="Box {i}"/><wp:cNvGraphicFramePr/>'
+                '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                f'<a:graphicData uri="{ns}">{part}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>')
+    for kind in ('single','group'):
+        for family in ('Calibri','Arial','Times New Roman'):
+            for mixed in ('alone','space','text'):
+                for setsize in (False,True):
+                    props = f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}"/><w:sz w:val="22"/>'
+                    body = ''
+                    for i,(spacing,cy) in enumerate(((240,512445),(259,512445),(276,512445),(360,512445),
+                                                     (259,1120140),(259,120015),(259,55330),(240,55330)),1):
+                        mark = '<w:rPr>' + props + '</w:rPr>' if setsize else ''
+                        ppr = f'<w:spacing w:after="0" w:line="{spacing}" w:lineRule="auto"/>{mark}'
+                        obj = graphic(i,cy,kind,props)
+                        if mixed!='alone':
+                            obj += run('Side' if mixed=='text' else ' ',props)
+                        body += para(obj,ppr)
+                        body += para(run('Next text '+str(i),props),'<w:spacing w:after="0" w:line="240" w:lineRule="auto"/>'+mark)
+                    opts = ('<w:compat><w:useFELayout/>'
+                            '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                    yield f'{kind}-{family.split()[0].lower()}-{mixed}-{int(setsize)}',package(body,settings=opts)
+
+
+def overflow_spacing_cases():
+    for size in (20,21,24):
+        props = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/>'
+                 f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        for count in (12,28,38):
+            for mode in (11,15):
+                for rule in ('current','word97'):
+                    flag = '<w:useWord97LineBreakRules/>' if rule == 'word97' else ''
+                    opts = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                            f'<w:compat>{flag}<w:useFELayout/>'
+                            f'<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                    body = ''
+                    for more in (100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,119,120,121,124,125,130,140,150,160,170,175,180,185,190,195,197,198,199,200,201):
+                        right = 9360 - size*10*count + more
+                        ppr = (f'<w:ind w:right="{right}"/><w:spacing w:line="264" w:lineRule="exact"/>'
+                               f'<w:jc w:val="both"/><w:rPr>{props}</w:rPr>')
+                        text = '見本' + '文'*(count-3) + '。'
+                        body += para(run(text,props),ppr)
+                    yield f's{size}-n{count}-m{mode}-{rule}', package(body,settings=opts)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -1934,6 +2023,9 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-overflow-spacing': ('print-overflow-spacing-', overflow_spacing_cases),
+    'feature-print-inline-leading': ('print-inline-leading-', inline_leading_cases),
+    'feature-print-hanging-spacing': ('print-hanging-spacing-', hanging_spacing_cases),
     'feature-print-grid-pairs': ('print-grid-pairs-', grid_punctuation_cases),
     'feature-print-field-spacing': ('print-field-spacing-', field_autospace_cases),
     'feature-print-balanced-numbers': ('print-balanced-numbers-', balanced_number_spacing_cases),

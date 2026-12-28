@@ -243,6 +243,7 @@ impl PrintSpacing {
 pub enum PrintAlignment {
     Start,
     Justified { right: f64 },
+    TerminalStop { right: f64, legacy: bool },
     Center { left: f64, available: f64 },
     Right { left: f64, available: f64 },
 }
@@ -799,6 +800,14 @@ impl PrintPage {
                 return None;
             }
         }
+        let fitted_end = if let PrintAlignment::TerminalStop { right, legacy } = alignment {
+            fit_terminal_blank(&mut advances, right - start_px - first.offset_px, legacy)
+        } else {
+            None
+        };
+        if fitted_end.is_some() {
+            changed = 0;
+        }
         if changed > 0 {
             // A uniform pitch belongs to the character grid. On a fitted
             // line, return the rounding remainder to the modified gaps so
@@ -839,6 +848,17 @@ impl PrintPage {
         }
         let mut result = Vec::with_capacity(advances.len());
         let end = place_glyphs(&advances, anchor, |dot| result.push(dot));
+        if let Some((target, hanging)) = fitted_end {
+            // The measure ends at the stop's origin when it hangs fully.
+            // Share any remaining printer dots among the final advances,
+            // including the stop's, starting from the right.
+            let measured = if hanging { *result.last()? } else { end };
+            let error = anchor + target - measured;
+            let count = (error.abs() as usize).min(result.len());
+            for (i, x) in result.iter_mut().rev().take(count).enumerate() {
+                *x += (count - i - 1) as f64 * error.signum();
+            }
+        }
         if let PrintAlignment::Center { left, available }
         | PrintAlignment::Right { left, available } = alignment
         {
@@ -924,6 +944,83 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32) {
     }
 }
 
+/// On a line of equal full-width cells Word fits a hanging terminal
+/// mark in two steps. A stop uses its half cell first. In older layout
+/// modes the unused printer dots are handed out from the right, even
+/// on a ragged line. In 2013 layout the expansion has continuous pitch.
+/// A further overflow hangs the entire stop with either layout.
+fn fit_terminal_blank(
+    advances: &mut [Advance],
+    width_px: f64,
+    legacy: bool,
+) -> Option<(f64, bool)> {
+    let last = advances.last()?;
+    let count = advances.len();
+    let cell = last.design;
+    let half = cell * 0.5;
+    let available = position_units(width_px) * 25.0 / (3.0 * UNITS_PER_PT);
+    let overflow = cell * count as f64 - available * DESIGN_SCALE;
+    if count < 2
+        || !width_px.is_finite()
+        || overflow < -0.001
+        || overflow > cell + 0.001
+        || advances.iter().any(|a| {
+            a.pdf_width != 1000.0 || a.leading_dots != 0.0 || (a.design - cell).abs() > 1e-5
+        })
+    {
+        return None;
+    }
+    let edge = available.round();
+    if overflow <= 0.001 {
+        return Some((edge, false));
+    }
+    let full = overflow > half + 0.001;
+    // If an inner blank contracts, its position and the amount of
+    // compression come from the completed line.
+    if full && advances.iter().any(|a| a.gap < -0.001) {
+        return None;
+    }
+    let stop = &mut advances[count - 1];
+    stop.design = half;
+    stop.device -= (half / DESIGN_SCALE).round();
+    if legacy && !full {
+        let used = place_glyphs(advances, 0.0, |_| {});
+        let extra = (edge - used).max(0.0) as usize;
+        let share = extra / count;
+        let remainder = extra % count;
+        for (i, advance) in advances.iter_mut().enumerate() {
+            let add = (share + usize::from(i >= count - remainder)) as f64;
+            advance.design += add;
+            advance.device += add;
+        }
+    } else {
+        let slack = (if full { cell } else { half }) - overflow;
+        // A whole hanging mark is outside the measure. Word divides the
+        // spare point-grid units among the other cells. In the older
+        // algorithm the first gaps receive the remainder. In 2013 it
+        // carries forward to the next gap.
+        let unit = DESIGN_SCALE * 25.0 / (3.0 * UNITS_PER_PT);
+        let extra = (slack / unit).round().max(0.0) as usize;
+        let gaps = count - 1;
+        let mut carry = 0;
+        for (i, a) in advances[..gaps].iter_mut().enumerate() {
+            let gap = if !full {
+                slack / gaps as f64
+            } else if legacy {
+                (extra / gaps + usize::from(i < extra % gaps)) as f64 * unit
+            } else {
+                carry += extra;
+                let units = carry / gaps;
+                carry %= gaps;
+                units as f64 * unit
+            };
+            a.design += gap;
+            a.device += (gap / DESIGN_SCALE).round();
+        }
+    }
+    Some((edge, full))
+}
+
 fn place_glyphs(mut advances: &[Advance], mut anchor: f64, mut emit: impl FnMut(f64)) -> f64 {
     while let Some(first) = advances.first() {
         let mut width = first.design;
@@ -978,6 +1075,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 88, 176, 263, 351, 438, 526, 613, 701, 788, 876, 963, 1051]
         );
+    }
+
+    #[test]
+    fn hanging_stop_allocates_the_remainder_in_the_compatibility_mode_order() {
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        for (size, count, overhang, legacy, index, expected) in [
+            (10.0, 12, 14, true, 11, 949),
+            (10.0, 12, 14, false, 11, 952),
+            (10.5, 28, 110, true, 20, 1781),
+            (10.5, 28, 110, false, 20, 1782),
+            (12.0, 38, 121, false, 36, 3647),
+            (12.0, 38, 121, false, 37, 3749),
+        ] {
+            let descriptor = format!("{size:.2}pt 'MS Mincho', serif");
+            let cell = size / 0.75;
+            let width = cell * f64::from(count);
+            let right = 96.0 + width - f64::from(overhang) / 15.0;
+            let x = page
+                .glyph_origins(
+                    96.0,
+                    width,
+                    PrintAlignment::TerminalStop { right, legacy },
+                    (0..count).map(|i| PrintGlyph {
+                        spacing: PrintSpacing::default(),
+                        text: if i + 1 == count { "。" } else { "文" },
+                        offset_px: cell * f64::from(i),
+                        descriptor: &descriptor,
+                        starts_run: i == 0,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((x[index] * DOTS_PER_PX).round() as i32 - 600, expected);
+        }
     }
 
     #[test]

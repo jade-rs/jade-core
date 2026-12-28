@@ -5641,8 +5641,6 @@ fn effect_extent(layout: &RunImageLayout) -> Option<jade_docx_reader::document::
         .map(|extent| extent.clamped())
 }
 
-/// An inline picture's effect insets `(left, top, right, bottom)`: its
-/// `wp:effectExtent` (ECMA-376 Part 1 §20.4.2.6), each edge at least 0.
 fn uses_word_raster_alignment(image: &RunImage) -> bool {
     image.data_uri.is_some()
         && image.shape_group.is_none()
@@ -5651,6 +5649,20 @@ fn uses_word_raster_alignment(image: &RunImage) -> bool {
         && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
 }
 
+// Vector shapes and groups have the same baseline as a picture. Their
+// run controls the extra leading of the line even on an otherwise empty
+// paragraph. Preserve the established path for raster images and OLE.
+fn uses_word_shape_alignment(image: &RunImage) -> bool {
+    (image.shape_group.is_some() || (image.relationship_id.is_none() && image.data_uri.is_none()))
+        && image.ole_relationship_id.is_none()
+        && image.chart.is_none()
+        && !has_ink_strokes(image)
+        && image.layout.rotation_deg.unwrap_or(0.0) == 0.0
+        && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
+}
+
+/// An inline picture's effect insets `(left, top, right, bottom)`: its
+/// `wp:effectExtent` (ECMA-376 Part 1 §20.4.2.6), each edge at least 0.
 fn inline_picture_insets(image: &RunImage) -> (f64, f64, f64, f64) {
     effect_extent(&image.layout).map_or((0.0, 0.0, 0.0, 0.0), |extent| {
         (extent.left, extent.top, extent.right, extent.bottom)
@@ -28513,7 +28525,25 @@ where
                 });
                 current_pos + Self::apply_caps_display_transform(before, caps).len()
             };
+            let drawing_face_height = |renderer: &Self| {
+                if paragraph_style.word_platform
+                    != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    || paragraph_style.exact_line_spacing
+                    || paragraph_style.word_grid_line_sizing.is_some()
+                {
+                    return 0.0;
+                }
+                let style =
+                    renderer.resolve_applied_run_style_cached_rc(resolved_run_properties.as_ref());
+                word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                    .map_or(0.0, |pt| points_to_px(pt) as f32)
+            };
             if let Some(text_box) = run.text_box.as_ref().filter(|_| field_code.is_none()) {
+                let face_height = if matches!(text_box.layout.kind, RunImageKind::Floating) {
+                    0.0
+                } else {
+                    drawing_face_height(self)
+                };
                 self.note_fitted_text_box_height(run.node_id, text_box);
                 if matches!(text_box.layout.kind, RunImageKind::Floating) {
                     floating_text_boxes.push((run_index, text_box, floating_anchor()));
@@ -28533,8 +28563,9 @@ where
                     let saved_height = text_box.height_px.unwrap_or(line_height * 2.0).max(
                         // On Word for Mac the text beside a low text box sizes
                         // the line, not the box.
-                        if paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                        if face_height > 0.0
+                            || paragraph_style.word_platform
+                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
                         {
                             1.0
                         } else {
@@ -28556,7 +28587,7 @@ where
                             width,
                             height,
                             descent: 0.0,
-                            face_height: Some(0.0),
+                            face_height: Some(face_height),
                         }),
                     });
                     continue;
@@ -28577,6 +28608,11 @@ where
                     current_pos = layout_text.len();
                     let (width, height) = inline_picture_size(image, line_height);
                     inline_images.insert(start_pos, (run_index, image));
+                    let face_height = if uses_word_shape_alignment(image) {
+                        drawing_face_height(self)
+                    } else {
+                        0.0
+                    };
                     run_styles.push(RunStyle {
                         start: start_pos,
                         end: current_pos,
@@ -28587,7 +28623,7 @@ where
                             width,
                             height,
                             descent: 0.0,
-                            face_height: Some(0.0),
+                            face_height: Some(face_height),
                         }),
                     });
                     continue;
@@ -31444,8 +31480,15 @@ where
             };
             let skipped_float_height = paragraph_style.skipped_float_height_before(0, line_height);
             if skipped_float_height > 0.0 {
+                let page = self.current_page_number;
                 self.ensure_space(skipped_float_height)?;
-                self.current_y += skipped_float_height;
+                if self.current_page_number == page
+                    || owns_fixed_clearance
+                    || paragraph_style.word_platform
+                        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    self.current_y += skipped_float_height;
+                }
             }
             if !self.rendering_hanging_section_mark {
                 self.ensure_space(required_height)?;
@@ -34886,8 +34929,16 @@ where
         let mut picture_height = 0.0_f64;
         for cluster in &line.clusters {
             if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
-                let (_, image) = inline_images.get(&cluster.start)?;
-                if !uses_word_raster_alignment(image) || bottom.abs() > 1e-6 {
+                let shape = cluster
+                    .inline_object?
+                    .face_height
+                    .is_some_and(|height| height > 0.0);
+                if !shape
+                    && !inline_images
+                        .get(&cluster.start)
+                        .is_some_and(|(_, image)| uses_word_raster_alignment(image))
+                    || bottom.abs() > 1e-6
+                {
                     return None;
                 }
                 picture_height = picture_height.max(-top);
@@ -34956,7 +35007,12 @@ where
             if picture_height <= 0.0 {
                 return None;
             }
-            font_pitch = mark_line_height?;
+            let object_pitch = line.object_face_height_px();
+            font_pitch = if object_pitch > 0.0 {
+                object_pitch
+            } else {
+                mark_line_height?
+            };
             (font_pitch - content_height).max(0.0)
         };
         // Word varies the text font pitch. The raster box keeps its height.
@@ -35665,6 +35721,7 @@ where
                     .filter(|_| first_band.contains(&index)),
             )
         };
+        let has_drawings = !inline_images.is_empty() || !inline_text_boxes.is_empty();
         let flexible_word_lines = (!paragraph_style.exact_line_spacing
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -35673,7 +35730,7 @@ where
             && (pending_numbering.is_none()
                 || (multiple.is_some_and(|value| value < 1.0)
                     && alignment_share.is_none()
-                    && inline_images.is_empty()
+                    && !has_drawings
                     // The first-line label box also represents the excess
                     // ascent of an unbordered label larger than its text.
                     && pending_numbering.is_some_and(|n| n.picture.is_none()
@@ -35681,9 +35738,9 @@ where
                            .is_some_and(|border| border.is_visible()))))
             && ((proportional
                 && (alignment_share.is_some()
-                    || !inline_images.is_empty()
+                    || has_drawings
                     || multiple.is_some_and(|value| value < 1.0)))
-                || (!inline_images.is_empty()
+                || (has_drawings
                     && (single_spacing
                         || (alignment_share.is_some() && minimum_spacing.is_some())))
                 || (alignment_share == Some(0.0)
@@ -37980,11 +38037,13 @@ where
                     if !keeps_fixed_anchor_line {
                         self.ensure_space(skipped_float_height)?;
                     }
-                    // A drawing at the foot of the page left behind takes no
-                    // room on this one (Word for Mac 16.118).
+                    // A preceding paragraph's drawing at the foot of the
+                    // page takes no room after a page break. Windows can
+                    // still carry this paragraph's own fixed drawing.
                     let left_behind = self.current_page_number != page
-                        && paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+                        && (paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                            || !owns_fixed_clearance);
                     if !left_behind {
                         self.current_y += skipped_float_height;
                     }
@@ -38429,15 +38488,24 @@ where
                 top,
                 self.current_y,
             ));
+            let print_drawing_line = has_inline_object
+                && (flexible_word_line.is_some() || single_spacing)
+                && alignment_share.is_none()
+                && wrapped_line.clusters.iter().all(|cluster| {
+                    cluster
+                        .inline_object
+                        .is_none_or(|o| o.face_height.is_some_and(|h| h > 0.0))
+                });
             let print_page = if paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 && !self.pageless_mode()
                 && !paragraph_style.bidi
-                && !has_inline_object
-                && (!uses_word_alignment_anchor
-                    || (flexible_word_line.is_some()
-                        && alignment_share.is_none()
-                        && multiple.is_some_and(|value| value < 1.0)))
+                && (print_drawing_line
+                    || (!has_inline_object
+                        && (!uses_word_alignment_anchor
+                            || (flexible_word_line.is_some()
+                                && alignment_share.is_none()
+                                && multiple.is_some_and(|value| value < 1.0)))))
                 && !prepared_segments.is_empty()
             {
                 self.host
@@ -39316,8 +39384,18 @@ where
                         .copied()
                         .unwrap_or(cursor_x);
                     prepared.fragment.x = position;
-                    fragments.push(std::mem::take(&mut prepared.fragment));
                     positions.push(position);
+                }
+                if let Some(page) = print_page {
+                    position_windows_text(
+                        page.in_column(column_origin_x, base_x - column_origin_x),
+                        paragraph_style,
+                        jade_docx_layout::windows_print::PrintAlignment::Start,
+                        &mut prepared_segments,
+                    );
+                }
+                for prepared in &mut prepared_segments {
+                    fragments.push(std::mem::take(&mut prepared.fragment));
                 }
                 fragments.extend(inline_object_fragments);
                 fragments.sort_by(|a, b| {
@@ -39514,6 +39592,30 @@ where
                 if let Some(page) = print_page {
                     use jade_docx_layout::windows_print::PrintAlignment;
                     let alignment = if wrapped_line.tab_stops.is_empty()
+                        && break_kind == LineBreakKind::ParagraphEnd
+                        && matches!(
+                            paragraph_style.alignment.as_str(),
+                            "both" | "justify" | "left" | "start"
+                        )
+                        && paragraph_style.allows_hanging_punctuation_at(break_kind)
+                        && wrapped_line
+                            .clusters
+                            .last()
+                            .is_some_and(|c| c.can_hang_line_end)
+                        && jade_docx_layout::line_wrap::compresses_punctuation(
+                            paragraph_style
+                                .east_asian_rules
+                                .character_spacing_control
+                                .as_deref(),
+                        ) {
+                        PrintAlignment::TerminalStop {
+                            right: right_limit,
+                            legacy: paragraph_style
+                                .east_asian_rules
+                                .compatibility_mode
+                                .is_some_and(|mode| mode < 15),
+                        }
+                    } else if wrapped_line.tab_stops.is_empty()
                         && is_justified_alignment(&paragraph_style.alignment)
                     {
                         PrintAlignment::Justified { right: right_limit }
@@ -39788,15 +39890,18 @@ where
                     }))
                 })
                 .flatten();
-            let first_print_picture_end = if self.page_export_mode && !inline_images.is_empty() {
-                wrapped_line.clusters.iter().find_map(|cluster| {
-                    inline_images
-                        .contains_key(&cluster.start)
-                        .then_some(cluster.end)
-                })
-            } else {
-                None
-            };
+            // A positioned line already includes the physical picture
+            // boundary and font advances. Do not snap the same text twice.
+            let first_print_picture_end =
+                if print_page.is_none() && self.page_export_mode && !inline_images.is_empty() {
+                    wrapped_line.clusters.iter().find_map(|cluster| {
+                        inline_images
+                            .contains_key(&cluster.start)
+                            .then_some(cluster.end)
+                    })
+                } else {
+                    None
+                };
             for (segment_index, (prepared, start_x)) in
                 prepared_segments.iter().zip(positions.iter()).enumerate()
             {
