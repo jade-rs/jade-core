@@ -1618,6 +1618,77 @@ def print_spacing_fraction_cases():
                 yield f'{name}-{size}-{rule.lower()}-{pitch}', package(''.join(body))
 
 
+def balanced_number_spacing_cases():
+    for key, east in (('maru', 'HG丸ｺﾞｼｯｸM-PRO'), ('ms', 'ＭＳ 明朝'), ('gothic', 'ＭＳ ゴシック'), ('yu', '游明朝'), ('meiryo', 'メイリオ')):
+        for name, latin in (('times', 'Times New Roman'), ('arial', 'Arial'), ('same', east)):
+            props = (f'<w:rFonts w:ascii="{latin}" w:hAnsi="{latin}" w:eastAsia="{east}"/>'
+                     '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for mode in (11,15):
+                for balance in ('plain','balanced'):
+                    feature = '<w:balanceSingleByteDoubleByteWidth/>' if balance == 'balanced' else ''
+                    opts = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                            f'<w:compat>{feature}<w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                            f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                    body = ''
+                    for override in ('', '<w:autoSpaceDN/>', '<w:autoSpaceDN w:val="0"/>'):
+                        ppr = override + f'<w:spacing w:line="360" w:lineRule="exact"/><w:jc w:val="left"/><w:rPr>{props}</w:rPr>'
+                        for text in ('第1条　例文', '73頁第88行の文字', '第2章第3項', '表A項目1', '30日以内', '漢1234字', '本文1段目2行目'):
+                            body += para(run(text, props), ppr)
+                    yield f'{key}-{name}-{mode}-{balance}', package(body,settings=opts)
+
+
+def field_autospace_cases():
+    face = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/>'
+            '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    def entry(text, kind):
+        shown = run(text,face)
+        if kind == 'plain':
+            return shown
+        if kind == 'hyperlink':
+            return '<w:hyperlink w:anchor="Start">' + shown + '</w:hyperlink>'
+        if kind == 'simple':
+            return f'<w:fldSimple w:instr=" QUOTE &quot;{text}&quot; " w:fldLock="1">{shown}</w:fldSimple>'
+        return ('<w:r><w:fldChar w:fldCharType="begin" w:fldLock="1"/></w:r>'
+                f'<w:r><w:instrText xml:space="preserve"> QUOTE "{text}" </w:instrText></w:r>'
+                '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' + shown
+                + '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+    for mode in (11, 14, 15):
+        for rule in ('current', 'word97'):
+            for balance in ('regular','balance'):
+                compat = '<w:useWord97LineBreakRules/>' if rule == 'word97' else ''
+                if balance == 'balance':
+                    compat += '<w:balanceSingleByteDoubleByteWidth/>'
+                options = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                           f'<w:compat>{compat}<w:useFELayout/>'
+                           f'<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                for kind in ('plain','hyperlink','simple','complex'):
+                    body = para('<w:bookmarkStart w:id="2" w:name="Start"/>' + run('Heading',face) + '<w:bookmarkEnd w:id="2"/>')
+                    for text in ('3','10','A','ABC','第1条','表B','1章','項2','条'):
+                        content = run('例第',face) + entry(text,kind) + run('行目の3番',face)
+                        body += para(content, '<w:spacing w:line="360" w:lineRule="exact"/><w:jc w:val="left"/>')
+                    yield f'{kind}-{mode}-{rule}-{balance}', package(body,settings=options)
+
+
+def grid_punctuation_cases():
+    for family, east in (('mincho', 'ＭＳ 明朝'), ('gothic', 'ＭＳ ゴシック')):
+        for size in (20,21):
+            for kern in (0, 2):
+                props = (f'<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="{east}"/>'
+                         f'<w:kern w:val="{kern}"/><w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                for key, space in (('zero',0),('narrow',-4251),('wide',4096)):
+                    final = section(f'<w:docGrid w:type="linesAndChars" w:linePitch="348" w:charSpace="{space}"/>')
+                    for control in ('compressPunctuation','doNotCompress'):
+                        opts = (f'<w:characterSpacingControl w:val="{control}"/>'
+                                '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                                '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                        ppr = ('<w:spacing w:line="360" w:lineRule="exact"/>'
+                               f'<w:jc w:val="left"/><w:rPr>{props}</w:rPr>')
+                        body = ''
+                        for pair in ('月火','。）','）、','、「','（「','（）','。、','）。','）（','。、）','。「）','」。「','。：','：（','：、','・・','・（','：：','、　','　「','　　','、A','B。','12'):
+                            body += para(run('上下左右' + pair + '春夏秋冬' + pair + '終章',props), ppr)
+                        yield f'{family}-{size}-k{kern}-{key}-{control.lower()}', package(body,final,settings=opts)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -1863,6 +1934,9 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-grid-pairs': ('print-grid-pairs-', grid_punctuation_cases),
+    'feature-print-field-spacing': ('print-field-spacing-', field_autospace_cases),
+    'feature-print-balanced-numbers': ('print-balanced-numbers-', balanced_number_spacing_cases),
     'feature-print-line-fractions': ('print-line-fractions-', print_spacing_fraction_cases),
     'feature-print-forward-pageref': ('print-forward-pageref-', forward_page_reference_cases),
     'feature-print-inherited-spacing': ('print-inherited-spacing-', gap_option_cases),

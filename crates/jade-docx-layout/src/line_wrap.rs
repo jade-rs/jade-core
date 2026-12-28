@@ -397,8 +397,9 @@ pub struct ParagraphStyle {
     /// and of those Word for Mac balances although no East Asian neighbour
     /// asks for it: a paragraph's first character and spaces beside a field.
     pub inline_note_separator_offsets: Vec<usize>,
-    /// Layout-text ranges, in order, whose characters take no auto spacing on
-    /// either side ([`jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space`]).
+    /// Ordered field-result ranges. Word 97 line breaking before mode 15
+    /// suppresses automatic spacing on both sides. The Windows printer
+    /// also needs the boundaries when the spacing is retained.
     pub unspaced_field_results: Vec<std::ops::Range<usize>>,
     pub east_asian_advance_scale: f64,
     /// Whether glyphs set in a face Word's metrics are known for take Word's
@@ -1023,12 +1024,30 @@ impl ParagraphStyle {
     /// Whether the characters on either side of layout offset `boundary` have
     /// no auto spacing between them because one is in a field result.
     pub fn omits_auto_space_at(&self, boundary: usize) -> bool {
+        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && (!self.east_asian_rules.word97_line_breaks
+                || self
+                    .east_asian_rules
+                    .compatibility_mode
+                    .is_some_and(|mode| mode >= 15))
+        {
+            return false;
+        }
+        self.field_result_touching(boundary).is_some()
+    }
+
+    pub fn is_field_result_edge(&self, boundary: usize) -> bool {
+        self.field_result_touching(boundary)
+            .is_some_and(|range| boundary == range.start || boundary == range.end)
+    }
+
+    fn field_result_touching(&self, boundary: usize) -> Option<&std::ops::Range<usize>> {
         let next = self
             .unspaced_field_results
             .partition_point(|range| range.end < boundary);
         self.unspaced_field_results
             .get(next)
-            .is_some_and(|range| range.start <= boundary)
+            .filter(|range| range.start <= boundary)
     }
 
     /// Rebase text-relative wrap inputs after some lines have been placed.
@@ -2987,6 +3006,9 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             && !grapheme.bytes().all(|b| b.is_ascii_alphabetic())
             && (requested_ascii_width.is_some()
                 || font_descriptor
+                    .and_then(crate::line_metrics::cached_word_fixed_east_asian_em_px)
+                    .is_some()
+                || font_descriptor
                     .and_then(crate::line_metrics::word_latin_font_line_height_pt)
                     .is_some()))
     {
@@ -3516,6 +3538,10 @@ fn implicit_numeric_east_asian_gap_width_with_style(
         && crate::line_metrics::word_balance_suppresses_numeric_auto_space(
             paragraph_style.word_platform,
         )
+        // A Japanese face with proportional Latin glyphs still has a
+        // measurable ideographic cell. Word gives it the same quarter
+        // cell on both sides of a number, even without an ASCII table.
+        && fixed_em_px().is_none()
         && font_descriptor.is_none_or(|descriptor| {
             resolved_style
                 .map_or_else(
@@ -5031,16 +5057,17 @@ fn fixed_punctuation_pair_adjustment(
     // trailing half and an opening mark's leading half, so 。）, ）、, 、「 and （「
     // each lose half an em. An opening mark followed by a closing one has no
     // blank between them.
-    // Word for Mac 16.118 counts a centred mark as touching the other's blank.
+    // Word 16 on both platforms counts a centred mark as touching
+    // the other's blank. Two centred marks retain both full cells.
     let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     // It never kerns an ideographic space, though the face may.
-    if mac && (previous == "\u{3000}" || grapheme == "\u{3000}") {
+    if previous == "\u{3000}" || grapheme == "\u{3000}" {
         return Some(0.0);
     }
     let punctuation = |text: &str| {
         punctuation_blank_after(text)
             || punctuation_blank_before(text)
-            || mac && matches!(text, "・" | "：" | "；")
+            || matches!(text, "・" | "：" | "；")
     };
     let touching_blank = punctuation(previous)
         && punctuation(grapheme)
@@ -5084,7 +5111,7 @@ fn fixed_punctuation_pair_adjustment(
     // `contract` keep full cells.
     // On a character grid the pair halves the whole cell, character space
     // included.
-    let grid = (mac && !paragraph_style.doc_grid_snap_to_chars)
+    let grid = ((mac || style.snap_to_grid) && !paragraph_style.doc_grid_snap_to_chars)
         .then_some(paragraph_style.doc_grid_char_space_px)
         .flatten()
         .unwrap_or(0.0);
@@ -13987,7 +14014,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     && !fits_with_justified_space_shrink
                     && !is_whitespace
                     && current_line_tab_stops.is_empty()
-                    && windows_punctuation_squeeze_enabled(paragraph_style)
+                    && windows_line_squeeze_enabled(paragraph_style)
                     && windows_squeeze_admits(
                         &current_line_clusters,
                         WindowsSqueezeMark {
@@ -13996,6 +14023,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             glyph: computed.advance.adjusted_glyph_width,
                             measured_glyph: computed.measured_glyph_width,
                             width: candidate_width,
+                            kern: (-computed.advance.kerning_adjustment).max(0.0),
+                            auto_before: candidate_auto_space_leading,
+                            auto_after: 0.0,
                             hangs: overflow_punctuation_set.is_some_and(|set| {
                                 single_char(grapheme)
                                     .is_some_and(|character| char_set_contains(set, character))
@@ -14855,7 +14885,7 @@ fn in_mark_block(text: &str) -> bool {
 // Blank sides follow JLREQ classes: half an em before an opening or after a
 // closing/stop/comma; a centered mark has a quarter on each side. Adjacent
 // punctuation already uses contextual shaping and must not be reduced twice.
-fn punctuation_blank_before(text: &str) -> bool {
+pub(crate) fn punctuation_blank_before(text: &str) -> bool {
     in_mark_block(text)
         && matches!(
             text,
@@ -14863,7 +14893,7 @@ fn punctuation_blank_before(text: &str) -> bool {
         )
 }
 
-fn punctuation_blank_after(text: &str) -> bool {
+pub(crate) fn punctuation_blank_after(text: &str) -> bool {
     in_mark_block(text)
         && matches!(
             text,
@@ -15701,6 +15731,21 @@ fn windows_punctuation_squeeze_enabled(style: &ParagraphStyle) -> bool {
         && style.oracle_advance_px_by_text_offset.is_none()
 }
 
+/// Modern justified Japanese lines may give up half of the automatic
+/// spacing around an ASCII token even under doNotCompress. In older layout
+/// modes this follows punctuation compression, including on ragged lines.
+fn windows_line_squeeze_enabled(style: &ParagraphStyle) -> bool {
+    windows_punctuation_squeeze_enabled(style)
+        || (style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && style.enable_line_break_rules
+            && style
+                .east_asian_rules
+                .compatibility_mode
+                .is_some_and(|m| m >= 15)
+            && is_justified_alignment(&style.alignment)
+            && style.oracle_advance_px_by_text_offset.is_none())
+}
+
 /// One character of a line for [`WindowsSqueezeBudget`]: a cluster, or the
 /// character the wrap loop is about to place.
 #[derive(Clone, Copy)]
@@ -15711,6 +15756,10 @@ struct WindowsSqueezeMark<'a> {
     glyph: f64,
     measured_glyph: f64,
     width: f64,
+    /// The part of this cell consumed by pair kerning at its left edge.
+    kern: f64,
+    auto_before: f64,
+    auto_after: f64,
     /// `w:overflowPunct` lets this mark hang whole past the line end.
     hangs: bool,
     is_whitespace: bool,
@@ -15726,6 +15775,9 @@ impl<'a> WindowsSqueezeMark<'a> {
             glyph: layout.map_or(0.0, |layout| layout.adjusted_glyph_width),
             measured_glyph: layout.map_or(0.0, |layout| layout.measured_glyph_width),
             width: cluster.width,
+            kern: layout.map_or(0.0, |layout| (-layout.leading_advance).max(0.0)),
+            auto_before: cluster.auto_space_leading,
+            auto_after: cluster.auto_space_trailing,
             hangs: hanging && cluster.can_hang_line_end,
             is_whitespace: cluster.is_whitespace,
             plain: cluster.kind == InlineClusterKind::Grapheme,
@@ -15739,7 +15791,11 @@ impl<'a> WindowsSqueezeMark<'a> {
 /// and small kana give nothing. The blank before a mark that starts the line
 /// stays, and so does what pair kerning (`w:kern`) already took: of `。「`,
 /// `」、` or `）。「` one half-em is left, unkerned they give all of theirs.
-fn windows_punctuation_blank(mark: &WindowsSqueezeMark<'_>, first: bool) -> (f64, f64) {
+fn windows_punctuation_blank(
+    mark: &WindowsSqueezeMark<'_>,
+    next: Option<&WindowsSqueezeMark<'_>>,
+    first: bool,
+) -> (f64, f64) {
     let glyph = mark.glyph;
     if !mark.plain
         || mark.script != ScriptCategory::EastAsia
@@ -15760,9 +15816,25 @@ fn windows_punctuation_blank(mark: &WindowsSqueezeMark<'_>, first: bool) -> (f64
         return (0.0, 0.0);
     };
     let before = if first { 0.0 } else { before };
-    let kerned = (glyph - mark.width).max(0.0);
-    let total = ((before + after) * glyph - kerned).clamp(0.0, mark.width.max(0.0));
-    (total, (after * glyph).min(total))
+    // Character-grid spacing is part of the blank. Pair kerning,
+    // recorded at the start of the second cluster, has already taken
+    // the first stop's trailing blank in 。） and the second opening
+    // mark's leading blank in （「. Never squeeze the same side twice.
+    let cell = (mark.width + mark.kern - mark.auto_before - mark.auto_after).max(0.0);
+    let before = if before == 0.5 && mark.kern > 0.0 {
+        0.0
+    } else {
+        before
+    };
+    let after = if after == 0.5
+        && next.is_some_and(|m| m.kern > 0.0 && !punctuation_blank_before(m.text))
+    {
+        0.0
+    } else {
+        after
+    };
+    let total = ((before + after) * cell).min(mark.width.max(0.0));
+    (total, (after * cell).min(total))
 }
 
 fn windows_squeezes_kana(style: &ParagraphStyle) -> bool {
@@ -15791,6 +15863,8 @@ fn windows_kana_blank(mark: &WindowsSqueezeMark<'_>) -> f64 {
 /// What the punctuation of a Word for Windows line can give up.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct WindowsSqueezeBudget {
+    /// The removable half of the automatic gaps within this line.
+    auto: f64,
     /// The blanks inside the line.
     inner: f64,
     /// The blank after the line's last mark, which Word drops whole.
@@ -15807,22 +15881,33 @@ struct WindowsSqueezeBudget {
 
 impl WindowsSqueezeBudget {
     fn shrink(self) -> f64 {
-        self.inner + self.final_blank + self.whole_hang + self.kana + self.final_kana
+        self.inner + self.final_blank + self.whole_hang + self.kana + self.final_kana + self.auto
     }
 
     fn of<'a>(marks: impl Iterator<Item = WindowsSqueezeMark<'a>>, style: &ParagraphStyle) -> Self {
         let squeezes_kana = windows_squeezes_kana(style);
+        let punctuation = windows_punctuation_squeeze_enabled(style);
         let mut budget = Self::default();
         let mut last = (0.0, 0.0, 0.0);
         let mut first = true;
-        for mark in marks {
+        let mut trailing_space = 0.0;
+        let mut marks = marks.peekable();
+        while let Some(mark) = marks.next() {
+            if !first {
+                budget.auto += (trailing_space + mark.auto_before).max(0.0) * 0.5;
+            }
+            trailing_space = mark.auto_after;
             if mark.is_whitespace {
                 continue;
             }
             if mark.script == ScriptCategory::EastAsia && mark.glyph.is_finite() {
                 budget.east_asian_em = budget.east_asian_em.max(mark.glyph);
             }
-            let (total, trailing) = windows_punctuation_blank(&mark, first);
+            let (total, trailing) = if punctuation {
+                windows_punctuation_blank(&mark, marks.peek(), first)
+            } else {
+                (0.0, 0.0)
+            };
             first = false;
             budget.inner += total;
             budget.kana += budget.final_kana;
@@ -15952,9 +16037,13 @@ fn windows_squeeze_admits(
         .compatibility_mode
         .is_some_and(|m| m < 15)
     {
-        // Earlier layout modes also compress ragged lines and compare
-        // the actual overflow and slack at the preceding legal break.
-        return overflow <= slack + WRAP_FIT_TOLERANCE_PX;
+        // Pre-2013 layout compares the overflow and slack at the last
+        // legal break before hanging the final punctuation. A line
+        // already narrowed by up to half a cell can still end in a
+        // hanging stop. Count its full cell only in the capacity test.
+        let hang = budget.final_blank + budget.whole_hang;
+        return overflow
+            <= slack + (if candidate.hangs { hang } else { 0.0 }) + WRAP_FIT_TOLERANCE_PX;
     }
     let stretch = (characters - 1) as f64 * budget.east_asian_em * MAC_INTER_CHARACTER_STRETCH_EM;
     overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
@@ -15995,6 +16084,8 @@ fn compress_windows_punctuation_on_completed_line(
     let budget = WindowsSqueezeBudget::of_line(line, style);
     let overflow = (overflow - budget.final_kana).max(0.0);
     let blanks = budget.inner + budget.kana;
+    let take_auto = (overflow - blanks - budget.final_blank).clamp(0.0, budget.auto);
+    let overflow = overflow - take_auto;
     let (terminal, inner) =
         if budget.final_blank > 0.0 && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX {
             (budget.final_blank, 0.0)
@@ -16002,7 +16093,9 @@ fn compress_windows_punctuation_on_completed_line(
             (0.0, overflow)
         } else if overflow <= blanks + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
             (budget.final_blank, overflow - budget.final_blank)
-        } else if budget.whole_hang > 0.0 && overflow <= budget.shrink() + WRAP_FIT_TOLERANCE_PX {
+        } else if budget.whole_hang > 0.0
+            && overflow <= budget.shrink() - budget.auto + WRAP_FIT_TOLERANCE_PX
+        {
             // The whole mark hangs (`hanging_punctuation_width_px`); the blanks
             // inside take what is left.
             (
@@ -16032,12 +16125,24 @@ fn compress_windows_punctuation_on_completed_line(
     };
     let squeezes_kana = kana_fraction > 0.0 || budget.final_kana > 0.0;
     let hanging = style.allows_hanging_punctuation_at(line.break_kind);
-    for (index, cluster) in line.clusters.iter_mut().enumerate() {
+    if take_auto > 0.0 {
+        contract_windows_spaces(line, style, take_auto, 0.0, budget.auto);
+    }
+    if fraction == 0.0 && !squeezes_kana && terminal == 0.0 {
+        return;
+    }
+    for index in 0..line.clusters.len() {
+        let cluster = &line.clusters[index];
         if cluster.is_whitespace {
             continue;
         }
         let mark = WindowsSqueezeMark::of(cluster, hanging);
-        let (total, trailing) = windows_punctuation_blank(&mark, Some(index) == first);
+        let next = line
+            .clusters
+            .get(index + 1)
+            .map(|c| WindowsSqueezeMark::of(c, hanging));
+        let (total, trailing) =
+            windows_punctuation_blank(&mark, next.as_ref(), Some(index) == first);
         let kana = if squeezes_kana {
             windows_kana_blank(&mark)
         } else {
@@ -16058,6 +16163,7 @@ fn compress_windows_punctuation_on_completed_line(
         if leading_cut + trailing_cut <= 0.0 {
             continue;
         }
+        let cluster = &mut line.clusters[index];
         cluster.width = (cluster.width - leading_cut - trailing_cut).max(0.0);
         if let Some(layout) = cluster.layout.as_mut() {
             layout.leading_advance -= leading_cut;
@@ -16983,7 +17089,7 @@ fn join_windows_contractible_manual_lines<C: LineWrapContext, const SHAPE_ARABIC
 }
 
 #[inline(never)]
-fn contract_windows_manual_line(
+fn contract_windows_spaces(
     line: &mut WrappedLine,
     style: &ParagraphStyle,
     overflow: f64,
@@ -16998,9 +17104,9 @@ fn contract_windows_manual_line(
         .rposition(|c| !c.is_whitespace)
         .map_or(0, |i| i + 1);
     for index in 0..end {
-        let word_space = windows_manual_word_space(line, style, index);
+        let word_space = spaces > 0.0 && windows_manual_word_space(line, style, index);
         let cluster = &mut line.clusters[index];
-        let space = if word_space && spaces > 0.0 {
+        let space = if word_space {
             cluster.width.max(0.0) * 0.25 * space_take / spaces
         } else {
             0.0
@@ -17120,7 +17226,7 @@ fn compress_justified_word_spaces_to_available_width<
 
     let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let squeeze_punctuation = mac_punctuation_compression_enabled(paragraph_style);
-    let squeeze_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
+    let squeeze_windows_punctuation = windows_line_squeeze_enabled(paragraph_style);
     let windows_western = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.enable_line_break_rules
@@ -17145,7 +17251,7 @@ fn compress_justified_word_spaces_to_available_width<
             )?;
             let overflow = (width - trailing_whitespace_width(&line.clusters) - available).max(0.0);
             if overflow > 0.0 && overflow <= spaces + auto + WRAP_FIT_TOLERANCE_PX {
-                contract_windows_manual_line(line, paragraph_style, overflow, spaces, auto);
+                contract_windows_spaces(line, paragraph_style, overflow, spaces, auto);
             }
             continue;
         }
@@ -18855,7 +18961,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
             let fits_with_windows_punctuation_squeeze = matches!(
                 lines[line_index].break_kind,
                 LineBreakKind::Soft | LineBreakKind::ParagraphEnd
-            ) && windows_punctuation_squeeze_enabled(
+            ) && windows_line_squeeze_enabled(
                 paragraph_style,
             ) && width
                 - trailing_whitespace_width(&lines[line_index].clusters)
@@ -26157,7 +26263,8 @@ mod tests {
 
     #[test]
     fn field_results_keep_their_unspaced_ranges_through_continuations() {
-        let style = ParagraphStyle {
+        let mut style = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
             unspaced_field_results: vec![1..2, 4..9, 12..14],
             ..ParagraphStyle::default()
         };
@@ -26166,6 +26273,17 @@ mod tests {
                 .filter(|&boundary| style.omits_auto_space_at(boundary))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(
+            (0..16)
+                .filter(|&i| style.is_field_result_edge(i))
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 9, 12, 14]
+        );
+        assert!(unspaced(&style).is_empty());
+        style.east_asian_rules.word97_line_breaks = true;
+        style.east_asian_rules.compatibility_mode = Some(15);
+        assert!(unspaced(&style).is_empty());
+        style.east_asian_rules.compatibility_mode = Some(11);
         assert_eq!(unspaced(&style), [1, 2, 4, 5, 6, 7, 8, 9, 12, 13, 14]);
         let rest = style.continuation_after_break("abc\nef");
         assert_eq!(rest.unspaced_field_results, [0..3, 6..8]);

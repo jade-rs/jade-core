@@ -3047,11 +3047,15 @@ impl WordDocument {
 
     /// The parser for stories that are laid out under `settings`.
     fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
+        // The Windows printer also starts a fresh text matrix at both
+        // edges of the result in documents that retain automatic spacing.
         DocumentParser::new().marking_field_results(
-            jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
-                &settings.compat,
-                settings.compatibility_mode,
-            ),
+            word_layout_platform() == WordLayoutPlatform::Windows
+                || jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
+                    &settings.compat,
+                    settings.compatibility_mode,
+                ),
         )
     }
 

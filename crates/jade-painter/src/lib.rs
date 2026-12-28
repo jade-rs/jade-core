@@ -207,6 +207,16 @@ pub trait Painter {
         None
     }
     fn fill_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error>;
+
+    /// Draws a text box in local coordinates. Print targets can composite
+    /// the story as a single image under an oblique transform.
+    fn with_text_box_layer<T>(&self, _bounds: [f64; 4], draw: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        draw()
+    }
+
     /// Draws a span with additional invisible shaping context when supported.
     /// Text extraction should retain the source text.
     fn fill_text_with_shaping_context(

@@ -44225,26 +44225,30 @@ where
             // grab region but must not synthesize an editable empty paragraph.
             true
         } else {
-            self.render_text_box_blocks(
-                &text_box.blocks,
-                content_left,
-                content_right,
-                &mut cursor_y,
-                box_bottom,
-                if chain.is_some() {
-                    TextBoxLineAdmission::Baseline
-                } else if mac_layout {
-                    TextBoxLineAdmission::LineTop
-                } else if clip_story {
-                    TextBoxLineAdmission::VisibleInk
-                } else {
-                    TextBoxLineAdmission::Baseline
-                },
-                &mut NumberingCounter::new(),
-                vertical_layout.line_gap,
-                &mut remaining_line_gaps,
-                &mut block_layout,
-            )?
+            self.host
+                .painter()
+                .with_text_box_layer([draw_x, draw_y, width, height], || {
+                    self.render_text_box_blocks(
+                        &text_box.blocks,
+                        content_left,
+                        content_right,
+                        &mut cursor_y,
+                        box_bottom,
+                        if chain.is_some() {
+                            TextBoxLineAdmission::Baseline
+                        } else if mac_layout {
+                            TextBoxLineAdmission::LineTop
+                        } else if clip_story {
+                            TextBoxLineAdmission::VisibleInk
+                        } else {
+                            TextBoxLineAdmission::Baseline
+                        },
+                        &mut NumberingCounter::new(),
+                        vertical_layout.line_gap,
+                        &mut remaining_line_gaps,
+                        &mut block_layout,
+                    )
+                })?
         };
 
         if !rendered {
@@ -45880,6 +45884,48 @@ where
                 } else {
                     baseline - line_pitch
                 };
+                // Text boxes use the same printer face and page transform
+                // as body text. Do not feed the realized baseline or ink
+                // back into line admission or the next paragraph.
+                let print_page = if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && !self.pageless_mode()
+                    && !paragraph_style.bidi
+                    && !has_objects
+                {
+                    self.host
+                        .windows_print_page(self.page_width, self.page_height)
+                } else {
+                    None
+                };
+                let baseline = if let Some(page) = print_page {
+                    for (fragment, (segment, x, steps, width, _, _, soft)) in
+                        fragments.iter_mut().zip(draw_segments.iter_mut())
+                    {
+                        if *soft || steps.len() != fragment.glyphs.len() || steps.is_empty() {
+                            continue;
+                        }
+                        let style = self.apply_run_style_rc(segment.properties.as_ref())?;
+                        if let Some(origins) = page.glyph_origins(
+                            *x,
+                            *width,
+                            jade_docx_layout::windows_print::PrintAlignment::Start,
+                            windows_print_glyphs(
+                                &paragraph_style,
+                                &style,
+                                steps,
+                                &segment.text,
+                                0.0,
+                                Some(segment.start),
+                            ),
+                        ) {
+                            apply_windows_print_origins(fragment, steps, *x, *x + *width, &origins);
+                        }
+                    }
+                    page.drawing_baseline(baseline)
+                } else {
+                    baseline
+                };
                 let content_top = baseline + min_top_offset;
                 let content_height = (max_bottom_offset - min_top_offset).max(1.0);
 
@@ -47052,22 +47098,24 @@ where
         let page = self.current_page_number;
         let (count, lines) = self.paint_without_surfaces(|renderer| -> Result<_, JsValue> {
             renderer.paragraph_counter = 0;
-            renderer.render_text_box_blocks(
-                &shape.blocks.0,
-                left,
-                right,
-                &mut (top + vertical.offset),
-                bottom,
-                if mac_layout {
-                    TextBoxLineAdmission::LineTop
-                } else {
-                    TextBoxLineAdmission::Baseline
-                },
-                &mut NumberingCounter::new(),
-                vertical.line_gap,
-                &mut layout.line_count.saturating_sub(1),
-                &mut layout,
-            )?;
+            context.with_text_box_layer([x, y, width, height], || {
+                renderer.render_text_box_blocks(
+                    &shape.blocks.0,
+                    left,
+                    right,
+                    &mut (top + vertical.offset),
+                    bottom,
+                    if mac_layout {
+                        TextBoxLineAdmission::LineTop
+                    } else {
+                        TextBoxLineAdmission::Baseline
+                    },
+                    &mut NumberingCounter::new(),
+                    vertical.line_gap,
+                    &mut layout.line_count.saturating_sub(1),
+                    &mut layout,
+                )
+            })?;
             let count = renderer.paragraph_counter;
             let lines = if capture {
                 renderer.layout_debug_lines_for(0..count)
@@ -51531,7 +51579,8 @@ where
                 .windows_print_page(self.page_width, self.page_height)
             {
                 let page = page.in_column(self.current_column_x(), 0.0);
-                let glyphs = windows_print_glyphs(paragraph, style, &plan.glyph_steps, text, 0.0);
+                let glyphs =
+                    windows_print_glyphs(paragraph, style, &plan.glyph_steps, text, 0.0, None);
                 if let Some(origins) = page.glyph_origins(
                     position.0,
                     plan.width,
@@ -60014,11 +60063,12 @@ impl PreparedSegment<'_, '_> {
 }
 
 fn windows_print_glyphs<'a>(
-    paragraph: &ParagraphStyle,
+    paragraph: &'a ParagraphStyle,
     style: &'a AppliedRunStyle,
     steps: &'a [PlannedGlyphLayoutStep],
     text: &'a str,
     origin: f64,
+    layout_start: Option<usize>,
 ) -> impl Iterator<Item = jade_docx_layout::windows_print::PrintGlyph<'a>> + 'a {
     use jade_docx_layout::windows_print::{PrintGlyph, PrintSpacing};
     let spacing = PrintSpacing::new(
@@ -60030,21 +60080,26 @@ fn windows_print_glyphs<'a>(
     );
     steps.iter().enumerate().map(move |(i, s)| {
         let descriptor = style.resolved.descriptor_for_slot(s.font_slot);
-        let starts_run = i == 0 || {
-            // A Latin accent can select hAnsi without changing
-            // which font Word paints into the metafile.
-            let prev = steps[i - 1].font_slot;
-            let latin = |slot| {
-                matches!(
-                    slot,
-                    ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi
-                )
+        let starts_run = i == 0
+            || (!paragraph.unspaced_field_results.is_empty()
+                && layout_start.is_some_and(|start| {
+                    paragraph.is_field_result_edge(start + s.text_start as usize)
+                }))
+            || {
+                // A Latin accent can select hAnsi without changing
+                // which font Word paints into the metafile.
+                let prev = steps[i - 1].font_slot;
+                let latin = |slot| {
+                    matches!(
+                        slot,
+                        ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi
+                    )
+                };
+                s.font_slot != prev
+                    && !(latin(s.font_slot)
+                        && latin(prev)
+                        && descriptor == style.resolved.descriptor_for_slot(prev))
             };
-            s.font_slot != prev
-                && !(latin(s.font_slot)
-                    && latin(prev)
-                    && descriptor == style.resolved.descriptor_for_slot(prev))
-        };
         PrintGlyph {
             text: s.text(text),
             offset_px: origin + s.x_offset,
@@ -60108,6 +60163,7 @@ fn position_windows_text(
                 &part.glyph_steps,
                 &part.segment.text,
                 part.fragment.x - start,
+                Some(part.segment.start),
             )
         });
         let Some(origins) = page.glyph_origins(start, width, align, glyphs) else {

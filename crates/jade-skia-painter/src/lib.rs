@@ -132,6 +132,8 @@ struct StyleState {
     stroke_text_paths: bool,
     decorative_text: bool,
     decorative_text_path: bool,
+    // The f32 canvas matrix loses a one-unit DrawingML rotation near 90°.
+    print_rotation_deg: f64,
     /// What the `y` given to `fill_text` means, as canvas's `textBaseline`.
     /// Skia always draws from the alphabetic baseline, so this decides how far
     /// the `y` has to be moved before the glyphs land where the caller meant.
@@ -201,6 +203,7 @@ impl Default for StyleState {
             stroke_text_paths: false,
             decorative_text: false,
             decorative_text_path: false,
+            print_rotation_deg: 0.0,
             text_baseline: TextBaseline::Alphabetic,
         }
     }
@@ -1278,7 +1281,8 @@ impl SkiaPainter {
                 }
             }
             if !path_text && editor_scale.is_none() {
-                if self.shared.preserve_clipped_pdf_text.get()
+                if vector_pdf
+                    && self.shared.preserve_clipped_pdf_text.get()
                     && !decorative
                     && glyphs.len() == text.chars().count()
                     && !text.chars().all(char::is_whitespace)
@@ -2803,6 +2807,12 @@ impl Painter for SkiaPainter {
     }
 
     fn scale(&self, x: f64, y: f64) -> Result<(), Self::Error> {
+        if self.shared.text_output_dpi.get().is_some()
+            && x.is_sign_negative() != y.is_sign_negative()
+        {
+            let mut style = self.shared.style.borrow_mut();
+            style.print_rotation_deg = -style.print_rotation_deg;
+        }
         self.with_canvas(|canvas| {
             canvas.scale((x as f32, y as f32));
         });
@@ -2811,10 +2821,59 @@ impl Painter for SkiaPainter {
 
     fn rotate(&self, angle: f64) -> Result<(), Self::Error> {
         // Canvas rotates in radians, Skia in degrees.
+        if self.shared.text_output_dpi.get().is_some() {
+            self.shared.style.borrow_mut().print_rotation_deg += angle.to_degrees();
+        }
         self.with_canvas(|canvas| {
             canvas.rotate(angle.to_degrees() as f32, None);
         });
         Ok(())
+    }
+
+    fn with_text_box_layer<T>(
+        &self,
+        [x, y, width, height]: [f64; 4],
+        draw: impl FnOnce() -> T,
+    ) -> T {
+        // On Windows a shape rotated by a non-integral number of quarter
+        // turns is printed as a 200 dpi image. Preserve the original story
+        // for layout, editing, and ordinary vector and raster surfaces.
+        let angle = self.shared.style.borrow().print_rotation_deg;
+        if self.shared.text_output_dpi.get().is_none()
+            || (angle - (angle / 90.0).round() * 90.0).abs() < 1e-8
+            || !matches!(
+                &*self.shared.surface.borrow(),
+                PaintSurface::Recording {
+                    raster_scale: None,
+                    ..
+                }
+            )
+        {
+            return draw();
+        }
+        let scale = 200.0 / 96.0;
+        let w = (width * scale).round() as i32;
+        let h = (height * scale).round() as i32;
+        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 16 * 1024 * 1024 {
+            return draw();
+        }
+        let Some(mut layer) = surfaces::raster_n32_premul((w, h)) else {
+            return draw();
+        };
+        let canvas = layer.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.scale(((w as f64 / width) as f32, (h as f64 / height) as f32));
+        canvas.translate((-(x as f32), -(y as f32)));
+        let parent = self.shared.surface.replace(PaintSurface::Raster(layer));
+        let result = draw();
+        if let PaintSurface::Raster(mut layer) = self.shared.surface.replace(parent) {
+            let image = layer.image_snapshot();
+            let rect = Rect::from_xywh(x as f32, y as f32, width as f32, height as f32);
+            self.with_canvas(|canvas| {
+                canvas.draw_image_rect(&image, None, rect, &Paint::default());
+            });
+        }
+        result
     }
 
     fn set_fill_style_str(&self, value: &str) {
@@ -3656,6 +3715,58 @@ impl Painter for SkiaPainter {
 mod print_target_tests {
     use super::*;
     use jade_painter::capture::RoutedPainter;
+
+    #[test]
+    fn only_oblique_windows_print_stories_are_rasterized() {
+        for (units, windows, raster) in [
+            (0, true, false),
+            (1, true, true),
+            (5_399_999, true, true),
+            (5_400_000, true, false),
+            (-5_400_000, true, false),
+            (5_400_001, true, true),
+            (1_800_000, false, false),
+        ] {
+            let painter = SkiaPainter::new_recording(160.0, 160.0).unwrap();
+            if windows {
+                painter.set_text_output_dpi(Some(600.0));
+            }
+            let routed = RoutedPainter::direct(painter.clone());
+            routed.save();
+            routed.translate(60.0, 60.0).unwrap();
+            routed
+                .rotate((f64::from(units) / 60_000.0).to_radians())
+                .unwrap();
+            let bounds = [0.0, 0.0, 48.0, 12.0];
+            routed.with_text_box_layer(bounds, || {
+                assert_eq!(
+                    matches!(&*painter.shared.surface.borrow(), PaintSurface::Raster(_)),
+                    raster
+                );
+                routed.fill_rect(2.0, 2.0, 36.0, 7.0);
+            });
+            routed.restore();
+            routed.with_text_box_layer(bounds, || {
+                assert!(matches!(
+                    &*painter.shared.surface.borrow(),
+                    PaintSurface::Recording { .. }
+                ));
+            });
+            let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
+            let pdf = lopdf::Document::load_mem(&pdf).unwrap();
+            let has_image = pdf.objects.values().any(|object| {
+                object.as_stream().is_ok_and(|image| {
+                    image
+                        .dict
+                        .get(b"Subtype")
+                        .and_then(lopdf::Object::as_name)
+                        .ok()
+                        == Some(b"Image".as_slice())
+                })
+            });
+            assert_eq!(has_image, raster, "angle {units}");
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

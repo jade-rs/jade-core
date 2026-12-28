@@ -1448,6 +1448,12 @@ pub(crate) fn word_windows_latin_auto_space_metrics(
             | "ＭＳ 明朝"
             | "MS 明朝"
             | "ＭＳ明朝"
+            // Word uses a quarter cell before and after a Latin letter
+            // in these Japanese faces, even for proportional letters.
+            | "HG丸ｺﾞｼｯｸM-PRO"
+            | "HGMaruGothicMPRO"
+            | "メイリオ"
+            | "Meiryo"
     ) || (is_word_monospace_family(family)
         && font_descriptor_style(font_descriptor) == (false, false))
     {

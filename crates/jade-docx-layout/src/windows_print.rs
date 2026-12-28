@@ -176,6 +176,8 @@ struct Advance {
     device: f64,
     pdf_width: f64,
     gap: f64,
+    leading_dots: f64,
+    gap_before_next: bool,
     word_space: bool,
     starts_run: bool,
 }
@@ -309,6 +311,11 @@ impl PrintPage {
         self
     }
 
+    /// A drawing positions its text story on its own local baseline.
+    pub fn drawing_baseline(self, y_px: f64) -> f64 {
+        self.y.px(dots(position_units(y_px)), true)
+    }
+
     /// The top of every line is still the sum of unrounded line heights.
     /// The ink fits both the local font box and the absolute next edge.
     /// With a line grid Word centres the two rounded font extents instead.
@@ -432,6 +439,8 @@ impl PrintPage {
                 device: 0.0,
                 pdf_width: width,
                 gap: 0.0,
+                leading_dots: 0.0,
+                gap_before_next: false,
                 word_space: false,
                 starts_run: false,
             }; 32];
@@ -471,6 +480,7 @@ impl PrintPage {
         let mut bold = false;
         let mut advances = Vec::with_capacity(glyphs.size_hint().0);
         let mut corrections = 0.0;
+        let mut pending_kern = 0.0_f64;
         let mut changed = 0;
         let mut wide_space = false;
         let mut after_dash = false;
@@ -546,8 +556,28 @@ impl PrintPage {
             if !space {
                 content_end = next;
             }
+            // An inter-script gap follows the Latin advance. Rounding the
+            // two together loses a device dot at e.g. Times New Roman 10pt
+            // before a Japanese ideograph. The PDF width remains that of
+            // the digit itself, including on faces without a metrics table.
+            let before_cjk = text
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && glyphs.peek().is_some_and(|next| {
+                    next.starts_run
+                        && next.text.chars().next().is_some_and(|ch| {
+                            matches!(
+                                ch.script(),
+                                Script::Han | Script::Hiragana | Script::Katakana
+                            )
+                        })
+                });
             let scalar = native.map(|m| m.width_em * em_px).filter(|&width| {
-                (actual - width - kern_px).abs() <= 0.02 || (space && fitted_latin)
+                let difference = actual - width - kern_px;
+                difference.abs() <= 0.02
+                    || (space && fitted_latin)
+                    || (before_cjk && (0.0..=em_px * 0.5).contains(&difference))
             });
             let mut bold_cell = None;
             let (advance, correction) = match text.as_bytes() {
@@ -569,6 +599,7 @@ impl PrintPage {
                                 c,
                                 '–' | '—' | '’' | '‘' | '“' | '”' | '©' | '®' | '…' | '•'
                             )
+                            || (c == '●' && scalar.is_some())
                     }) =>
                 {
                     (scalar.unwrap_or(actual), 0.0)
@@ -617,7 +648,14 @@ impl PrintPage {
             } else {
                 0.0
             };
+            // Pair kerning takes half of the gridded cell. Preserve it
+            // independently of the remainder of any justified blanks.
+            let half_cell_pair = fixed
+                && full
+                && spacing.pair_kerning
+                && (delta + (em_px + grid_px) * 0.5).abs() < 1e-5;
             let gap = if script_gap > 0.0
+                || half_cell_pair
                 || (actual - advance).abs() <= em_px / 2048.0
                 || scalar == Some(advance)
                 || delta.abs() < 1e-5
@@ -644,7 +682,7 @@ impl PrintPage {
             corrections += correction * DOTS_PER_PX;
             let kana_kern = if gap == 0.0
                 && fixed
-                && spacing.script_runs
+                && (spacing.script_runs || half_cell_pair)
                 && delta < -1e-5
                 && (actual - advance).abs() > em_px / 2048.0
             {
@@ -652,6 +690,21 @@ impl PrintPage {
             } else {
                 0.0
             };
+            // A leading blank is charged to the opening mark in the
+            // printer's rounding sequence. The actual ink then shifts by
+            // the rounded cut. This distinguishes （「 from 。） even when
+            // both pairs lose exactly the same amount of space.
+            let gap_before_next = fixed
+                && delta < 0.0
+                && !crate::line_wrap::punctuation_blank_after(text)
+                && glyphs
+                    .peek()
+                    .is_some_and(|g| crate::line_wrap::punctuation_blank_before(g.text));
+            let leading_kern = std::mem::replace(
+                &mut pending_kern,
+                if gap_before_next { kana_kern } else { 0.0 },
+            );
+            let kana_kern = leading_kern + if gap_before_next { 0.0 } else { kana_kern };
             let design = ((advance + tracking_px + grid_px + kern_px) * DOTS_PER_PX
                 + script_gap
                 + kana_kern)
@@ -702,6 +755,8 @@ impl PrintPage {
                 pdf_width: ((bold_cell.unwrap_or(advance / em_px) * 64000.0).round() / 64.0)
                     .round(),
                 gap,
+                leading_dots: leading_kern.round(),
+                gap_before_next,
                 word_space: space,
                 // In the metafile Word paints ideographic spaces as
                 // ordinary spaces in a separate record. Its neighbouring
@@ -765,8 +820,16 @@ impl PrintPage {
             } else {
                 corrections / changed as f64
             };
-            for advance in advances.iter_mut().filter(|a| a.gap != 0.0) {
-                let gap = advance.gap + remainder;
+            for index in 0..advances.len() {
+                if advances[index].gap == 0.0 {
+                    continue;
+                }
+                let gap = advances[index].gap + remainder;
+                let leading = advances[index].gap_before_next;
+                let advance = advances.get_mut(index + usize::from(leading))?;
+                if leading {
+                    advance.leading_dots += gap.round();
+                }
                 advance.design += gap * DESIGN_SCALE;
                 advance.device += gap.round();
                 if advance.design < 1.0 || advance.device < 1.0 {
@@ -866,7 +929,7 @@ fn place_glyphs(mut advances: &[Advance], mut anchor: f64, mut emit: impl FnMut(
         let mut width = first.design;
         let mut i = 1;
         let mut x = anchor;
-        emit(x);
+        emit(x + first.leading_dots);
         while let Some(next) = advances.get(i) {
             if (width + next.design).round() >= 1024.0 {
                 break;
@@ -879,7 +942,7 @@ fn place_glyphs(mut advances: &[Advance], mut anchor: f64, mut emit: impl FnMut(
             x += advances[i - 1].device;
             let drift = anchor + width.round() - (x + next.device);
             x += (drift * 0.5).trunc();
-            emit(x);
+            emit(x + next.leading_dots);
             i += 1;
         }
         anchor += width.round();
