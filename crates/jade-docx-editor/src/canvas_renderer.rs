@@ -7531,6 +7531,14 @@ where
             .as_ref()
             .and_then(|styles| styles.resolve_effective_run_properties(paragraph_style_id, direct))
             .or_else(|| direct.cloned());
+        if let (Some(styles), Some(effective)) = (self.styles_part.as_ref(), effective.as_mut()) {
+            jade_docx_layout::font_resolver::apply_windows_default_east_asia(
+                styles,
+                paragraph_style_id,
+                direct,
+                effective,
+            );
+        }
         if let Some(authored_hint) = direct.and_then(|props| props.authored_east_asia_font_hint) {
             let effective = effective.get_or_insert_with(RunProperties::default);
             effective.authored_east_asia_font_hint = Some(authored_hint);
@@ -27887,9 +27895,17 @@ where
                                 .as_ref()
                                 .and_then(|info| info.run_props.as_ref()?.font_size)
                                 .is_some_and(|label| {
-                                    paragraph_fallback_run_props
-                                        .as_ref()
-                                        .and_then(|props| props.font_size)
+                                    // A leading blank or the paragraph mark
+                                    // can be larger than the first word.
+                                    // Compare with the run that sizes the line.
+                                    paragraph
+                                        .runs
+                                        .iter()
+                                        .find(|run| text_has_visible_char(&run.text))
+                                        .and_then(|run| run.properties.as_ref()?.font_size)
+                                        .or_else(|| {
+                                            paragraph_fallback_run_props.as_ref()?.font_size
+                                        })
                                         .is_none_or(|text| label > text)
                                 });
                         let suffix_space = level_info
@@ -28559,7 +28575,9 @@ where
                         .push('\u{fffc}');
                     layout_text.push('\u{fffc}');
                     current_pos = layout_text.len();
-                    let width = text_box.width_px.unwrap_or(200.0).max(1.0);
+                    let effects = self.inline_text_box_effects(text_box);
+                    let width =
+                        text_box.width_px.unwrap_or(200.0).max(1.0) + effects.left + effects.right;
                     let saved_height = text_box.height_px.unwrap_or(line_height * 2.0).max(
                         // On Word for Mac the text beside a low text box sizes
                         // the line, not the box.
@@ -28575,6 +28593,8 @@ where
                     let height = self
                         .fitted_text_box_height(text_box, run.node_id)
                         .unwrap_or(saved_height)
+                        + effects.top
+                        + effects.bottom
                         + self.inline_text_box_outline_space_px(text_box);
                     inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
                     run_styles.push(RunStyle {
@@ -37564,9 +37584,9 @@ where
             if !line_has_visible_text {
                 self.band_note_control_marks.set(true);
             }
-            // Beside a picture alone, an ideographic space has no box on Mac.
-            let mac_only_pictures_show = mac_line_ignores_script_shift
-                && !line_has_visible_text
+            // Beside a picture alone, a blank has no text descent on
+            // Windows. Mac ignores an ideographic space in this position.
+            let only_pictures_show = !line_has_visible_text
                 && wrapped_line
                     .clusters
                     .iter()
@@ -37580,8 +37600,9 @@ where
                             &prepared.segment.text,
                             paragraph_style.word_platform,
                         ))
-                    || (mac_only_pictures_show
-                        && prepared.segment.text.chars().all(|ch| ch == '\u{3000}'))
+                    || (only_pictures_show
+                        && (!mac_line_ignores_script_shift
+                            || prepared.segment.text.chars().all(|ch| ch == '\u{3000}')))
                 {
                     continue;
                 }
@@ -39341,14 +39362,17 @@ where
                         if let (Some((run_index, text_box)), Some(object)) =
                             (inline_text_boxes.get(&cluster.start), cluster.inline_object)
                         {
+                            let effects = self.inline_text_box_effects(text_box);
                             inline_text_box_draws.push((
                                 *run_index,
                                 text_box.clone(),
                                 FloatingObjectTransform {
-                                    x: cursor_x,
-                                    y: baseline + object_shift + object_top,
-                                    width: object.width.max(1.0),
+                                    x: cursor_x + effects.left,
+                                    y: baseline + object_shift + object_top + effects.top,
+                                    width: (object.width - effects.left - effects.right).max(1.0),
                                     height: (object.height
+                                        - effects.top
+                                        - effects.bottom
                                         - self.inline_text_box_outline_space_px(text_box))
                                     .max(1.0),
                                     rotation_deg: text_box.layout.rotation_deg.unwrap_or(0.0),
@@ -51020,14 +51044,17 @@ where
         numbering: &PendingNumberingRender,
     ) -> Option<(f64, f64)> {
         let label = self.numbering_first_line_ascent(numbering)?;
-        let run = paragraph.runs.iter().find(|run| !run.text.is_empty());
+        let run = paragraph
+            .runs
+            .iter()
+            .find(|run| text_has_visible_char(&run.text));
         let props = match run {
             Some(run) => self.effective_run_properties(paragraph, run.properties.as_ref()),
             None => self.paragraph_numbering_fallback_props(paragraph),
         };
         let style = self.resolve_applied_run_style_cached(props.as_ref());
         let grapheme = run
-            .and_then(|run| Self::first_grapheme(&run.text))
+            .and_then(|run| Self::first_grapheme(run.text.trim_start()))
             .unwrap_or("0");
         let descriptor = style.resolved.descriptor_for_grapheme(
             grapheme,
@@ -55959,6 +55986,25 @@ where
             square_drawing: layout.wrap == WrapMode::Square,
             polygon,
         })
+    }
+
+    // Reserve the effects in the line, leaving the text frame and its
+    // painted contents at the authored size. Legacy outline accounting
+    // below is independent of the modern inline drawing model.
+    fn inline_text_box_effects(
+        &self,
+        text_box: &RunTextBox,
+    ) -> jade_docx_reader::document::EffectExtent {
+        effect_extent(&text_box.layout)
+            .filter(|_| {
+                jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self
+                        .document_east_asian_rules
+                        .compatibility_mode
+                        .is_some_and(|m| m >= 15)
+            })
+            .unwrap_or_default()
     }
 
     // Keep Mac outline spacing unchanged. Test legacy Windows body outline

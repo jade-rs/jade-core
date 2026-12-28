@@ -426,6 +426,70 @@ impl ResolvedFontFamilies {
     }
 }
 
+/// Word for Windows resolves a Latin-only East Asian document default
+/// to Yu Mincho. A character or paragraph style naming the very same
+/// face takes the ordinary explicit-font fallback path. Use the original
+/// declarations because loading may already have filled in missing slots.
+/// This only changes the copy used for layout.
+pub fn apply_windows_default_east_asia(
+    styles: &jade_docx_reader::styles::StylesPart,
+    paragraph_style: Option<&str>,
+    direct: Option<&RunProperties>,
+    effective: &mut RunProperties,
+) {
+    use crate::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    if word_layout_platform() != WordLayoutPlatform::Windows {
+        return;
+    }
+    let Some(fonts) = effective.fonts.as_mut() else {
+        return;
+    };
+    let Some(family) = fonts.east_asia.as_deref() else {
+        return;
+    };
+    if fonts.east_asia_theme.is_some()
+        || !matches!(
+            family,
+            "Times New Roman" | "Arial" | "Calibri" | "Arial Unicode MS"
+        )
+        || styles
+            .doc_default_run_properties()
+            .and_then(|p| p.fonts.as_ref()?.east_asia.as_deref())
+            != Some(family)
+    {
+        return;
+    }
+    let declares = |fonts: &jade_docx_reader::document::RunFonts| {
+        fonts.east_asia.is_some() || fonts.east_asia_theme.is_some()
+    };
+    if direct.is_some_and(|p| {
+        if p.direct_font_properties.known {
+            p.direct_font_properties
+                .fonts
+                .as_ref()
+                .is_some_and(declares)
+        } else {
+            p.authored_east_asia_font_name
+                .unwrap_or_else(|| p.fonts.as_ref().is_some_and(declares))
+        }
+    }) {
+        return;
+    }
+    let style_declares = |p: RunProperties| p.fonts.as_ref().is_some_and(declares);
+    if paragraph_style
+        .or_else(|| styles.default_paragraph_style_id())
+        .and_then(|id| styles.resolve_run_properties(id))
+        .is_some_and(style_declares)
+        || direct
+            .and_then(|p| p.style.as_deref())
+            .and_then(|id| styles.resolve_character_run_properties(id))
+            .is_some_and(style_declares)
+    {
+        return;
+    }
+    fonts.east_asia = Some("Yu Mincho".into());
+}
+
 fn windows_latin_east_asia_fallback_face(name: &str) -> bool {
     ["Arial", "Calibri"]
         .iter()
@@ -612,10 +676,14 @@ fn normalize_font_stack_for_script(value: Option<&str>, fallback: &str, latin: b
                         })
                     });
                     if !compatible {
-                        if let Some(first) = parts
-                            .iter()
-                            .position(|part| registered.contains(&normalize_font_identifier(part)))
-                        {
+                        if let Some(first) = parts.iter().position(|part| {
+                            let id = normalize_font_identifier(part);
+                            // The host can resolve CSS generics, but Word
+                            // uses the font table's actual alternate face
+                            // to size and paint a run named sans-serif.
+                            !matches!(id.as_str(), "serif" | "sans-serif" | "monospace")
+                                && registered.contains(&id)
+                        }) {
                             // Both Word metrics and painting must start at the
                             // actual available family, not an absent request.
                             parts.drain(..first);
@@ -1023,7 +1091,8 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
                         && fonts_ref
                             .and_then(|fonts| fonts.preferred_east_asia())
                             .is_some()
-                        && !language_is("zh")
+                        && (!language_is("zh")
+                            || family.trim().eq_ignore_ascii_case("Times New Roman"))
                         && !language_is("ko"))
             })) {
         Some("MS Mincho")
@@ -2293,6 +2362,13 @@ mod tests {
         assert!(resolve_font_families(Some(&props))
             .latin_ascii_stack()
             .starts_with("'Unavailable Fixture'"));
+        set_host_font_families(Some(vec!["sans-serif".into(), "Arial".into()]));
+        set_document_font_table(Some(&jade_docx_reader::FontTablePart::from_xml(
+            "<w:fonts xmlns:w='w'><w:font w:name='sans-serif'><w:altName w:val='Arial'/><w:family w:val='auto'/></w:font></w:fonts>",
+        ).unwrap()));
+        assert!(resolve_font_families(Some(&ascii_font("sans-serif")))
+            .latin_ascii_stack()
+            .starts_with("Arial"));
         set_host_font_families(None);
         set_document_font_table(None);
         assert!(!resolve_font_families(Some(&props))

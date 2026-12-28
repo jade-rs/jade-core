@@ -1448,6 +1448,8 @@ pub(crate) fn word_windows_latin_auto_space_metrics(
             | "ＭＳ 明朝"
             | "MS 明朝"
             | "ＭＳ明朝"
+            | "SimSun"
+            | "宋体"
             // Word uses a quarter cell before and after a Latin letter
             // in these Japanese faces, even for proportional letters.
             | "HG丸ｺﾞｼｯｸM-PRO"
@@ -3509,6 +3511,9 @@ fn parse_word_ascii_metrics(
     let em_px = f64::from(size_pt) * 96.0 / 72.0;
     let (bold, italic) = font_descriptor_style(font_descriptor);
     match family {
+        "SimSun" | "宋体" if platform == WordLayoutPlatform::Windows && !bold => {
+            Some(WordAsciiMetrics::Fixed(em_px * 0.5))
+        }
         "Arial" if platform == WordLayoutPlatform::Windows && !bold && !italic => {
             Some(WordAsciiMetrics::ArialWindows(em_px / 2048.0))
         }
@@ -3901,13 +3906,16 @@ pub(crate) fn word_fixed_east_asian_em_px(font_descriptor: &str) -> Option<f64> 
     let family = metric_family_for_platform(family);
     // In Word for Windows these faces set wide Japanese characters,
     // including brackets and stops, on full cells even with
-    // compressPunctuation and useFELayout. Their Latin text remains
-    // proportional.
+    // compressPunctuation and useFELayout. SimSun uses half-width
+    // Latin cells. The other faces here keep proportional Latin text.
     if word_layout_platform() == WordLayoutPlatform::Windows
         && matches!(
             family,
             "HG丸ｺﾞｼｯｸM-PRO"
                 | "HGMaruGothicMPRO"
+                | "SimSun"
+                | "宋体"
+                | "Gungsuh"
                 | "Noto Sans JP"
                 | "NotoSansJP"
                 | "Yu Gothic"
@@ -4343,9 +4351,7 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
             Some((2167.0, 536.0, 2048.0))
         }
         "Osaka" if word_layout_platform() == WordLayoutPlatform::Mac => Some((256.0, 64.0, 256.0)),
-        "Gungsuh" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((879.0, 145.0, 1024.0))
-        }
+        "Gungsuh" => Some((879.0, 145.0, 1024.0)),
         // SimSun's 36-unit line gap is left out, like Yu Mincho's.
         "宋体" | "SimSun" | "HG丸ｺﾞｼｯｸM-PRO" | "HGMaruGothicMPRO" => {
             Some((220.0, 36.0, 256.0))
@@ -4641,11 +4647,12 @@ fn word_latin_font_vertical_units(
         }
         "Tahoma" => Some((2049.0, 423.0)),
         "Verdana" => Some((2059.0, 430.0)),
-        // Embedded in Word for Mac 16.118 PDFs; Lato has a 2000-unit em.
-        "Lato" if word_layout_platform() == WordLayoutPlatform::Mac => {
+        // Both Word 16.118 for Mac and 16.0.19127 for Windows use these
+        // hhea metrics. Lato has a 2000-unit em, including paragraph marks.
+        "Lato" => {
             Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0))
         }
-        "Nova Mono" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2215.0, 639.0)),
+        "Nova Mono" => Some((2215.0, 639.0)),
         "Segoe UI Symbol" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((2210.0, 514.0))
         }

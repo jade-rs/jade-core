@@ -1778,6 +1778,80 @@ def overflow_spacing_cases():
                     yield f's{size}-n{count}-m{mode}-{rule}', package(body,settings=opts)
 
 
+def first_numbered_run_cases():
+    numbering = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+    def props(face, size):
+        return (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="ＭＳ 明朝"/>'
+                f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    for family, face in [('arial','Arial'), ('times','Times New Roman')]:
+        body_style = props(face,21)
+        for size in (21, 24, 28):
+            nums = ('<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                    '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/>'
+                    '<w:lvlText w:val="Item %1."/><w:lvlJc w:val="left"/>'
+                    '<w:pPr><w:ind w:left="0" w:hanging="0"/></w:pPr>'
+                    f'<w:rPr>{props("Times New Roman", size)}</w:rPr></w:lvl></w:abstractNum>'
+                    '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+            for kind, lead in [('plain',''), ('space','  '), ('visible','X ')]:
+                for marked in (False, True):
+                    body = ''
+                    for n in (240, 259, 276):
+                        for k in (1, 3):
+                            mark = f'<w:rPr>{body_style}</w:rPr>' if marked else ''
+                            ppr = numbering + f'<w:spacing w:after="120" w:line="{n}" w:lineRule="auto"/>' + mark
+                            text = '<w:br/>'.join('<w:t>Numbered text</w:t>' for _ in range(k))
+                            start = run(lead) if lead else ''
+                            body += para(start + f'<w:r><w:rPr>{body_style}</w:rPr>{text}</w:r>', ppr)
+                    body += para(run('End', body_style))
+                    yield f'{family}-{size}-{kind}-{int(marked)}', package(body, numbering=nums)
+
+
+def cjk_font_source_cases():
+    for fname, family in [('times','Times New Roman'), ('cal','Calibri'), ('arial','Arial'), ('uni','Arial Unicode MS')]:
+        for lang in ('en-US','ja-JP'):
+            for source in ('default','language','ascii','hint','style','direct'):
+                name = f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}" w:cs="{family}"/>'
+                props = {'default':'', 'language':f'<w:lang w:val="en-US" w:eastAsia="{lang}"/>',
+                         'ascii':f'<w:rFonts w:ascii="{family}"/>','hint':'<w:rFonts w:hint="eastAsia"/>',
+                         'style':'', 'direct':name}[source]
+                settings = ('<w:compat><w:useFELayout/>'
+                            '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                story = ''
+                for i in range(6):
+                    size = 20+i
+                    rpr = props + f'<w:sz w:val="{size}"/>'
+                    story += para(run('第百条の見本',rpr),f'<w:rPr>{rpr}</w:rPr>')
+                parts = package(story, settings=settings)
+                styles = parts['word/styles.xml'].replace('Times New Roman',family).replace('w:eastAsia="en-US"',f'w:eastAsia="{lang}"')
+                if source == 'style':
+                    styles = styles.replace('</w:style>',f'<w:rPr>{name}</w:rPr></w:style>')
+                parts['word/styles.xml'] = styles
+                yield f'{fname}-{lang[:2]}-{source}',parts
+
+
+def latin_cjk_fallback_cases():
+    for mode in (11, 15):
+        for face, family in [('times','Times New Roman'), ('arial','Arial'), ('calibri','Calibri'), ('simsun','SimSun')]:
+            for tag, locale in [('en','en-US'), ('ja','ja-JP'), ('zh','zh-CN')]:
+                for source in ('default', 'direct'):
+                    settings = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                    fonts = f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}" w:cs="{family}"/>'
+                    language = f'<w:lang w:val="en-US" w:eastAsia="{locale}" w:bidi="ar-SA"/>'
+                    props = fonts + language if source == 'direct' else ''
+                    body = ''
+                    for size in (21, 24):
+                        rpr = (f'<w:sz w:val="{size}"/>' + props)
+                        mark = f'<w:rPr>{rpr}</w:rPr>'
+                        for t in ('次 001', '学問', '文書の校正', '表示見本', '印刷表記', 'A年B月C日', 'Next'):
+                            body += para(run(t, rpr), mark)
+                    parts = package(body, settings=settings)
+                    if source == 'default':
+                        parts['word/styles.xml'] = (parts['word/styles.xml']
+                            .replace('Times New Roman', family).replace('w:eastAsia="en-US"', f'w:eastAsia="{locale}"'))
+                    yield f'm{mode}-{face}-{tag}-{source}', parts
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -2023,6 +2097,9 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-latin-cjk-fallback': ('print-latin-cjk-fallback-', latin_cjk_fallback_cases),
+    'feature-print-font-source': ('print-font-source-', cjk_font_source_cases),
+    'feature-print-numbered-start': ('print-numbered-start-', first_numbered_run_cases),
     'feature-print-overflow-spacing': ('print-overflow-spacing-', overflow_spacing_cases),
     'feature-print-inline-leading': ('print-inline-leading-', inline_leading_cases),
     'feature-print-hanging-spacing': ('print-hanging-spacing-', hanging_spacing_cases),

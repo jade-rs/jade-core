@@ -1155,6 +1155,14 @@ fn build_paragraph_input<C: LineWrapContext>(
             paragraph_run_fallback.as_ref(),
             allow_font_size_defaults,
         );
+        if let (Some(styles), Some(props)) = (layout_context.styles, properties.as_mut()) {
+            crate::font_resolver::apply_windows_default_east_asia(
+                styles,
+                paragraph_style_id,
+                run.properties.as_ref(),
+                props,
+            );
+        }
         if let Some(resolved) = resolved_formatting.as_ref() {
             // Visual formatting comes from the complete style cascade regardless of
             // the font-default suppression used for explicit East Asian faces.
