@@ -622,6 +622,644 @@ def cell_character_grid_cases():
                 yield f'{size}-{space + 4096}-{adjust}', package(body, section(grid), settings=settings)
 
 
+def print_origin_cases():
+    # Vary paper extents, line pitch and absolute indent independently.
+    for width, height in ((12240, 15840), (11906, 16838), (11900, 16840),
+                          (15840, 12240), (14000, 14000), (16000, 22500)):
+        margins = ('<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"'
+                   ' w:header="0" w:footer="0" w:gutter="0"/>')
+        size = f'<w:pgSz w:w="{width}" w:h="{height}"/>'
+        for kind in ('regular', 'offset'):
+            body = []
+            for index in range(101):
+                indent = (width - 320) * index // 100 if kind == 'regular' else 1200 + index
+                pitch = height // 105 if kind == 'regular' else 119 + index % 9
+                props = (f'<w:spacing w:line="{pitch}" w:lineRule="exact"/>'
+                         f'<w:ind w:left="{indent}"/>')
+                body.append(para(run('A', '<w:sz w:val="10"/>'), props))
+            yield f'{kind}-{width}', package(''.join(body), section(size=size, margins=margins))
+    # Repeat a fixed-width string across half-device-pixel boundaries.
+    for family, tag in (('Times New Roman', 'tnr'), ('Arial', 'arial'), ('ＭＳ 明朝', 'ms'),
+                        ('ＭＳ ゴシック', 'gothic'), ('游明朝', 'yu'), ('Century', 'cent')):
+        text = '一二三四五六七八九十日本語' if tag in ('ms', 'yu', 'gothic') else '1234567890' * 3
+        for size in (18, 20, 21, 22, 24, 28, 32):
+            props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            mark = f'<w:rPr>{props}</w:rPr>'
+            body = ''.join(para(run(text, props), f'<w:ind w:left="{index}"/>' + mark)
+                           for index in range(20))
+            yield f'{tag}-{size}', package(body)
+
+
+def print_pitch_cases():
+    for base in range(80, 560, 32):
+        for size in (10, 23):
+            props = ('<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'
+                     f'<w:sz w:val="{size}"/>')
+            mark = f'<w:rPr>{props}</w:rPr>'
+            body = []
+            # Keep each pair exactly 30 points high.
+            for i in range(32):
+                for j, pitch in enumerate((base + i, 600 - base - i)):
+                    fmt = (f'<w:spacing w:line="{pitch}" w:lineRule="exact"/>'
+                           f'<w:ind w:left="{(base + i) * 12 + 6 + j * 600}"/>')
+                    body.append(para(run('A' if not j else 'B', props), fmt + mark))
+            paper = section(size='<w:pgSz w:w="11906" w:h="22500"/>')
+            yield f'{size}-{base}', package(''.join(body), paper)
+
+
+def single_descent_cases():
+    families = [('ms', 'ＭＳ 明朝'), ('tnr', 'Times New Roman'), ('arial', 'Arial'),
+                ('cent', 'Century'), ('yu', '游明朝'), ('cal', 'Calibri'), ('msg', 'ＭＳ ゴシック'),
+                ('meiryo', 'メイリオ'), ('yg', '游ゴシック'), ('cam', 'Cambria'),
+                ('tah', 'Tahoma'), ('pms', 'ＭＳ Ｐ明朝')]
+    for tag, family in families:
+        for base in (12, 44, 76):
+            lines = []
+            char = '字' if tag in ('ms', 'msg', 'yu', 'yg', 'meiryo', 'pms') else 'a'
+            for i in range(32):
+                size = i + base
+                props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                spacing = '<w:spacing w:line="240" w:lineRule="auto"/>'
+                lines.append(para(run(char, props), spacing + mark))
+            yield f'{tag}-{base}', package(''.join(lines))
+
+
+def grid_pitch_cases(modes, pitches, count):
+    settings = ('<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode"'
+                ' w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for size in (18, 21, 28):
+        props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                 f'<w:sz w:val="{size}"/><w:lang w:val="ja-JP"/>')
+        mark = f'<w:rPr>{props}</w:rPr>'
+        body = ''.join(para(run('文書の一行です', props), mark) for _ in range(count))
+        for mode in modes:
+            for value, tag in pitches:
+                attrs = f' w:linePitch="{value}"' if value is not None else ''
+                grid = f'<w:docGrid w:type="{mode}" w:charSpace="0"{attrs}/>'
+                yield f'{size}-{mode.lower()}-{tag}', package(body, section(grid), settings=settings)
+
+
+def implicit_grid_pitch_cases():
+    return grid_pitch_cases(('linesAndChars', 'snapToChars'),
+                            ((None, 'missing'), (0, 'zero'), (368, 'pitch')), 8)
+
+
+def short_grid_pitch_cases():
+    pitches = ((1, '1'), (2, '2'), (7, '7'), (100, '100'), (151, '151'), (160, '160'))
+    return grid_pitch_cases(('linesAndChars', 'lines'), pitches, 27)
+
+
+def baseline_rounding_cases():
+    for tag, family in [('ms', 'ＭＳ 明朝'), ('tnr', 'Times New Roman'), ('arial', 'Arial'),
+                        ('cent', 'Century'), ('yu', '游明朝'), ('cal', 'Calibri')]:
+        for kind in ('single', 'exact', 'auto', 'grid', 'multiline', 'sparse'):
+            lines = []
+            chars = '字' if tag in ('ms', 'yu') else 'a'
+            for i in range(24):
+                size = i + 14 if kind != 'sparse' else 21
+                props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                pitch = 300 + i if kind == 'exact' else 240
+                if kind == 'auto':
+                    pitch = 300
+                rule = 'exact' if kind == 'exact' else 'auto'
+                spacing = f'<w:spacing w:line="{pitch}" w:lineRule="{rule}"/>'
+                if kind == 'sparse':
+                    spacing = f'<w:spacing w:before="{i}"/>'
+                text = run(chars, props)
+                if kind == 'multiline':
+                    text += '<w:r><w:br/></w:r>' + text
+                lines.append(para(text, spacing + mark))
+            grid = '<w:docGrid w:type="lines" w:linePitch="360"/>' if kind == 'grid' else ''
+            yield f'{tag}-{kind}', package(''.join(lines), section(grid))
+
+
+def automatic_pitch_cases():
+    for tag, family in [('ms', 'ＭＳ 明朝'), ('tnr', 'Times New Roman'), ('arial', 'Arial'),
+                        ('cent', 'Century'), ('yu', '游明朝'), ('cal', 'Calibri')]:
+        for multiplier in (180, 220, 241, 276, 360, 600):
+            body = []
+            for size in range(14, 39):
+                props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                pitch = f'<w:spacing w:line="{multiplier}" w:lineRule="auto"/>'
+                body.append(para(run('字' if tag in ('ms', 'yu') else 'a', props), pitch + mark))
+            yield f'{tag}-{multiplier}', package(''.join(body))
+
+
+def _drawing_above_table(offsets, counts, preceding):
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for wrap, tag in [('band', '<wp:wrapTopAndBottom/>'),
+                      ('square', '<wp:wrapSquare wrapText="bothSides"/>'),
+                      ('none', '<wp:wrapNone/>')]:
+        for y in offsets:
+            for count in counts:
+                anchor = (
+                    f'<w:r><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}">'
+                    '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+                    'relativeHeight="10" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
+                    '<wp:simplePos x="0" y="0"/>'
+                    '<wp:positionH relativeFrom="page"><wp:posOffset>2844800</wp:posOffset></wp:positionH>'
+                    f'<wp:positionV relativeFrom="page"><wp:posOffset>{y * 12700}</wp:posOffset></wp:positionV>'
+                    '<wp:extent cx="1219200" cy="609600"/>'
+                    f'{tag}<wp:docPr id="1" name="Mark"/><wp:cNvGraphicFramePr/>'
+                    f'{shape_graphic("shape")}</wp:anchor></w:drawing></w:r>')
+                rows = ''.join(
+                    '<w:tr><w:trPr><w:trHeight w:val="420" w:hRule="exact"/></w:trPr>'
+                    '<w:tc><w:tcPr><w:tcW w:w="8280" w:type="dxa"/></w:tcPr>'
+                    + para(f'Cell {i}', line) + '</w:tc></w:tr>' for i in range(count))
+                table = ('<w:tbl><w:tblPr><w:tblW w:w="8280" w:type="dxa"/></w:tblPr>'
+                         '<w:tblGrid><w:gridCol w:w="8280"/></w:tblGrid>' + rows + '</w:tbl>')
+                middle = lines(preceding, properties=line) if preceding else para('Text', line)
+                body = para(anchor + run('Anchor'), line) + middle + table + para('After', line)
+                yield f'{wrap}-{y}-{count}', package(body)
+
+
+def table_clearance_cases():
+    yield from _drawing_above_table((80, 96, 120, 156, 192, 280), (3, 8), 0)
+
+
+def table_foot_cases():
+    yield from _drawing_above_table((606, 630, 651, 661, 683, 719), (5, 32), 28)
+
+
+def sheet_page_cases():
+    for mode, settings in [('two', '<w:printTwoOnOne/>'), ('off', '<w:printTwoOnOne w:val="0"/>'),
+                           ('book', '<w:bookFoldPrinting/>')]:
+        for name, w, h in [('letter', 12240, 15840), ('wide', 15840, 12240), ('tall', 11907, 16840)]:
+            for orient in ('portrait', 'landscape'):
+                size = f'<w:pgSz w:w="{w}" w:h="{h}" w:orient="{orient}"/>'
+                line = '<w:spacing w:line="400" w:lineRule="exact"/>'
+                body = para('Opening', line + '<w:jc w:val="center"/>') + lines(34, properties=line)
+                yield f'{mode}-{name}-{orient}', package(body, section(size=size), settings=settings)
+
+
+def script_substitute_cases():
+    for kind in ('swiss', 'roman', 'modern', 'auto'):
+        for script in ('80', '00', '01'):
+            for panose in ('', '020B0300000000000000', '02020300000000000000'):
+                face = f'Missing {kind} {script} {panose[:4] or "0"}'
+                props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                         '<w:sz w:val="22"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                ppr = f'<w:rPr>{props}</w:rPr>'
+                body = ''.join(para(run(t, props), ppr) for t in ('日本語の表示と行送り', '文字列', 'abc', '123', '日本語'))
+                parts = package(body, section('<w:docGrid w:type="lines" w:linePitch="360"/>'))
+                override = f'<Override PartName="/word/fontTable.xml" ContentType="{CONTENT}fontTable+xml"/>'
+                rel = f'<Relationship Id="rIdTable" Type="{REL}fontTable" Target="fontTable.xml"/>'
+                parts['[Content_Types].xml'] = parts['[Content_Types].xml'].replace('</Types>', override + '</Types>')
+                key = 'word/_rels/document.xml.rels'
+                parts[key] = parts[key].replace('</Relationships>', rel + '</Relationships>')
+                design = f'<w:panose1 w:val="{panose}"/>' if panose else ''
+                parts['word/fontTable.xml'] = (
+                    f'<w:fonts xmlns:w="{W}"><w:font w:name="{face}">{design}'
+                    f'<w:charset w:val="{script}"/><w:family w:val="{kind}"/>'
+                    '<w:pitch w:val="variable"/></w:font></w:fonts>')
+                yield f'{kind}-{script}-{panose[:4].lower() or "none"}', parts
+
+
+def grid_blank_line_cases():
+    for tag, face, size in [('yu', 'Yu Gothic', 22), ('ms', 'ＭＳ 明朝', 21),
+                            ('large', 'ＭＳ 明朝', 30), ('arial', 'Arial', 34)]:
+        for k in (240, 276):
+            for kind in ('empty', 'manual', 'same', 'space'):
+                props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                ppr = f'<w:spacing w:line="{k}" w:lineRule="auto"/>{mark}'
+                text = '文字' if tag != 'arial' else 'abc'
+                word = run(text, props)
+                blank = f'<w:r>{mark}<w:br/></w:r>'
+                if kind == 'empty':
+                    body = para(word, ppr) + f'<w:p><w:pPr>{ppr}</w:pPr></w:p>' + para(word, ppr)
+                elif kind == 'same':
+                    body = para(f'<w:r>{mark}<w:t>{text}</w:t><w:br/><w:br/><w:t>{text}</w:t></w:r>', ppr)
+                else:
+                    space = run(' ', props) if kind == 'space' else ''
+                    body = para(word + blank + space + blank + word, ppr)
+                body += para(word, ppr)
+                yield f'{tag}-{k}-{kind}', package(body, section('<w:docGrid w:type="lines" w:linePitch="360"/>'))
+
+
+def grid_minimum_cases():
+    for tag, face, size in [('yu', 'Yu Gothic', 22), ('ms', 'ＭＳ 明朝', 21), ('arial', 'Arial', 20)]:
+        for minimum in (0, 1, 100, 300, 360, 420, 740):
+            for align in ('default', 'baseline'):
+                props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                ppr = f'<w:spacing w:line="{minimum}" w:lineRule="atLeast"/>'
+                if align == 'baseline':
+                    ppr += '<w:textAlignment w:val="baseline"/>'
+                ppr += f'<w:rPr>{props}</w:rPr>'
+                word = run('文字' if tag != 'arial' else 'abc', props)
+                body = para(word + '<w:r><w:br/></w:r>' + word, ppr) + para(word, ppr) * 4
+                yield f'{tag}-{minimum}-{align}', package(body, section('<w:docGrid w:type="lines" w:linePitch="360"/>'))
+
+
+def character_hanging_tab_cases():
+    props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+             '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    settings = ('<w:defaultTabStop w:val="840"/><w:characterSpacingControl w:val="compressPunctuation"/>'
+                '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for form, indent in [('chars', 'w:hangingChars="300"'),
+                         ('both', 'w:left="630" w:hangingChars="300" w:hanging="630"'),
+                         ('points', 'w:left="630" w:hanging="630"'), ('left', 'w:left="630"')]:
+        for stop in (0, 630, 720, 929, 1701):
+            for align in ('both', 'left'):
+                tabs = f'<w:tabs><w:tab w:val="left" w:pos="{stop}"/></w:tabs>' if stop else ''
+                ppr = (tabs + f'<w:adjustRightInd w:val="0"/><w:ind {indent}/><w:jc w:val="{align}"/>'
+                       f'<w:textAlignment w:val="baseline"/><w:rPr>{props}</w:rPr>')
+                rows = []
+                for label in ('題名', '第１条', '第２条　', '第三項の例'):
+                    tab = '<w:r><w:tab/></w:r>'
+                    body = run(label, props) + tab + run('文字とタブの配置を確認する' * 5, props)
+                    rows.append(para(body, ppr))
+                rows.append(para(run('見出し', props), ppr))
+                yield f'{form}-{stop}-{align}', package(
+                    ''.join(rows), section('<w:docGrid w:type="lines" w:linePitch="360"/>'), settings=settings)
+
+
+def tab_line_height_cases():
+    for tag, family in [('ms', 'ＭＳ 明朝'), ('arial', 'Arial')]:
+        def props(size):
+            return (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                    f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        for kind in ('grid', 'none', 'minimum'):
+            for order in ('start', 'end', 'inside', 'alone'):
+                spacing = ('<w:spacing w:line="360" w:lineRule="atLeast"/>' if kind == 'minimum'
+                           else '<w:spacing w:line="276" w:lineRule="auto"/>')
+                rows = []
+                for tsize, size in ((14, 21), (21, 36), (36, 21), (48, 28), (24, 16), (22, 22)):
+                    tab = f'<w:r><w:rPr>{props(tsize)}</w:rPr><w:tab/></w:r>'
+                    word = run('文' if tag == 'ms' else 'a', props(size))
+                    ppr = spacing + f'<w:rPr>{props(21)}</w:rPr>'
+                    text = {'start': tab + word, 'end': word + tab,
+                            'inside': word + tab + word, 'alone': tab}[order]
+                    rows.append(para(text, ppr))
+                    rows.append(para(run('X', props(21)), ppr))
+                extent = '<w:docGrid w:type="lines" w:linePitch="316"/>' if kind == 'grid' else ''
+                yield f'{tag}-{kind}-{order}', package(''.join(rows), section(extent))
+
+
+def group_overlap_cases():
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    group_ns = 'http://schemas.microsoft.com/office/word/2010/wordprocessingGroup'
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    single = shape_graphic('shape')
+    left = single[single.index('<wps:wsp>'):single.index('</a:graphicData>')]
+    right = left.replace('x="0" y="0"', 'x="1219200" y="0"').replace('62BFA2', 'BCA760')
+    pair = ('<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            f'<a:graphicData uri="{group_ns}"><wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm>'
+            '<a:off x="0" y="0"/><a:ext cx="4064000" cy="609600"/>'
+            '<a:chOff x="0" y="0"/><a:chExt cx="2438400" cy="609600"/>'
+            f'</a:xfrm></wpg:grpSpPr>{left}{right}</wpg:wgp></a:graphicData></a:graphic>')
+    single = single.replace('1219200', '4064000')
+
+    def anchor(index, y, overlap, graphic):
+        return (
+            f'<w:r><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}" xmlns:wpg="{group_ns}">'
+            '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+            f'relativeHeight="{index}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="{overlap}">'
+            '<wp:simplePos x="0" y="0"/>'
+            '<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>'
+            f'<wp:positionV relativeFrom="paragraph"><wp:posOffset>{y * 12700}</wp:posOffset></wp:positionV>'
+            '<wp:extent cx="4064000" cy="609600"/>'
+            '<wp:wrapSquare wrapText="bothSides"/>'
+            f'<wp:docPr id="{index}" name="Mark {index}"/><wp:cNvGraphicFramePr/>'
+            f'{graphic}</wp:anchor></w:drawing></w:r>')
+
+    for order, a, b in [('first', pair, single), ('last', single, pair), ('both', pair, pair)]:
+        for base in (-96, 0, 36):
+            for overlap in (0, 1):
+                for offset in (13, 86):
+                    draw = anchor(1, base, 1, a) + anchor(2, base + offset, overlap, b)
+                    body = para(draw + run(words(86)), line) + lines(6, properties=line)
+                    yield f'{order}-{base+96}-{overlap}-{offset}', package(body)
+
+
+def legacy_bold_cases():
+    for tag, family in [('ms', 'ＭＳ 明朝'), ('gothic', 'ＭＳ ゴシック')]:
+        for weight, markup in [('bold', '<w:b/>'), ('plain', '')]:
+            for align in ('left', 'center'):
+                for kind in ('11', '12', '14', '15'):
+                    rows = []
+                    for size in (16, 18, 20, 21, 22, 23, 24, 26, 27, 28, 30, 32, 34, 36, 40):
+                        props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                                 f'{markup}<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                        ppr = (f'<w:spacing w:line="480" w:lineRule="exact"/><w:jc w:val="{align}"/>'
+                               f'<w:rPr>{props}</w:rPr>')
+                        rows.append(para(run('文字位置を確認する検証文書です', props), ppr))
+                    settings = ('<w:compat><w:useWord97LineBreakRules/>'
+                                f'<w:compatSetting w:name="compatibilityMode" '
+                                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{kind}"/></w:compat>')
+                    yield f'{tag}-{weight}-{align}-{kind}', package(''.join(rows), settings=settings)
+
+
+def floating_text_anchor_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for count in (12, 20, 24, 28, 32, 34):
+        for offset in (0, 48, 128, 256):
+            for kind in ('split', 'fixed'):
+                rule = '' if kind == 'split' else '<w:cantSplit/>'
+                rows = []
+                for num, height in enumerate((120, 36, 36)):
+                    cell = ('<w:tcPr><w:tcW w:w="2520" w:type="dxa"/></w:tcPr>'
+                            + para(f'Cell {num + 1}', line))
+                    rows.append(f'<w:tr><w:trPr>{rule}<w:trHeight w:val="{height * 20}"/></w:trPr>'
+                                f'<w:tc>{cell}</w:tc></w:tr>')
+                table = ('<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" '
+                         f'w:tblpX="5100" w:tblpY="{offset * 20}"/><w:tblOverlap w:val="never"/>'
+                         '<w:tblW w:w="2520" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                         '</w:tblPr><w:tblGrid><w:gridCol w:w="2520"/></w:tblGrid>'
+                         + ''.join(rows) + '</w:tbl>')
+                body = lines(count, properties=line) + table + lines(5, 'After', line)
+                settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                yield f'{kind}-{count}-{offset}', package(body, settings=settings)
+
+
+def minimum_row_pagination_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+
+    def wrap(cell, width, height):
+        rule = f'<w:trHeight w:val="{height * 20}"/>' if height else ''
+        return ('<w:tbl><w:tblPr>'
+                f'<w:tblW w:w="{width}" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                f'<w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid><w:tr><w:trPr>{rule}</w:trPr>'
+                f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                f'{cell}</w:tc></w:tr></w:tbl>')
+
+    for kind in ('nested', 'lines'):
+        for mode in (12, 15):
+            for count in (12, 40):
+                for minimum in (0, 96, 180, 480, 640, 720):
+                    inner = lines(count, 'Cell', line)
+                    if kind == 'nested':
+                        inner = wrap(inner, 3600, 0) + para('End cell', line)
+                    body = lines(26, properties=line) + wrap(inner, 6400, minimum) + lines(3, 'After', line)
+                    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                    yield f'{kind}-{mode}-{count}-{minimum}', package(body, settings=settings)
+
+
+def print_alignment_cases():
+    for tag, family, ch in [('ms', 'ＭＳ 明朝', '漢'), ('arial', 'Arial', 'a')]:
+        for width, left, right in [(11907, 1134, 1134), (11906, 1418, 1418),
+                                   (11906, 851, 1134), (11906, 1474, 851),
+                                   (12240, 1234, 1345), (12240, 1440, 1440)]:
+            end = section(size=f'<w:pgSz w:w="{width}" w:h="16838"/>',
+                          margins=f'<w:pgMar w:top="851" w:right="{right}" w:bottom="851" w:left="{left}" '
+                                  'w:header="425" w:footer="425" w:gutter="0"/>')
+            for align in ('left', 'center', 'right'):
+                props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                         '<w:sz w:val="32"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                ppr = (f'<w:spacing w:line="460" w:lineRule="exact"/><w:jc w:val="{align}"/>'
+                       f'<w:rPr>{props}</w:rPr>')
+                rows = [para(run(ch * count, props), ppr) for count in range(1, 24)]
+                yield f'{tag}-{align}-{width}-{left}-{right}', package(''.join(rows), end)
+
+
+def floating_text_split_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for count in (22, 28, 32):
+        for offset in (48, 128, 196):
+            for kind in ('split12', 'fixed12', 'split15', 'fixed15'):
+                rule = '' if kind.startswith('split') else '<w:cantSplit/>'
+                rows = []
+                for num, height in enumerate((120, 36, 36)):
+                    cell = ('<w:tcPr><w:tcW w:w="2520" w:type="dxa"/></w:tcPr>'
+                            + (lines(7, 'Cell', line) if num == 0 else para(f'End {num}', line)))
+                    rows.append(f'<w:tr><w:trPr>{rule}<w:trHeight w:val="{height * 20}"/></w:trPr>'
+                                f'<w:tc>{cell}</w:tc></w:tr>')
+                table = ('<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" '
+                         f'w:tblpX="5100" w:tblpY="{offset * 20}"/><w:tblOverlap w:val="never"/>'
+                         '<w:tblW w:w="2520" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                         '</w:tblPr><w:tblGrid><w:gridCol w:w="2520"/></w:tblGrid>'
+                         + ''.join(rows) + '</w:tbl>')
+                body = lines(count, properties=line) + table + lines(5, 'After', line)
+                settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                            'w:uri="http://schemas.microsoft.com/office/word" w:val="%s"/></w:compat>')
+                yield f'{kind}-{count}-{offset}', package(body, settings=settings % kind[-2:])
+
+
+def floating_text_automatic_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for count in (22, 28, 32):
+        for offset in (48, 128, 196):
+            for kind in ('split14', 'fixed14', 'split15', 'fixed15'):
+                rule = '' if kind.startswith('split') else '<w:cantSplit/>'
+                rows = []
+                for num, height in enumerate((120, 36, 36)):
+                    cell = ('<w:tcPr><w:tcW w:w="2520" w:type="dxa"/></w:tcPr>'
+                            + (lines(7, 'Cell', line) if num == 0 else para(f'End {num}', line)))
+                    rows.append(f'<w:tr><w:trPr>{rule}</w:trPr>'
+                                f'<w:tc>{cell}</w:tc></w:tr>')
+                table = ('<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" '
+                         f'w:tblpX="5100" w:tblpY="{offset * 20}"/><w:tblOverlap w:val="never"/>'
+                         '<w:tblW w:w="2520" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                         '</w:tblPr><w:tblGrid><w:gridCol w:w="2520"/></w:tblGrid>'
+                         + ''.join(rows) + '</w:tbl>')
+                body = lines(count, properties=line) + table + lines(5, 'After', line)
+                settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                            'w:uri="http://schemas.microsoft.com/office/word" w:val="%s"/></w:compat>')
+                yield f'{kind}-{count}-{offset}', package(body, settings=settings % kind[-2:])
+
+
+def _drawing_after_table(width, x):
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    width_emu = width * 12700
+
+    def anchor(index, y, overlap, graphic, height):
+        return (
+            f'<w:r><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}">'
+            '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+            f'relativeHeight="{index}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="{overlap}">'
+            '<wp:simplePos x="0" y="0"/>'
+            '<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>'
+            f'<wp:positionV relativeFrom="paragraph"><wp:posOffset>{y * 12700}</wp:posOffset></wp:positionV>'
+            f'<wp:extent cx="{width_emu}" cy="{height * 12700}"/>'
+            '<wp:wrapSquare wrapText="bothSides"/>'
+            f'<wp:docPr id="{index}" name="Mark {index}"/><wp:cNvGraphicFramePr/>'
+            f'{graphic}</wp:anchor></w:drawing></w:r>')
+
+
+    for offset in (0, 96, 250):
+        for height in (90, 200, 510):
+            for policy in ('never', 'overlap'):
+                for allow in (0, 1):
+                    cell = ('<w:tcPr><w:tcW w:w="2520" w:type="dxa"/></w:tcPr>' + para('Cell', line))
+                    table = ('<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" '
+                             f'w:tblpX="{x}" w:tblpY="{offset * 20}"/><w:tblOverlap w:val="{policy}"/>'
+                             '<w:tblW w:w="2520" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                             '<w:tblGrid><w:gridCol w:w="2520"/></w:tblGrid><w:tr><w:trPr>'
+                             f'<w:trHeight w:val="3800"/></w:trPr><w:tc>{cell}</w:tc></w:tr></w:tbl>')
+                    shape = shape_graphic('shape').replace('1219200', str(width_emu))
+                    shape = shape.replace('609600', str(height * 12700))
+                    draw = anchor(1, 20, allow, shape, height)
+                    body = table + para(draw + run(words(56)), line) + lines(4, properties=line)
+                    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                    yield f'{policy}-{allow}-{offset}-{height}', package(body, settings=settings)
+
+def drawing_after_table_cases():
+    yield from _drawing_after_table(320, 5100)
+
+
+def drawing_right_of_table_cases():
+    yield from _drawing_after_table(190, 1200)
+
+
+def large_drawing_after_table_cases():
+    yield from _drawing_after_table(404, 5100)
+
+
+def _character_pitch_rows(family, pitch, align):
+    rows = []
+    for size in (16, 18, 20, 21, 22, 23, 24, 26, 27, 28, 30, 32, 34, 36, 40):
+        props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                 f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        ppr = (f'<w:spacing w:line="480" w:lineRule="exact"/><w:jc w:val="{align}"/>'
+               f'<w:rPr>{props}</w:rPr>')
+        rows.append(para(run('文字位置を確認する検証文書です天地玄黄', props), ppr))
+    end = section(f'<w:docGrid w:type="linesAndChars" w:linePitch="335" w:charSpace="{pitch}"/>')
+    return package(''.join(rows), end)
+
+
+def print_character_pitch_cases():
+    for tag, family in [('ms', 'ＭＳ 明朝'), ('yu', '游明朝'), ('hg', 'HG丸ｺﾞｼｯｸM-PRO')]:
+        for pitch in (-4251, -2048, -792, 0, 512, 2048, 4096):
+            for align in ('left', 'center'):
+                yield f'{tag}-{pitch + 5000}-{align}', _character_pitch_rows(family, pitch, align)
+
+
+def character_pitch_rounding_cases():
+    # Values on either side of whole and half dots at a 600 dpi pitch.
+    for pitch in (-4535, -4301, -4280, -4070, -3891, -2530, -2285, -2000, -1950, -1160, -900,
+                  -842, -818, -810, -795, -760, -722, -695, -545, -414, -320, -260, -222,
+                  -184, -126, -78, 80, 202, 256, 346, 420, 552, 727, 888, 1234, 1700,
+                  2190, 2311, 3378, 4422):
+        yield f'ms-{pitch + 5000}-left', _character_pitch_rows('ＭＳ 明朝', pitch, 'left')
+
+
+def explicit_minimum_row_cases():
+    before = '<w:spacing w:line="400" w:lineRule="exact"/>'
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for count in (27, 28, 29):
+        for kind, value in [('explicit', ' w:hRule="atLeast"'), ('implicit', '')]:
+            for minimum in (12, 36, 60, 75, 88, 90, 120):
+                content = ''.join(para(c) for c in 'ABCDEFGH')
+                table = ('<w:tbl><w:tblPr><w:tblW w:w="2000" w:type="dxa"/>'
+                         '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>'
+                         f'<w:tr><w:trPr><w:trHeight w:val="{minimum * 20}"{value}/></w:trPr>'
+                         f'<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{content}</w:tc></w:tr></w:tbl>')
+                yield f'{kind}-{count}-{minimum}', package(para('x', before) * count + table + para('Z'), settings=settings)
+
+
+def _page_break_marks(after_table, mode=15, boundary=False):
+    """Vary which paragraph owns the break and how much room is left above it."""
+    br = '<w:br w:type="page"/>'
+    marker = f'<w:r>{br}</w:r>'
+    end = section('<w:docGrid w:type="lines" w:linePitch="360"/>')
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+    gaps = (0, 9, 17, 18, 19, 27, 35, 36, 37, 43, 48, 53, 54, 55, 72)
+    if boundary:
+        # Twips around the fit boundary of an 18pt line on a line grid.
+        gaps = (275, 284, 288, 290, 294, 296, 298, 300, 303, 308, 312, 316, 320, 324,
+                328, 330, 332, 334, 336, 338, 340, 348, 352, 356, 358, 359, 360, 361)
+    for gap in gaps:
+        room = gap if boundary else gap * 20
+        if after_table:
+            previous = ('<w:tbl><w:tblPr><w:tblW w:w="3600" w:type="dxa"/></w:tblPr>'
+                        '<w:tblGrid><w:gridCol w:w="3600"/></w:tblGrid><w:tr><w:trPr>'
+                        f'<w:trHeight w:val="{12960 - room}"/></w:trPr>'
+                        '<w:tc><w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>'
+                        + para('Cell') + '</w:tc></w:tr></w:tbl>')
+        else:
+            previous = lines(30, properties='<w:spacing w:line="360" w:lineRule="exact"/>')
+            previous += para('Last line', f'<w:spacing w:line="360" w:lineRule="exact" w:after="{1800 - room}"/>')
+        for key, middle in [
+            ('only', para(marker) + para('Target')),
+            ('empty', '<w:p/>' + para(marker) + para('Target')),
+            ('lead', '<w:p/>' + para(f'<w:r>{br}<w:t>Target</w:t></w:r>')),
+            ('runs', '<w:p/>' + para(marker + run('Target'))),
+            ('last', para(f'<w:r><w:t>Before</w:t>{br}</w:r>') + para('Target')),
+            ('separate', para(run('Before') + marker) + para('Target')),
+        ]:
+            if not boundary or key in ('only', 'lead', 'last'):
+                yield f'{key}-{gap}', package(previous + middle + para('End'), end, settings=settings)
+
+
+def legacy_page_break_mark_cases():
+    yield from _page_break_marks(False, mode=11)
+
+
+def compressed_face_cases():
+    samples = ('文字位置を確認する検証文書天地玄黄', '（目的）「確認」の、内容。', '事例１２３第１２条と第３条の取扱い')
+    for tag, family in [('hg', 'HG丸ｺﾞｼｯｸM-PRO'), ('yu', '游ゴシック'), ('meiryo', 'メイリオ'), ('ms', 'ＭＳ 明朝')]:
+        for mode in (11, 15):
+            for align in ('left', 'center', 'right'):
+                rows = []
+                for size in (18, 20, 21, 22, 24, 28, 32):
+                    props = (f'<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="{family}"/>'
+                             f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                    ppr = (f'<w:spacing w:line="480" w:lineRule="exact"/><w:jc w:val="{align}"/>'
+                           f'<w:rPr>{props}</w:rPr>')
+                    rows.extend(para(run(t, props), ppr) for t in samples)
+                settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                            '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useWord97LineBreakRules/>'
+                            '<w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                            f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                yield f'{tag}-{mode}-{align}', package(''.join(rows), settings=settings)
+
+
+def paragraph_fit_break_cases():
+    yield from _page_break_marks(True, boundary=True)
+
+
+def table_page_break_mark_cases():
+    yield from _page_break_marks(True)
+
+
+def paragraph_page_break_mark_cases():
+    yield from _page_break_marks(False)
+
+
+def consecutive_page_break_cases():
+    br = '<w:br w:type="page"/>'
+    marker = f'<w:r>{br}</w:r>'
+    end = section('<w:docGrid w:type="lines" w:linePitch="360"/>')
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for gap in (0, 9, 16, 17, 18, 27, 35, 36, 53, 54, 72):
+        previous = lines(30, properties='<w:spacing w:line="360" w:lineRule="exact"/>')
+        previous += para('Last line', f'<w:spacing w:line="360" w:lineRule="exact" w:after="{(90 - gap) * 20}"/>')
+        for key, middle in [
+            ('inside', para(f'<w:r><w:t>Before</w:t>{br}<w:t>Target</w:t></w:r>')),
+            ('inserted', para(run('Before') + marker + run('Target'))),
+            ('own', para('Before') + para(marker) + para('Target')),
+            ('before', para('Before') + para(marker + run('Target'))),
+            ('single', para(f'<w:r>{br}{br}<w:t>Target</w:t></w:r>')),
+            ('adjacent', para(marker + marker + run('Target'))),
+            ('two', para(marker) + para(marker) + para('Target')),
+            ('double', para(f'<w:r>{br}{br}</w:r>') + para('Target')),
+        ]:
+            yield f'{key}-{gap}', package(previous + middle + para('End'), end, settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -867,6 +1505,40 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-consecutive-page-marks': ('consecutive-page-marks-', consecutive_page_break_cases),
+    'feature-paragraph-break-mark': ('paragraph-break-mark-', paragraph_page_break_mark_cases),
+    'feature-table-break-mark': ('table-break-mark-', table_page_break_mark_cases),
+    'feature-grid-break-fit': ('grid-break-fit-', paragraph_fit_break_cases),
+    'feature-print-compressed-font': ('print-compressed-font-', compressed_face_cases),
+    'feature-legacy-break-mark': ('legacy-break-mark-', legacy_page_break_mark_cases),
+    'feature-explicit-row-minimum': ('explicit-row-minimum-', explicit_minimum_row_cases),
+    'feature-print-spacing-rounding': ('print-spacing-rounding-', character_pitch_rounding_cases),
+    'feature-print-character-pitch': ('print-character-pitch-', print_character_pitch_cases),
+    'feature-drawing-below-table': ('drawing-below-table-', large_drawing_after_table_cases),
+    'feature-drawing-right-of-table': ('drawing-right-of-table-', drawing_right_of_table_cases),
+    'feature-drawing-left-of-table': ('drawing-left-of-table-', drawing_after_table_cases),
+    'feature-floating-text-automatic': ('floating-text-automatic-', floating_text_automatic_cases),
+    'feature-floating-text-split': ('floating-text-split-', floating_text_split_cases),
+    'feature-print-alignment': ('print-alignment-', print_alignment_cases),
+    'feature-table-row-minimum': ('table-row-minimum-', minimum_row_pagination_cases),
+    'feature-floating-text-anchor': ('floating-text-anchor-', floating_text_anchor_cases),
+    'feature-print-legacy-bold': ('print-legacy-bold-', legacy_bold_cases),
+    'feature-grouped-wrap-overlap': ('grouped-wrap-overlap-', group_overlap_cases),
+    'feature-tab-text-height': ('tab-text-height-', tab_line_height_cases),
+    'feature-hanging-tab-cjk': ('hanging-tab-cjk-', character_hanging_tab_cases),
+    'feature-grid-minimum': ('grid-minimum-', grid_minimum_cases),
+    'feature-grid-break-runs': ('grid-break-runs-', grid_blank_line_cases),
+    'feature-font-charset': ('font-charset-', script_substitute_cases),
+    'feature-sheet-layout': ('sheet-layout-', sheet_page_cases),
+    'feature-drawing-table-split': ('drawing-table-split-', table_foot_cases),
+    'feature-drawing-above-table': ('drawing-above-table-', table_clearance_cases),
+    'feature-print-multiple': ('print-multiple-', automatic_pitch_cases),
+    'feature-print-baseline': ('print-baseline-', baseline_rounding_cases),
+    'feature-short-grid-pitch': ('short-grid-pitch-', short_grid_pitch_cases),
+    'feature-implicit-grid-pitch': ('implicit-grid-pitch-', implicit_grid_pitch_cases),
+    'feature-print-descent': ('print-descent-', single_descent_cases),
+    'feature-print-pitch': ('print-pitch-', print_pitch_cases),
+    'feature-print-origin': ('print-origin-', print_origin_cases),
     'feature-cell-character-grid': ('cell-character-grid-', cell_character_grid_cases),
     'feature-halfwidth-kana': ('halfwidth-kana-', halfwidth_kana_cases),
     'feature-cjk-face': ('cjk-face-', cjk_face_cases),

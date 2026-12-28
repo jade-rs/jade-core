@@ -666,6 +666,14 @@ fn positional_tab_target(
 }
 
 impl ParagraphStyle {
+    /// In pre-2013 documents Word 97 line breaking keeps a synthesized
+    /// bold Japanese glyph on its regular design cell.
+    pub fn keeps_regular_cjk_cell(&self) -> bool {
+        self.east_asian_rules.word97_line_breaks
+            && (self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                || is_before_word_2013_layout(self))
+    }
+
     /// Whether character spacing follows each half of a full-width character.
     fn tracks_full_width_twice(&self) -> bool {
         !self.doc_grid_snap_to_chars && self.balances_half_width_cells()
@@ -692,7 +700,7 @@ impl ParagraphStyle {
 
     /// Whether a half-width character counts as half of a full-width one: it
     /// takes half of the grid's character space and half the tracking.
-    fn balances_half_width_cells(&self) -> bool {
+    pub(crate) fn balances_half_width_cells(&self) -> bool {
         self.east_asian_rules.balance_single_byte_double_byte_width
             || self.doc_grid_balanced_numbering_marker
     }
@@ -4969,10 +4977,12 @@ fn pair_has_fixed_cjk_advances(
         paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
             && paragraph.oracle_advance_px_by_text_offset.is_none()
     });
-    let full_extra = if paragraph_style.is_some_and(|p| {
-        p.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-            && p.east_asian_rules.word97_line_breaks
-    }) {
+    let full_extra = if paragraph_style.is_some_and(ParagraphStyle::keeps_regular_cjk_cell)
+        && (!windows
+            || crate::line_metrics::word_windows_cjk_synthetic_bold_extra_advance_px(
+                &style.font_descriptor_east_asia,
+            ) > 0.0)
+    {
         0.0
     } else if windows {
         style.windows_cjk_extra_px(&style.font_descriptor_east_asia, 0)
@@ -5130,7 +5140,7 @@ fn windows_ascii_pair_adjustment(
         // in plain/tracked runs, but not in its OpenType path.
         // All three compatibility modes and explicit/default
         // typography switches are captured in the Century matrix.
-        Some(crate::line_metrics::WordAsciiMetrics::Century(unit_px))
+        Some(crate::line_metrics::WordAsciiMetrics::Century(unit_px, _))
             if left == b'W' && right == b'o' =>
         {
             Some(if style.has_font_features {
@@ -5198,7 +5208,13 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                 && p.oracle_advance_px_by_text_offset.is_none()
         })
     {
-        style.windows_cjk_realized_advance_px(font_descriptor, grapheme, known_cell)
+        let (weight, fit) =
+            style.windows_cjk_realized_advance_px(font_descriptor, grapheme, known_cell);
+        if weight != 0.0 && paragraph_style.is_some_and(ParagraphStyle::keeps_regular_cjk_cell) {
+            (0.0, fit)
+        } else {
+            (weight, fit)
+        }
     } else if is_whitespace_text(grapheme)
         || paragraph_style.is_some_and(|p| p.east_asian_rules.word97_line_breaks)
     {
@@ -6451,7 +6467,7 @@ impl WrappedLine {
             == crate::line_metrics::WordLayoutPlatform::Mac;
         let has = |object: bool| {
             self.clusters.iter().any(|cluster| {
-                !(cluster.sizes_no_line(mac) || mac && cluster.kind == InlineClusterKind::Tab)
+                !(cluster.sizes_no_line(mac) || cluster.kind == InlineClusterKind::Tab)
                     && cluster.inline_object.is_some() == object
             })
         };
@@ -6466,8 +6482,9 @@ impl WrappedLine {
         let mut tallest_face = 0.0_f64;
         let positioned = self.has_mac_positioned_text();
         for cluster in &self.clusters {
-            // A tab beside text does not hide the text's box on Mac.
-            if skips(cluster) || mac && visible_text && cluster.kind == InlineClusterKind::Tab {
+            // On both platforms a tab beside text contributes no ascent
+            // or descent. Retain the mark fallback for a tab-only line.
+            if skips(cluster) || visible_text && cluster.kind == InlineClusterKind::Tab {
                 continue;
             }
             let (a, d) = if include_objects && cluster.inline_object.is_some() {
@@ -6640,7 +6657,16 @@ impl WrappedLine {
             return fallback_px;
         }
         if let Some(grid) = style.word_grid_line_sizing {
-            return grid.line_height_px(self.line_box_px(true).map(|(a, d)| a + d), fallback_px);
+            // An empty manual line still has the font on its break run.
+            // Snap that box just like a visible line, including when one
+            // font box occupies two or more grid pitches.
+            let bounds =
+                if self.clusters.is_empty() && matches!(self.break_kind, LineBreakKind::Hard(_)) {
+                    self.empty_break_font_box_px()
+                } else {
+                    self.line_box_px(true)
+                };
+            return grid.line_height_px(bounds.map(|(a, d)| a + d), fallback_px);
         }
         if self.clusters.is_empty() {
             match self.break_kind {
@@ -7224,6 +7250,16 @@ impl WrappedLine {
                 // Mac tab fitting already assigned part of this mark to the tab.
                 if mac_tabbed && closed > f64::EPSILON {
                     (cluster.width - closed).max(0.0)
+                } else if paragraph.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Windows
+                    && !self.tab_stops.is_empty()
+                    && is_justified_alignment(&paragraph.alignment)
+                    && punctuation_blank_after(&cluster.text)
+                    && natural_advance - available_width <= cluster.width * 0.5
+                {
+                    // The aligned text may fit by yielding just the blank
+                    // half of its last mark. Word spreads it to that edge.
+                    cluster.width * 0.5
                 } else if self.spreads_with_a_half_hung_mark(paragraph)
                     && natural_advance - available_width
                         <= cluster.width * 0.5 + MAC_PUNCTUATION_TWIP_PX
@@ -11829,6 +11865,33 @@ pub fn wrap_text_into_lines<C: LineWrapContext>(
     base_offset: usize,
     column_right_edge: f64,
 ) -> Result<Vec<WrappedLine>, C::Error> {
+    // The fallback FE scale also changes the wrap edge of a hanging
+    // paragraph. Fixed Windows faces bypass that scale when measured, so
+    // they must use the unscaled edge on both first and subsequent lines.
+    let mut fixed_style;
+    let paragraph_style = if paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph_style.first_line_indent < 0.0
+        && -paragraph_style.tab_origin_offset + paragraph_style.first_line_indent > f64::EPSILON
+        && paragraph_style.east_asian_advance_scale > 1.0
+        && !run_styles.is_empty()
+        && run_styles
+            .iter()
+            .try_fold(true, |fixed, run| -> Result<bool, C::Error> {
+                if !fixed {
+                    return Ok(false);
+                }
+                let style = ctx.resolve_run_style_rc(run.properties.as_ref())?;
+                Ok(style
+                    .fixed_cjk_em_px(&style.font_descriptor_east_asia)
+                    .is_some())
+            })? {
+        fixed_style = paragraph_style.clone();
+        fixed_style.east_asian_advance_scale = 1.0;
+        &fixed_style
+    } else {
+        paragraph_style
+    };
     // Keep shaping state out of the normal wrapping loop. The byte scan
     // skips ASCII and most CJK without looking up their Unicode scripts.
     let has_arabic = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
@@ -12587,6 +12650,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             implicit_capacity
                         },
                         width: Some(0.0),
+                        east_asian_prefix: None,
+                        can_spread_east_asian_prefix: false,
                         previous_width: None,
                         interior_ideographic_suffix_start: None,
                         ends_at_tab: false,
@@ -12693,7 +12758,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     .filter(|_| fits_aligned_prefix)
                     .and_then(|prefix| {
                         if !fits_visible_field {
-                            return prefix.width;
+                            return prefix.width.or_else(|| {
+                                (positional.is_none()
+                                    && !legacy_tabs
+                                    && matches!(
+                                        alignment,
+                                        TabAlignment::Right | TabAlignment::Center
+                                    ))
+                                .then_some(prefix.east_asian_prefix)
+                                .flatten()
+                            });
                         }
                         // Word can move the last word off the aligned picture
                         // line before resolving the following tab.
@@ -12990,10 +13064,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let mut previous_width = current_width;
                 let mut wraps_authored_picture_field = false;
                 let word_fits_at_left_stop = left_stop_after_text
-                    && fitting_prefix
-                        .as_ref()
-                        .and_then(|prefix| prefix.width)
-                        .is_some_and(|width| width > 0.0);
+                    && fitting_prefix.as_ref().is_some_and(|prefix| {
+                        prefix.width.is_some_and(|width| width > 0.0)
+                            || prefix.east_asian_prefix.is_some()
+                    });
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
@@ -13002,6 +13076,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     alignment,
                     aligned_width,
                 );
+                // On a justified line the remaining space is distributed
+                // through the East Asian text after the tab.
+                if fitting_width.is_some()
+                    && fitting_prefix.as_ref().is_some_and(|prefix| {
+                        prefix.width.is_none() && prefix.can_spread_east_asian_prefix
+                    })
+                    && is_justified_alignment(&paragraph_style.alignment)
+                {
+                    desired_width = current_width;
+                }
                 // Text that has no room before the margin moves, with its
                 // tab, to the next line.
                 if stop_beyond_margin {
@@ -13863,8 +13947,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     && !is_whitespace
                     && current_line_tab_stops.is_empty()
                     && windows_punctuation_squeeze_enabled(paragraph_style)
-                    // A paragraph's last line is not narrowed.
-                    && grapheme_end_abs < base_offset + text.len()
                     && windows_squeeze_admits(
                         &current_line_clusters,
                         WindowsSqueezeMark {
@@ -15565,7 +15647,12 @@ fn mac_punctuation_compression_enabled(style: &ParagraphStyle) -> bool {
 fn windows_punctuation_squeeze_enabled(style: &ParagraphStyle) -> bool {
     style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
         && compresses_punctuation(style.east_asian_rules.character_spacing_control.as_deref())
-        && is_justified_alignment(&style.alignment)
+        && (is_justified_alignment(&style.alignment)
+            || (matches!(style.alignment.as_str(), "left" | "start")
+                && style
+                    .east_asian_rules
+                    .compatibility_mode
+                    .is_some_and(|m| m < 15)))
         && style.oracle_advance_px_by_text_offset.is_none()
 }
 
@@ -15814,6 +15901,15 @@ fn windows_squeeze_admits(
     let shrink = budget.shrink();
     if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
         return false;
+    }
+    if style
+        .east_asian_rules
+        .compatibility_mode
+        .is_some_and(|m| m < 15)
+    {
+        // Earlier layout modes also compress ragged lines and compare
+        // the actual overflow and slack at the preceding legal break.
+        return overflow <= slack + WRAP_FIT_TOLERANCE_PX;
     }
     let stretch = (characters - 1) as f64 * budget.east_asian_em * MAC_INTER_CHARACTER_STRETCH_EM;
     overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
@@ -16953,6 +17049,22 @@ fn compress_justified_word_spaces_to_available_width<
     snap_to_chars_cell_width_cache: &mut FxHashMap<SnapToCharsCacheKey, f64>,
 ) -> Result<(), C::Error> {
     if !is_justified_alignment(&paragraph_style.alignment) {
+        if windows_punctuation_squeeze_enabled(paragraph_style) {
+            let base = column_right_edge - paragraph_style.right_indent - base_x;
+            for (index, line) in lines.iter_mut().enumerate() {
+                let available = paragraph_style
+                    .available_width_for_wrapped_line(base, index, line)
+                    .max(1.0);
+                let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
+                compress_windows_punctuation_on_completed_line(
+                    line,
+                    paragraph_style,
+                    available,
+                    natural,
+                );
+            }
+            return Ok(());
+        }
         compress_mac_ragged_hung_lines(
             lines,
             paragraph_style,
@@ -17567,6 +17679,10 @@ struct TabFieldPrefix {
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
     /// use the ordinary wrapping policy.
     width: Option<f64>,
+    /// Width through the last legal East Asian break that fits. Windows
+    /// can keep this fragment on the same line as an authored tab.
+    east_asian_prefix: Option<f64>,
+    can_spread_east_asian_prefix: bool,
     previous_width: Option<f64>,
     interior_ideographic_suffix_start: Option<usize>,
     ends_at_tab: bool,
@@ -18144,6 +18260,19 @@ fn measure_tab_segment<C: LineWrapContext>(
                 if end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = end;
                 }
+                if !measured_object
+                    && width > 0.0
+                    && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
+                    && script == ScriptCategory::EastAsia
+                    && !paragraph_style.forbids_line_start(grapheme)
+                    && state.prev_grapheme.as_deref().is_some_and(|prev| {
+                        classify_script(prev) == ScriptCategory::EastAsia
+                            && !paragraph_style.forbids_line_end(prev)
+                    })
+                {
+                    prefix.can_spread_east_asian_prefix |= prefix.east_asian_prefix.is_some();
+                    prefix.east_asian_prefix = Some(width);
+                }
                 // Trailing space characters in a right-aligned picture tab
                 // preserve the fitting words already found before the wrap.
                 let right_picture_blank = prefix.right_position_tab
@@ -18678,13 +18807,15 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         )
                 };
             // So is a line Word for Windows narrows (`windows_squeeze_admits`).
-            let fits_with_windows_punctuation_squeeze = lines[line_index].break_kind
-                == LineBreakKind::Soft
-                && windows_punctuation_squeeze_enabled(paragraph_style)
-                && width
-                    - trailing_whitespace_width(&lines[line_index].clusters)
-                    - windows_squeeze_capacity(&lines[line_index], paragraph_style)
-                    <= effective_available + WRAP_FIT_TOLERANCE_PX;
+            let fits_with_windows_punctuation_squeeze = matches!(
+                lines[line_index].break_kind,
+                LineBreakKind::Soft | LineBreakKind::ParagraphEnd
+            ) && windows_punctuation_squeeze_enabled(
+                paragraph_style,
+            ) && width
+                - trailing_whitespace_width(&lines[line_index].clusters)
+                - windows_squeeze_capacity(&lines[line_index], paragraph_style)
+                <= effective_available + WRAP_FIT_TOLERANCE_PX;
             if fits_with_justified_space_shrink
                 || fits_with_mac_punctuation_squeeze
                 || fits_with_windows_punctuation_squeeze

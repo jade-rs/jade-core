@@ -1036,13 +1036,15 @@ where
                     .drawing_collision
                     .is_some_and(|options| !options.allow_overlap)
             })
-            && self.tables_forbidding_overlap().next().is_none()
+            && !self
+                .drawing_table_frames()
+                .any(|frame| !frame.allow_overlap)
         {
             return resolved;
         }
         let mut frames: Vec<_> = previous()
             .filter_map(DrawingOverlapFrame::from_region)
-            .chain(self.tables_forbidding_overlap())
+            .chain(self.drawing_table_frames())
             .collect();
         for (drawing, allow) in eligible_current() {
             let run_index = drawing.run_index();

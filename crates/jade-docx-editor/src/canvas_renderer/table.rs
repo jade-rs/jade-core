@@ -2009,13 +2009,10 @@ impl SplitPreparedRow {
     }
 }
 
-/// The height of the rest of a row on its next page, `room` high. Word for
-/// Mac 16.118 applies an `atLeast` height to it again.
+/// On either platform the rest of a row on its next page, `room` high,
+/// is subject to the row's minimum again.
 fn continued_row_height(height: f64, row: &TableRow, cells: &[PreparedCell], room: f64) -> f64 {
-    if row.height_rule == Some(TableRowHeightRule::AtLeast)
-        && jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-    {
+    if row.height_rule == Some(TableRowHeightRule::AtLeast) {
         // Short of the room: a rounding error must not send the rest on.
         height.max(resolve_row_height(height, 0.0, row, cells).min(room - ROW_SPLIT_EPSILON))
     } else {
@@ -4724,6 +4721,16 @@ where
         // known, without deriving any independent paragraph wrap boundaries.
         let is_floating_table = !self.pageless_mode && table_floats(table);
         let floating_breaks = is_floating_table && honor_row_page_breaks;
+        let offset_text_float = floating_breaks
+            && table
+                .style
+                .get("table-position-vertical-anchor")
+                .is_some_and(|a| a.eq_ignore_ascii_case("text"))
+            && table
+                .style
+                .get("table-position-y")
+                .and_then(|v| parse_length_to_px(v))
+                .is_some_and(|y| y > 0.0);
         let floating_first_row_breaks =
             floating_breaks && first_visible_row.is_some_and(row_page_break_before);
         let floating_fragments = if floating_breaks {
@@ -4737,6 +4744,7 @@ where
             && !floating_first_row_breaks
             && repeated_floating_rows.is_none()
             && windows_float_may_wrap_before(table, compatibility_mode);
+        let mut legacy_overflow_height = None;
         let floating_table_frame = if is_floating_table {
             let table_height = row_heights.iter().sum::<f64>();
             let margin_height = (self.page_height - self.margin_top - self.margin_bottom).max(0.0);
@@ -4758,7 +4766,54 @@ where
                 && before_anchor
                 && table_height <= self.table_full_page_content_height() + ROW_SPLIT_EPSILON
                 && self.table_row_needs_page_break(table_height);
+            // A text-relative offset follows the anchor onto a fresh page
+            // when even the first line or row minimum cannot start here.
+            // A real continuation, in contrast, starts at the top margin.
+            let moves_text_anchor = offset_text_float
+                && first_visible_row.is_some_and(|index| {
+                    let row = &table.rows[index];
+                    let minimum = match row.height_rule {
+                        Some(TableRowHeightRule::Exact) => row_heights[index],
+                        Some(TableRowHeightRule::Auto) => 0.0,
+                        _ => row.height.map_or(0.0, points_to_px),
+                    };
+                    let first = prepared_rows[index]
+                        .iter()
+                        .filter(|cell| !cell.skip_render)
+                        .filter_map(|cell| {
+                            let block = cell.blocks.first()?;
+                            let CellBlockKind::Paragraph(p) = &block.kind else {
+                                return None;
+                            };
+                            let line = p.lines.first()?;
+                            Some(
+                                cell.padding.top
+                                    + p.spacing_before
+                                    + line.offset_before
+                                    + p.line_advance(line),
+                            )
+                        })
+                        .fold(minimum, f64::max);
+                    let opening = if !modern && row.cant_split {
+                        row_heights[index]
+                    } else {
+                        first.min(row_heights[index])
+                    };
+                    let needed = requested_y(self) - self.current_y + opening;
+                    if !self.table_row_needs_page_break(needed) {
+                        return false;
+                    }
+                    // In older compatibility modes, an unsplittable first row
+                    // that fits at its logical anchor can extend into the margin.
+                    // Word shifts it back just enough to keep it on the sheet.
+                    if !modern && !self.table_row_needs_page_break(row_heights[index]) {
+                        legacy_overflow_height = Some(row_heights[index]);
+                        return false;
+                    }
+                    needed <= self.table_full_page_content_height() + ROW_SPLIT_EPSILON
+                });
             let move_anchor = floating_first_row_breaks
+                || moves_text_anchor
                 || modern
                     && (first_body_row_breaks
                         || before_anchor && repeated_floating_rows.is_some()
@@ -4780,6 +4835,9 @@ where
                     wrap.pinned_placement(body_element_index, self.current_page_number)
                 });
             let requested_y = pinned.map_or_else(|| requested_y(self), |(top, _)| top);
+            let requested_y = legacy_overflow_height.map_or(requested_y, |height| {
+                requested_y.min(self.page_height - height)
+            });
             let prevents_overlap = table
                 .style
                 .get("table-overlap")
@@ -5332,13 +5390,20 @@ where
                     // A merge owner can itself exceed a page. Its page
                     // fragments retain restart/span metadata; continuation
                     // cells remain non-rendering and must not block content.
+                    // Word can divide the contents of a text-anchored
+                    // floating row even when its inline counterpart is kept.
+                    let cant_split = row.cant_split && !(modern && offset_text_float)
+                        || legacy_overflow_height.is_some()
+                            && opening_float.is_some()
+                            && row_start
+                            && first_visible_row == Some(row_index);
                     let disallow_split = row_height_blocks_content_split(
                         row,
                         &pending_cells,
                         available_height,
                         full_page_content_height,
                     ) || self.cant_split_row_moves_first(
-                        row.cant_split,
+                        cant_split,
                         row_start,
                         fresh_page_segment.is_some(),
                         use_column_frame,
@@ -5349,7 +5414,7 @@ where
                             0.0
                         },
                     )? || cant_split_blocks_row_split(
-                        row.cant_split,
+                        cant_split,
                         pending_height,
                         full_page_content_height,
                     );
@@ -5692,10 +5757,10 @@ where
                                 + self.current_page_valign_offset()
                                 + ROW_SPLIT_EPSILON);
                 let force_page_break = std::mem::take(&mut row_requires_page_break);
-                let legacy_first_floating_row = wrap_before_table
-                    && !modern
+                let legacy_first_floating_row = !modern
                     && opening_float.is_some()
-                    && floating_top_offset > 0.0
+                    && (legacy_overflow_height.is_some()
+                        || wrap_before_table && floating_top_offset > 0.0)
                     && first_visible_row == Some(row_index)
                     && row_start;
                 let can_advance = can_advance && !legacy_first_floating_row;
@@ -11149,21 +11214,16 @@ where
         }
     }
 
-    /// Word for Mac 16.118 starts a table that would run into a wrapped
-    /// drawing below it. Where not even the first row fits there, the rows
-    /// stop above the drawing and go on on the next page.
+    /// Word starts a table below a wrapped drawing even when several
+    /// complete rows would fit above it. Test the whole table before
+    /// splitting rows at the bottom of the page.
     fn clear_drawings_for_table(
         &mut self,
         (left, right): (f64, f64),
         first_row_height: f64,
         height: f64,
     ) {
-        if jade_docx_layout::line_metrics::word_layout_platform()
-            != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            || self.pageless_mode
-            || self.rendering_header_footer_story
-            || self.rendering_note_story
-        {
+        if self.pageless_mode || self.rendering_header_footer_story || self.rendering_note_story {
             return;
         }
         let page_bottom = self.table_row_bottom_limit();
@@ -17217,11 +17277,14 @@ fn row_height_blocks_content_split(
             // Word for Mac 16 also moves a row whose minimum does not fit: a
             // 202.5pt minimum with 184pt left starts the next page, a 150pt
             // one splits, both around 216pt of text.
+            let windows = jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+            // Windows also retries an oversized minimum on a fresh page,
+            // where the contents may then split over further pages.
             minimum > content_height + ROW_SPLIT_EPSILON
-                || (jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                    && minimum > available + ROW_SPLIT_EPSILON
-                    && minimum <= full_page)
+                || (minimum > available + ROW_SPLIT_EPSILON
+                    && (minimum <= full_page
+                        || windows && available + ROW_SPLIT_EPSILON < full_page))
         }
         TableRowHeightRule::Auto => false,
     }
@@ -37499,7 +37562,8 @@ mod tests {
         let cells = [cell];
         for (rule, height, blocked) in [
             (TableRowHeightRule::AtLeast, 12.0, false),
-            (TableRowHeightRule::AtLeast, 60.0, false),
+            (TableRowHeightRule::AtLeast, 30.0, false),
+            (TableRowHeightRule::AtLeast, 60.0, true),
             (TableRowHeightRule::AtLeast, 61.0, true),
             (TableRowHeightRule::Exact, 12.0, true),
             (TableRowHeightRule::Auto, 120.0, false),
@@ -37515,20 +37579,21 @@ mod tests {
             );
         }
 
-        // The 60px minimum moves on Mac where only 40px are left.
+        // A 45pt minimum needs 60px on each side of a page break.
         let previous = jade_docx_layout::line_metrics::word_layout_platform();
-        jade_docx_layout::line_metrics::set_word_layout_platform(
-            jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
-        );
         let row = TableRow {
             height: Some(45.0),
             height_rule: Some(TableRowHeightRule::AtLeast),
             ..TableRow::default()
         };
-        let blocked = [40.0, 60.0]
-            .map(|available| row_height_blocks_content_split(&row, &cells, available, 800.0));
+        use jade_docx_layout::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let blocked = [Mac, Windows].map(|platform| {
+            jade_docx_layout::line_metrics::set_word_layout_platform(platform);
+            [40.0, 60.0]
+                .map(|available| row_height_blocks_content_split(&row, &cells, available, 800.0))
+        });
         jade_docx_layout::line_metrics::set_word_layout_platform(previous);
-        assert_eq!(blocked, [true, false]);
+        assert_eq!(blocked, [[true, false]; 2]);
     }
 
     #[test]

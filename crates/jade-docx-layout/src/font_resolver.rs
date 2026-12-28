@@ -926,8 +926,16 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         hansi_candidate = ascii_candidate;
     }
 
+    let platform = crate::line_metrics::word_layout_platform();
     let substitute = |name: Option<&str>, east_asia| {
-        name.and_then(|name| word_mac_substitute_family(name, east_asia))
+        name.and_then(|name| match platform {
+            crate::line_metrics::WordLayoutPlatform::Mac => {
+                word_mac_substitute_family(name, east_asia)
+            }
+            crate::line_metrics::WordLayoutPlatform::Windows => {
+                word_windows_substitute_family(name, east_asia)
+            }
+        })
     };
     let ascii_substitute = substitute(ascii_candidate, false);
     let hansi_substitute = substitute(hansi_candidate, false);
@@ -975,7 +983,6 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
     };
     let east_substitute = substitute(east_candidate, true);
     let east_candidate = east_substitute.as_deref().or(east_candidate);
-    let platform = crate::line_metrics::word_layout_platform();
     // Arial/Calibri's Japanese fallback is independent of the direct language
     // tag in the captured Windows controls. Other scripts can use the later
     // fallback faces when MS Mincho does not cover their glyphs.
@@ -1029,6 +1036,46 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         east_asia: east_stack,
         complex: complex_stack,
     }
+}
+
+/// A missing Japanese family is resolved before measuring the paragraph
+/// mark, the East Asian runs and the Latin runs. A fallback used only for
+/// paint would leave these lines on the wrong number of grid pitches.
+fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String> {
+    let key = normalize_font_identifier(name);
+    let declaration = DOCUMENT_FONT_FALLBACK_NAMES.with(|map| {
+        map.borrow()
+            .get(&key)
+            .and_then(|faces| faces.first())
+            .cloned()
+    });
+    let japanese = declaration.as_deref() == Some("Yu Gothic")
+        || (declaration.is_none() && name.chars().any(|c| ('\u{3041}'..='\u{30ff}').contains(&c)));
+    if !(japanese || (east_asia && declaration.is_some())) {
+        return None;
+    }
+    if crate::line_metrics::word_font_family_is_known(name) {
+        return None;
+    }
+    HOST_FONT_FAMILIES.with(|registry| {
+        let registered = registry.borrow();
+        let available = registered.as_ref()?;
+        if available.contains(&key) {
+            return None;
+        }
+        for alternate in document_font_alt_names(name)
+            .into_iter()
+            .chain(font_aliases(name).iter().map(|alias| alias.to_string()))
+        {
+            if available.contains(&normalize_font_identifier(&alternate)) {
+                return Some(alternate);
+            }
+        }
+        let face = if japanese { "Yu Gothic" } else { "MS Mincho" };
+        available
+            .contains(&normalize_font_identifier(face))
+            .then(|| face.to_owned())
+    })
 }
 
 /// The family Word for Mac 16.118 sets a missing face in, when it is not
@@ -2367,7 +2414,7 @@ mod tests {
         let mut style = ResolvedRunStyle::new(
             "12pt Arial",
             "12pt Arial",
-            "12pt 'Yu Gothic'",
+            "12pt 'MS PMincho'",
             "12pt Arial",
             0.0,
             1.0,
@@ -2391,6 +2438,13 @@ mod tests {
         assert_eq!(
             style.fixed_cjk_em_px(&style.font_descriptor_east_asia),
             Some(80.0 / 3.0)
+        );
+        style.font_descriptor_east_asia = Rc::from("12pt 'Yu Gothic'");
+        assert_eq!(
+            style.fixed_cjk_em_px(&style.font_descriptor_east_asia),
+            (crate::line_metrics::word_layout_platform()
+                == crate::line_metrics::WordLayoutPlatform::Windows)
+                .then_some(16.0)
         );
     }
     use super::*;

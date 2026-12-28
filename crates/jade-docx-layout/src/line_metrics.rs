@@ -39,7 +39,7 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     }
     // These Arial advances are shared by all four installed faces. Original
     // Word PDFs use the same 600 dpi grid for each of these leader characters.
-    // MS Mincho's 128/256 period uses the equivalent 1024/2048 here.
+    // MS Mincho's half-em leaders use the equivalent 1024/2048 here.
     let family = family.trim_matches(['\'', '"']);
     let units = match (family, leader) {
         ("Arial", ".") => 569.0,
@@ -47,7 +47,9 @@ pub(crate) fn word_windows_tab_leader_advance_px(
         ("Arial", "_") => 1139.0,
         ("Century", ".") if !bold && !italic => 569.0,
         ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", ".") if !bold && !italic => 559.0,
-        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", ".") if !bold && !italic => {
+        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", "." | "-" | "_" | "·")
+            if !bold && !italic =>
+        {
             1024.0
         }
         _ => return None,
@@ -1717,7 +1719,7 @@ pub(crate) fn word_windows_numeric_auto_space_metrics(descriptor: &str) -> Optio
     }
     // Times New Roman digits leave half their face's average width before
     // MS Mincho kana, as its letters do: `1あ` at 12pt is 8.4pt apart.
-    if matches!(family, "Arial" | "Calibri" | "Times New Roman") {
+    if matches!(family, "Arial" | "Calibri" | "Times New Roman" | "Century") {
         return word_windows_latin_auto_space_metrics(descriptor, false);
     }
     // Original Word 16.0.19127.20936 controls use the Aptos 2.01
@@ -1889,7 +1891,7 @@ pub fn word_fixed_ascii_advance_px(font_descriptor: &str) -> Option<f64> {
         | WordAsciiMetrics::YuMinchoBold(_, _, _)
         | WordAsciiMetrics::YuGothicLight(_)
         | WordAsciiMetrics::YuGothicLightBold(_)
-        | WordAsciiMetrics::Century(_)
+        | WordAsciiMetrics::Century(..)
         | WordAsciiMetrics::CenturyBold(_)
         | WordAsciiMetrics::NotoSansJp(_)
         | WordAsciiMetrics::NotoSans(_)
@@ -1915,7 +1917,7 @@ pub(crate) enum WordAsciiMetrics {
     YuMinchoBold(f64, bool, f64),
     YuGothicLight(f64),
     YuGothicLightBold(f64),
-    Century(f64),
+    Century(f64, WordLayoutPlatform),
     CenturyBold(f64),
     NotoSansJp(f64),
     NotoSans(f64),
@@ -2787,7 +2789,7 @@ impl WordAsciiMetrics {
             }
             // Regular-face kerning from adjacent glyph origins in the
             // archived Word Mac kern-default probe, minus the hmtx advance.
-            (Self::Century(unit_px), left, right) => {
+            (Self::Century(unit_px, _), left, right) => {
                 let units = match (left, right) {
                     (b'A', b'V') => -228,
                     (b'T', b'o') => -188,
@@ -3002,7 +3004,11 @@ impl WordAsciiMetrics {
                 };
                 Some(unit_px * units)
             }
-            Self::Century(unit_px) | Self::CenturyBold(unit_px) => {
+            Self::Century(unit_px, WordLayoutPlatform::Windows) => {
+                let units = WINDOWS_CENTURY_ASCII_UNITS[usize::from(ascii - b' ')];
+                Some(unit_px * f64::from(units))
+            }
+            Self::Century(unit_px, WordLayoutPlatform::Mac) | Self::CenturyBold(unit_px) => {
                 let units = CENTURY_ASCII_UNITS[usize::from(ascii - b' ')];
                 // Word for Mac emboldens Century's regular glyphs. A space
                 // has no outline to widen, and unknown widths stay with the host.
@@ -3258,6 +3264,17 @@ const YU_MINCHO_ASCII_UNITS: [u16; 95] = [
     1145, 1487, 0, 0, 2013, 1378, 0, 0, 883, 1110, 883, 1106, 1024, 1024, 981, 1141, 948, 1149,
     1004, 682, 1073, 1159, 588, 0, 1036, 549, 1743, 1190, 1096, 1163, 0, 795, 838, 709, 1157, 993,
     1477, 969, 997, 0, 883, 795, 883, 1397,
+];
+
+// Regular Century on Windows. Preserve fractional hmtx advances even for
+// letters absent from the Mac PDF subsets, e.g. 'l' is 645/2048 em.
+const WINDOWS_CENTURY_ASCII_UNITS: [u16; 95] = [
+    569, 606, 797, 1139, 1139, 1706, 1669, 418, 682, 682, 1024, 1241, 569, 682, 569, 569, 1139,
+    1139, 1139, 1139, 1139, 1139, 1139, 1139, 1139, 1139, 569, 569, 1241, 1241, 1241, 909, 1509,
+    1479, 1479, 1479, 1593, 1479, 1366, 1593, 1706, 834, 1139, 1593, 1366, 1933, 1669, 1593, 1366,
+    1593, 1479, 1290, 1366, 1669, 1479, 2009, 1442, 1442, 1251, 682, 1241, 682, 1241, 1024, 682,
+    1139, 1139, 909, 1176, 1024, 682, 1100, 1251, 645, 606, 1214, 645, 1821, 1251, 1024, 1176,
+    1139, 909, 948, 797, 1251, 1100, 1593, 1100, 1100, 985, 682, 1241, 682, 1241,
 ];
 
 // Numeric hmtx facts from regular Century's MacRomanEncoding subsets in the
@@ -3545,7 +3562,7 @@ fn parse_word_ascii_metrics(
         "Times New Roman" if platform == WordLayoutPlatform::Windows => Some(
             WordAsciiMetrics::TimesNewRoman(em_px / 2048.0, bold, italic),
         ),
-        "Century" if !bold && !italic => Some(WordAsciiMetrics::Century(em_px / 2048.0)),
+        "Century" if !bold && !italic => Some(WordAsciiMetrics::Century(em_px / 2048.0, platform)),
         "Century" if bold && !italic && platform == WordLayoutPlatform::Mac => {
             Some(WordAsciiMetrics::CenturyBold(em_px / 2048.0))
         }
@@ -3876,6 +3893,24 @@ pub(crate) fn word_fixed_east_asian_em_px(font_descriptor: &str) -> Option<f64> 
     }
     let family = family.trim_matches(|ch| ch == '\'' || ch == '"');
     let family = metric_family_for_platform(family);
+    // In Word for Windows these faces set wide Japanese characters,
+    // including brackets and stops, on full cells even with
+    // compressPunctuation and useFELayout. Their Latin text remains
+    // proportional.
+    if word_layout_platform() == WordLayoutPlatform::Windows
+        && matches!(
+            family,
+            "HG丸ｺﾞｼｯｸM-PRO"
+                | "HGMaruGothicMPRO"
+                | "Yu Gothic"
+                | "游ゴシック"
+                | "YuGothic"
+                | "Meiryo"
+                | "メイリオ"
+        )
+    {
+        return Some(f64::from(size_pt) * 96.0 / 72.0);
+    }
     matches!(
         family,
         "ＭＳ 明朝"
@@ -4126,12 +4161,21 @@ pub(crate) fn word_windows_cjk_synthetic_bold_extra_advance_px(font_descriptor: 
     {
         return f64::from(size_pt) * 96.0 / 72.0 / 1024.0;
     }
-    // Windows Word 16.0.19127's MS Mincho synthetic bold CJK advances:
+    // Windows Word 16.0.19127's MS Mincho and MS Gothic synthetic bold CJK advances:
     // The long original EMF/PDF sweeps at 9, 10.5, 12, 20 and 40pt retain
     // the full CJK cell plus 1/256 em. The former short-run 1/200 estimate
     // accumulates horizontal drift. Real Latin bold and half cells are separate.
-    if matches!(family, "MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "ＭＳ明朝")
-        && size_pt.is_finite()
+    if matches!(
+        family,
+        "MS Mincho"
+            | "ＭＳ 明朝"
+            | "MS 明朝"
+            | "ＭＳ明朝"
+            | "MS Gothic"
+            | "ＭＳ ゴシック"
+            | "MS ゴシック"
+            | "ＭＳゴシック"
+    ) && size_pt.is_finite()
         && size_pt > 0.0
     {
         f64::from(size_pt) * 96.0 / 72.0 / 256.0
@@ -4553,6 +4597,9 @@ fn word_latin_font_vertical_units(
         }
         // Word substitutes Times New Roman when Liberation Serif is absent.
         "Times New Roman" | "Liberation Serif" => Some((1825.0 + external_leading(87.0), 443.0)),
+        // Century's Windows usWinDescent is 442, one unit less than
+        // the hhea descent. The extra unit belongs above the baseline.
+        "Century" if word_layout_platform() == WordLayoutPlatform::Windows => Some((2020.0, 442.0)),
         "Century" => Some((2019.0, 443.0)),
         // All four original Windows Word Bookman XPS faces retain this hhea
         // box. Keep Mac's existing host-measured line metrics unchanged.
@@ -4586,7 +4633,7 @@ fn word_latin_font_vertical_units(
         "Silom" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((959.0 * 2048.0 / 1000.0, 316.0 * 2048.0 / 1000.0))
         }
-        "Tahoma" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2049.0, 423.0)),
+        "Tahoma" => Some((2049.0, 423.0)),
         "Verdana" => Some((2059.0, 430.0)),
         // Embedded in Word for Mac 16.118 PDFs; Lato has a 2000-unit em.
         "Lato" if word_layout_platform() == WordLayoutPlatform::Mac => {
@@ -4614,6 +4661,7 @@ fn word_latin_font_vertical_units(
                 "Arial",
                 "Times New Roman",
                 "Century",
+                "Tahoma",
                 "Bookman Old Style",
                 "Verdana",
                 "Courier New",
@@ -5567,17 +5615,12 @@ fn proportional_line_multiple(spacing: Option<&Spacing>) -> Option<f32> {
 /// Both Word platforms size an unsnapped atLeast line from its fonts and only
 /// then apply w:line as a lower bound. Windows Word 16.0.19127.20936 minimum/auto
 /// controls independently retain the requested minimum and embedded font data.
-/// Word for Mac 16.118 does so for a zero minimum too: 11pt MS PMincho lines
-/// are 14.3pt apart.
+/// This includes a zero minimum, which follows the unsnapped font pitch.
 pub fn word_minimum_line_height_pt(spacing: Option<&Spacing>) -> Option<f32> {
     spacing
         .filter(|spacing| word_line_rule(spacing) == Some("atLeast"))
         .and_then(|spacing| spacing.line)
-        .filter(|line| {
-            line.is_finite()
-                && (*line > 0.0
-                    || (*line == 0.0 && word_layout_platform() == WordLayoutPlatform::Mac))
-        })
+        .filter(|line| line.is_finite() && *line >= 0.0)
 }
 
 /// Word's line height, in points, for an empty paragraph whose mark is set in
@@ -5838,15 +5881,29 @@ fn spacing_sets_line_height(spacing: Option<&Spacing>) -> bool {
     !single_auto
 }
 
+/// Supply the pitch of an enabled section grid before applying the table
+/// compatibility switch. A missing pitch in the file is a one-twip grid on
+/// Windows. A pitch removed by doc_grid_for_table_cells stays disabled.
+pub fn section_doc_grid(grid: &DocGrid) -> std::borrow::Cow<'_, DocGrid> {
+    let mut resolved = std::borrow::Cow::Borrowed(grid);
+    if word_layout_platform() == WordLayoutPlatform::Windows
+        && grid.grid_type.as_deref().is_some_and(|kind| {
+            ["lines", "linesAndChars", "snapToChars"]
+                .iter()
+                .any(|name| kind.eq_ignore_ascii_case(name))
+        })
+        && grid.line_pitch.is_none_or(|pt| pt < 0.05)
+    {
+        resolved.to_mut().line_pitch = Some(0.05);
+    }
+    resolved
+}
+
 pub fn doc_grid_has_active_line_grid(doc_grid: Option<&DocGrid>) -> bool {
     let Some(grid) = doc_grid else {
         return false;
     };
-    if grid.line_pitch.is_none()
-        || (grid.line_pitch == Some(0.0)
-            && word_layout_platform() == WordLayoutPlatform::Windows
-            && doc_grid_has_active_char_grid(Some(grid)))
-    {
+    if grid.line_pitch.is_none() {
         return false;
     }
     match grid.grid_type.as_deref() {
@@ -5886,6 +5943,15 @@ fn effective_doc_grid_line_pitch_pt(
     section_content_height_pt: Option<f32>,
 ) -> Option<f32> {
     let raw_pitch = doc_grid.and_then(|g| g.line_pitch)?;
+    // Windows drops the fraction of a 1/4096 point before multiplying
+    // or accumulating the pitch. Even ordinary 14.6pt lines can cross
+    // a printer-dot boundary after the third line if rounded later.
+    if word_layout_platform() == WordLayoutPlatform::Windows
+        && doc_grid.is_some_and(|g| g.grid_type.is_some())
+        && raw_pitch.is_finite()
+    {
+        return Some(crate::windows_print::grid_pitch(raw_pitch));
+    }
     // A large run consumes multiple authored grid pitches; it does not
     // replace a valid pitch with a body-height-derived estimate. Word for Mac
     // 16.118 sets 22pt Yu Mincho and 20pt Arial in two 18pt pitches.
@@ -5962,22 +6028,21 @@ pub fn resolve_effective_snap_to_grid(
     section_grid_is_active
 }
 
-/// [`resolve_effective_snap_to_grid`] for the lines of a paragraph. Word for
-/// Mac 16.118 takes one with `w:line="0" w:lineRule="atLeast"` off a line
-/// grid: on an 18pt grid its 11pt MS PMincho lines are 14.3pt apart, as they
-/// are without a grid.
+/// [`resolve_effective_snap_to_grid`] for the lines of a paragraph.
+/// On both Word platforms an explicit zero minimum opts out of the
+/// line grid. In Windows Word even a one-twip minimum restores the grid.
 pub fn resolve_paragraph_snap_to_grid(
     properties: Option<&ParagraphProperties>,
     document_snap_to_grid_default: bool,
     doc_grid: Option<&DocGrid>,
 ) -> bool {
-    let leaves_line_grid = word_layout_platform() == WordLayoutPlatform::Mac
-        && !doc_grid_has_active_char_grid(doc_grid)
+    let leaves_line_grid = !doc_grid_has_active_char_grid(doc_grid)
         && properties
             .and_then(|properties| properties.spacing.as_ref())
             .is_some_and(|spacing| {
                 word_line_rule(spacing) == Some("atLeast") && spacing.line == Some(0.0)
-                    || word_lines_have_no_height(Some(spacing))
+                    || (word_layout_platform() == WordLayoutPlatform::Mac
+                        && word_lines_have_no_height(Some(spacing)))
             });
     !leaves_line_grid
         && resolve_effective_snap_to_grid(
@@ -6064,7 +6129,11 @@ pub fn resolve_line_height_points_with_default_multiplier(
                 }
                 "exact" | "exactly" => {
                     if let Some(line) = spacing.line {
-                        line_height = line.max(1.0);
+                        line_height = if word_layout_platform() == WordLayoutPlatform::Windows {
+                            crate::windows_print::point_grid(line.max(1.0))
+                        } else {
+                            line.max(1.0)
+                        };
                         spacing_explicit = true;
                     }
                 }
@@ -7797,18 +7866,21 @@ mod tests {
         };
         set_word_layout_platform(WordLayoutPlatform::Windows);
         // 12pt Times New Roman is 13.8pt and 24pt is 27.6pt.
-        for (line, single_pt, expected_pt) in [
-            (1.0, 13.8, 15.6),
-            (1.15, 13.8, 17.94),
-            (1.5, 13.8, 23.4),
-            (2.0, 13.8, 31.2),
-            (0.8, 13.8, 15.6),
-            (1.5, 27.6, 31.2),
-            (1.15, 27.6, 31.2),
+        // A 312-twip grid pitch is truncated to 63,897 Word units
+        // before either the line multiple or the line count is applied.
+        let pitch = 63_897.0 / 4096.0;
+        for (line, single_pt, pitches) in [
+            (1.0, 13.8, 1.0),
+            (1.15, 13.8, 1.15),
+            (1.5, 13.8, 1.5),
+            (2.0, 13.8, 2.0),
+            (0.8, 13.8, 1.0),
+            (1.5, 27.6, 2.0),
+            (1.15, 27.6, 2.0),
         ] {
             let actual = sizing(line).line_height_px(Some(px(single_pt)), 40.0);
             assert!(
-                (actual - px(expected_pt)).abs() < 1e-4,
+                (actual - px(pitches * pitch)).abs() < 1e-4,
                 "{line} x {single_pt}: {actual}"
             );
         }
@@ -7938,7 +8010,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_zero_at_least_line_leaves_the_line_grid() {
+    fn zero_at_least_line_leaves_the_line_grid_on_both_platforms() {
         let grid = doc_grid("lines", Some(18.0), None);
         let char_grid = doc_grid("linesAndChars", Some(18.0), Some(0.0));
         let properties = |line| ParagraphProperties {
@@ -7954,18 +8026,15 @@ mod tests {
             (WordLayoutPlatform::Mac, 0.0, &grid, false),
             (WordLayoutPlatform::Mac, 12.0, &grid, true),
             (WordLayoutPlatform::Mac, 0.0, &char_grid, true),
-            (WordLayoutPlatform::Windows, 0.0, &grid, true),
+            (WordLayoutPlatform::Windows, 0.0, &grid, false),
+            (WordLayoutPlatform::Windows, 0.05, &grid, true),
+            (WordLayoutPlatform::Windows, 0.0, &char_grid, true),
         ] {
             set_word_layout_platform(platform);
             let snaps = resolve_paragraph_snap_to_grid(Some(&properties(line)), true, Some(grid));
             assert_eq!(snaps, expected, "{platform:?} {line}");
             let minimum = word_minimum_line_height_pt(properties(line).spacing.as_ref());
-            let keeps_face_box = platform == WordLayoutPlatform::Mac || line > 0.0;
-            assert_eq!(
-                minimum,
-                keeps_face_box.then_some(line),
-                "{platform:?} {line}"
-            );
+            assert_eq!(minimum, Some(line), "{platform:?} {line}");
         }
         set_word_layout_platform(previous);
     }
@@ -8236,12 +8305,25 @@ mod tests {
     }
 
     #[test]
-    fn active_line_grid_derives_pitch_from_section_body_when_placeholder_is_tiny() {
+    fn short_grid_pitches_use_the_platform_line_rule() {
         let grid = doc_grid("lines", Some(5.0), Some(1.5));
         assert!(resolve_effective_snap_to_grid(None, false, Some(&grid)));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         let line_height =
             resolve_line_height_points(10.5, None, Some(&grid), true, Some(607.7), None);
         assert!((line_height - (607.7 / 30.5)).abs() < 0.05);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // MS Mincho 10.5pt needs three 5pt pitches in Windows Word.
+        let sizing = WordGridLineSizing::new(None, true, Some(&grid), Some(607.7)).unwrap();
+        assert_eq!(sizing.line_height_px(Some(14.0 * 332.0 / 256.0), 0.0), 20.0);
+        let mut missing = grid;
+        missing.line_pitch = None;
+        let section = section_doc_grid(&missing);
+        let implicit = WordGridLineSizing::new(None, true, Some(&section), Some(607.7)).unwrap();
+        let single = 14.0 * 332.0 / 256.0;
+        assert!((implicit.line_height_px(Some(single), 0.0) * 0.75 - 13.646484375).abs() < 1e-8);
+        let cell = doc_grid_for_table_cells(Some(&section), false);
+        assert!(WordGridLineSizing::new(None, true, cell.as_ref(), Some(607.7)).is_none());
     }
 
     #[test]

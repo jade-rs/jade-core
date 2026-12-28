@@ -1078,14 +1078,15 @@ fn build_paragraph_input<C: LineWrapContext>(
 ) -> Result<Option<ParagraphLayoutInput>, C::Error> {
     let document = layout_context.document;
     let table_cell_doc_grid;
+    let section_grid = paragraph_doc_grid(document).map(crate::line_metrics::section_doc_grid);
     let doc_grid = if in_table_cell {
         table_cell_doc_grid = crate::line_metrics::doc_grid_for_table_cells(
-            paragraph_doc_grid(document),
+            section_grid.as_deref(),
             document.adjust_line_height_in_table,
         );
         table_cell_doc_grid.as_ref()
     } else {
-        paragraph_doc_grid(document)
+        section_grid.as_deref()
     };
     let allow_font_size_defaults = paragraph_allows_style_font_size_defaults(document, doc_grid);
     let protect_explicit_east_asian_paragraph =

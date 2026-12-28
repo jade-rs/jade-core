@@ -2297,6 +2297,15 @@ impl SkiaPainter {
             return;
         }
 
+        let point_origin = self.shared.text_output_dpi.get().is_some()
+            && text
+                .chars()
+                .next()
+                .is_some_and(|c| c.len_utf8() == text.len())
+            && self.shared.style.borrow().text_baseline == TextBaseline::Alphabetic
+            && paint.style() == skia_safe::paint::Style::Fill
+            && paint.image_filter().is_none()
+            && paint.mask_filter().is_none();
         let text = jade_painter::bidi::VisualText::new(text);
         let mut segments = text.iter().flat_map(|run| self.segments(run)).peekable();
         let Some(first) = segments.peek() else {
@@ -2323,6 +2332,27 @@ impl SkiaPainter {
             } else if let Some(shaped) = self.shape_contextual_paint(&font, run) {
                 self.draw_contextual_text(&font, run, &shaped, (pen, baseline_y), paint, &[]);
                 pen += shaped.advance(&font);
+            } else if point_origin {
+                // The PDF page is scaled by 72/96 at playback. Convert the
+                // positioned scalar to points before narrowing to SkScalar.
+                // Scaling a rounded CSS origin can lose a point-coordinate
+                // bit even for text with exactly representable advances.
+                let mut point_font = font.clone();
+                point_font.set_size(font.size() * 0.75);
+                self.with_canvas(|canvas| {
+                    canvas.save();
+                    canvas.scale((4.0 / 3.0, 4.0 / 3.0));
+                });
+                self.draw_text(
+                    run,
+                    &point_font,
+                    (x * 0.75) as f32,
+                    (y * 0.75) as f32,
+                    paint,
+                );
+                self.with_canvas(|canvas| {
+                    canvas.restore();
+                });
             } else {
                 self.draw_text(run, &font, pen, baseline_y, paint);
                 pen += font.measure_str(run, Some(paint)).0;

@@ -536,6 +536,21 @@ impl SkiaRenderHost {
 impl CanvasRenderHost for SkiaRenderHost {
     type Painter = SkiaPainter;
 
+    fn windows_print_page(
+        &self,
+        width_px: f64,
+        height_px: f64,
+    ) -> Option<jade_docx_layout::windows_print::PrintPage> {
+        let page = jade_docx_layout::windows_print::PrintPage::new(width_px, height_px)?;
+        Some(
+            if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
+                page.for_pdf()
+            } else {
+                page
+            },
+        )
+    }
+
     fn painter(&self) -> Self::Painter {
         // Cloning shares a surface, so every call within a page paints onto the
         // same pixels; the index is what makes it the *current* page.
