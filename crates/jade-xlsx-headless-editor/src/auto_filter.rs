@@ -1470,20 +1470,13 @@ impl HeadlessWorkbook {
     }
     pub(super) fn commit_filter_bytes(
         &mut self,
-        mut written: Vec<u8>,
+        written: Vec<u8>,
         sheet: &str,
         state: FilterRowState,
     ) -> Result<()> {
-        written = jade_xlsx_writer::mark_for_recalculation(&written)?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        written = jade_xlsx_writer::filter_state::write_filter_row_state(
-            &written,
-            &workbook,
-            sheet,
-            &state.manual,
-            &state.filtered,
-        )?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        let written = jade_xlsx_writer::mark_for_recalculation(&written)?;
+        let (written, workbook) =
+            crate::sort::with_filter_row_state(written, sheet, &state.manual, &state.filtered)?;
         self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);

@@ -15,6 +15,27 @@ pub(crate) struct PlainGrid {
     pub(crate) around: String,
     /// The rows, as interpreting them would have written them.
     pub(crate) rows: String,
+    /// Where the grid stood in the sheet.
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) offsets: Offsets,
+}
+
+/// Where the grid's elements are in the sheet, in document order.
+#[derive(Default)]
+pub(crate) struct Offsets {
+    /// Opening tags of rows, cells, values and formulas.
+    pub(crate) starts: Vec<usize>,
+    /// Their closing tags.
+    pub(crate) ends: Vec<usize>,
+    pub(crate) rows: Vec<(usize, u32)>,
+    pub(crate) cells: Vec<(usize, CellRef)>,
+}
+
+/// What to take from a grid: its rows' text, or where its elements are.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Take {
+    Text,
+    Offsets,
 }
 
 const OPEN: &str = "<sheetData>";
@@ -22,7 +43,7 @@ const CLOSE: &str = "</sheetData>";
 /// Where the rows go back in an interpreted [`PlainGrid::around`].
 pub(crate) const EMPTY: &str = "<sheetData></sheetData>";
 
-pub(crate) fn split(xml: &str) -> Option<PlainGrid> {
+pub(crate) fn split(xml: &str, take: Take) -> Option<PlainGrid> {
     let start = xml.find(OPEN)? + OPEN.len();
     let end = xml.rfind(CLOSE)?;
     let (head, grid, tail) = (xml.get(..start)?, xml.get(start..end)?, xml.get(end..)?);
@@ -42,13 +63,21 @@ pub(crate) fn split(xml: &str) -> Option<PlainGrid> {
     let mut scan = Scan {
         text: grid,
         at: 0,
-        rows: String::with_capacity(grid.len()),
+        take,
+        base: start,
+        rows: String::new(),
         copied: 0,
+        offsets: Offsets::default(),
     };
+    if take == Take::Text {
+        scan.rows.reserve(grid.len());
+    }
     scan.rows()?;
     Some(PlainGrid {
         around: [head, tail].concat(),
         rows: scan.rows,
+        range: start..end,
+        offsets: scan.offsets,
     })
 }
 
@@ -58,9 +87,14 @@ struct Scan<'a> {
     rows: String,
     /// The text before this has been written, or left out.
     copied: usize,
+    take: Take,
+    /// The grid's own offset in the sheet.
+    base: usize,
+    offsets: Offsets,
 }
 
 struct Tag<'a> {
+    start: usize,
     name: &'a str,
     empty: bool,
     reference: Option<&'a str>,
@@ -86,6 +120,10 @@ impl<'a> Scan<'a> {
                 return None;
             }
             last_row = Some(number);
+            self.note(&row);
+            if self.take == Take::Offsets {
+                self.offsets.rows.push((row.start, number - 1));
+            }
             if !row.empty {
                 self.cells(number - 1)?;
             }
@@ -96,7 +134,7 @@ impl<'a> Scan<'a> {
         let mut last_column = None::<u32>;
         loop {
             self.skip_space();
-            if self.close("</row>") {
+            if self.close("</row>", true) {
                 return Some(());
             }
             let cell = self.open()?;
@@ -108,6 +146,10 @@ impl<'a> Scan<'a> {
                 return None;
             }
             last_column = Some(at.column);
+            self.note(&cell);
+            if self.take == Take::Offsets {
+                self.offsets.cells.push((cell.start, at));
+            }
             if !cell.empty {
                 self.cell()?;
             }
@@ -117,17 +159,20 @@ impl<'a> Scan<'a> {
     fn cell(&mut self) -> Option<()> {
         loop {
             self.skip_space();
-            if self.close("</c>") {
+            if self.close("</c>", true) {
                 return Some(());
             }
             let child = self.open()?;
+            if matches!(child.name, "v" | "f") {
+                self.note(&child);
+            }
             match child.name {
                 _ if child.empty && matches!(child.name, "v" | "f" | "is") => {}
-                "v" => self.leaf("</v>")?,
-                "f" => self.leaf("</f>")?,
+                "v" => self.leaf("</v>", true)?,
+                "f" => self.leaf("</f>", true)?,
                 "is" => loop {
                     self.skip_space();
-                    if self.close("</is>") {
+                    if self.close("</is>", false) {
                         break;
                     }
                     let text = self.open()?;
@@ -135,7 +180,7 @@ impl<'a> Scan<'a> {
                         return None;
                     }
                     if !text.empty {
-                        self.leaf("</t>")?;
+                        self.leaf("</t>", false)?;
                     }
                 },
                 _ => return None,
@@ -144,14 +189,23 @@ impl<'a> Scan<'a> {
     }
 
     /// Text up to `end`, with no element, comment or character data inside.
-    fn leaf(&mut self, end: &str) -> Option<()> {
+    fn leaf(&mut self, end: &str, noted: bool) -> Option<()> {
         self.at += self.text[self.at..].find('<')?;
-        self.close(end).then_some(())
+        self.close(end, noted).then_some(())
     }
 
-    fn close(&mut self, end: &str) -> bool {
+    fn note(&mut self, tag: &Tag<'_>) {
+        if self.take == Take::Offsets {
+            self.offsets.starts.push(tag.start);
+        }
+    }
+
+    fn close(&mut self, end: &str, noted: bool) -> bool {
         let found = self.text.as_bytes()[self.at..].starts_with(end.as_bytes());
         if found {
+            if noted && self.take == Take::Offsets {
+                self.offsets.ends.push(self.base + self.at);
+            }
             self.at += end.len();
         }
         found
@@ -170,7 +224,9 @@ impl<'a> Scan<'a> {
     }
 
     fn leave_out(&mut self, from: usize, to: usize) {
-        self.rows.push_str(&self.text[self.copied..from]);
+        if self.take == Take::Text {
+            self.rows.push_str(&self.text[self.copied..from]);
+        }
         self.copied = to;
     }
 
@@ -188,6 +244,7 @@ impl<'a> Scan<'a> {
             at += 1;
         }
         let mut tag = Tag {
+            start: self.base + self.at,
             name: &text[name_from..at],
             empty: false,
             reference: None,
@@ -254,7 +311,7 @@ impl<'a> Scan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cell_content::{worksheet_interpreted, worksheet_noting_order};
+    use crate::cell_content::{offsets_agree, worksheet_interpreted, worksheet_noting_order};
     use proptest::prelude::*;
 
     const HEAD: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14ac="urn:x" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x14ac">"#;
@@ -270,11 +327,12 @@ mod tests {
             "<c r=\"B1\" t=\"str\"><f t=\"shared\" si=\"0\" ref=\"B1:B2\">A1&amp;\"x\"</f><v>a &lt; b</v></c><c r=\"C1\"/></row>\r\n",
             "<row r=\"4\" ht=\"20\" customHeight=\"1\"/><row r=\"9\"><c r=\"A9\" t=\"inlineStr\"><is><t xml:space=\"preserve\"> 日本 \n</t></is></c><c r=\"XFD9\"><f/><v></v></c></row>",
         ));
-        assert!(split(&xml).is_some());
+        assert!(split(&xml, Take::Text).is_some());
         assert_eq!(
             worksheet_noting_order(&xml).unwrap(),
             worksheet_interpreted(&xml).unwrap()
         );
+        assert!(offsets_agree(&xml));
     }
 
     #[test]
@@ -294,11 +352,11 @@ mod tests {
             "<row r=\"1\"><c r=\"A1\"><extLst/></c></row>",
             "<row r=\"1\">",
         ] {
-            assert!(split(&sheet(grid)).is_none(), "{grid}");
+            assert!(split(&sheet(grid), Take::Text).is_none(), "{grid}");
         }
         let hidden =
             sheet("<row r=\"1\"/>").replace("<cols>", "<!--<sheetData></sheetData>--><cols>");
-        assert!(split(&hidden).is_none());
+        assert!(split(&hidden, Take::Text).is_none());
     }
 
     #[test]
@@ -310,6 +368,7 @@ mod tests {
             worksheet_noting_order(&xml).unwrap(),
             worksheet_interpreted(&xml).unwrap()
         );
+        assert!(offsets_agree(&xml));
     }
 
     proptest! {
@@ -328,6 +387,7 @@ mod tests {
                 (Ok(copied), Ok(interpreted)) => prop_assert_eq!(copied, interpreted),
                 (copied, interpreted) => prop_assert_eq!(copied.is_err(), interpreted.is_err()),
             }
+            prop_assert!(offsets_agree(&xml));
         }
     }
 }

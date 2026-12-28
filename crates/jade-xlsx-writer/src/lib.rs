@@ -296,7 +296,7 @@ pub fn set_calculation_options(
 
 /// Keep incomplete evaluations visible to the next spreadsheet opening the file.
 pub fn mark_for_recalculation(original: &[u8]) -> Result<Vec<u8>> {
-    let mut package = OpcPackage::open(original)?;
+    let mut package = OpcPackage::open_preserving(original)?;
     let part = workbook_part_name(&package)?;
     let xml = package
         .part_str(&part)?

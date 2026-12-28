@@ -1089,6 +1089,16 @@ impl HeadlessWorkbook {
         opened
     }
 
+    /// Reads a written package as the model, noting which of its sheets are in
+    /// order: the next write to one need not find that out again.
+    fn adopt_written(&mut self, written: &[u8]) -> Result<()> {
+        let (workbook, in_order) = jade_xlsx_reader::read_xlsx_noting_order(written)?;
+        self.ordered_sheets
+            .extend(jade_opc::entry_fingerprints(written, &in_order)?);
+        self.adopt(workbook);
+        Ok(())
+    }
+
     /// Makes `workbook` the model, keeping the one it replaces for Undo. To be
     /// called while `source` is still the package the old model reads as.
     fn adopt(&mut self, workbook: Workbook) {
@@ -1954,8 +1964,7 @@ impl HeadlessWorkbook {
             );
             self.workbook = workbook;
         } else {
-            let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-            self.adopt(workbook);
+            self.adopt_written(&written)?;
         }
         let before = std::mem::replace(&mut self.source, written);
         // One undo step per write; the recalculation below folds into it.
@@ -2397,8 +2406,7 @@ impl HeadlessWorkbook {
     /// cell changed.
     fn replace_parts(&mut self, parts: Vec<(String, String)>) -> Result<()> {
         let written = jade_xlsx_writer::write_xlsx_with_parts(&self.source, None, &[], &parts)?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        self.adopt(workbook);
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -2826,8 +2834,7 @@ impl HeadlessWorkbook {
     /// recalculation, since no cell changed.
     fn replace_package(&mut self, package: jade_opc::OpcPackage) -> Result<()> {
         let written = package.write()?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        self.adopt(workbook);
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -3096,8 +3103,7 @@ impl HeadlessWorkbook {
                 change,
             )?;
             let cells = result.cells.into_iter().map(format_reference).collect();
-            let workbook = jade_xlsx_reader::read_xlsx(&result.bytes)?;
-            self.adopt(workbook);
+            self.adopt_written(&result.bytes)?;
             let before_bytes = std::mem::replace(&mut self.source, result.bytes);
             self.remember(before_bytes);
             return Ok(SetFormatSummary {
@@ -3257,8 +3263,7 @@ impl HeadlessWorkbook {
             error => HeadlessError::Write(error),
         })?;
         let written = jade_xlsx_writer::restructure(&self.source, &self.workbook, &change)?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        self.adopt(workbook);
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         if axis == Axis::Rows {
@@ -3428,6 +3433,16 @@ impl HeadlessWorkbook {
             if request {
                 written = jade_xlsx_writer::mark_for_recalculation(&written)?;
             }
+            // New values in the cells there are leave a sheet in order.
+            let refreshed: Vec<String> =
+                sheets.iter().map(|sheet| sheet.part_name.clone()).collect();
+            let in_order: Vec<String> = jade_opc::entry_fingerprints(&self.source, &refreshed)?
+                .into_iter()
+                .filter(|entry| self.ordered_sheets.contains(entry))
+                .map(|(name, _, _)| name)
+                .collect();
+            self.ordered_sheets
+                .extend(jade_opc::entry_fingerprints(&written, &in_order)?);
             let workbook = if in_place {
                 let before = jade_opc::package_fingerprint(&self.source)?;
                 let mut reversal = TypedReversal {
@@ -4320,8 +4335,7 @@ impl HeadlessWorkbook {
         };
         let (written, range) =
             jade_xlsx_writer::clipboard::paste_snapshot(&self.source, &clipboard.bytes, &request)?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        self.adopt(workbook);
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         self.recalculate_after_edit();
