@@ -68,7 +68,7 @@ fn formula_value_state(value: &CellValue, needs_recalculation: bool) -> FormulaS
     }
 }
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use charts::{chart_kind, chart_series, ChartChange, ChartKind, LegendPosition};
 pub use conditional_formats::{ConditionalFormatView, ConditionalStyle, NewConditionalRule};
@@ -347,13 +347,20 @@ impl TypedCell {
 impl TypedReversal {
     /// The model put back as it was before the write.
     fn apply(&self, workbook: &mut Workbook) {
+        self.apply_to(&mut workbook.sheets);
+        workbook.full_calculation_on_load = self.full_calculation_on_load;
+    }
+
+    /// The sheets' cells put back, whether they hold every row or only the
+    /// ones the write changed.
+    fn apply_to(&self, sheets: &mut [Sheet]) {
         for (index, at, value) in &self.formulas {
-            if let Some(cell) = workbook.sheets[*index].cell_at_mut(*at) {
+            if let Some(cell) = sheets[*index].cell_at_mut(*at) {
                 cell.value = value.clone();
             }
         }
         for typed in self.cells.iter().rev() {
-            let sheet = &mut workbook.sheets[typed.sheet];
+            let sheet = &mut sheets[typed.sheet];
             if let Ok(row) = sheet
                 .rows
                 .binary_search_by_key(&typed.at.row, |row| row.index)
@@ -382,7 +389,17 @@ impl TypedReversal {
                 None => sheet.phonetic_readings.remove(&typed.at),
             };
         }
-        workbook.full_calculation_on_load = self.full_calculation_on_load;
+    }
+
+    /// The rows the write changed, by sheet index.
+    fn rows(&self) -> BTreeMap<usize, BTreeSet<u32>> {
+        let typed = self.cells.iter().map(|typed| (typed.sheet, typed.at));
+        let formulas = self.formulas.iter().map(|(sheet, at, _)| (*sheet, *at));
+        let mut rows = BTreeMap::<usize, BTreeSet<u32>>::new();
+        for (sheet, at) in typed.chain(formulas) {
+            rows.entry(sheet).or_default().insert(at.row);
+        }
+        rows
     }
 }
 
@@ -403,6 +420,87 @@ struct TypedChanges {
     before: Vec<jade_opc::EntryFingerprint>,
     after: Vec<jade_opc::EntryFingerprint>,
     cells: Vec<(usize, CellRef)>,
+}
+
+/// New automatic heights in points, by row, for each sheet having any.
+type RowHeightUpdates = Vec<(String, BTreeMap<u32, f32>)>;
+
+/// The automatic rows of `sheet` whose needed height the change moved away
+/// from what they hold.
+fn refitted_rows(
+    sheet: &Sheet,
+    old_fit: &jade_xlsx_layout::resize::RowHeightFit,
+    new_fit: &jade_xlsx_layout::resize::RowHeightFit,
+) -> Option<(String, BTreeMap<u32, f32>)> {
+    let needs = |fit: &jade_xlsx_layout::resize::RowHeightFit, row: u32| {
+        fit.overrides
+            .get(&row)
+            .copied()
+            .unwrap_or(fit.default_points)
+    };
+    let sizes: BTreeMap<u32, f32> = sheet
+        .rows
+        .iter()
+        .filter(|row| !row.custom_height)
+        .filter_map(|row| {
+            let needed = needs(new_fit, row.index);
+            let current = row
+                .height_points
+                .or(sheet.default_row_height_points)
+                .unwrap_or(jade_xlsx_layout::units::DEFAULT_ROW_HEIGHT_POINTS);
+            (needed != needs(old_fit, row.index) && needed != current)
+                .then_some((row.index, needed))
+        })
+        .collect();
+    (!sizes.is_empty()).then(|| (sheet.name.clone(), sizes))
+}
+
+/// The rows that are not the same in both sheets.
+fn differing_rows(old: &Sheet, new: &Sheet) -> BTreeSet<u32> {
+    let mut rows = BTreeSet::new();
+    let (mut old, mut new) = (old.rows.iter().peekable(), new.rows.iter().peekable());
+    loop {
+        match (old.peek(), new.peek()) {
+            (Some(was), Some(is)) if was.index == is.index => {
+                if was != is {
+                    rows.insert(is.index);
+                }
+                old.next();
+                new.next();
+            }
+            (Some(was), Some(is)) if was.index < is.index => {
+                rows.insert(was.index);
+                old.next();
+            }
+            (Some(was), None) => {
+                rows.insert(was.index);
+                old.next();
+            }
+            (_, Some(is)) => {
+                rows.insert(is.index);
+                new.next();
+            }
+            (None, None) => return rows,
+        }
+    }
+}
+
+/// Whether every format index of `old` means in `new` what it meant: a
+/// format change appends to the tables and leaves what they held.
+fn styles_only_grew(
+    old: &jade_xlsx_reader::StyleTable,
+    new: &jade_xlsx_reader::StyleTable,
+) -> bool {
+    new.fonts.starts_with(&old.fonts)
+        && new.cell_formats.starts_with(&old.cell_formats)
+        && old.style_formats == new.style_formats
+        && old.normal_style_index == new.normal_style_index
+        && old.differential_styles == new.differential_styles
+        && old.table_styles == new.table_styles
+        && old
+            .number_formats
+            .iter()
+            .all(|(id, code)| new.number_formats.get(id) == Some(code))
 }
 
 /// The width, in characters, Excel gives a column of a Calibri 11 sheet that
@@ -455,57 +553,17 @@ impl HeadlessWorkbook {
         let Some(base) = self.automatic_height_base.as_ref() else {
             return Ok(false);
         };
-        let before = jade_xlsx_reader::read_xlsx(base)?;
-        let mut updates = Vec::new();
-        for sheet in &self.workbook.sheets {
-            let Some(old) = before
-                .sheets
-                .iter()
-                .find(|old| old.part_name == sheet.part_name)
-            else {
-                continue;
-            };
-            if !sheet.rows.iter().any(|row| !row.custom_height) {
-                continue;
+        let updates = match self.typed_row_heights(base, options)? {
+            Some(updates) => {
+                debug_assert_eq!(
+                    updates,
+                    self.changed_row_heights(base, options)?,
+                    "the rows typing changed fit as reading both packages has them"
+                );
+                updates
             }
-            if old.rows == sheet.rows
-                && old.columns == sheet.columns
-                && old.merges == sheet.merges
-                && old.conditional_formats == sheet.conditional_formats
-                && old.default_column_width_chars == sheet.default_column_width_chars
-                && old.default_row_height_points == sheet.default_row_height_points
-                && old.default_row_custom_height == sheet.default_row_custom_height
-                && before.styles == self.workbook.styles
-            {
-                continue;
-            }
-            let old_fit = jade_xlsx_layout::resize::auto_fit_all_rows(old, &before.styles, options);
-            let fit =
-                jade_xlsx_layout::resize::auto_fit_all_rows(sheet, &self.workbook.styles, options);
-            let mut sizes = BTreeMap::new();
-            for row in sheet.rows.iter().filter(|row| !row.custom_height) {
-                let needed = fit
-                    .overrides
-                    .get(&row.index)
-                    .copied()
-                    .unwrap_or(fit.default_points);
-                let previous = old_fit
-                    .overrides
-                    .get(&row.index)
-                    .copied()
-                    .unwrap_or(old_fit.default_points);
-                let current = row
-                    .height_points
-                    .or(sheet.default_row_height_points)
-                    .unwrap_or(jade_xlsx_layout::units::DEFAULT_ROW_HEIGHT_POINTS);
-                if needed != previous && needed != current {
-                    sizes.insert(row.index, needed);
-                }
-            }
-            if !sizes.is_empty() {
-                updates.push((sheet.name.clone(), sizes));
-            }
-        }
+            None => self.changed_row_heights(base, options)?,
+        };
         let changed = !updates.is_empty();
         let mut bytes = self.source.clone();
         for (sheet, sizes) in updates {
@@ -524,6 +582,130 @@ impl HeadlessWorkbook {
         }
         self.automatic_height_base = None;
         Ok(changed)
+    }
+
+    /// The heights to refresh after a typing write alone, from the rows it
+    /// changed and what it overwrote there: the package before it is not read
+    /// again, nor the rest of the sheet measured. `None` when more than that
+    /// write happened since `base`, or another row can decide a height.
+    fn typed_row_heights(
+        &self,
+        base: &[u8],
+        options: &jade_xlsx_layout::LayoutOptions,
+    ) -> Result<Option<RowHeightUpdates>> {
+        let Some((snapshot, reversal)) = self
+            .history
+            .last()
+            .and_then(|snapshot| Some((snapshot, snapshot.typed.as_ref()?)))
+        else {
+            return Ok(None);
+        };
+        if snapshot.bytes != base || jade_opc::package_fingerprint(&self.source)? != reversal.after
+        {
+            return Ok(None);
+        }
+        let changed = reversal.rows();
+        let none = BTreeSet::new();
+        let current: Vec<Sheet> = self
+            .workbook
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(index, sheet)| {
+                jade_xlsx_layout::resize::listed_rows(sheet, changed.get(&index).unwrap_or(&none))
+            })
+            .collect();
+        let mut before = current.clone();
+        reversal.apply_to(&mut before);
+        let styles = &self.workbook.styles;
+        let mut updates = Vec::new();
+        for (index, rows) in &changed {
+            if !self.workbook.sheets[*index].conditional_formats.is_empty() {
+                return Ok(None);
+            }
+            let (old, new) = (&before[*index], &current[*index]);
+            if new.rows.iter().all(|row| row.custom_height) {
+                continue;
+            }
+            let fit = |sheet| {
+                jade_xlsx_layout::resize::auto_fit_listed_rows(sheet, styles, rows, options)
+            };
+            let (Some(old_fit), Some(new_fit)) = (fit(old), fit(new)) else {
+                return Ok(None);
+            };
+            updates.extend(refitted_rows(new, &old_fit, &new_fit));
+        }
+        Ok(Some(updates))
+    }
+
+    /// The heights to refresh after any other write, reading `base` to see
+    /// what changed.
+    fn changed_row_heights(
+        &self,
+        base: &[u8],
+        options: &jade_xlsx_layout::LayoutOptions,
+    ) -> Result<RowHeightUpdates> {
+        use jade_xlsx_layout::resize::{auto_fit_all_rows, auto_fit_listed_rows};
+        let before = jade_xlsx_reader::read_xlsx(base)?;
+        let same_styles = before.styles == self.workbook.styles;
+        let grown_styles = same_styles || styles_only_grew(&before.styles, &self.workbook.styles);
+        let mut updates = Vec::new();
+        for sheet in &self.workbook.sheets {
+            let Some(old) = before
+                .sheets
+                .iter()
+                .find(|old| old.part_name == sheet.part_name)
+            else {
+                continue;
+            };
+            if !sheet.rows.iter().any(|row| !row.custom_height) {
+                continue;
+            }
+            let same_grid = old.columns == sheet.columns
+                && old.merges == sheet.merges
+                && old.conditional_formats == sheet.conditional_formats
+                && old.default_column_width_chars == sheet.default_column_width_chars
+                && old.default_row_height_points == sheet.default_row_height_points
+                && old.default_row_custom_height == sheet.default_row_custom_height;
+            if same_grid && same_styles && old.rows == sheet.rows {
+                continue;
+            }
+            // A row that reads as it did, on the same columns and in the same
+            // formats, still needs the height it needed.
+            let rows = (same_grid
+                && grown_styles
+                && old.tables == sheet.tables
+                && old.auto_filter == sheet.auto_filter
+                && old.show_formulas == sheet.show_formulas
+                && old.show_zeros == sheet.show_zeros
+                && old.rich_text == sheet.rich_text
+                && old.phonetic_readings == sheet.phonetic_readings)
+                .then(|| differing_rows(old, sheet));
+            let full_fit = || {
+                (
+                    auto_fit_all_rows(old, &before.styles, options),
+                    auto_fit_all_rows(sheet, &self.workbook.styles, options),
+                )
+            };
+            let listed = rows.as_ref().and_then(|rows| {
+                Some((
+                    auto_fit_listed_rows(old, &before.styles, rows, options)?,
+                    auto_fit_listed_rows(sheet, &self.workbook.styles, rows, options)?,
+                ))
+            });
+            #[cfg(debug_assertions)]
+            if let Some((old_fit, new_fit)) = &listed {
+                let (old_full, new_full) = full_fit();
+                debug_assert_eq!(
+                    refitted_rows(sheet, old_fit, new_fit),
+                    refitted_rows(sheet, &old_full, &new_full),
+                    "the rows that differ fit as the whole sheet has them"
+                );
+            }
+            let (old_fit, new_fit) = listed.unwrap_or_else(full_fit);
+            updates.extend(refitted_rows(sheet, &old_fit, &new_fit));
+        }
+        Ok(updates)
     }
 
     /// An environment-dependent view; raw document/history bytes stay intact.
