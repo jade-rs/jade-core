@@ -210,12 +210,10 @@ fn render_body<P: Painter>(
     }
     let blank_cells = layout.blank_cells_in(viewport);
     // The stored cells under the viewport, and those whose text reaches
-    // into it (overflow included), found in one walk: each pass below
-    // walked every cell of the sheet to find them again, a large sheet's
-    // thousands of cells for the few hundred on screen.
+    // into it (overflow included), found once for every pass below.
     let mut visible: Vec<&PlacedCell> = Vec::new();
     let mut texts: Vec<&PlacedCell> = Vec::new();
-    for cell in &layout.cells {
+    for cell in layout.cells_near(viewport) {
         if cell.rect.intersects(&viewport) {
             visible.push(cell);
         }
@@ -1670,6 +1668,12 @@ impl<P: Painter> PainterMeasure<P> {
             fonts: RefCell::new(Vec::new()),
             current: std::cell::Cell::new(None),
         }
+    }
+
+    /// For a measure kept while others paint on the same surface: the next
+    /// text measured sets its font again.
+    pub fn forget_current_font(&self) {
+        self.current.set(None);
     }
 }
 

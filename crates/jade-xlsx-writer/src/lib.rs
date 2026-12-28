@@ -446,6 +446,7 @@ pub(crate) fn prepare_xlsx_with_parts<'a>(
     // Parts the edit leaves alone are copied compressed, not deflated again.
     let mut package = OpcPackage::open_preserving(original)?;
     let mut changed = false;
+    let mut stale = false;
     if let Some((name, xml)) = styles {
         styles::install_styles_relationship(&mut package, name)?;
         package.replace(name, xml.as_bytes().to_vec());
@@ -466,10 +467,15 @@ pub(crate) fn prepare_xlsx_with_parts<'a>(
         let patched = patch_sheet(&xml, &sheet.cells)?;
         package.replace(&sheet.part_name, patched.into_bytes());
         changed = true;
+        // A new format moves no value a formula reads.
+        stale |= sheet
+            .cells
+            .iter()
+            .any(|edit| !matches!(edit.value, NewValue::Unchanged));
     }
     rich_error_cache::encode(&mut package, sheets, &[])?;
 
-    if changed {
+    if stale {
         // Dependent formulas now hold stale cached values. Nothing here can
         // recalculate them, so the file says it needs recalculating.
         let name = workbook_part_name(&package)?;
