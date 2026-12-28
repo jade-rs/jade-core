@@ -6542,6 +6542,9 @@ where
     bookmark_paragraphs: HashMap<String, usize>,
     /// Page breaks before the bookmark in its own paragraph, when any.
     bookmark_page_breaks: HashMap<String, usize>,
+    /// A fresh print recording has no paragraph cache for forward references.
+    /// Keep its labels separate from the editable runs and their saved results.
+    print_bookmark_labels: Option<Box<HashMap<String, String>>>,
     bookmark_note_targets: HashMap<String, (bool, String)>,
     /// Host clock snapshot used to resolve `DATE`/`TIME` fields. Injected at
     /// load time (wasm: `js_sys::Date`); `None` falls back to the field's
@@ -13320,6 +13323,7 @@ where
             line_number_section: 0,
             bookmark_paragraphs: HashMap::new(),
             bookmark_page_breaks: HashMap::new(),
+            print_bookmark_labels: None,
             bookmark_note_targets: HashMap::new(),
             current_datetime: None,
             field_code_display: None,
@@ -21594,12 +21598,19 @@ where
             &document.compat,
             document.east_asian_line_breaking.compatibility_mode,
         );
+        let mut new_east_asian_rules = EastAsianLineBreakingRules::from_document(document);
+        let slots_changed = jade_docx_layout::font_resolver::set_document_latin_uses_east_asia(
+            new_east_asian_rules.no_auto_space
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows,
+        );
         if jade_docx_layout::font_resolver::set_document_opentype_features_enabled(
             jade_docx_layout::font_resolver::word_document_opentype_features_apply(
                 document.east_asian_line_breaking.compatibility_mode,
                 &document.compat,
             ),
         ) || leading_changed
+            || slots_changed
         {
             // The same run properties now resolve to other descriptors, or
             // the same descriptors to other line boxes.
@@ -21610,7 +21621,6 @@ where
             self.clear_paragraph_layout_cache();
             self.clear_paragraph_render_cache();
         }
-        let mut new_east_asian_rules = EastAsianLineBreakingRules::from_document(document);
         new_east_asian_rules.space_for_underline |= document.compat.space_for_underline();
         if self.document_east_asian_rules != new_east_asian_rules {
             self.paragraph_wrap_cache.borrow_mut().clear();
@@ -33062,10 +33072,9 @@ where
     }
 
     /// The run properties Word sizes a paragraph's only line by when the
-    /// paragraph draws nothing: its mark's when it has no text, or its first
-    /// run's when it holds only tabs and ASCII spaces, which Word sets in the
-    /// Latin face (Word for Mac 16.113 gives a tab-only 10.5pt Century/MS
-    /// Mincho paragraph Century's 12.6pt line, not MS Mincho's 13.65pt).
+    /// paragraph draws nothing. In Windows Word, ordinary spaces and tabs
+    /// alone leave sizing to the paragraph mark. A nonbreaking space keeps
+    /// the blank run's Latin face.
     /// Word for Mac 16.118 sizes a paragraph of nothing but blanks by its mark:
     /// ideographic spaces in 10.5pt MS Mincho over a Century mark make a 12.6pt
     /// line, and 10.5pt spaces over a 10pt Calibri mark a 12.2pt one.
@@ -33103,15 +33112,13 @@ where
         if first_blank_run.is_some() && has_object {
             return None;
         }
-        // The tab run never sizes an otherwise empty Windows paragraph.
-        // ASCII spaces retain their own run's measured font.
-        let only_tabs = paragraph
+        let only_separators = paragraph
             .runs
             .iter()
-            .all(|run| run.text.bytes().all(|byte| byte == b'\t'));
+            .all(|run| run.text.bytes().all(|byte| matches!(byte, b'\t' | b' ')));
         Some(
             first_blank_run
-                .filter(|_| !mac && !only_tabs)
+                .filter(|_| !mac && !only_separators)
                 .unwrap_or_else(|| {
                     paragraph
                         .properties
@@ -35543,19 +35550,26 @@ where
                 && ascent > paragraph_mark_font_box.map_or(line_height, |(ascent, _)| ascent)
         };
         // The mark sizes it: see `paragraph_blank_line_run_properties`.
-        let mac_blank_paragraph = |wrapped: &[WrappedLine]| {
-            paragraph_style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                && !paragraph_style.exact_line_spacing
+        let sized_by_mark = |wrapped: &[WrappedLine]| {
+            !paragraph_style.exact_line_spacing
                 && pending_numbering.is_none()
                 && wrapped.len() == 1
                 && !wrapped[0].clusters.is_empty()
                 && wrapped[0].clusters.iter().all(|cluster| {
-                    text_sizes_no_line(&cluster.text, paragraph_style.word_platform)
-                        && cluster.inline_object.is_none()
+                    cluster.inline_object.is_none()
+                        && match paragraph_style.word_platform {
+                            jade_docx_layout::line_metrics::WordLayoutPlatform::Mac => {
+                                text_sizes_no_line(&cluster.text, paragraph_style.word_platform)
+                            }
+                            jade_docx_layout::line_metrics::WordLayoutPlatform::Windows => cluster
+                                .text
+                                .bytes()
+                                .all(|byte| matches!(byte, b' ' | b'\t')),
+                        }
                 })
         };
         let measure_line_heights = |renderer: &Self, wrapped: &Rc<[WrappedLine]>| {
-            if mac_blank_paragraph(wrapped) {
+            if sized_by_mark(wrapped) {
                 None
             } else if minimum_picture_line {
                 Some(line_height_cache::LineHeights::Fresh(
@@ -37818,7 +37832,7 @@ where
             let content_height = (max_bottom_offset - min_top_offset).max(1.0);
             let line_box_height = if let Some(bounds) = flexible_word_line {
                 bounds.height
-            } else if paragraph_style.exact_line_spacing || mac_blank_paragraph(&lines) {
+            } else if paragraph_style.exact_line_spacing || sized_by_mark(&lines) {
                 line_height
             } else {
                 match object_line_extra {
@@ -58223,6 +58237,7 @@ where
                         let breaks = self.bookmark_page_breaks.get(name).copied();
                         self.page_reference_number(page + breaks.unwrap_or(0))
                     })
+                    .or_else(|| self.print_bookmark_labels.as_ref()?.get(name).cloned())
                     .or_else(|| field.cached_text.clone())
             }
             RunFieldKind::NoteRef {
@@ -58369,6 +58384,32 @@ where
         {
             self.bookmark_page_breaks = document.bookmark_page_breaks();
         }
+    }
+
+    /// Capture displayed page labels after pagination. A change of section
+    /// can restart the count or change the numeral format, and a bookmark
+    /// can follow a page break in its own paragraph.
+    pub fn windows_print_bookmark_labels(&self) -> HashMap<String, String> {
+        if self.bookmark_paragraphs.is_empty()
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return HashMap::new();
+        }
+        let labels = self.displayed_page_labels();
+        self.bookmark_paragraphs
+            .iter()
+            .filter_map(|(name, &paragraph)| {
+                let start = self.cached_paragraph_start_page(paragraph)?;
+                let breaks = self.bookmark_page_breaks.get(name).copied().unwrap_or(0);
+                let label = labels.get(start.checked_sub(1)?.checked_add(breaks)?)?;
+                Some((name.clone(), label.text.clone()))
+            })
+            .collect()
+    }
+
+    pub fn set_print_bookmark_labels(&mut self, labels: &HashMap<String, String>) {
+        self.print_bookmark_labels = (!labels.is_empty()).then(|| Box::new(labels.clone()));
     }
 
     pub fn set_bookmark_note_targets(&mut self, map: HashMap<String, (bool, String)>) {

@@ -961,6 +961,7 @@ impl NativeDocument {
                 pdf_options,
                 page_size,
                 1,
+                &HashMap::new(),
                 WordPdfCloseDashPass::Print,
             )?;
             if !recording.renderer.rendered_page_total_field()
@@ -981,7 +982,8 @@ impl NativeDocument {
                         matches!(
                             field.kind.base_kind(),
                             RunFieldKind::NumPages | RunFieldKind::SectionPages
-                        )
+                        ) || (word_layout_platform() == WordLayoutPlatform::Windows
+                            && matches!(field.kind.base_kind(), RunFieldKind::PageRef { .. }))
                     }) || run
                         .text_box
                         .as_ref()
@@ -1064,9 +1066,11 @@ impl NativeDocument {
             return Err("PDF scale must be finite and between 0.5 and 4".to_string());
         }
         let options = self.pdf_view_options(pdf_options);
-        // Hiding revisions can change the total the live layout provided.
-        // Restart the recording until early NUMPAGES fields use that total.
+        // Hiding revisions can change page labels without changing the
+        // total. Carry forward references into each fresh recording and
+        // stabilize both PAGEREF and NUMPAGES before exporting its pages.
         let mut page_count_hint = self.page_count();
+        let mut bookmark_labels = self.renderer.windows_print_bookmark_labels();
         let measure_close_dashes = word_pdf_patterns
             && pdf_options.rendering == PdfRenderingMode::Vector
             && word_layout_platform() == WordLayoutPlatform::Windows;
@@ -1076,13 +1080,15 @@ impl NativeDocument {
                 pdf_options,
                 self.layout_page_size(),
                 page_count_hint,
+                &bookmark_labels,
                 if measure_close_dashes {
                     WordPdfCloseDashPass::Measure
                 } else {
                     WordPdfCloseDashPass::Print
                 },
             )?;
-            if recording.page_count == page_count_hint {
+            let updated = recording.renderer.windows_print_bookmark_labels();
+            if updated == bookmark_labels && recording.page_count == page_count_hint {
                 if let Some(anchors) = recording.renderer.take_word_pdf_close_dash_anchors() {
                     drop(recording);
                     recording = self.record_pdf(
@@ -1090,6 +1096,7 @@ impl NativeDocument {
                         pdf_options,
                         self.layout_page_size(),
                         page_count_hint,
+                        &bookmark_labels,
                         WordPdfCloseDashPass::Replay(anchors),
                     )?;
                 }
@@ -1097,6 +1104,7 @@ impl NativeDocument {
                     return self.finish_pdf(recording, pdf_options);
                 }
             }
+            bookmark_labels = updated;
             page_count_hint = recording.page_count;
         }
         Err("PDF page count did not stabilize".to_string())
@@ -1124,6 +1132,7 @@ impl NativeDocument {
         pdf_options: PdfExportOptions,
         (width, height): (f64, f64),
         page_count_hint: usize,
+        bookmark_labels: &HashMap<String, String>,
         close_dash_pass: WordPdfCloseDashPass,
     ) -> Result<PdfRecording, String> {
         // Fresh recording pages keep text and tags from earlier passes out
@@ -1142,6 +1151,7 @@ impl NativeDocument {
             .map_err(|_| "PDF renderer setup failed".to_string())?;
         renderer.copy_math_font_programs_from(&self.renderer);
         renderer.sync_word_document(&self.word_document);
+        renderer.set_print_bookmark_labels(bookmark_labels);
         if pdf_options.rendering == PdfRenderingMode::Vector {
             renderer.set_page_export_mode(true);
             match close_dash_pass {

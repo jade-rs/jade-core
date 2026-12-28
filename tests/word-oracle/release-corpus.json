@@ -102534,6 +102534,854 @@
     {
       "fixture": "word-windows-feature-print-cell-margins-pitch-371-79",
       "docx_sha256": "086fc8395d723fb6cd03d14e936cb17798c7d1fdb8823b1c68ee7f9f08211ebf"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-18-circled",
+      "docx_sha256": "18828b9e07b7b0a697f9676e65a870be8f14876a64b54eb97741fa74dcf30077"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-18-digits",
+      "docx_sha256": "915030798f6d8358d7be8430b0266e41eef4d63e64e02af707e48da4884ae7f6"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-18-han",
+      "docx_sha256": "948a3514e0f4fddc3c7f8a6755f30fc2fdd477dd489a54beb34e6ed04b2c923f"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-18-parentheses",
+      "docx_sha256": "243ea60afd0152441e7677ba2633707741fd1e8d2d826383b67f2e9ae32aa536"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-21-circled",
+      "docx_sha256": "2c96744e605434d8691efc30b3dc4a7a2f657cb6575980fcd4cd099ff43461e6"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-21-digits",
+      "docx_sha256": "f4cf54ffac0b63661dff908e009975c0040b0b04c642253c46807971432679c0"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-21-han",
+      "docx_sha256": "76f16b342e50a5a82d789fae3c6898b30d5931a5989cbcba29497eaeaade8bac"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-21-parentheses",
+      "docx_sha256": "8e6be3641ec7ff283290878b90048f6a8bf92bc15f866ffd750b27ad19e4d903"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-24-circled",
+      "docx_sha256": "83c30bab7a512b922a6ec79c09e534f7988ae5eda97bcbd2acc3ef75ae5a27b1"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-24-digits",
+      "docx_sha256": "3c9315939536a5162a302e482b2719ea5b4345a7886b69a6e5263b6de577c2d4"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-24-han",
+      "docx_sha256": "147f5e75b91b43c90d1b9561b2617b64118ecbc9da57ebbe9019c8bc5c90e650"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-gothic-24-parentheses",
+      "docx_sha256": "23581b72fc40045f22b75b01b727924bfdf0381f3403edd08d9f9a9a96121f98"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-18-circled",
+      "docx_sha256": "38039d4953bc264779dbc05221da2e2d7ea96c8b84341b7d336f1742c8aceda0"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-18-digits",
+      "docx_sha256": "8e1935ac320dd5f7379ebc4a73013b25b79f05f4938bab300416b6dad9f85787"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-18-han",
+      "docx_sha256": "a20ee78b710ea708d0b2e72206cf9458b37cf30fa48da9f0d6819b8724e140c6"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-18-parentheses",
+      "docx_sha256": "c83a41bb8102359d1cbc1367bb351a3ff88990f165f2180cc4e2709b0c675750"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-21-circled",
+      "docx_sha256": "b463ae755eb1c1bcaa13c50dbf836592b081aa15dcd4ffc5218dd336afcc0e4b"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-21-digits",
+      "docx_sha256": "fa3e5deb4fbe76e0ea585e1403809e87c6e6966243cae66f4a1b3092af1e701a"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-21-han",
+      "docx_sha256": "13cf1e4e7aff78b91403860db4117d50347df57a136c4fab8ef824da1219132a"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-21-parentheses",
+      "docx_sha256": "6678a5f81f692ac3a7d14d37d434c6bf9b98efa25bf87adf39ba485e299d22f2"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-24-circled",
+      "docx_sha256": "1275c8e53996a8f5920bc9f3a46418f638454b6cf2137d95241cb81c4212a6b6"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-24-digits",
+      "docx_sha256": "86ae8879edc1c850e0799cde16e85417cc61f4718d8e6a01c03407fc12120a7b"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-24-han",
+      "docx_sha256": "abefaba4342bc37c12257bd4c30f3f2e4005e10cde44458c18a508d48f5d147b"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-ms-24-parentheses",
+      "docx_sha256": "909ba7bd382810edf2542c24145716a2a9040cf3d32dcae8f31288249cc4244b"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-18-circled",
+      "docx_sha256": "952524563f9bd44a8b6c6e0f57e503d647ae7fa80cb2387ddc83f3e7a4b791e0"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-18-digits",
+      "docx_sha256": "98aa3871e36e9250fc4da3a65c1a617f313137c896e8fe9c3805b81fcac7699f"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-18-han",
+      "docx_sha256": "7200bbe7c85d1a5dc13d9e1c832ec2b3b26e72ee2678ea01ee00b67a66a3d50a"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-18-parentheses",
+      "docx_sha256": "4dae3963ad148fbf10fad10964c1a2ad4532cf582f820a9a46d16edf8b0b273f"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-21-circled",
+      "docx_sha256": "5691a9ddeb9888e6268b09a6da864a435f278f86beef67c91fe325a9262fda13"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-21-digits",
+      "docx_sha256": "3992379c6477ce264d141de15cdd2f927ea5cf02e81c9e45628fea56f131d264"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-21-han",
+      "docx_sha256": "7770a0a6ceb03239476bb58faf03201c1f4cf74c995ea8969f00874412b23821"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-21-parentheses",
+      "docx_sha256": "4343c0e2a233c97fcd07f511b33452e668cc7f64966ad0c31128272fa5795b29"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-24-circled",
+      "docx_sha256": "0d837d66832c05c66474c6b5bec92c050a567ceca9c3df66a9e5ab6b2abb5b50"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-24-digits",
+      "docx_sha256": "0ecae728e6a3a895d02b82a4ebafc6a047b10290205adf97d792616e617d4444"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-24-han",
+      "docx_sha256": "a3612c76431f053cfaea9df2e5f63f2987e25f32c926ee1404a55a6d69c4348d"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-noto-24-parentheses",
+      "docx_sha256": "4acf75e3827cadea21115f77d439df17d3bf61e8b85b4067ec50e29141053b59"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-18-circled",
+      "docx_sha256": "9a3ad70231a1ee47e3add6ab28b7e0e368562b2e3cd18ae6a40cf321c17e483b"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-18-digits",
+      "docx_sha256": "f7659f508a1070a6f700acf6a7dc9ce7eca218c853b62173baf47b33b7294642"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-18-han",
+      "docx_sha256": "e6d629211a2c961e8b9523c48efc921ac202ef828d557a5e15dc3fb1293e1b98"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-18-parentheses",
+      "docx_sha256": "dcbd70f41ee4570097c5196edb850e1e969528e4232ceeea0b3c7988eb81362e"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-21-circled",
+      "docx_sha256": "5e09ec1fa9d87599fb8f943fdf640863a38458b442b0b61fa4b22803103dafc2"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-21-digits",
+      "docx_sha256": "c896951577834a6408822ca7d73da2ecf658263835c1f66187cb4665b0c89087"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-21-han",
+      "docx_sha256": "456b65441f08976703ff32aca84c2851bf6f54d16914fabb44b5c948a732b18d"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-21-parentheses",
+      "docx_sha256": "bafb403e4efb60c42a2cc3e510c2383396740e3994a1fc0aba6c74ac4dfbef06"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-24-circled",
+      "docx_sha256": "ca7d2ce5269289acadbabc3fbce80577ca0aa750ec46cd7d0c42e95ca5006e8f"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-24-digits",
+      "docx_sha256": "03d99cc602444ae921a613ca5e90931469c20b3384b923bd177576b4c031c5ef"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-24-han",
+      "docx_sha256": "302444d3e06f840e4fe3334b6d9f3226756158c98f051a26828f395afd1436d7"
+    },
+    {
+      "fixture": "word-windows-feature-print-enclosed-characters-yu-24-parentheses",
+      "docx_sha256": "86f6a28c7d48597c987a030be372e2a297485d170f719ff789271b7638216139"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-en-us-en-us",
+      "docx_sha256": "e0f8c39c5556311308ab120fa856ea8941ba093d30a06c1e78c5de937f829600"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-en-us-inherit",
+      "docx_sha256": "ec31e69483ccf48d65276124b4e27c1b67eac61ae7aa2fb04313785c1656316f"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-en-us-ja-jp",
+      "docx_sha256": "c17a26ad974c8cb832a78c2b2f8c71b3b6021c99e987fbe101a21b1d6ad83eb5"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-ja-jp-en-us",
+      "docx_sha256": "801b55a62a944aa7ccd0345b90c70bb8ddcc8c13b674f07ae09477bbee84c02f"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-ja-jp-inherit",
+      "docx_sha256": "05c8baa60f427b7c8e357615a880c89e9d51057a3b253c5eb15852ae94029e61"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-ja-jp-ja-jp",
+      "docx_sha256": "3e285be21a17923e6a8921f7b277bb30eb23a6a790fdb28546004a2a7d7f2390"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-ko-kr-en-us",
+      "docx_sha256": "9317ee4960f2dcbccd4f7de5876b1addb39328d217dea0bef4abfe16f8cd28b7"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-ko-kr-inherit",
+      "docx_sha256": "94b61c58f64a6182b9985cbb70a4f0d1178b3b65982c9a96bcf6c83e82dd21dc"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-ko-kr-ja-jp",
+      "docx_sha256": "83c344c42c4176f7dae82b39a8a188a1a16eb0fe56a1da554ff1bad265c9fff8"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-zh-cn-en-us",
+      "docx_sha256": "6023e551a5cd303b026498497b5a5ccb81eb465c187624aca2ca6d6882a41d3f"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-zh-cn-inherit",
+      "docx_sha256": "fdd60e6a75998759f69ae282082f70ceba86de0a23c841703d84afb04097ef81"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-en-us-zh-cn-ja-jp",
+      "docx_sha256": "a15fd57c9152a7ec53c1f5328b6226bc9ed637ae44b8f85ca679f764224616e1"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-en-us-en-us",
+      "docx_sha256": "1c319dbc36a06d07a6311984e5e8e18537c46cc291152131f6cd7328f67f8288"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-en-us-inherit",
+      "docx_sha256": "88abaa297bf6155c790c94f2fef851f969e21eaa9eba1247d6299cd6221b0457"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-en-us-ja-jp",
+      "docx_sha256": "3c1237744ab83ae557e8ce91cde446a14f22a297a46dfbe2cfc1db75f3999ef9"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-ja-jp-en-us",
+      "docx_sha256": "e3f824806b7b4f3afa93de6720f4baac14d54fa707ee38ab3227c173c762e95f"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-ja-jp-inherit",
+      "docx_sha256": "c9156707a163d950b670ea8c597397d1f1057231120f4a052f56bf4c8b2a1d8c"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-ja-jp-ja-jp",
+      "docx_sha256": "161d1eac646c6a1a2ed8ffdb9d287b6e3c0d7de2dd782f7b7b3af4aeb59075e7"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-ko-kr-en-us",
+      "docx_sha256": "e934d6de3dfb9c3c93cc00454eacfbf3123c08979083534e8bb4e682a2fe6fdd"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-ko-kr-inherit",
+      "docx_sha256": "52e1e8f37c30d86f62294f52aacdff49a2cbd8bb877f0fd1201f755ef75e7377"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-ko-kr-ja-jp",
+      "docx_sha256": "80a62b479f119afd0f3ae15ccefe4cf7d55fa520004832aa75f8f11113338d06"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-zh-cn-en-us",
+      "docx_sha256": "5e42d33a73361f385f08f9111a0b11bcec33d4cc807e16c32ee5f56bae31cf72"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-zh-cn-inherit",
+      "docx_sha256": "2a3422af035a432d1ce2baa901a8b36c6b8fdab4262b96ef9298f5171782347b"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ja-jp-zh-cn-ja-jp",
+      "docx_sha256": "643794e542ada9b5371ba43781539faead7cbf3bcf10fdae95a13a94a4a1c011"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-en-us-en-us",
+      "docx_sha256": "05e3ce662d8c258643014de4ac91dcfd124b41753cc8ec5bcedf526b43a3b732"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-en-us-inherit",
+      "docx_sha256": "56a0c8593865f84580ed5bcf128e03ae227834cdd28ba41265acf52dc9dabfc3"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-en-us-ja-jp",
+      "docx_sha256": "9850c6fc2be507a3dcc2d55e4fc54febd524148c5d8cbaf6fbde8898412a4a9c"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-ja-jp-en-us",
+      "docx_sha256": "b469f8c46eaf14edd60e02ed3be7cf0303012684ec0a4757818d0250fd13a20c"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-ja-jp-inherit",
+      "docx_sha256": "805ea06adcaa20e55f0b88dd647acab8c5708827af8a3f82ce52ec01c85df764"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-ja-jp-ja-jp",
+      "docx_sha256": "b6d4efb6a37f58b71b4c2e4138ae4f24f4acf2e667e2eec0b1b9ccccbe192f14"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-ko-kr-en-us",
+      "docx_sha256": "95ae273a0b5e470255d5ebaa8323a4bb352bcc1087ef83f20bbb063e120b80e4"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-ko-kr-inherit",
+      "docx_sha256": "a4ff9942652a077eb632c8ca15d64febf10a4e756efcb02e95c0ae1bf00df947"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-ko-kr-ja-jp",
+      "docx_sha256": "962a6e4ea2a9daf6cddc2cd230885b4c9cd2a1b56d6e2af890bde83fae42f0ff"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-zh-cn-en-us",
+      "docx_sha256": "58dbf773460c7034c0b5966cdae63a2a4d703fe7c474f0c4e1442cac4d9739d6"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-zh-cn-inherit",
+      "docx_sha256": "6e1be0054c2719b4f968bdd7cfc448b9895f93ed81066167fd9fed53cd9a2a7b"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-ko-kr-zh-cn-ja-jp",
+      "docx_sha256": "f2487335bc1b1735a062581d1355723d7347097d26c3784188a78ad791d1a94e"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-en-us-en-us",
+      "docx_sha256": "3ac34b7ad8578c44068c79fb8f505535062da02116e4eb18050425e17bd782d6"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-en-us-inherit",
+      "docx_sha256": "73bd17b16593e612a2b0be7c76d8e8b69f3b24172cc91d1d2d9041e0dc4f1a66"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-en-us-ja-jp",
+      "docx_sha256": "38948e068de46226affdca5ce8eae0b295644312c18e49322c1f36bfa08ee90a"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-ja-jp-en-us",
+      "docx_sha256": "6be12ca24fae9dd27ae78684d9c7db7281cf8a9f19ae0a9d391f97b6c192302d"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-ja-jp-inherit",
+      "docx_sha256": "5209253cfa027e0dff503b959c67af5352a7468133e63368b4718f5b67f414b9"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-ja-jp-ja-jp",
+      "docx_sha256": "7136bf1643deefb797a26d9f5390532656f7c4501516ddeb773b4853004dad91"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-ko-kr-en-us",
+      "docx_sha256": "be6c590b33ecbfd9d352681bd52fe4fe497dd0a0ddc66e62c284c94e06ed6f44"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-ko-kr-inherit",
+      "docx_sha256": "3cc71d38795158b7a08f926ad94698f355e7e0ccc6a40c4aecfac9ed500230fe"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-ko-kr-ja-jp",
+      "docx_sha256": "46b6eb7a520d6a5fa242b02ae95e9d28fd36683ac8aae993d6626c548a917eb7"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-zh-cn-en-us",
+      "docx_sha256": "7c816d2bd967da25a0b067257d3c1ab27d6683ed9bf836fc0794bcda3c514078"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-zh-cn-inherit",
+      "docx_sha256": "2795ffad0da35f80adcbd3448a5c8e23bac47918a37c12b73cc7017cdf842dbb"
+    },
+    {
+      "fixture": "word-windows-feature-print-default-language-zh-cn-zh-cn-ja-jp",
+      "docx_sha256": "34dab8ce9b6477457da7e34c65d0d1cbbe1396a3e37f430c1bcec7faa6548acc"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-0",
+      "docx_sha256": "75622b1de5d427a5855ddc6285e22409612937e37e6efeba1c92b6589ebbeb3c"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-1",
+      "docx_sha256": "a55fb0f7a4a4391fc9ef0d45d9a8ce0ec66236f05c1a550dba301dd2634954c2"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-10",
+      "docx_sha256": "f9a7f89daa704cb0d2b53c3af33d674c7cefbb63cacbffc29f380373e5976441"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-11",
+      "docx_sha256": "b5c6df1a52b012c20ccae5a61952d8f4f91b17f48054873cc5627cb5a04d040a"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-12",
+      "docx_sha256": "8f3a417d8f65a274e841d68b6917109611703272e0463f945b738cd33f05d382"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-13",
+      "docx_sha256": "7ade3debcadc2c95c24d050b47b6eb1ee3b34c087deba21dd448e1a9ccd82f48"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-14",
+      "docx_sha256": "64e25e7ac9934066eb73f939058add1a540cca72245a1d75190b9fe2520e219c"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-15",
+      "docx_sha256": "73d31789f90d87cdd7ac6e204c01581fb9130c27bbc905bbcfa35e7d9f5e5618"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-16",
+      "docx_sha256": "24177e392ed0161d53ef0244dda120cc3e9c9f957d02738d47df8319dc175a6a"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-17",
+      "docx_sha256": "157321df01da591ed2b9ec9a3b803582e7815155d74c6fb8ed9132cc294a49d6"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-18",
+      "docx_sha256": "7453d9fe744d0ba855b3aa098be7046ebc0ed81b00b822b61362160bdf58c66d"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-19",
+      "docx_sha256": "81501a3e2407bad72548afb78fa98d819c34928d4339f44f0d241d05d1c8650f"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-2",
+      "docx_sha256": "9a05362c5c543a7be220a4361ffb43a439459938f9839f510e6c65e563d84191"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-20",
+      "docx_sha256": "79c662ded89dc29fbcc49a6f12da6c12394a47aba473c85a3f0f4e9a6251f9a1"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-21",
+      "docx_sha256": "74af4945f9a8e817e27b9e889eb6cbc64454644af633bc4f3b6a9ac1ada6a417"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-22",
+      "docx_sha256": "572505849b587d06bd475633514ed0369cab1faee10a4e0e71e596f77dfe1425"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-23",
+      "docx_sha256": "eade8803542520ea0c6183c322d5593aac46ed4f75d1f3f3b3c14e94723556b6"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-24",
+      "docx_sha256": "09a788a2c2ff499d8ca99ce00a6227908f59dd7cf9e46fb2714ed09386c68e54"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-25",
+      "docx_sha256": "bd9fe6091ecb690c93fb0dde5535996c812acfd02c8163fb48486e897ddeee54"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-26",
+      "docx_sha256": "4b71fb678820b3c8cce128e4a96be7bcd34b67343de15268981a889be07ac71e"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-27",
+      "docx_sha256": "82c36efadbf6c3acf84eca4a0a19d705fd7ab5cf2641d1a4bf690d0ff0bdf63c"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-28",
+      "docx_sha256": "54bf142ebd2d4520ab5b1bcb2a72a148521c2baf5d94e32fa5e7f3a423af570a"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-29",
+      "docx_sha256": "ee59d7171ed073c03f7e3f3604b59d06507c9bbb6254640f22561df9dd925d00"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-3",
+      "docx_sha256": "ef3367b7f883a5c12ab41efe0b5790e9b67760188e650da48418cf7aa614e4d8"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-30",
+      "docx_sha256": "bae0215d3034a3e5862af2d2a4703a84cd64f1ebac9f95dc672ee8d5ec410e2a"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-31",
+      "docx_sha256": "0560ddcac76b9898bb11aed93fe28064e942cfeee1ec71a463bc5877fdaf6c7c"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-4",
+      "docx_sha256": "8d78e6bf32e0bb8db843c1fdef9b9cf8ab2f27a861e64e1e8e47fa73653b70e3"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-5",
+      "docx_sha256": "9a190441525e1954d036119705b4c330561f94e96a73e9d27f92c005ae86ae27"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-6",
+      "docx_sha256": "09b287700716858776c1a02d9ed686bce7aa0178b416f9b61831746338802fb1"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-7",
+      "docx_sha256": "80b33b9ada1427b772694bdfdcb1091d92fb2e012355e9e1d8379415b27ea573"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-8",
+      "docx_sha256": "0e10961d4457164e4de6b7ad1b36274659c20a566107629779f40e98f26873a8"
+    },
+    {
+      "fixture": "word-windows-feature-print-inherited-spacing-params-9",
+      "docx_sha256": "172cf353ccf31a7a03d7b38d4c97930554abda99e681e0af47dc3192a354eb06"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-complex-decimal",
+      "docx_sha256": "7802ccd31fdd7eb6909a532894b52e02cbf50e4f040274fed5f6ad6952fd958c"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-complex-lowerroman",
+      "docx_sha256": "7c835539616df7ed3e4779cd546a95091b44712056dc31e35b0c8ed4fcc6567e"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-complex-restart",
+      "docx_sha256": "180274af079b3502c978072b109438f6421713c28045b7558c0b3194ff4f1f79"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-locked-decimal",
+      "docx_sha256": "32dcd78dc820dd71a6f4451ae80112718a728e3c4ccbf2cd4d9fce91986e3932"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-locked-lowerroman",
+      "docx_sha256": "5a500d7143388888c6eaf10d2886b68180f9aa34a203b887d777dce0097a671d"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-locked-restart",
+      "docx_sha256": "3de773f1267601736dd3bd4b375db5b24404dd4eedb5ff86974c4aeef6ad89f8"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-simple-decimal",
+      "docx_sha256": "e51e2adbe222cc730404114d98dcfa23aed63bd251e552d6aa72df61ae8f0bd5"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-simple-lowerroman",
+      "docx_sha256": "4abefbcdcd6fc653bbfbc96d526c4496707b6574bc8d6897242dfccd8c8d636c"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-before-simple-restart",
+      "docx_sha256": "b902e1e195b9c368b29c47feee288e07134ef042371316ccf1627ab2da653742"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-complex-decimal",
+      "docx_sha256": "39211fc584cf1ae17adbb6f0462d9ad42dd0b9d6390c4fe3262f9cfd8cbe9ca2"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-complex-lowerroman",
+      "docx_sha256": "ea24cfe0dd9bc6ac62e66d7d9193d797990e5b8a7073c1e0c2251829b90b62d5"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-complex-restart",
+      "docx_sha256": "0b075fc8ce0c59702e1d8194a636d075ef242453582068366ff0d63e8bbc2c0b"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-locked-decimal",
+      "docx_sha256": "cc8780ab42a30e2631e5f91fec16b374d634b25ba4b8ff5227e8dc86f60ffd73"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-locked-lowerroman",
+      "docx_sha256": "2d19273f6d59e910c1c47c486b7c40ea8366658dce27bdf26ef8ef6bba5803be"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-locked-restart",
+      "docx_sha256": "53ba442e03fadaaa27a9f10a635aeb0dafe9c834610ab8176194dc196bb2340f"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-simple-decimal",
+      "docx_sha256": "5fd923cee8a93bc544e8911b1132044130d8dd890e21ecaf023ebe573f252053"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-simple-lowerroman",
+      "docx_sha256": "1b5fc7022fc0cfe0ae0b7398ad4a444e794fa41930edcdce5289866e3ef73919"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-paragraph-simple-restart",
+      "docx_sha256": "e82040a5b25f86d9f3d9df92e1b557d47fa02a7178946787a5c2a859638ad365"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-complex-decimal",
+      "docx_sha256": "130039d946db3878f19fcc27f4f48abe1156b8433005edc0d4bb4a438300bcf3"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-complex-lowerroman",
+      "docx_sha256": "7b5a4b411d0f74ba362ab17297440e388c7752ad4c60341c9f4cb284cb64a4c8"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-complex-restart",
+      "docx_sha256": "82ee138d1f25bc3e627cdf9edb4023f64c76818b6cc0284082626de576e92300"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-locked-decimal",
+      "docx_sha256": "f3eea38705be65ed613de5b9cbe73db75fe3c4855887e965704c7794fe94aacf"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-locked-lowerroman",
+      "docx_sha256": "f7299feb0c962408fe736ef7b7d9b19e0197791cd8d6c19667bdea7a232f6ab5"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-locked-restart",
+      "docx_sha256": "82f52c2ab9d7f1b55cf53b458439ead69672de38aa1e98a1c595fac14daa4ef9"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-simple-decimal",
+      "docx_sha256": "6fabc202ef1dec0d0582b02b0ada352984c4a6db8cb698056bfe2422c1531ac7"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-simple-lowerroman",
+      "docx_sha256": "803f79c7c689d9a6a0f31782697c69194896a58c39b242eb41bcf162584f2f9d"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-run-simple-restart",
+      "docx_sha256": "525cca1bd67f7562d9438b1511f4c13483a71784b18fc7a463eb16b7a1a86a34"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-complex-decimal",
+      "docx_sha256": "4bc52b1b68a79d8c1a4c56911013def1b5f0ff01d976fe2f494274e95c344fdc"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-complex-lowerroman",
+      "docx_sha256": "b96f65f04280a9bcf7f16fc1ef20529d8db5b6e3886383604400e20d1ff2ac12"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-complex-restart",
+      "docx_sha256": "fbcfdd238fccd0054417086c6b3f5ae52e62b596c1cfc8020821e3e67a9e81ff"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-locked-decimal",
+      "docx_sha256": "9f1bf8f8c43e474b27284f23e0b9bf5b6ef49c10db55b5a292bf35f36b91e71a"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-locked-lowerroman",
+      "docx_sha256": "defed2db364a548623e42afcb68d7f621771ccbe1b5cf5d3d29e61ca3fb72570"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-locked-restart",
+      "docx_sha256": "91403284e41530664b9fb78b68244aea9e1f684c066011376d939d1341261200"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-simple-decimal",
+      "docx_sha256": "be3f28ea98c4edd3d875f89a6fc705c196f81b745056de0a6a1db30740b81edf"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-simple-lowerroman",
+      "docx_sha256": "20824c767cbbe360c8b6732a00195866f123086f48b8cb7686eb6c7f0149c030"
+    },
+    {
+      "fixture": "word-windows-feature-print-forward-pageref-split-simple-restart",
+      "docx_sha256": "74f144168105bdc6f7627959846339abf229aea1184411ced7c8b07dc4ecbbbd"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-21-atleast-360",
+      "docx_sha256": "bf340a201a2e29ba959077baa03b396f6cad4996c485df6a343662926c8afb76"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-21-auto-180",
+      "docx_sha256": "a6cbd25876f6b5c9d4650f349178944cad8c46c53582346bfb440e52aae5378e"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-21-auto-220",
+      "docx_sha256": "e35da675ff855b16b25056ce3269f5dcc10cec5bcd375f4ab7ebf00af8924039"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-21-auto-240",
+      "docx_sha256": "05076f6af4f99b85cbc9a5c7b30a1101321b766ace5a7c6b99db7dab479a7ef0"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-21-auto-259",
+      "docx_sha256": "5932af0eadb82d83b27f15feaeadcfa464c062ae957cd4ca12cf3a5b202ac888"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-21-exact-360",
+      "docx_sha256": "60dfad6d607a6fb70f938a3513c3359bf276961408dca7a1595ee3d38beedad7"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-22-atleast-360",
+      "docx_sha256": "b390c8fca259c137479804f2070e15515099a26b44515bbce3b1bad98230c2de"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-22-auto-180",
+      "docx_sha256": "4dd2993f2e681933ca3bebe99fadcd93d3f9a5671bda4bb67f881836f231b062"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-22-auto-220",
+      "docx_sha256": "8a2078362e0af4b3a711a60422639c8da70a39a06e9d710d156bd19caa4137b4"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-22-auto-240",
+      "docx_sha256": "5707720f311934e6a2a8d63c9c777f0009e7ead479581b61154ab811c7d05b37"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-22-auto-259",
+      "docx_sha256": "c4de2ea4265538b42f307204664cf68e21285b53988485c10861e62c7807be79"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-arial-22-exact-360",
+      "docx_sha256": "1413a9bfac39ac124354205b9a26c8ef082b578bf3652bfbeee1ea3aee5f599d"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-21-atleast-360",
+      "docx_sha256": "131557ca4ca7ba890d0f1be13ea2aafd04fdcb81bfc78f6535d6d649a82da811"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-21-auto-180",
+      "docx_sha256": "e3838b9b05fd32e517669566c08702f4941a170ed84b52e66c4472fcd70926dd"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-21-auto-220",
+      "docx_sha256": "4b5a989a0e0328a1c775cac22a3e58267b3d25d5deeca93742f50fec4700f5de"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-21-auto-240",
+      "docx_sha256": "4f4d24671cc8d30d73d17083da615ffdd6c3e3a5ecb79cea55784989157648c8"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-21-auto-259",
+      "docx_sha256": "106cc9fe8bfeab7f8ea69529ba38c98343ffbfeab3a709f8d2d4c460aa820f8b"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-21-exact-360",
+      "docx_sha256": "85a559a3dbda4f73ee0332b77d5439f56a17f3ee9d29b22c52a46f18db47100f"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-22-atleast-360",
+      "docx_sha256": "5ff94b3d597c93e16710c7c49133f2060f39f3feabffb21d7db4bde2fe5f4d11"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-22-auto-180",
+      "docx_sha256": "914b8cf4e41a79c6c7da104e4aef296ed8bf4031f0b40e501cdc1729a1632ba9"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-22-auto-220",
+      "docx_sha256": "4496735383fd53b204db933a15ec2adb768725f90c1a970c3ddc5de17455c588"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-22-auto-240",
+      "docx_sha256": "5644a58973da84ef89f9540505ff4835dbedc3e2c1861a5a2722f81e33498223"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-22-auto-259",
+      "docx_sha256": "398cda027feb4b53a50ee92debeb246d486725a74c0d2fdc160c129c863dd558"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-cam-22-exact-360",
+      "docx_sha256": "08105e1238b5803dd1bb33b71423b0ee0fe84d5c432cbb9aa8102df3ef44996e"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-21-atleast-360",
+      "docx_sha256": "21c1f718658166c7347b70341e5a7ae2e565193ad3811dc86747487888fabdb5"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-21-auto-180",
+      "docx_sha256": "aa910d6c75f7996db2036b1d8d6e4728205852e8bbf40e0d1c62e547ce1bcd83"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-21-auto-220",
+      "docx_sha256": "d212113ccb92fcedcac9a0bc27bd4655cca0934bdc0f7ca4c8ee1f3b87a1b94f"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-21-auto-240",
+      "docx_sha256": "19055a20b78e6396d5f9d820c5bbb26a4dba95a63b84f6a098dc1713b03b9610"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-21-auto-259",
+      "docx_sha256": "f06e82e483207da209bb635efff685bbee2c3ee3e72ddd8a7ddd58b1b85fffbd"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-21-exact-360",
+      "docx_sha256": "a07d7a7466f5abe5c405412fd4428804a944869c3064b5345e690377f9fd0084"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-22-atleast-360",
+      "docx_sha256": "a1b5ca6710538a0599e8c3d86be619a30950ea275852a7b0469995529843c0d6"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-22-auto-180",
+      "docx_sha256": "b0e533e7b37284c978f48b2c06c5ccef07c9ac4b1fc8c313a688370ec3b9aba4"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-22-auto-220",
+      "docx_sha256": "410949ded3d5359a9362d5300b4c8455d83c455b99f25e4e8ce172909a398865"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-22-auto-240",
+      "docx_sha256": "b8ffa80b0f37f5bd8756a6fc2c7902cf6478c76834a4df40df6c998dd2ea6031"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-22-auto-259",
+      "docx_sha256": "940c93abb1fcce536cbfda4d1d661254a48d0bca36e6d3ffd9655fd928069e8b"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-ms-22-exact-360",
+      "docx_sha256": "e4d2886b3abfcc67c602acad182bee570432278eb17a7e16f3bc3e41df2e4bfa"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-21-atleast-360",
+      "docx_sha256": "b89ee2b344865820bffe31c82f314e9dd1bb900e7b3b3d7bc979432f4496089a"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-21-auto-180",
+      "docx_sha256": "d330a859ee1787adcd5a773a4f0db510eff58d573cdc004b95c4c14fb5711ebf"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-21-auto-220",
+      "docx_sha256": "9bc39d988f7eed8c564b059b2ea63a969fd49ad37a229a7b0599715de175e80f"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-21-auto-240",
+      "docx_sha256": "f32d48fbc36cf5e8a7da9df4130f48ba8edf3d5cee7808b59c388f1700ed2c0a"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-21-auto-259",
+      "docx_sha256": "f82638ecc4aa3415a3506174b542ff4d7f9a0fc7ca644906742963eb0584b9aa"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-21-exact-360",
+      "docx_sha256": "408bc22ef53dfdab72f45030fd84cb46dbcb0178df59d92c931c0f8c546deac0"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-22-atleast-360",
+      "docx_sha256": "20ef92b077d58e380374a988a715a45592143f0ec6503b5f3c65a8d2cf0d497d"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-22-auto-180",
+      "docx_sha256": "065c9940956c5f7f3366ba95066f9847892cf10af15fa02e6cac6fcabbf4a95e"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-22-auto-220",
+      "docx_sha256": "1f0b1062556ea3f9c080fed9fb631099c7338923f2943d868e93c38251708194"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-22-auto-240",
+      "docx_sha256": "ca52f4722f0fffae0e5218783899995245a7dd884091b7e13af658a727385073"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-22-auto-259",
+      "docx_sha256": "92d072d23cd3e4fc597c39fd4475a2172d808879de04469bbf5dfafb4f7d73e8"
+    },
+    {
+      "fixture": "word-windows-feature-print-line-fractions-yu-22-exact-360",
+      "docx_sha256": "5bc95bba714d68b9f87db8fec0c19eaba340a43c598d5132df131475b0453122"
     }
   ]
 }

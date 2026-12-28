@@ -3902,6 +3902,8 @@ pub(crate) fn word_fixed_east_asian_em_px(font_descriptor: &str) -> Option<f64> 
             family,
             "HG丸ｺﾞｼｯｸM-PRO"
                 | "HGMaruGothicMPRO"
+                | "Noto Sans JP"
+                | "NotoSansJP"
                 | "Yu Gothic"
                 | "游ゴシック"
                 | "YuGothic"
@@ -4294,11 +4296,9 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         {
             Some((2189.0, 555.0, 2048.0))
         }
-        // Noto Sans JP subset in Word for Mac's unchanged Noto JP PDF:
-        // hhea 1160/-288, 1000 units/em, no line gap.
-        "Noto Sans JP" | "NotoSansJP" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((1160.0, 288.0, 1000.0))
-        }
+        // Windows Word uses OS/2 usWinAscent/Descent, matching the hhea
+        // box in the Noto Sans JP subset embedded by Word for Mac.
+        "Noto Sans JP" | "NotoSansJP" => Some((1160.0, 288.0, 1000.0)),
         // Both captured Word installations substitute MS Mincho for this
         // missing face. Its 12pt lines are 15.6pt apart.
         "Noto Sans CJK JP" => Some((220.0, 36.0, 256.0)),
@@ -9145,7 +9145,12 @@ mod tests {
             assert!((descent * 0.75 - 5.3025).abs() < 0.001);
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert_eq!(word_east_asian_font_vertical_units("Noto Sans JP"), None);
+        assert_eq!(
+            word_east_asian_font_vertical_units("Noto Sans JP"),
+            Some((1160.0, 288.0, 1000.0))
+        );
+        let height = word_east_asian_font_line_height_pt("10.50pt 'Noto Sans JP'").unwrap();
+        assert!((height - 19.761).abs() < 0.001);
     }
 
     #[test]

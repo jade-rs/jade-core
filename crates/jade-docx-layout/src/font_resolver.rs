@@ -28,6 +28,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     /// See [`set_document_opentype_features_enabled`].
     static DOCUMENT_OPENTYPE_FEATURES: Cell<bool> = const { Cell::new(true) };
+    static DOCUMENT_LATIN_USES_EAST_ASIA: Cell<bool> = const { Cell::new(false) };
     static FONT_ENVIRONMENT_VERSION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -87,6 +88,19 @@ pub fn set_document_opentype_features_enabled(enabled: bool) -> bool {
 /// See [`set_document_opentype_features_enabled`].
 pub fn document_opentype_features_enabled() -> bool {
     DOCUMENT_OPENTYPE_FEATURES.with(Cell::get)
+}
+
+/// Windows Word selects the East Asian font for Western text when the
+/// document's primary default language is East Asian. Changing the run's
+/// language alone does not switch it back to the ASCII or hAnsi font.
+pub fn set_document_latin_uses_east_asia(enabled: bool) -> bool {
+    if DOCUMENT_LATIN_USES_EAST_ASIA.replace(enabled) == enabled {
+        return false;
+    }
+    RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
+    RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
+    bump_font_environment_version();
+    true
 }
 
 /// Faces a host registered under its own family name to stand in for Word
@@ -253,7 +267,9 @@ pub const DEFAULT_LATIN_FONT_STACK: &str = "'Times New Roman', serif";
 pub const DEFAULT_EAST_ASIA_FONT_STACK: &str = "'MS Mincho', 'Yu Mincho', 'Hiragino Mincho ProN', 'Hiragino Mincho Pro', 'Noto Serif CJK JP', serif";
 // Windows Word also uses these implicit faces when the requested Latin face
 // lacks Simplified Chinese or Hangul glyphs. Keep the Mac family list intact.
-const WINDOWS_EAST_ASIA_FONT_STACK: &str = "'MS Mincho', SimSun, 'Malgun Gothic', 'Yu Mincho', 'Hiragino Mincho ProN', 'Hiragino Mincho Pro', 'Noto Serif CJK JP', serif";
+// In a Japanese run Word draws enclosed Hangul in Noto Sans JP before
+// falling through to the Korean family for uncovered syllables.
+const WINDOWS_EAST_ASIA_FONT_STACK: &str = "'MS Mincho', SimSun, 'Noto Sans JP', 'Malgun Gothic', 'Yu Mincho', 'Hiragino Mincho ProN', 'Hiragino Mincho Pro', 'Noto Serif CJK JP', serif";
 /// Capture fallback stack for complex scripts with limited document hints.
 pub const DEFAULT_COMPLEX_FONT_STACK: &str = "'Times New Roman', serif";
 
@@ -1020,6 +1036,17 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         DEFAULT_EAST_ASIA_FONT_STACK
     };
     let east_stack = normalize_font_stack(east_candidate, east_defaults);
+    let (latin_ascii_stack, latin_hansi_stack) = if platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && DOCUMENT_LATIN_USES_EAST_ASIA.get()
+        && fonts_ref
+            .and_then(|fonts| fonts.preferred_east_asia())
+            .is_some()
+    {
+        (east_stack.clone(), east_stack.clone())
+    } else {
+        (latin_ascii_stack, latin_hansi_stack)
+    };
 
     let complex_candidate = fonts_ref
         .and_then(|fonts| fonts.preferred_complex())

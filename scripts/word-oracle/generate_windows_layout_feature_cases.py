@@ -1501,6 +1501,123 @@ def cell_rounding_cases():
             yield f'pitch-{pitch}-{pad}', package(body)
 
 
+def enclosed_character_cases():
+    for key, face in (('ms', 'ＭＳ 明朝'), ('gothic', 'ＭＳ ゴシック'), ('yu', '游明朝'), ('noto', 'Noto Sans JP')):
+        for size in (18, 21, 24):
+            props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="ja-JP" w:eastAsia="ja-JP"/>')
+            spacing = f'<w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="left"/><w:rPr>{props}</w:rPr>'
+            for kind, text in (('circled', '㉬㉭㉮㉯'), ('parentheses', '㈀㈁㈂㈃'), ('han', '㊤㊥㊦㊧'), ('digits', '①②③④')):
+                items = '<w:br/>'.join(f'<w:t>{mark} 文字の配置</w:t>' for mark in text)
+                content = f'<w:r><w:rPr>{props}</w:rPr>{items}</w:r>'
+                body = (para(run('基準', props), spacing) + para(content, spacing)
+                        + para(run('確認', props), spacing))
+                yield f'{key}-{size}-{kind}', package(body)
+
+
+def language_spacing_cases():
+    fonts = '<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:cs="ＭＳ 明朝"/>'
+    size = '<w:sz w:val="21"/>'
+    langs = ('ja-JP', 'en-US', 'zh-CN', 'ko-KR')
+    settings = ('<w:characterSpacingControl w:val="doNotCompress"/>'
+                '<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for primary in langs:
+        for east in langs:
+            defaults = fonts + size + f'<w:lang w:val="{primary}" w:eastAsia="{east}"/>'
+            for direct in ('inherit', 'ja-JP', 'en-US'):
+                props = '' if direct == 'inherit' else f'<w:lang w:val="{direct}" w:eastAsia="{direct}"/>'
+                body = ''
+                for space in (None, 1, 0):
+                    explicit = '' if space is None else f'<w:autoSpaceDE w:val="{space}"/><w:autoSpaceDN w:val="{space}"/>'
+                    for text in ('漢字30行目', '本文ABC和文'):
+                        body += para(run(text, props), explicit + '<w:jc w:val="left"/>')
+                parts = package(body, settings=settings)
+                styles = parts['word/styles.xml']
+                rstart, rend = styles.index('<w:rPr>'), styles.index('</w:rPr>')
+                parts['word/styles.xml'] = styles[:rstart] + '<w:rPr>' + defaults + styles[rend:]
+                yield f'{primary}-{east}-{direct}'.lower(), parts
+
+
+def gap_option_cases():
+    fonts = '<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:cs="ＭＳ 明朝"/>'
+    language = '<w:lang w:val="ja-JP" w:eastAsia="ja-JP" w:bidi="ja-JP"/>'
+    settings = ('<w:defaultTabStop w:val="720"/><w:characterSpacingControl w:val="doNotCompress"/>'
+                '<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for mask in range(32):
+        defaults = (fonts if mask & 1 else '') + (language if mask & 2 else '')
+        props = ('' if mask & 1 else fonts) + '<w:sz w:val="21"/>' + ('' if mask & 2 else language)
+        mark = f'<w:rPr>{props}</w:rPr>' if mask & 4 else ''
+        options = settings + ('<w:themeFontLang w:val="en-US" w:eastAsia="ja-JP"/>' if mask & 8 else '')
+        body = ''
+        for align in ('left', 'both'):
+            ppr = f'<w:jc w:val="{align}"/>' + mark
+            for text in ('本文中の番号を30行目に記載する。', '和文にABCと漢字を記載する。', '漢字90文字。'):
+                body += para(run(text, props), ppr)
+        parts = package(body, settings=options)
+        styles = parts['word/styles.xml']
+        if defaults:
+            rstart, rend = styles.index('<w:rPr>'), styles.index('</w:rPr>')
+            styles = styles[:rstart] + '<w:rPr>' + defaults + styles[rend:]
+        if mask & 16:
+            pstart, pend = styles.index('<w:pPr>'), styles.index('</w:pPr>')
+            styles = styles[:pstart] + '<w:pPr><w:widowControl w:val="0"/><w:jc w:val="both"/>' + styles[pend:]
+        parts['word/styles.xml'] = styles
+        yield f'params-{mask}', parts
+
+
+def forward_page_reference_cases():
+    br = '<w:br w:type="page"/>'
+    for location in ('run', 'split', 'paragraph', 'before'):
+        for field in ('simple', 'complex', 'locked'):
+            for numbering in ('decimal', 'lowerRoman', 'restart'):
+                start = 9 if numbering == 'restart' else 1
+                fmt = 'decimal' if numbering == 'restart' else numbering
+                numerals = f'<w:pgNumType w:fmt="{fmt}" w:start="{start}"/>'
+                def link(name):
+                    instr = f' PAGEREF {name} \\h '
+                    if field == 'simple':
+                        return f'<w:fldSimple w:instr="{instr}">{run("7")}</w:fldSimple>'
+                    lock = ' w:fldLock="true"' if field == 'locked' else ''
+                    return (f'<w:r><w:fldChar w:fldCharType="begin"{lock}/></w:r>'
+                            f'<w:r><w:instrText xml:space="preserve">{instr}</w:instrText></w:r>'
+                            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' + run('7')
+                            + '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+                def mark(index):
+                    return (f'<w:bookmarkStart w:id="{index}" w:name="Item{index}"/>'
+                            + run('Target') + f'<w:bookmarkEnd w:id="{index}"/>')
+                body = para(run('First ') + mark(0))
+                body += para(run('See ') + link('Item1') + run(' end'))
+                body += para(run('Also ') + link('Item2') + run(' end'))
+                for i in (1, 2):
+                    if location == 'run':
+                        body += para(f'<w:r><w:t>Next</w:t>{br}</w:r>' + mark(i))
+                    elif location == 'split':
+                        body += para(run('Next') + f'<w:r>{br}</w:r>' + mark(i))
+                    elif location == 'paragraph':
+                        body += para(run('Next') + f'<w:r>{br}</w:r>') + para(mark(i))
+                    else:
+                        body += para(run('Next')) + para(mark(i), '<w:pageBreakBefore/>')
+                body += para(run('Back ') + link('Item0') + run(' end'))
+                yield f'{location}-{field}-{numbering.lower()}', package(body, section(numerals))
+
+
+def print_spacing_fraction_cases():
+    for name, family in [('cam', 'Cambria'), ('arial', 'Arial'), ('ms', 'ＭＳ 明朝'), ('yu', '游明朝')]:
+        for size in (21, 22):
+            props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                     f'<w:sz w:val="{size}"/>')
+            text = '本文の例' if name in ('ms', 'yu') else 'Test case'
+            for rule, pitch in (('auto', 180), ('auto', 220), ('auto', 240), ('auto', 259), ('exact', 360), ('atLeast', 360)):
+                body = []
+                for after in (33, 33, 33, 33, 33, 33, 32, 54, 44, 86, 102, 20, 24, 1, 6, 54, 130, 115, 60, 0):
+                    ppr = (f'<w:spacing w:afterLines="{after}" w:line="{pitch}" w:lineRule="{rule}"/>'
+                           f'<w:rPr>{props}</w:rPr>')
+                    body.append(para(run(text, props), ppr))
+                yield f'{name}-{size}-{rule.lower()}-{pitch}', package(''.join(body))
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -1746,6 +1863,11 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-line-fractions': ('print-line-fractions-', print_spacing_fraction_cases),
+    'feature-print-forward-pageref': ('print-forward-pageref-', forward_page_reference_cases),
+    'feature-print-inherited-spacing': ('print-inherited-spacing-', gap_option_cases),
+    'feature-print-default-language': ('print-default-language-', language_spacing_cases),
+    'feature-print-enclosed-characters': ('print-enclosed-characters-', enclosed_character_cases),
     'feature-print-cell-margins': ('print-cell-margins-', cell_rounding_cases),
     'feature-print-cell-alignment': ('print-cell-alignment-', cell_position_cases),
     'feature-print-table-hairlines': ('print-table-hairlines-', table_hairline_cases),

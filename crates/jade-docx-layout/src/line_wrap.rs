@@ -1730,9 +1730,9 @@ pub struct EastAsianLineBreakingRules {
     pub balance_single_byte_double_byte_width: bool,
     pub auto_space_de: Option<bool>,
     pub auto_space_dn: Option<bool>,
-    /// Word for Mac 16 adds no auto spacing in a document whose default
-    /// `w:lang/@w:val` is Japanese or Chinese, not even where a paragraph
-    /// turns `w:autoSpaceDE` on. A style's or run's language changes nothing.
+    /// A Japanese or Chinese default `w:lang/@w:val` suppresses inter-script
+    /// gaps, even with explicit paragraph auto-spacing. Windows Word also
+    /// does this for Korean. A run's language does not change this setting.
     pub no_auto_space: bool,
     pub character_spacing_control: Option<String>,
     pub no_line_break_before: Vec<String>,
@@ -1821,11 +1821,12 @@ impl EastAsianLineBreakingRules {
         rules.no_auto_space = document
             .default_language
             .as_deref()
-            .and_then(|language| language.get(..2))
+            .and_then(|language| language.split(['-', '_']).next())
             .is_some_and(|language| {
                 matches!(language.to_ascii_lowercase().as_str(), "ja" | "zh")
-                    && crate::line_metrics::word_layout_platform()
-                        == crate::line_metrics::WordLayoutPlatform::Mac
+                    || (language.eq_ignore_ascii_case("ko")
+                        && crate::line_metrics::word_layout_platform()
+                            == crate::line_metrics::WordLayoutPlatform::Windows)
             });
         if rules.no_auto_space {
             rules.auto_space_de = Some(false);
@@ -14271,7 +14272,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     crate::line_metrics::word_mac_emoji_vertical_metrics_px(grapheme, font_desc)
                 {
                     Some(metrics)
-                } else if let Some(metrics) = (mac
+                } else if let Some(metrics) = ((mac
+                    || matches!(
+                        grapheme.chars().next(),
+                        Some('\u{3200}'..='\u{321e}' | '\u{3260}'..='\u{327e}')
+                    ))
                     && paragraph_style.word_east_asian_font_line_box
                     && script == ScriptCategory::EastAsia
                     && script_line_size.is_none())
@@ -35853,7 +35858,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_east_asian_default_language_turns_auto_spacing_off() {
+    fn east_asian_default_language_turns_auto_spacing_off() {
         use crate::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
@@ -35876,12 +35881,13 @@ mod tests {
             (rules.auto_space_de, rules.auto_space_dn)
         };
         let mac = ["ja-JP", "zh-CN", "en-US"].map(|name| gap(WordLayoutPlatform::Mac, name));
-        let windows = gap(WordLayoutPlatform::Windows, "ja-JP");
+        let windows =
+            ["ja-JP", "zh-CN", "ko-KR", "en-US"].map(|name| gap(WordLayoutPlatform::Windows, name));
         set_word_layout_platform(previous);
         let off = (Some(false), Some(false));
         let on = (Some(true), Some(true));
         assert_eq!(mac, [off, off, on]);
-        assert_eq!(windows, on);
+        assert_eq!(windows, [off, off, off, on]);
     }
 
     #[test]

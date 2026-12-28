@@ -169,6 +169,17 @@ fn resolve_table_border_stroke_width(requested: f64, _dark_mode: bool) -> f64 {
     requested.max(1.0)
 }
 
+fn windows_single_border_stroke_width(requested: f64, dpi: Option<f64>) -> f64 {
+    if requested > 0.0 {
+        requested
+    } else {
+        // A zero-width single rule occupies no layout space. Its ink is
+        // exactly one printer dot in Word's PDF and one CSS pixel on screen.
+        dpi.filter(|dpi| dpi.is_finite() && *dpi > 0.0)
+            .map_or(1.0, |dpi| 96.0 / dpi)
+    }
+}
+
 fn parse_table_border_rgb(color: &str) -> Option<(u8, u8, u8)> {
     let hex = color.trim().strip_prefix('#').unwrap_or(color.trim());
     if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -9964,11 +9975,24 @@ where
             TextAlign::Center => PrintAlignment::Center { left, available },
             TextAlign::Right => PrintAlignment::Right { left, available },
         };
-        let last = line.glyphs.last()?;
+        // A soft wrap keeps the separator for selection, but the line was
+        // centred or right-aligned on the preceding visible advance.
+        if !paragraph.aligns_trailing_spaces
+            && line.break_kind == LineBreakKind::Soft
+            && !matches!(alignment, PrintAlignment::Start)
+        {
+            if let Some(last) = glyphs
+                .iter()
+                .rposition(|glyph| !glyph.text.chars().all(|ch| matches!(ch, ' ' | '\u{3000}')))
+            {
+                glyphs.truncate(last + 1);
+            }
+        }
+        let last = &line.glyphs[glyphs.len() - 1];
         let end = last.x + last.width;
         let origins = page.glyph_origins(placement.start_x, end, alignment, glyphs.into_iter())?;
         let mut printed = line.clone();
-        for (i, glyph) in printed.glyphs.iter_mut().enumerate() {
+        for (i, glyph) in printed.glyphs.iter_mut().take(origins.len()).enumerate() {
             glyph.x = origins[i] - placement.start_x;
             glyph.width = (origins
                 .get(i + 1)
@@ -12218,7 +12242,6 @@ where
 
         let authored_single = !self.dark_mode_text
             && matches!(spec.kind, BorderKind::Single)
-            && spec.width_px > 0.0
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         // Windows single rules retain their measured fractional point width.
@@ -12226,7 +12249,7 @@ where
         // `w:sz`: use one full CSS pixel so Word hairlines remain opaque and
         // reliable on both light and dark preview pages.
         let base_width = if authored_single {
-            spec.width_px
+            windows_single_border_stroke_width(spec.width_px, context.text_output_dpi())
         } else {
             resolve_table_border_stroke_width(spec.width_px, self.dark_mode_text)
         };
@@ -32462,11 +32485,24 @@ mod tests {
         assert_eq!(fallback.color, BORDER_COLOR);
         assert!((fallback.width_px - 1.0).abs() < f64::EPSILON);
 
-        // Zero or non-finite widths are rejected so we never call
-        // `set_line_width(0)` which would silently draw nothing on Canvas.
+        // An authored hairline reserves no space. Canvas still needs a
+        // positive stroke, and physical output uses the print resolution.
         let zero = String::from("0pt");
         let zero_spec = resolve_border_spec(Some(&single_style), Some(&zero), None);
-        assert!((zero_spec.width_px - 1.0).abs() < f64::EPSILON);
+        assert_eq!(zero_spec.width_px, 0.0);
+        assert_eq!(
+            windows_single_border_stroke_width(zero_spec.width_px, None),
+            1.0
+        );
+        assert_eq!(
+            windows_single_border_stroke_width(zero_spec.width_px, Some(600.0)),
+            0.16
+        );
+        assert_eq!(
+            authored_border_width_px(BorderKind::Single, Some(f64::NAN)),
+            1.0
+        );
+        assert_eq!(authored_border_width_px(BorderKind::Double, Some(0.0)), 1.0);
     }
 
     #[test]

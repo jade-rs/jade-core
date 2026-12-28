@@ -802,8 +802,7 @@ impl PrintPage {
                 // its own. Neither boundary restarts the device advances.
                 let boundary =
                     end == advances.len() || advances[end].starts_run || end - run == 256;
-                let record = end - start == 125
-                    || (start != run && end == start + 1 && advances[start].word_space);
+                let record = end - start == 125 || (end == start + 1 && advances[start].word_space);
                 if boundary || record {
                     let x = (self.x.px(result[start], false) * 0.75) as f32;
                     pdf_origins(&advances[start..end], &mut result[start..end], x);

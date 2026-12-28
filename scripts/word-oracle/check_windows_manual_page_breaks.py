@@ -582,7 +582,10 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
             case_dir.mkdir(parents=True, exist_ok=True)
             page_count = original['page_count']
             if not print_layout_only:
-                pdf_bytes = bundle.read(f'word/{name}.pdf')
+                # Some captures share byte-identical embedded font streams.
+                # Always verify the reassembled, unmodified Word PDF below.
+                parts = original.get('pdf_parts', [f'{name}.pdf'])
+                pdf_bytes = b''.join(bundle.read(f'word/{part}') for part in parts)
                 require(sha256(pdf_bytes) == original['pdf_sha256'], f'{name}: Word PDF changed')
                 word_pdf = case_dir / 'word.pdf'
                 word_pdf.write_bytes(pdf_bytes)

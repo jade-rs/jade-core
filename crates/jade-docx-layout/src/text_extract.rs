@@ -709,15 +709,25 @@ fn paragraph_spacing_px(
     line_height_points: f32,
     grid_pitch_pt: Option<f32>,
 ) -> f64 {
+    let windows = crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows;
     let pixels = match amount {
         ParagraphSpacingAmount::Points(points) => points_to_px(points),
         ParagraphSpacingAmount::Lines(lines) => {
-            points_to_px(paragraph_spacing_line_unit_pt(line_height_points, grid_pitch_pt) * lines)
+            let unit = paragraph_spacing_line_unit_pt(line_height_points, grid_pitch_pt);
+            if windows {
+                // Word first resolves the authored hundredths of a line to
+                // a whole number of twips. Preserve that truncation before
+                // converting each paragraph's advance to the point grid.
+                let twips = (f64::from(unit) * 20.0).round();
+                let hundredths = (f64::from(lines) * 100.0).round();
+                (twips * hundredths / 100.0).trunc() / 15.0
+            } else {
+                points_to_px(unit * lines)
+            }
         }
     };
-    if crate::line_metrics::word_layout_platform()
-        == crate::line_metrics::WordLayoutPlatform::Windows
-    {
+    if windows {
         crate::windows_print::vertical_advance_px(pixels)
     } else {
         pixels
@@ -4680,7 +4690,8 @@ mod tests {
             assert_eq!(spacing_before_px(&paragraph, font_box) * 0.75, 6.0);
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert!((spacing_after_px(&paragraph, 20.0) * 0.75 - 3.96).abs() < 1e-5);
+        // 33 hundredths of 240 twips is 79 twips in Windows Word.
+        assert_eq!(spacing_after_px(&paragraph, 20.0) * 0.75, 16179.0 / 4096.0);
     }
 
     #[test]
