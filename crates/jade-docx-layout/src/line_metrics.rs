@@ -5788,14 +5788,12 @@ pub fn word_grid_line_centres_text(snap_to_grid: bool, doc_grid: Option<&DocGrid
     snap_to_grid && doc_grid_has_active_line_grid(doc_grid)
 }
 
-/// Whether the grid a paragraph snaps to sets the height of its lines. A grid
-/// without a line pitch, which `linesAndChars` is in a table cell, does not:
-/// Word for Mac 16.118 gives such lines the height they have without a grid.
+/// A character grid can set advances without setting line heights. This
+/// includes cells when adjustLineHeightInTable is off and body paragraphs
+/// with no line pitch (Mac 16.118 and Windows 16.0.19127).
 pub fn grid_sets_line_height(snap_to_grid: bool, doc_grid: Option<&DocGrid>) -> bool {
     snap_to_grid
-        && (word_layout_platform() == WordLayoutPlatform::Windows
-            || !doc_grid_has_active_char_grid(doc_grid)
-            || doc_grid_has_active_line_grid(doc_grid))
+        && (!doc_grid_has_active_char_grid(doc_grid) || doc_grid_has_active_line_grid(doc_grid))
 }
 
 /// The line spacing of a font without a measured line box, as a share of its
@@ -5804,9 +5802,7 @@ pub fn default_line_spacing_multiplier(
     uses_east_asian_layout: bool,
     doc_grid: Option<&DocGrid>,
 ) -> f32 {
-    let on_grid = doc_grid_has_active_line_grid(doc_grid)
-        || word_layout_platform() == WordLayoutPlatform::Windows
-            && doc_grid_has_active_char_grid(doc_grid);
+    let on_grid = doc_grid_has_active_line_grid(doc_grid);
     if uses_east_asian_layout && !on_grid {
         WORD_EAST_ASIAN_FE_LINE_SPACING_MULTIPLIER
     } else {
@@ -5846,7 +5842,11 @@ pub fn doc_grid_has_active_line_grid(doc_grid: Option<&DocGrid>) -> bool {
     let Some(grid) = doc_grid else {
         return false;
     };
-    if grid.line_pitch.is_none() {
+    if grid.line_pitch.is_none()
+        || (grid.line_pitch == Some(0.0)
+            && word_layout_platform() == WordLayoutPlatform::Windows
+            && doc_grid_has_active_char_grid(Some(grid)))
+    {
         return false;
     }
     match grid.grid_type.as_deref() {
@@ -5914,8 +5914,7 @@ pub fn doc_grid_has_active_char_grid(doc_grid: Option<&DocGrid>) -> bool {
 /// The section grid as it applies to paragraphs in table cells. ECMA-376
 /// §17.15.3.1: unless `w:adjustLineHeightInTable` is set, the line grid pitch
 /// is not added to lines in table cells, so the grid loses its line pitch
-/// there. The character grid is left as it is; its behaviour inside cells has
-/// not been traced separately (jlsi/jade#468).
+/// there. The character grid still sets cell text advances.
 pub fn doc_grid_for_table_cells(
     doc_grid: Option<&DocGrid>,
     adjust_line_height_in_table: bool,

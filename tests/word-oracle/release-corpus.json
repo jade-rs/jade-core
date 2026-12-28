@@ -94550,6 +94550,102 @@
     {
       "fixture": "word-windows-feature-halfwidth-kana-24-4096-1",
       "docx_sha256": "48e080310c03f0b97fe261726bd124e565aa3e89876798e38d2db0566764330b"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-0-0",
+      "docx_sha256": "fc35aecd035258f5032486b3f4ca4d20595330d21576dcf7361d7f2a7c9ab4ab"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-0-1",
+      "docx_sha256": "92cc2865e22c88622e6c17d4786afe4c6b6c959769d3cc2dc6102584c0d7e2eb"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-2733-0",
+      "docx_sha256": "6b4cc0b9024c6d99be7c784f62c2a0e0bd76c69d3628889f16fb0f19a46941da"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-2733-1",
+      "docx_sha256": "8d6578e160c18b9a6d4c6ab6d32854c85e9c296fa0b27c614ebcfcdef74c26cd"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-4096-0",
+      "docx_sha256": "3d98f4b9d829eea9f808a848a9dba64159402472640f8d2942542119c5b5d352"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-4096-1",
+      "docx_sha256": "e5a5276eb5c8aee5189b33a00e418358abeef65cb2ceab7c7b3fe7faccc92918"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-8192-0",
+      "docx_sha256": "f0aa4c740191b5e629175c8ed2552bb17714e8f253b4b0369845b78bab9bbe52"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-18-8192-1",
+      "docx_sha256": "16b18c9bc3886be7544ae413af0c325d7e6d264575eda4edbdb715c9e6193878"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-0-0",
+      "docx_sha256": "ab638e218b5a6edb114c5fe9d2dcf0b819adfc5f434c6844a764dc348ed4127e"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-0-1",
+      "docx_sha256": "7495b763c110b168d19b524a8961981cae591f2140da04c5782c4b396e5d8377"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-2733-0",
+      "docx_sha256": "93bd260da34119d59ef77850afcc07d4f9a579e5cb3bae4b31d801b252afdcf4"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-2733-1",
+      "docx_sha256": "9732caba59d339547d3f547e328efaabe6f135a0d2ca21ce0dd2b7cae90d9c45"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-4096-0",
+      "docx_sha256": "4231f8d0d08d5eafc047fc13d95fe755f3da599b457507703c734bdb636730d8"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-4096-1",
+      "docx_sha256": "6f3f60800c87744ad3b5cee908e588a25a028fd0ad2962dd7e598ed874796cc3"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-8192-0",
+      "docx_sha256": "425983d66e4e82d63f3a3b40352c1e52a153225fe56dcb4da25c91ee2cc35fe6"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-21-8192-1",
+      "docx_sha256": "6c7a8f930dd94c27ac6e63b567491cb3f67b839ee3d21f016785b82d65a226f7"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-0-0",
+      "docx_sha256": "700b8c761655de6b2d9ac41f1b5000e1becb7fe0db550db98913088211720383"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-0-1",
+      "docx_sha256": "43fd2de86a1327b85acfa6e5386b3aa1acc363e50c23268e79b14fd8f39cf21a"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-2733-0",
+      "docx_sha256": "0e00ee387ed60a65f6de8c6f1cd368eb247b4595c3811c7853c44c2ee54ca92a"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-2733-1",
+      "docx_sha256": "9d671614b4b7ce49b41caca385b7a5222abfaf7e257d8887041142ca1c25a45e"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-4096-0",
+      "docx_sha256": "18dfd1a57c11d0cc72bc38ffc294d47099dcac35b04b106a451fa5c8c79d552b"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-4096-1",
+      "docx_sha256": "925447ae87dae3de55a219fe40ffa73f15d1de2ca42c2f3fd97b3b899a56109c"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-8192-0",
+      "docx_sha256": "37548906e2ebf0a36860bc5fe1da5896d5c06fd73deaa172a90d376b21468816"
+    },
+    {
+      "fixture": "word-windows-feature-cell-character-grid-28-8192-1",
+      "docx_sha256": "28486405209d149293ea4098d08c978f8c142619c1276c10557e9e42786cf28c"
     }
   ]
 }

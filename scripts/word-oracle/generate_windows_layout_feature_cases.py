@@ -597,6 +597,31 @@ def halfwidth_kana_cases():
                 yield f'{size}-{space + 4096}-{balanced}', package(body, section(grid), settings=settings)
 
 
+def cell_character_grid_cases():
+    for size in (18, 21, 28):
+        for space in (-4096, -1363, 0, 4096):
+            for adjust in (0, 1):
+                settings = (f'<w:compat><w:adjustLineHeightInTable w:val="{adjust}"/>'
+                            '<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                            '<w:compatSetting w:name="compatibilityMode"'
+                            ' w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                def cell(text, width):
+                    return (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                            + para(run(text, props), mark) + '</w:tc>')
+                table = ('<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/>'
+                         '<w:tblLayout w:type="fixed"/></w:tblPr>'
+                         '<w:tblGrid><w:gridCol w:w="2140"/><w:gridCol w:w="7220"/></w:tblGrid>')
+                rows = ''.join('<w:tr>' + cell('計測項目', 2140)
+                               + cell('文字の間隔と折り返し位置を確認します', 7220)
+                               + '</w:tr>' for _ in range(4))
+                grid = f'<w:docGrid w:type="linesAndChars" w:linePitch="368" w:charSpace="{space}"/>'
+                body = table + rows + '</w:tbl>' + para(run('末尾', props), mark)
+                yield f'{size}-{space + 4096}-{adjust}', package(body, section(grid), settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -842,6 +867,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-cell-character-grid': ('cell-character-grid-', cell_character_grid_cases),
     'feature-halfwidth-kana': ('halfwidth-kana-', halfwidth_kana_cases),
     'feature-cjk-face': ('cjk-face-', cjk_face_cases),
     'feature-character-indent': ('character-indent-', character_indent_cases),

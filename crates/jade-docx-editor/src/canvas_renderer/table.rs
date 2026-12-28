@@ -2568,24 +2568,9 @@ impl LayoutConfig {
                 None,
             );
         }
-        if enabled
-            && jade_docx_layout::line_metrics::doc_grid_has_active_char_grid(self.doc_grid.as_ref())
-        {
-            // Word for Mac 16.118 only adds `w:charSpace` to each character on
-            // a `linesAndChars` grid here, as it does outside a table.
-            style.doc_grid_snap_to_chars = style.word_platform
-                != jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                || self
-                    .doc_grid
-                    .as_ref()
-                    .and_then(|grid| grid.grid_type.as_deref())
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("snapToChars"));
-            style.doc_grid_char_space_px = self
-                .doc_grid
-                .as_ref()
-                .and_then(|grid| grid.char_space)
-                .map(points_to_px);
-        }
+        // A negative character space in a linesAndChars cell narrows its
+        // advances. Snapping them to whole pitches would double every glyph.
+        style.apply_doc_grid_character_settings(self.doc_grid.as_ref(), enabled);
         let mut left_inset = 0.0;
         if let Some(properties) = &paragraph.properties {
             style.bidi = properties.bidi.unwrap_or(false);
