@@ -166,7 +166,12 @@ fn page(layout: &SheetLayout, from: CellRef, height: f64, down: bool) -> u32 {
         step_axis(&layout.rows, reached, if down { -1 } else { 1 })
     };
     if down {
-        reached.max(one)
+        return reached.max(one);
+    }
+    // Paging stays among the rows that scroll until it starts on the first.
+    let top = visible_from(&layout.rows, layout.frozen_rows);
+    if from.row > top {
+        reached.min(one).max(top)
     } else {
         reached.min(one)
     }

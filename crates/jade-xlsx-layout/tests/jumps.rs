@@ -125,4 +125,21 @@ fn pages_move_by_what_fits_and_never_land_on_a_hidden_row() {
     assert_eq!(page("A8", 0.0, false), at("A6"));
     assert_eq!(page("A20", 99.0, true).row as usize, layout.rows.len() - 1);
     assert_eq!(page("A20", 99.0, false), at("A1"));
+
+    // Paging up stops at the first row that scrolls, not among the frozen.
+    let (mut workbook, _) = book(false);
+    workbook.sheets[0].freeze_pane = Some(FreezePane {
+        frozen_columns: 0,
+        frozen_rows: 2,
+        top_left_cell: None,
+    });
+    let up = Jump::Page {
+        height: row * 99.0,
+        down: false,
+    };
+    let layout = layout_workbook_sheet(&workbook, 0, &LayoutOptions::default()).unwrap();
+    assert_eq!(
+        jump_cell(&workbook.sheets[0], &layout, at("A8"), up),
+        at("A3")
+    );
 }
