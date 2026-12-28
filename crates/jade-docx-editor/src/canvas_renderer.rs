@@ -5661,6 +5661,19 @@ fn uses_word_shape_alignment(image: &RunImage) -> bool {
         && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
 }
 
+// In the Windows line box, Word truncates the authored extent to whole
+// twips before applying the effect insets. Recover the integer EMUs first
+// so a round trip through pixels cannot remove a full twip at a boundary.
+fn inline_shape_extent(px: f64) -> f64 {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        ((px * 9525.0).round() / 635.0).trunc() / 15.0
+    } else {
+        px
+    }
+}
+
 /// An inline picture's effect insets `(left, top, right, bottom)`: its
 /// `wp:effectExtent` (ECMA-376 Part 1 §20.4.2.6), each edge at least 0.
 fn inline_picture_insets(image: &RunImage) -> (f64, f64, f64, f64) {
@@ -28576,20 +28589,29 @@ where
                     layout_text.push('\u{fffc}');
                     current_pos = layout_text.len();
                     let effects = self.inline_text_box_effects(text_box);
-                    let width =
-                        text_box.width_px.unwrap_or(200.0).max(1.0) + effects.left + effects.right;
-                    let saved_height = text_box.height_px.unwrap_or(line_height * 2.0).max(
-                        // On Word for Mac the text beside a low text box sizes
-                        // the line, not the box.
-                        if face_height > 0.0
-                            || paragraph_style.word_platform
-                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                        {
-                            1.0
-                        } else {
-                            line_height
-                        },
-                    );
+                    let width = text_box
+                        .width_px
+                        .map(inline_shape_extent)
+                        .unwrap_or(200.0)
+                        .max(1.0)
+                        + effects.left
+                        + effects.right;
+                    let saved_height = text_box
+                        .height_px
+                        .map(inline_shape_extent)
+                        .unwrap_or(line_height * 2.0)
+                        .max(
+                            // On Word for Mac the text beside a low text box sizes
+                            // the line, not the box.
+                            if face_height > 0.0
+                                || paragraph_style.word_platform
+                                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                            {
+                                1.0
+                            } else {
+                                line_height
+                            },
+                        );
                     let height = self
                         .fitted_text_box_height(text_box, run.node_id)
                         .unwrap_or(saved_height)
@@ -39399,7 +39421,14 @@ where
                             }
                         }
                     }
-                    cursor_x += cluster.width;
+                    cursor_x += if print_page.is_some()
+                        && cluster.inline_object.is_some()
+                        && inline_text_boxes.contains_key(&cluster.start)
+                    {
+                        jade_docx_layout::windows_print::inline_shape_advance_px(cluster.width)
+                    } else {
+                        cluster.width
+                    };
                 }
 
                 for prepared in prepared_segments.iter_mut() {

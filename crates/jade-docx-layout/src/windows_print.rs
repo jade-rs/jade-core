@@ -40,6 +40,15 @@ pub fn vertical_advance_px(px: f64) -> f64 {
     units(px) / UNITS_PER_PX
 }
 
+/// Each inline shape advances the print cursor by the complete printer
+/// dots in its line box, including the effect insets. A fractional dot
+/// cannot carry over to an adjacent drawing. Keep the frame itself intact.
+pub fn inline_shape_advance_px(width_px: f64) -> f64 {
+    const EMUS_PER_DOT: f64 = 914_400.0 / 600.0;
+    let emus = (width_px * 9525.0).round();
+    (emus / EMUS_PER_DOT).floor() / DOTS_PER_PX
+}
+
 // Imported indents are f32 points. At 512pt and above the f32 error alone
 // can turn a .9pt indent into the next half of a document unit.
 fn position_units(px: f64) -> f64 {
@@ -1051,6 +1060,14 @@ fn place_glyphs(mut advances: &[Advance], mut anchor: f64, mut emit: impl FnMut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_inline_shapes_discard_each_fractional_dot() {
+        let dots = |extra: f64| inline_shape_advance_px((304_800.0 + extra) / 9525.0) * DOTS_PER_PX;
+        assert_eq!(dots(1270.0), 200.0);
+        assert_eq!(dots(1524.0), 201.0);
+        assert_eq!(dots(1905.0) * 4.0, 804.0);
+    }
 
     #[test]
     fn word_ms_mincho_restarts_after_eleven_full_cells() {

@@ -1852,6 +1852,76 @@ def latin_cjk_fallback_cases():
                     yield f'm{mode}-{face}-{tag}-{source}', parts
 
 
+def _inline_shape(i, width, height, right, bottom, props):
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    return (f'<w:r><w:rPr>{props}</w:rPr><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}">'
+            '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+            f'<wp:extent cx="{width}" cy="{height}"/>'
+            f'<wp:effectExtent l="0" t="0" r="{right}" b="{bottom}"/>'
+            f'<wp:docPr id="{i}" name="Box {i}"/><wp:cNvGraphicFramePr/>'
+            f'{shape_graphic("shape")}</wp:inline></w:drawing></w:r>')
+
+
+_INLINE_SHAPE_SETTINGS = (
+    '<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+
+
+def inline_whitespace_cases():
+    for edge in (0, 9525):
+        for flow in ('body', 'header'):
+            for label, tail in [('alone',''), ('space',' '), ('wide','　'), ('latin','T'), ('cjk','甲')]:
+                for first in ('plain', 'break'):
+                    props = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/>'
+                             '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                    mark = f'<w:rPr>{props}</w:rPr>'
+                    body = ''
+                    for i, h in enumerate((371527, 609600, 227870), 1):
+                        lead = f'<w:r><w:rPr>{props}</w:rPr><w:cr/></w:r>' if first == 'break' else ''
+                        text = run(tail, props) if tail else ''
+                        body += para(lead + _inline_shape(i, 1219200, h, edge, edge, props) + text, mark)
+                        body += para(run('後続の文章', props), mark)
+                    content = lines(3, '次', mark)
+                    if flow == 'header':
+                        final = section(references=reference('header', 'rIdHeader'))
+                        parts = package(content, final, settings=_INLINE_SHAPE_SETTINGS, stories={'rIdHeader':('header',body)})
+                    else:
+                        parts = package(body + content, settings=_INLINE_SHAPE_SETTINGS)
+                    yield f'{flow}-{label}-{first}-e{edge}', parts
+
+
+def inline_dimension_cases():
+    # Sweep both sides of the half-twip boundary and the final EMU.
+    for face, family in [('times', 'Times New Roman'), ('ms', 'ＭＳ 明朝')]:
+        props = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{family}"/>'
+                 '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        mark = f'<w:rPr>{props}</w:rPr>'
+        text = run('Test' if face == 'times' else '文字', props)
+        for base in (280, 345):
+            for rem in (0, 1, 63, 125, 250, 317, 318, 350, 400, 507, 553, 634):
+                body = ''.join(
+                    para(_inline_shape(i, 1219200, base * 635 + rem, 0, 0, props), mark)
+                    + para(text, mark)
+                    for i in range(1, 19))
+                yield f'{face}-h{base}-r{rem}', package(body, settings=_INLINE_SHAPE_SETTINGS)
+
+
+def inline_repeated_width_cases():
+    props = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman"/>'
+             '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    mark = f'<w:rPr>{props}</w:rPr>'
+    for edge in (0, 300, 762, 1000, 1524, 2100):
+        for rem in (0, 635, 1270, 1905):
+            body = ''
+            for i in range(1, 5):
+                shapes = ''.join(_inline_shape(i * 5 + j, 304800 + rem, 280 * 635, edge, 0, props)
+                                 for j in range(i))
+                body += para(shapes + run('Side', props), mark)
+                body += para(run('Test', props), mark)
+            yield f'times-e{edge}-r{rem}', package(body, settings=_INLINE_SHAPE_SETTINGS)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -2097,6 +2167,9 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-inline-dots': ('print-inline-dots-', inline_repeated_width_cases),
+    'feature-print-inline-twips': ('print-inline-twips-', inline_dimension_cases),
+    'feature-print-inline-tail': ('print-inline-tail-', inline_whitespace_cases),
     'feature-print-latin-cjk-fallback': ('print-latin-cjk-fallback-', latin_cjk_fallback_cases),
     'feature-print-font-source': ('print-font-source-', cjk_font_source_cases),
     'feature-print-numbered-start': ('print-numbered-start-', first_numbered_run_cases),

@@ -4979,19 +4979,19 @@ impl WordDocument {
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
             let mut keeps_style_indent = false;
-            if jade_docx_reader::word_platform::word_layout_platform()
+            let numbering = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.numbering.as_ref());
+            if numbering.is_some_and(|n| n.id.as_deref() == Some("0")) {
+                // Explicitly cancelling numbering also cancels the style's
+                // left and first-line indent on both platforms. The paragraph's
+                // own indent and any style tab stops still apply.
+                style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
+            } else if jade_docx_reader::word_platform::word_layout_platform()
                 == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
             {
-                let numbering = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.numbering.as_ref());
-                if numbering.is_some_and(|numbering| numbering.id.as_deref() == Some("0")) {
-                    // Taking the numbering off a paragraph takes away the
-                    // style's left and first-line indent too, whether or not
-                    // the style numbers its paragraphs.
-                    style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
-                } else if let Some(numbering) = numbering {
+                if let Some(numbering) = numbering {
                     keeps_style_indent =
                         numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
                 } else if let Some((own, indent)) =
@@ -5757,14 +5757,15 @@ impl WordDocument {
     /// numbering at edit time, as a load resolves it. `direct_indent` is the
     /// paragraph's own `w:ind`. A numbered paragraph takes the level's
     /// left/hanging indent wherever its own leaves a group unset (the
-    /// style-filled values are dropped), and a paragraph that lost its
-    /// numbering takes the style's again. Word inherits per group: a direct
+    /// style-filled values are dropped). Removing the property restores
+    /// inheritance, but an explicit zero still suppresses it. Word inherits
+    /// per group: a direct
     /// `w:firstLine` alone kept the style's left indent in place of the
     /// level's, so the list drew at the style's indent until reopened.
     pub(crate) fn apply_numbering_indent_precedence(
         &mut self,
         paragraph_index: usize,
-        numbered: bool,
+        has_numbering_override: bool,
         direct_indent: Option<Indent>,
     ) {
         let style_indent = {
@@ -5794,7 +5795,7 @@ impl WordDocument {
             return;
         };
         let props = paragraph.properties.get_or_insert_with(Default::default);
-        let fallback = if numbered {
+        let fallback = if has_numbering_override {
             style_indent.as_ref().map(Self::right_indent_only)
         } else {
             style_indent
