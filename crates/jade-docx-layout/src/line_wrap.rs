@@ -1357,7 +1357,7 @@ impl ParagraphStyle {
 
     fn uses_legacy_windows_tab_stops(&self) -> bool {
         self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-            && matches!(self.east_asian_rules.compatibility_mode, Some(12 | 14))
+            && matches!(self.east_asian_rules.compatibility_mode, Some(11 | 12 | 14))
             && !self.bidi
             && self
                 .positional_tabs
@@ -2834,13 +2834,13 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                         measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
                     }))
     };
-    // Half-width katakana counts as half-width text in Word for Mac 16.114.
-    let mac_half_width_kana = mac
-        && matches!(
-            grapheme.as_bytes(),
-            [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
-        );
-    let full_grid_cell = script == ScriptCategory::EastAsia && !mac_half_width_kana
+    // With balanced widths both Word platforms give half-width katakana
+    // and their spacing voicing marks half the grid adjustment.
+    let half_width_kana = matches!(
+        grapheme.as_bytes(),
+        [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
+    );
+    let full_grid_cell = script == ScriptCategory::EastAsia && !half_width_kana
         || (observed_unicode_width.is_some() && grapheme == "…")
         || mac_full_width_symbol();
     let glyph_width = if measured_width_is_oracle {
@@ -10906,7 +10906,7 @@ pub fn resolve_indent_left_pt(indent: &Indent, bidi: bool, char_unit_pt: f64) ->
 }
 
 /// The physical left indent in hundredths of a character, when it is one. A
-/// character hanging makes it one in Word for Mac 16.118, zero without
+/// character hanging makes it one on both platforms, zero without
 /// `w:leftChars`: with 12pt text `w:left="600" w:hangingChars="100"` starts at
 /// the margin and hangs 12pt.
 fn character_left_indent(indent: &Indent, bidi: bool) -> Option<i32> {
@@ -10915,10 +10915,11 @@ fn character_left_indent(indent: &Indent, bidi: bool) -> Option<i32> {
         .physical_left_chars(bidi)
         .filter(nonzero)
         .or_else(|| {
-            (crate::line_metrics::word_layout_platform()
-                == crate::line_metrics::WordLayoutPlatform::Mac
-                && indent.hanging_chars.as_ref().is_some_and(nonzero))
-            .then_some(0)
+            indent
+                .hanging_chars
+                .as_ref()
+                .is_some_and(nonzero)
+                .then_some(0)
         })
 }
 
@@ -11969,7 +11970,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         == crate::line_metrics::WordLayoutPlatform::Windows
         && matches!(
             paragraph_style.east_asian_rules.compatibility_mode,
-            Some(12 | 14 | 15)
+            Some(11 | 12 | 14 | 15)
         )
         && !paragraph_style.bidi;
     let has_aligned_windows_tabs = windows_tabs
@@ -21361,6 +21362,9 @@ mod tests {
             (Some(202), Some(28.25), None, None, 21.21, 21.21),
             // point indents: the first line starts left - hanging
             (None, Some(28.25), None, Some(7.05), 21.2, 28.25),
+            // A hanging in characters cancels the physical left indent
+            // when there is no leftChars value.
+            (None, Some(30.0), Some(100), None, 0.0, 10.5),
         ];
         for (left_chars, left, hanging_chars, hanging, first_pt, continuation_pt) in cases {
             let indent = Indent {

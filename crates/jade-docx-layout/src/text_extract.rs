@@ -444,8 +444,8 @@ pub fn paragraph_indent_char_unit_pt_with_grid(
     base
 }
 
-/// The units of a paragraph's character indents. Word for Mac 16.118 counts
-/// the left and right indents in characters of the default paragraph style and
+/// Both Word platforms count the left and right indents in characters
+/// of the default paragraph style and
 /// the first line's in those of the paragraph's first text: with a 9pt Normal
 /// style and 10pt text, 100 units are 9pt and 10pt. The first line's character
 /// carries its tracking, twice under `w:balanceSingleByteDoubleByteWidth`,
@@ -458,9 +458,6 @@ pub fn paragraph_indent_char_unit(
     balance_single_byte_double_byte_width: bool,
 ) -> IndentCharUnit {
     let whole = paragraph_indent_char_unit_pt_with_grid(paragraph, styles, doc_grid, snap_to_grid);
-    if crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac {
-        return whole.into();
-    }
     let grid_pt = doc_grid
         .filter(|_| snap_to_grid && doc_grid_has_active_char_grid(doc_grid))
         .and_then(|grid| grid.char_space)

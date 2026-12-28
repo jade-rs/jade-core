@@ -84,6 +84,9 @@ def package(body, final_section=None, *, settings='<w:defaultTabStop w:val="720"
         overrides.append((key, kind))
         relationships.append((key, kind, key))
         parts[f'word/{key}.xml'] = f'<w:{tag} xmlns:w="{W}" xmlns:r="{R}">{content}</w:{tag}>'
+    if '<w:compat>' not in settings:
+        settings += ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                     'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
     parts.update({
         '[Content_Types].xml': (
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -106,9 +109,7 @@ def package(body, final_section=None, *, settings='<w:defaultTabStop w:val="720"
             '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
             '</w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
             f'<w:name w:val="Normal"/></w:style>{styles}</w:styles>'),
-        'word/settings.xml': (
-            f'<w:settings xmlns:w="{W}">{settings}<w:compat><w:compatSetting w:name="compatibilityMode" '
-            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>'),
+        'word/settings.xml': f'<w:settings xmlns:w="{W}">{settings}</w:settings>',
         'word/document.xml': (
             f'<w:document xmlns:w="{W}" xmlns:r="{R}"><w:body>{body}'
             f'{section() if final_section is None else final_section}</w:body></w:document>'),
@@ -512,6 +513,90 @@ def generated_label_cases():
             yield f'{kind}-{enabled}', package(body, settings=settings, numbering=numbering)
 
 
+def edge_tab_cases():
+    for mode in (11, 12, 15):
+        settings = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode"'
+                    f' w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for kind in ('decimal', 'right', 'center'):
+            for delta in (-1, 0, 1, 30, 150):
+                stop = f'<w:tab w:val="{kind}" w:pos="{9360 + delta}"/>'
+                props = f'<w:tabs>{stop}</w:tabs>'
+                tab = '<w:r><w:tab/></w:r>'
+                body = ''.join(para(run('Chapter') + tab + tail, props)
+                               for tail in (run('1'), run('12'), run('12.5'), field('PAGE')))
+                yield f'{mode}-{kind}-{delta + 1}', package(body, settings=settings)
+
+
+def arial_substitute_cases():
+    for face, key in (('Arial Unicode MS', 'missing'), ('Arial', 'arial'), ('ＭＳ 明朝', 'mincho')):
+        for size in (18, 21, 24, 28, 37):
+            for kind, content in (('latin', 'ABC'), ('mixed', '朝日 A 本'), ('cjk', '朝日本文')):
+                props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                body = para(run(content, props), mark) * 12
+                spaced = '<w:spacing w:line="480" w:lineRule="auto"/>'
+                body += para(run(content, props), spaced + mark) + para('End')
+                yield f'{key}-{size}-{kind}', package(body)
+
+
+def character_indent_cases():
+    for normal in (18, 21, 24):
+        for size in (18, 21, 24):
+            for balanced in (0, 1):
+                for tracking in (0, 10):
+                    settings = (f'<w:compat><w:balanceSingleByteDoubleByteWidth w:val="{balanced}"/>'
+                                '<w:useFELayout/><w:compatSetting w:name="compatibilityMode"'
+                                ' w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                    props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                             f'<w:spacing w:val="{tracking}"/><w:sz w:val="{size}"/>')
+                    rows = []
+                    for attrs in ('leftChars="300" w:left="1200"',
+                                  'leftChars="300" w:firstLineChars="100"',
+                                  'leftChars="300" w:hangingChars="100"',
+                                  'left="600" w:hangingChars="100"',
+                                  'hangingChars="100"', 'firstLineChars="100"'):
+                        rows.append(para(run('朝日', props) + '<w:r><w:br/></w:r>' + run('本文', props),
+                                         f'<w:ind w:{attrs}/><w:rPr>{props}</w:rPr>'))
+                    parts = package(''.join(rows), settings=settings)
+                    parts['word/styles.xml'] = parts['word/styles.xml'].replace(
+                        '<w:name w:val="Normal"/>',
+                        f'<w:name w:val="Normal"/><w:rPr><w:sz w:val="{normal}"/></w:rPr>')
+                    yield f'{normal}-{size}-{balanced}-{tracking}', parts
+
+
+def cjk_face_cases():
+    for family, slug in (('SimSun', 'simsun'), ('宋体', 'simsc'), ('ｺﾞｼｯｸ', 'gothic'),
+                         ('HG丸ｺﾞｼｯｸM-PRO', 'maru'), ('HGMaruGothicMPRO', 'hgmaru'),
+                         ('Meiryo', 'meiryo'), ('Meiryo UI', 'meiryoui'),
+                         ('メイリオ', 'meiryoja'), ('ＭＳ ゴシック', 'msgothic'),
+                         ('Microsoft YaHei', 'yahei'), ('Arial Unicode MS', 'arialuni'),
+                         ('MS-Mincho', 'msmincho'), ('Mincho', 'mincho')):
+        for size in (18, 21, 24, 32):
+            props = (f'<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="{family}"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            mark = f'<w:rPr>{props}</w:rPr>'
+            body = para(run('朝日日本', props), mark) * 12 + para('End')
+            yield f'{slug}-{size}', package(body)
+
+
+def halfwidth_kana_cases():
+    for size in (18, 21, 24):
+        for space in (-4096, 0, 8192):
+            for balanced in (0, 1):
+                settings = (f'<w:compat><w:balanceSingleByteDoubleByteWidth w:val="{balanced}"/>'
+                            '<w:useFELayout/><w:compatSetting w:name="compatibilityMode"'
+                            ' w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                         f'<w:sz w:val="{size}"/><w:lang w:val="ja-JP"/>')
+                mark = f'<w:rPr>{props}</w:rPr>'
+                body = ''.join(para(run(text, props), mark) for text in (
+                    'ｶﾀｶﾅﾀｲﾄﾙ', 'ﾊﾟﾋﾟﾌﾟﾍﾟﾎﾟ', 'ｶﾞｷﾞｸﾞｹﾞｺﾞ', '半角ｶﾞｲﾄﾞと全角ガイド',
+                ))
+                grid = f'<w:docGrid w:type="linesAndChars" w:linePitch="360" w:charSpace="{space}"/>'
+                yield f'{size}-{space + 4096}-{balanced}', package(body, section(grid), settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -757,6 +842,11 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-halfwidth-kana': ('halfwidth-kana-', halfwidth_kana_cases),
+    'feature-cjk-face': ('cjk-face-', cjk_face_cases),
+    'feature-character-indent': ('character-indent-', character_indent_cases),
+    'feature-arial-substitute': ('arial-substitute-', arial_substitute_cases),
+    'feature-edge-tab': ('edge-tab-', edge_tab_cases),
     'feature-generated-label': ('generated-label-', generated_label_cases),
     'feature-substitute-font': ('substitute-font-', substitute_font_cases),
     'feature-balanced-number': ('balanced-number-', balanced_number_cases),

@@ -995,7 +995,8 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
             && east_candidate.is_some_and(|family| {
                 windows_latin_east_asia_fallback_face(family)
                     || windows_ms_font_alias_for_east_asia(family)
-                    || (family.trim().eq_ignore_ascii_case("Times New Roman")
+                    || ((family.trim().eq_ignore_ascii_case("Times New Roman")
+                        || family.trim().eq_ignore_ascii_case("Arial Unicode MS"))
                         && fonts_ref
                             .and_then(|fonts| fonts.preferred_east_asia())
                             .is_some()

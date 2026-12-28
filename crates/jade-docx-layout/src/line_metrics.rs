@@ -4285,14 +4285,11 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         {
             Some((880.0, 120.0, 1000.0))
         }
-        // The hhea boxes of the faces embedded in Word for Mac 16.118 PDFs.
-        "メイリオ" | "Meiryo" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((2171.0, 901.0, 2048.0))
-        }
-        "Meiryo UI" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((2171.0, 430.0, 2048.0))
-        }
-        "微软雅黑" | "Microsoft YaHei" if word_layout_platform() == WordLayoutPlatform::Mac => {
+        // The embedded hhea boxes and line advances agree on both platforms.
+        "メイリオ" | "Meiryo" => Some((2171.0, 901.0, 2048.0)),
+        "Meiryo UI" => Some((2171.0, 430.0, 2048.0)),
+        "Microsoft YaHei" => Some((2167.0, 536.0, 2048.0)),
+        "微软雅黑" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((2167.0, 536.0, 2048.0))
         }
         "Osaka" if word_layout_platform() == WordLayoutPlatform::Mac => Some((256.0, 64.0, 256.0)),
@@ -4300,16 +4297,18 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
             Some((879.0, 145.0, 1024.0))
         }
         // SimSun's 36-unit line gap is left out, like Yu Mincho's.
-        "宋体" | "SimSun" | "新宋体" | "NSimSun" | "HGP明朝E" | "HGPMinchoE"
+        "宋体" | "SimSun" | "HG丸ｺﾞｼｯｸM-PRO" | "HGMaruGothicMPRO" => {
+            Some((220.0, 36.0, 256.0))
+        }
+        "ｺﾞｼｯｸ" if word_layout_platform() == WordLayoutPlatform::Windows => {
+            Some((220.0, 36.0, 256.0))
+        }
+        "新宋体" | "NSimSun" | "HGP明朝E" | "HGPMinchoE"
         | "HGP創英角ｺﾞｼｯｸUB" | "HGPSoeiKakugothicUB"
             if word_layout_platform() == WordLayoutPlatform::Mac =>
         {
             Some((220.0, 36.0, 256.0))
         }
-        // Source-matched HG Maru subsets in the unchanged Word Mac math PDF:
-        // hhea 220/-36, 256 units/em, no line gap.
-        "HG丸ｺﾞｼｯｸM-PRO" | "HGMaruGothicMPRO"
-            if word_layout_platform() == WordLayoutPlatform::Mac => Some((220.0, 36.0, 256.0)),
         // Windows Word 16.0.19127 sizes the Yu faces by their OS/2 usWin box:
         // 10.5/12/20pt Yu Mincho probes, with and without useFELayout, give
         // 1.673em single spacing and 1.188em ascent, and Yu Gothic lines at
@@ -4501,6 +4500,11 @@ fn word_latin_font_vertical_units(
             Some((1946.0, 455.0))
         }
         "Arial" => Some((1854.0 + external_leading(67.0), 434.0)),
+        // Word 16.0.19127 uses Arial for Latin text when Arial Unicode MS
+        // is missing. Japanese text resolves separately to MS Mincho.
+        "Arial Unicode MS" if word_layout_platform() == WordLayoutPlatform::Windows => {
+            Some((1854.0 + external_leading(67.0), 434.0))
+        }
         // Word for Mac includes Geeza Pro's 300 units of hhea leading in
         // the ascent. Normalize the 2212-unit em to the table's 2048 units.
         "Geeza Pro" if word_layout_platform() == WordLayoutPlatform::Mac => {
@@ -9183,22 +9187,22 @@ mod tests {
 
     #[test]
     fn hg_maru_gothic_uses_the_requested_word_face_vertical_metrics() {
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        for family in ["HG丸ｺﾞｼｯｸM-PRO", "HGMaruGothicMPRO"] {
-            assert_eq!(
-                word_east_asian_font_vertical_units(family),
-                Some((220.0, 36.0, 256.0))
-            );
-            let descriptor = format!("12.00pt '{family}', sans-serif");
-            let (ascent, descent) =
-                word_font_vertical_metrics_px(&descriptor).expect("HG Maru font metrics");
-            // The existing Word rule adds round(256 * 0.15) = 38 font
-            // units on each side of the glyph box.
-            assert!((ascent * 0.75 - 12.09375).abs() < 0.0001);
-            assert!((descent * 0.75 - 3.46875).abs() < 0.0001);
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for family in ["HG丸ｺﾞｼｯｸM-PRO", "HGMaruGothicMPRO"] {
+                assert_eq!(
+                    word_east_asian_font_vertical_units(family),
+                    Some((220.0, 36.0, 256.0))
+                );
+                let descriptor = format!("12.00pt '{family}', sans-serif");
+                let (ascent, descent) =
+                    word_font_vertical_metrics_px(&descriptor).expect("HG Maru font metrics");
+                // The existing Word rule adds round(256 * 0.15) = 38 font
+                // units on each side of the glyph box.
+                assert!((ascent * 0.75 - 12.09375).abs() < 0.0001);
+                assert!((descent * 0.75 - 3.46875).abs() < 0.0001);
+            }
         }
-        set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert_eq!(word_east_asian_font_vertical_units("HG丸ｺﾞｼｯｸM-PRO"), None);
     }
 
     #[test]
