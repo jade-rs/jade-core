@@ -51,3 +51,66 @@ fn a_row_laid_out_again_keeps_the_sheets_ignored_errors() {
         layout_workbook_sheet(&workbook, 0, &options).unwrap()
     );
 }
+
+/// Every sheet of the fixtures, one cell at a time: what is laid out by row is
+/// what a full layout gives, tables and rules on a cell's own value included.
+#[test]
+fn laying_out_a_row_gives_the_whole_layout_with_tables_and_value_rules() {
+    let options = LayoutOptions::default();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let (mut tables, mut rules) = (0, 0);
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+    ] {
+        let bytes = std::fs::read(format!("{directory}/{name}")).unwrap();
+        let mut workbook = read_xlsx(&bytes).unwrap();
+        for index in 0..workbook.sheets.len() {
+            // Rules that look past their cell need the whole sheet.
+            workbook.sheets[index]
+                .conditional_formats
+                .iter_mut()
+                .for_each(|format| {
+                    format.rules.retain(|rule| {
+                        rule.visual.is_none()
+                            && !jade_xlsx_layout::conditional_format::is_formula_rule(rule)
+                            && !matches!(
+                                rule.rule_type.as_str(),
+                                "top10" | "aboveAverage" | "duplicateValues" | "uniqueValues"
+                            )
+                    })
+                });
+            for at in 0..workbook.sheets[index].rows.len().min(14) {
+                for value in [
+                    CellValue::Number(-3.0),
+                    CellValue::Number(1e6),
+                    CellValue::Text("done".into()),
+                    CellValue::Empty,
+                    CellValue::Error("#N/A".into()),
+                ] {
+                    let mut layout = layout_workbook_sheet(&workbook, index, &options).unwrap();
+                    let sheet = &mut workbook.sheets[index];
+                    for cell in &mut sheet.rows[at].cells {
+                        cell.value = value.clone();
+                    }
+                    let row = sheet.rows[at].index;
+                    let with_table = !sheet.tables.is_empty();
+                    let with_rule = sheet
+                        .conditional_formats
+                        .iter()
+                        .any(|format| !format.rules.is_empty());
+                    if relayout_rows(&mut layout, &workbook, index, &options, &[row].into()) {
+                        assert!(
+                            layout == layout_workbook_sheet(&workbook, index, &options).unwrap(),
+                            "{name} sheet {index} row {row} {value:?}"
+                        );
+                        tables += usize::from(with_table);
+                        rules += usize::from(with_rule);
+                    }
+                }
+            }
+        }
+    }
+    assert!(tables > 0 && rules > 0, "tables {tables}, rules {rules}");
+}
