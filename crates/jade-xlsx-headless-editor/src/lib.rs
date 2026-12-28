@@ -309,6 +309,8 @@ struct TypedReversal {
     formulas: Vec<(usize, CellRef, CellValue)>,
     full_calculation_on_load: bool,
     calculation: (jade_xlsx_reader::CalculationMode, bool),
+    /// The style table before the write, when the write was a format change.
+    styles: Option<jade_xlsx_reader::StyleTable>,
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +351,9 @@ impl TypedReversal {
     fn apply(&self, workbook: &mut Workbook) {
         self.apply_to(&mut workbook.sheets);
         workbook.full_calculation_on_load = self.full_calculation_on_load;
+        if let Some(styles) = &self.styles {
+            workbook.styles = styles.clone();
+        }
     }
 
     /// The sheets' cells put back, whether they hold every row or only the
@@ -1796,6 +1801,14 @@ impl HeadlessWorkbook {
         {
             return Ok(());
         }
+        if !charts
+            && parts.is_empty()
+            && base.is_none()
+            && blocked.is_empty()
+            && self.write_formats(&sheets, styles.as_ref())?
+        {
+            return Ok(());
+        }
         let mut written = jade_xlsx_writer::write_xlsx_with_parts(
             base.unwrap_or(&self.source),
             styles
@@ -1898,6 +1911,113 @@ impl HeadlessWorkbook {
         Ok(())
     }
 
+    /// Cells given another format and nothing else: the model takes the
+    /// indices and the grown style table in place, and since no value moves,
+    /// nothing is recalculated. `false`, with nothing written, when the edits
+    /// do more than that or something in the workbook reads formats.
+    fn write_formats(
+        &mut self,
+        sheets: &[SheetEdits],
+        styles: Option<&(String, String)>,
+    ) -> Result<bool> {
+        let formats_only = !sheets.is_empty()
+            && sheets.iter().all(|edits| {
+                edits.cells.iter().all(|edit| {
+                    matches!(edit.value, NewValue::Unchanged) && edit.style_index.is_some()
+                })
+            });
+        // `CELL` reports formats, and a pending calculation is done by any edit.
+        if !formats_only
+            || self.workbook.full_calculation_on_load
+            || self
+                .workbook
+                .sheets
+                .iter()
+                .flat_map(|sheet| &sheet.rows)
+                .flat_map(|row| &row.cells)
+                .filter_map(|cell| cell.formula.as_deref())
+                .any(|formula| formula.to_ascii_uppercase().contains("CELL("))
+        {
+            return Ok(false);
+        }
+        let grown = match styles {
+            Some((_, xml)) => {
+                let grown = jade_xlsx_reader::read_changed_styles(xml, &self.workbook.styles)?;
+                if !styles_only_grew(&self.workbook.styles, &grown) {
+                    return Ok(false);
+                }
+                Some(grown)
+            }
+            None => None,
+        };
+        let mut targets = Vec::with_capacity(sheets.len());
+        for edits in sheets {
+            let Some(index) = self
+                .workbook
+                .sheets
+                .iter()
+                .position(|sheet| sheet.part_name == edits.part_name)
+            else {
+                return Ok(false);
+            };
+            targets.push((index, edits));
+        }
+        let (written, fast) = jade_opc::with_fast_compression(|| {
+            jade_xlsx_writer::write_xlsx_with_parts(
+                &self.source,
+                styles.map(|(name, xml)| (name.as_str(), xml.as_str())),
+                sheets,
+                &[],
+            )
+        });
+        let written = written?;
+        let print = jade_opc::package_fingerprint(&self.source)?;
+        let after = jade_opc::package_fingerprint(&written)?;
+        self.fast_entries
+            .extend(jade_opc::entry_fingerprints(&written, &fast)?);
+        let mut reversal = TypedReversal {
+            after: after.clone(),
+            cells: Vec::new(),
+            formulas: Vec::new(),
+            full_calculation_on_load: self.workbook.full_calculation_on_load,
+            calculation: (
+                self.workbook.calculation_mode,
+                self.workbook.calculate_on_save,
+            ),
+            styles: None,
+        };
+        let mut cells = Vec::new();
+        for (index, edits) in targets {
+            let sheet = &mut self.workbook.sheets[index];
+            for edit in &edits.cells {
+                reversal
+                    .cells
+                    .push(TypedCell::of(sheet, index, edit.reference));
+                cells.push((index, edit.reference));
+                put_style(sheet, edit.reference, edit.style_index);
+            }
+        }
+        if let Some(grown) = grown {
+            reversal.styles = Some(std::mem::replace(&mut self.workbook.styles, grown));
+        }
+        debug_assert_eq!(
+            Some(&self.workbook),
+            jade_xlsx_reader::read_xlsx(&written).ok().as_ref(),
+            "formats taken in place read as the written package does"
+        );
+        self.typed_changes = Some(TypedChanges {
+            before: print,
+            after,
+            cells,
+        });
+        let before = std::mem::replace(&mut self.source, written);
+        self.remember(before);
+        if let Some(snapshot) = self.history.last_mut().and_then(std::sync::Arc::get_mut) {
+            snapshot.typed = Some(reversal);
+        }
+        Ok(true)
+    }
+
     /// Plain typed values (see [`Self::write_edits_with_base`]) and the
     /// recalculation they set off as one write: the values go into the
     /// model, the model is recalculated, and the edited sheets are patched
@@ -1928,6 +2048,7 @@ impl HeadlessWorkbook {
                 self.workbook.calculation_mode,
                 self.workbook.calculate_on_save,
             ),
+            styles: None,
         };
         for edits in sheets {
             if let Some(index) = self
@@ -4155,6 +4276,22 @@ fn plain_value(value: &NewValue) -> Option<CellValue> {
 /// part: the cell (and its row) made when missing, its style kept unless
 /// `style` names one, and the runs and reading of the text it replaces gone.
 fn put_value(sheet: &mut Sheet, at: CellRef, value: CellValue, style: Option<u32>) {
+    let cell = cell_entry(sheet, at);
+    cell.value = value;
+    cell.style_index = style.or(cell.style_index);
+    cell.formula = None;
+    sheet.rich_text.remove(&at);
+    sheet.phonetic_readings.remove(&at);
+}
+
+/// Gives a cell a format, content untouched; an absent cell becomes an empty
+/// one, as the writer leaves it.
+fn put_style(sheet: &mut Sheet, at: CellRef, style: Option<u32>) {
+    cell_entry(sheet, at).style_index = style;
+}
+
+/// The cell at `at`, made empty, with its row, when the sheet has none.
+fn cell_entry(sheet: &mut Sheet, at: CellRef) -> &mut Cell {
     let row = match sheet.rows.binary_search_by_key(&at.row, |row| row.index) {
         Ok(row) => row,
         Err(position) => {
@@ -4174,25 +4311,22 @@ fn put_value(sheet: &mut Sheet, at: CellRef, value: CellValue, style: Option<u32
         }
     };
     let cells = &mut sheet.rows[row].cells;
-    match cells.binary_search_by_key(&at.column, |cell| cell.reference.column) {
-        Ok(found) => {
-            let cell = &mut cells[found];
-            cell.value = value;
-            cell.style_index = style.or(cell.style_index);
-            cell.formula = None;
+    let position = match cells.binary_search_by_key(&at.column, |cell| cell.reference.column) {
+        Ok(found) => found,
+        Err(position) => {
+            cells.insert(
+                position,
+                Cell {
+                    reference: at,
+                    value: CellValue::Empty,
+                    style_index: None,
+                    formula: None,
+                },
+            );
+            position
         }
-        Err(position) => cells.insert(
-            position,
-            Cell {
-                reference: at,
-                value,
-                style_index: style,
-                formula: None,
-            },
-        ),
-    }
-    sheet.rich_text.remove(&at);
-    sheet.phonetic_readings.remove(&at);
+    };
+    &mut cells[position]
 }
 
 /// The model's value for a cached value the writer stores.

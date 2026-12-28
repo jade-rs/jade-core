@@ -81,6 +81,7 @@ pub use model::{
     TableColumn, TableStyleDefinition, TableStyleElement, VerticalAlignment, Workbook, EMU_PER_PX,
 };
 pub use sheet::{translate_formula, transpose_formula};
+pub use styles::read_changed_styles;
 pub use workbook_part::{SheetEntry, WorkbookPart};
 
 /// The relationship type of the package's main part, whose last segment is all

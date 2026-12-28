@@ -392,6 +392,101 @@ pub fn to_display_formula(formula: &str) -> String {
         .collect()
 }
 
+/// `formula` — as typed, without its `=` — as Excel enters it, or `None` when
+/// Excel refuses it: [`closed_formula`], with the arguments its functions
+/// take. Stored as typed, a refused formula makes Excel repair the file by
+/// dropping it.
+pub fn entered_formula(formula: &str) -> Option<String> {
+    closed_formula(formula).filter(|entered| !wrong_argument_count(entered))
+}
+
+/// `formula` with the parentheses left open at its end closed, or `None` when
+/// it cannot be read as one at all: `1+`, `SUM(A1;B1)`, an unended string.
+/// Only what is surely wrong is refused.
+pub fn closed_formula(formula: &str) -> Option<String> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Last {
+        /// The start, an opening or a separator: an operand may follow.
+        Open,
+        /// A sign or operator: an operand has to follow.
+        Operator,
+        Operand,
+        Callee,
+    }
+    let ended =
+        |text: &str, quote: char| text.chars().count() > 1 && text.matches(quote).count() % 2 == 0;
+    let mut last = Last::Open;
+    let mut open = Vec::new();
+    let mut previous = "";
+    for piece in pieces(formula) {
+        let text = match piece {
+            Piece::Identifier(name) => {
+                last = Last::Callee;
+                previous = name;
+                continue;
+            }
+            Piece::Other(text) => text,
+        };
+        if text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        last = match text.chars().next()? {
+            '(' => {
+                open.push(('(', last == Last::Callee || previous == ")"));
+                Last::Open
+            }
+            '{' => {
+                open.push(('{', false));
+                Last::Open
+            }
+            closing @ (')' | '}') => {
+                let (opening, call) = open.pop()?;
+                if (opening == '(') != (closing == ')')
+                    || last == Last::Operator
+                    || (last == Last::Open && !call)
+                {
+                    return None;
+                }
+                Last::Operand
+            }
+            separator @ (',' | ';') => {
+                if last == Last::Operator
+                    || (separator == ';' && !matches!(open.last(), Some(('{', _))))
+                {
+                    return None;
+                }
+                Last::Open
+            }
+            '+' | '-' => Last::Operator,
+            // The second half of `<=`, `>=` and `<>`.
+            '=' | '>' if matches!((previous, text), ("<", _) | (">", "=")) => Last::Operator,
+            '*' | '/' | '^' | '&' | '=' | '<' | '>' | ':' => {
+                if matches!(last, Last::Open | Last::Operator) {
+                    return None;
+                }
+                Last::Operator
+            }
+            '"' if !ended(text, '"') => return None,
+            '\'' if !ended(text, '\'') => return None,
+            '[' if !text.ends_with(']') => return None,
+            _ => Last::Operand,
+        };
+        previous = text;
+    }
+    if last == Last::Operator || open.iter().any(|(opening, _)| *opening == '{') {
+        return None;
+    }
+    let mut entered = formula.to_string();
+    for (_, call) in open.iter().rev() {
+        if last == Last::Open && !call {
+            return None;
+        }
+        last = Last::Operand;
+        entered.push(')');
+    }
+    (last != Last::Open).then_some(entered)
+}
+
 /// Whether `formula` — as typed, without its `=` — gives a function more or
 /// fewer arguments than it takes, which Excel refuses as it is entered. The
 /// engine evaluates the formula on its own and says so; a formula it cannot
