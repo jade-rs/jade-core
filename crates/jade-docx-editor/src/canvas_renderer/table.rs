@@ -2824,9 +2824,10 @@ struct TableLineWrapContext<'a, P: Painter> {
     context: &'a P,
     arabic_cluster_measurer: Option<crate::render_host::ArabicClusterMeasurer>,
     substitute_line_box_measurer: Option<crate::render_host::SubstituteLineBoxMeasurer>,
-    /// Measures as body text is measured. The painter's own widths leave out
-    /// pair kerning.
+    /// Use the body measurer for both autofit and wrapping. Summing the
+    /// painter's scalar widths loses pair positioning before justification.
     text_width_measurer: Option<crate::render_host::TextWidthMeasurer>,
+    windows_cell_metrics: bool,
     style: Rc<ResolvedRunStyle>,
     cache: Rc<RefCell<TextMeasureCache>>,
 
@@ -2865,6 +2866,8 @@ impl<'a, P: Painter> TableLineWrapContext<'a, P> {
             arabic_cluster_measurer: None,
             substitute_line_box_measurer: None,
             text_width_measurer: None,
+            windows_cell_metrics: jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows,
             style: default_table_run_style(),
             cache,
             trailing_overhang_cache,
@@ -3093,6 +3096,11 @@ where
         if let Some(width) = self
             .text_width_measurer
             .as_ref()
+            // The Windows cell grid uses the painter's isolated widths.
+            // Ask the body shaper only for the pair that supplies the
+            // Western kerning adjustment. In particular, do not replace
+            // the hinted advances of proportional Japanese text.
+            .filter(|_| !self.windows_cell_metrics || text.len() == 2 && text.is_ascii())
             .and_then(|measure| measure(text, font_descriptor))
         {
             return Ok(width);
@@ -3660,7 +3668,7 @@ where
         }
         context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
         context.substitute_line_box_measurer = self.host.substitute_line_box_measurer();
-        context.text_width_measurer = self.table_text_width_measurer();
+        context.text_width_measurer = self.host.text_width_measurer();
         context.math = Some(TableMathContext {
             family: Rc::clone(&self.math_family),
             settings: self.math_settings,
@@ -3840,7 +3848,7 @@ where
         }
         table_wrap_context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
         table_wrap_context.substitute_line_box_measurer = self.host.substitute_line_box_measurer();
-        table_wrap_context.text_width_measurer = self.table_text_width_measurer();
+        table_wrap_context.text_width_measurer = self.host.text_width_measurer();
         if self.table_autofit_cache_enabled {
             table_wrap_context.wrap_cache = Some(Rc::clone(&self.paragraph_wrap_cache));
         }
@@ -12175,14 +12183,6 @@ where
         self.promote_page_to_dirty_for_current_render(self.current_page_number)?;
         self.column_index = 0;
         Ok(true)
-    }
-
-    /// Windows widths in cells were captured with the painter's own.
-    fn table_text_width_measurer(&self) -> Option<crate::render_host::TextWidthMeasurer> {
-        (jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
-            .then(|| self.host.text_width_measurer())
-            .flatten()
     }
 
     /// Applies the common drawing state (font, baseline, default border color) used by table
@@ -23188,6 +23188,13 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 _ => None,
                             };
                         if windows {
+                            // Match the body cursor. Word stores each line advance
+                            // on its 1/4096 pt grid before accumulating the next
+                            // line top, including inside a multi-line cell.
+                            cell_paragraph.line_height =
+                                jade_docx_layout::windows_print::vertical_advance_px(
+                                    cell_paragraph.line_height,
+                                );
                             let (grid_px, rules) =
                                 jade_docx_layout::windows_print::PrintSpacing::paragraph_grid(
                                     &paragraph_style,

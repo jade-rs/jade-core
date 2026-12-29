@@ -275,6 +275,7 @@ pub struct PrintSpacing {
     automatic_hyphen: bool,
     latin_east_asia: bool,
     word_spaces_only: bool,
+    omit_auto_after: bool,
 }
 
 /// Grid rules shared by every run in a paragraph. Table layout caches
@@ -334,6 +335,13 @@ impl PrintSpacing {
     /// An automatic line-end hyphen is part of the word's text matrix.
     pub fn automatic_hyphen(mut self) -> Self {
         self.automatic_hyphen = true;
+        self
+    }
+
+    /// A field may suppress an automatic space without suppressing
+    /// ordinary justification at the same boundary.
+    pub fn without_auto_space_after(mut self) -> Self {
+        self.omit_auto_after = true;
         self
     }
 
@@ -1621,6 +1629,7 @@ impl PrintPage {
                 script_boundary: script_change,
                 legacy_kern,
                 auto_space: mixed_cells
+                    && !spacing.omit_auto_after
                     // Balanced digit runs can be flush with the adjacent
                     // ideographs. Only expand actual inter-script spaces.
                     && (!balanced_numbers || delta > 1e-5)

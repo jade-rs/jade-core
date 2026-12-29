@@ -16846,7 +16846,13 @@ fn windows_squeeze_admits(
     // in the first digit. Count expansion gaps only on that shorter line.
     let word = !break_before_forbidden
         && trailing_whitespace == 0
-        && !style.windows_character_wrap()
+        // With character wrapping Word 2010 still admits the first
+        // letter after a Japanese cell by taking up to half an em.
+        // Later letters may each start a line on their own.
+        && (!style.windows_character_wrap()
+            || is_before_word_2013_layout(style)
+                && clusters.last().is_some_and(|c| is_non_whitespace_east_asian_grapheme(&c.text)
+                    && c.text != candidate.text))
         && (candidate.text.len() == 1 && candidate.text.as_bytes()[0].is_ascii_alphanumeric()
             || matches!(candidate.text, "●" | "="));
     let mut preceding = 0.0;
@@ -17092,7 +17098,8 @@ fn compress_windows_punctuation_on_completed_line(
     line: &mut WrappedLine,
     style: &ParagraphStyle,
     available: f64,
-    natural: f64,
+    base_x: f64,
+    line_index: usize,
 ) {
     let start = squeeze_field_start(&line.clusters, &line.tab_stops);
     if !matches!(
@@ -17105,7 +17112,19 @@ fn compress_windows_punctuation_on_completed_line(
     {
         return;
     }
-    let overflow = natural - trailing_whitespace_width(&line.clusters) - available;
+    // A left stop fixes the field origin in nominal layout units. Do
+    // not charge this field for the difference between printer advances
+    // and nominal cells before the tab.
+    let field = &line.clusters[start..];
+    let available = if let Some(tab) = line.tab_stops.last().filter(|_| start != 0) {
+        let base = base_x + style.wrapped_line_column(line).x_shift;
+        let origin = style.line_base_x(base, line_index) + style.line_indent(line_index);
+        available - (tab.end_x - origin)
+    } else {
+        available
+    };
+    let natural: f64 = field.iter().map(|cluster| cluster.width).sum();
+    let overflow = natural - trailing_whitespace_width(field) - available;
     if !overflow.is_finite() || overflow <= WRAP_FIT_TOLERANCE_PX {
         return;
     }
@@ -18296,12 +18315,12 @@ fn compress_justified_word_spaces_to_available_width<
                 let available = paragraph_style
                     .available_width_for_wrapped_line(base, index, line)
                     .max(1.0);
-                let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
                 compress_windows_punctuation_on_completed_line(
                     line,
                     paragraph_style,
                     available,
-                    natural,
+                    base_x,
+                    index,
                 );
             }
             return Ok(());
@@ -18499,12 +18518,12 @@ fn compress_justified_word_spaces_to_available_width<
                 );
             }
         } else if overflow > f64::EPSILON && squeeze_windows_punctuation {
-            let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
             compress_windows_punctuation_on_completed_line(
                 line,
                 paragraph_style,
                 available,
-                natural,
+                base_x,
+                line_index,
             );
         }
     }
@@ -24753,10 +24772,12 @@ mod tests {
             let first = &lines[0];
             let field = after_last_tab(&first.clusters);
             assert_eq!(first.clusters.len() - field, 42);
-            let width: f64 = first.clusters[..field].iter().map(|c| c.width).sum();
-            assert!((width - 48.0).abs() < 0.01);
-            // The measured outline advances differ slightly from the nominal
-            // 14 px cell. The 41 unchanged letters determine the precise cut.
+            // The tab and the fit use nominal 210-twip cells. The clusters
+            // retain their printer advances, including after the tab.
+            let tab = &first.tab_stops[0];
+            assert_eq!(tab.start_x, if prefix.is_empty() { 0.0 } else { 28.0 });
+            assert_eq!(tab.end_x, 48.0);
+            assert_eq!(first.clusters[field - 1].width, tab.end_x - tab.start_x);
             let cell = first.clusters[field].width;
             let mark = first.clusters[field + 13].width;
             assert!(mark < cell);
@@ -41316,22 +41337,27 @@ mod tests {
     #[test]
     fn windows_weighs_the_break_before_a_number_when_squeezing_punctuation() {
         let text = format!("{}{}12春", "山、川冬春".repeat(6), "夏".repeat(10));
+        let font = "15.00pt 'MS Mincho', serif";
+        let mut ctx = TestContext::new(20.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let run = RunStyle {
+            properties: Some(Rc::new(RunProperties {
+                east_asia_language: Some(Rc::from("ja-JP")),
+                ..RunProperties::default()
+            })),
+            ..make_run(&text)
+        };
         let mut style = japanese_paragraph(|rules| {
             rules.character_spacing_control = Some("compressPunctuation".into());
             rules.compatibility_mode = Some(15);
+            rules.auto_space_dn = Some(false);
+            rules.auto_space_de = Some(false);
+            rules.balance_single_byte_double_byte_width = true;
         });
         style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
         style.alignment = "both".into();
-        let lines = wrap_text_into_lines(
-            &TestContext::new(10.0),
-            &text,
-            &[make_run(&text)],
-            0.0,
-            &style,
-            0,
-            500.0,
-        )
-        .expect("wrap");
+        let lines =
+            wrap_text_into_lines(&ctx, &text, &[run], 0.0, &style, 0, 1000.0).expect("wrap");
         let line = &lines[0].clusters;
         let fits = |overflow: f64, style: &ParagraphStyle| {
             windows_squeeze_admits(
@@ -41343,7 +41369,7 @@ mod tests {
                 style,
             )
         };
-        // Both digits have a 10px advance. At 13px of overflow,
+        // Both digits take half a cell. At 13px of overflow,
         // keeping just the first digit already exceeds the line width.
         assert!(fits(13.0, &style));
         assert!(!fits(19.0, &style));

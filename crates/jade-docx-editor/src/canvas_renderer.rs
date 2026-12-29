@@ -61540,6 +61540,7 @@ fn windows_print_glyphs<'a>(
                 || style.resolved.requested_latin_east_asia_face().is_some(),
         )
         .with_east_asian_hint(style.resolved.font_hint == Some(FontHint::EastAsia));
+    let fields = layout_start.filter(|_| !paragraph.unspaced_field_results.is_empty());
     steps.iter().enumerate().map(move |(i, s)| {
         let descriptor = style.resolved.descriptor_for_slot(s.font_slot);
         let starts_run = i == 0
@@ -61551,7 +61552,16 @@ fn windows_print_glyphs<'a>(
             offset_px: origin + s.x_offset,
             descriptor,
             starts_run,
-            spacing,
+            // In Word 97 layout the wrap pass has already removed the
+            // East Asian gap at and inside the field. A small positive
+            // justification share must not recreate a quarter-cell gap.
+            spacing: if fields
+                .is_some_and(|start| paragraph.omits_auto_space_at(start + s.text_end as usize))
+            {
+                spacing.without_auto_space_after()
+            } else {
+                spacing
+            },
         }
     })
 }
