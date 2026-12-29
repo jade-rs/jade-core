@@ -188,6 +188,14 @@ impl HeadlessWorkbook {
     }
     /// Sort complete records by one or more value columns in one history step.
     pub fn sort_range(&mut self, sheet_name: &str, request: &SortRequest) -> Result<SortSummary> {
+        self.packing_quickly(|book| book.sort_range_packed(sheet_name, request))
+    }
+
+    fn sort_range_packed(
+        &mut self,
+        sheet_name: &str,
+        request: &SortRequest,
+    ) -> Result<SortSummary> {
         let index = self.sheet_index(sheet_name)?;
         let canonical_name = self.workbook.sheets[index].name.clone();
         let sheet_name = canonical_name.as_str();

@@ -6,7 +6,7 @@ use crate::{
 use jade_opc::OpcPackage;
 use jade_xlsx_reader::{
     model::{MAX_COLUMN_COUNT, MAX_ROW_COUNT},
-    ArrayFormulaKind, Cell, CellRange, CellRef, CellValue, Sheet,
+    ArrayFormulaKind, Cell, CellRange, CellRef, CellValue, Sheet, Workbook,
 };
 use quick_xml::{events::Event, name::QName, Reader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +31,7 @@ struct Dimension {
 /// by intervening writes so clearing its source cannot discard newer content.
 pub fn paste_snapshot(
     original: &[u8],
+    book: &Workbook,
     snapshot: &[u8],
     request: &PasteRequest<'_>,
 ) -> Result<(Vec<u8>, CellRange)> {
@@ -39,15 +40,15 @@ pub fn paste_snapshot(
             "the cut was invalidated by a workbook edit; cut the cells again".into(),
         ));
     }
-    let source_book = jade_xlsx_reader::read_xlsx(snapshot)?;
     // Pasted straight after copying, both are the same package.
-    let edited;
-    let target_book = if original == snapshot {
-        &source_book
+    let copied;
+    let source_book = if original == snapshot {
+        book
     } else {
-        edited = jade_xlsx_reader::read_xlsx(original)?;
-        &edited
+        copied = jade_xlsx_reader::read_xlsx(snapshot)?;
+        &copied
     };
+    let target_book = book;
     let source = source_book
         .sheets
         .iter()
@@ -115,7 +116,7 @@ pub fn paste_snapshot(
     )?;
     crate::pivots::guard_values(target_book, &target.part_name, destination)?;
     if request.cut {
-        crate::pivots::guard_cut_source(&OpcPackage::open(snapshot)?, &source_book, source, range)?;
+        crate::pivots::guard_cut_source(&OpcPackage::open(snapshot)?, source_book, source, range)?;
     }
     let rows = width == MAX_COLUMN_COUNT;
     let columns = height == MAX_ROW_COUNT;
@@ -1054,6 +1055,13 @@ fn defaults_and_dimensions(
     row_dimensions: &BTreeMap<u32, Dimension>,
     column_dimensions: &BTreeMap<u32, Dimension>,
 ) -> Result<String> {
+    if rows.is_empty()
+        && columns.is_empty()
+        && row_dimensions.is_empty()
+        && column_dimensions.is_empty()
+    {
+        return Ok(xml.into());
+    }
     let cleared: BTreeSet<_> = rows
         .iter()
         .filter(|(_, style)| **style == u32::MAX)
@@ -1259,6 +1267,9 @@ fn rewrite_element(
 }
 
 fn patch_merges(xml: &str, merges: &[CellRange]) -> Result<String> {
+    if merges.is_empty() && !xml.contains("mergeCells") {
+        return Ok(xml.into());
+    }
     let mut reader = Reader::from_str(xml);
     let mut prefix = String::new();
     let mut existing = None;

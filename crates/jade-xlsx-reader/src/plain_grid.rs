@@ -29,6 +29,8 @@ pub(crate) struct Offsets {
     pub(crate) ends: Vec<usize>,
     pub(crate) rows: Vec<(usize, u32)>,
     pub(crate) cells: Vec<(usize, CellRef)>,
+    /// Where each of `cells` ends.
+    pub(crate) cell_ends: Vec<usize>,
 }
 
 /// What to take from a grid: its rows' text, or where its elements are.
@@ -44,18 +46,8 @@ const CLOSE: &str = "</sheetData>";
 pub(crate) const EMPTY: &str = "<sheetData></sheetData>";
 
 pub(crate) fn split(xml: &str, take: Take) -> Option<PlainGrid> {
-    let start = xml.find(OPEN)? + OPEN.len();
-    let end = xml.rfind(CLOSE)?;
-    let (head, grid, tail) = (xml.get(..start)?, xml.get(start..end)?, xml.get(end..)?);
-    // Markup that can hide a grid, or the end of one, from a text search.
-    for around in [&head[..start - OPEN.len()], &tail[CLOSE.len()..]] {
-        if ["sheetData", "<!--", "<![CDATA["]
-            .iter()
-            .any(|hidden| around.contains(hidden))
-        {
-            return None;
-        }
-    }
+    let std::ops::Range { start, end } = bounds(xml)?;
+    let (head, grid, tail) = (&xml[..start], &xml[start..end], &xml[end..]);
     // Rules declared above the grid reach into it.
     if head.contains("ProcessContent") {
         return None;
@@ -79,6 +71,74 @@ pub(crate) fn split(xml: &str, take: Take) -> Option<PlainGrid> {
         range: start..end,
         offsets: scan.offsets,
     })
+}
+
+/// Where the content of a sheet's only `<sheetData>` is, or what is between
+/// the first and the last when it has several.
+fn bounds(xml: &str) -> Option<std::ops::Range<usize>> {
+    let start = xml.find(OPEN)? + OPEN.len();
+    let end = xml.rfind(CLOSE)?;
+    let (head, tail) = (xml.get(..start)?, xml.get(start.max(end)..)?);
+    // Markup that can hide a grid, or the end of one, from a text search.
+    for around in [&head[..start - OPEN.len()], &tail[CLOSE.len()..]] {
+        if ["sheetData", "<!--", "<![CDATA["]
+            .iter()
+            .any(|hidden| around.contains(hidden))
+        {
+            return None;
+        }
+    }
+    (start <= end).then_some(start..end)
+}
+
+/// A well-formed sheet with its rows taken out, for work on what stands
+/// around them: nearly all of a large sheet is rows.
+pub struct WithoutRows {
+    pub text: String,
+    rows: std::ops::Range<usize>,
+}
+
+impl WithoutRows {
+    /// `None` when the rows cannot be told from the rest by their tags alone.
+    pub fn of(xml: &str) -> Option<Self> {
+        let rows = bounds(xml)?;
+        // A second grid would be taken for rows of the first.
+        if rows.is_empty() || xml[rows.clone()].contains("sheetData") {
+            return None;
+        }
+        Some(Self {
+            text: [&xml[..rows.start], &xml[rows.end..]].concat(),
+            rows,
+        })
+    }
+
+    /// Where in the sheet an element that starts at `at` in the text starts,
+    /// or an opening tag that ends there ends.
+    pub fn opening(&self, at: usize) -> usize {
+        at + if at > self.rows.start {
+            self.rows.len()
+        } else {
+            0
+        }
+    }
+
+    /// The same for the start or the end of a closing tag.
+    pub fn closing(&self, at: usize) -> usize {
+        at + if at >= self.rows.start {
+            self.rows.len()
+        } else {
+            0
+        }
+    }
+}
+
+/// One cell of a [`crate::cell_content::plain_cells`] grid: its place, and
+/// where its text is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellSpan {
+    pub at: CellRef,
+    pub start: usize,
+    pub end: usize,
 }
 
 struct Scan<'a> {
@@ -152,6 +212,9 @@ impl<'a> Scan<'a> {
             }
             if !cell.empty {
                 self.cell()?;
+            }
+            if self.take == Take::Offsets {
+                self.offsets.cell_ends.push(self.base + self.at);
             }
         }
     }
@@ -369,6 +432,34 @@ mod tests {
             worksheet_interpreted(&xml).unwrap()
         );
         assert!(offsets_agree(&xml));
+    }
+
+    #[test]
+    fn a_sheet_without_its_rows_still_says_where_things_are() {
+        let xml = sheet("<row r=\"1\"><c r=\"A1\"><v>1</v></c> <c r=\"B1\"/></row>");
+        let without = WithoutRows::of(&xml).unwrap();
+        assert!(without.text.contains(EMPTY));
+        for tag in ["<cols>", "<sheetData>", "<mergeCells>"] {
+            let at = without.text.find(tag).unwrap();
+            assert_eq!(without.opening(at), xml.find(tag).unwrap(), "{tag}");
+        }
+        let head = without.text.find(OPEN).unwrap() + OPEN.len();
+        assert_eq!(without.opening(head), xml.find(OPEN).unwrap() + OPEN.len());
+        assert_eq!(without.closing(head), xml.find(CLOSE).unwrap());
+        assert_eq!(without.closing(without.text.len()), xml.len());
+        let cells = crate::cell_content::plain_cells(&xml).unwrap().unwrap();
+        assert_eq!(
+            &xml[cells[0].start..cells[0].end],
+            "<c r=\"A1\"><v>1</v></c>"
+        );
+        assert_eq!(&xml[cells[1].start..cells[1].end], "<c r=\"B1\"/>");
+        for hidden in [
+            "<row r=\"1\"/></sheetData><sheetData><row r=\"2\"/>",
+            "<row r=\"1\"><!--</sheetData>--></row>",
+            "",
+        ] {
+            assert!(WithoutRows::of(&sheet(hidden)).is_none(), "{hidden}");
+        }
     }
 
     proptest! {

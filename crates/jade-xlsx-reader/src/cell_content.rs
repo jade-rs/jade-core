@@ -1,6 +1,6 @@
 //! The interpreted standard grid/string stream. The original package is never
 //! serialized from this view: preserving writers use the source tag locations.
-use crate::plain_grid::Take;
+use crate::plain_grid::{CellSpan, Take};
 use crate::{data_validations::MC_NAMESPACE, CellRef, Result};
 use quick_xml::{
     events::{BytesEnd, BytesStart, Event},
@@ -213,6 +213,23 @@ pub fn compatible_worksheet_source(xml: &str) -> Result<WorksheetSource> {
         return Ok(source);
     }
     compatible_source_interpreted(xml)
+}
+/// Every cell of a sheet that owns its grid outright and whose grid needs no
+/// interpretation, in order; `None` for any other sheet.
+pub fn plain_cells(xml: &str) -> Result<Option<Vec<CellSpan>>> {
+    let Some(plain) = crate::plain_grid::split(xml, Take::Offsets) else {
+        return Ok(None);
+    };
+    let source = worksheet_source_interpreted(&plain.around)?;
+    if !source.owns_start(plain.range.start - "<sheetData>".len()) {
+        return Ok(None);
+    }
+    let spans = plain.offsets.cells.iter().zip(&plain.offsets.cell_ends);
+    Ok(Some(
+        spans
+            .map(|(&(start, at), &end)| CellSpan { at, start, end })
+            .collect(),
+    ))
 }
 /// The offsets of a sheet whose grid needs no interpretation: those around
 /// the grid as interpreted, those in it as scanned.
