@@ -102,6 +102,75 @@ pub(crate) fn keep(name: &str, identity: Identity, compressed: Vec<u8>, contents
     });
 }
 
+/// Keeps the large parts among `parts` as what the entries of `package`, just
+/// deflated from them, inflate to: the next open of these bytes is an
+/// editor's, and would inflate them again.
+pub(crate) fn keep_written<'a>(package: &[u8], parts: impl Iterator<Item = (&'a str, &'a [u8])>) {
+    let Ok(mut written) = zip::ZipArchive::new(std::io::Cursor::new(package)) else {
+        return;
+    };
+    for (name, contents) in parts {
+        // A part this small never deflates to more than is worth keeping.
+        if (contents.len() as u64) < MIN_COMPRESSED {
+            continue;
+        }
+        let Some(index) = written.index_for_name(name) else {
+            continue;
+        };
+        let Ok(raw) = written.by_index_raw(index) else {
+            continue;
+        };
+        let Some(identity) = Identity::from_entry(&raw) else {
+            continue;
+        };
+        if identity.compressed_size < MIN_COMPRESSED {
+            continue;
+        }
+        let mut compressed = Vec::new();
+        if std::io::Read::read_to_end(&mut { raw }, &mut compressed).is_ok() {
+            keep(name, identity, compressed, contents);
+        }
+    }
+}
+
+/// The contents of the entry at `index` within the budgets: from what is
+/// kept, or inflated and then kept.
+pub(crate) fn part(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: usize,
+    limits: crate::PackageLoadLimits,
+    total: &mut u64,
+) -> crate::Result<Vec<u8>> {
+    let mut compressed = None;
+    {
+        let raw = archive.by_index_raw(index)?;
+        if let Some(identity) = Identity::from_entry(&raw).filter(|identity| {
+            identity.compressed_size >= MIN_COMPRESSED
+                && identity.compressed_size <= limits.max_part_bytes
+        }) {
+            let name = raw.name()?.into_owned();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(raw, identity.compressed_size),
+                &mut bytes,
+            )?;
+            if let Some(contents) = recall(&name, identity, &bytes) {
+                crate::package_limits::account(contents.len() as u64, limits, total)?;
+                return Ok(contents.to_vec());
+            }
+            compressed = Some((name, identity, bytes));
+        }
+    }
+    let entry = archive.by_index(index)?;
+    // Not `Vec::with_capacity(entry.size())`: that size comes from the
+    // archive and would let it pick our allocation.
+    let contents = crate::package_limits::read_part(entry, limits, total)?;
+    if let Some((name, identity, compressed)) = compressed {
+        keep(&name, identity, compressed, &contents);
+    }
+    Ok(contents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1826,6 +1826,132 @@ fn rows_only(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
     }
 }
 
+/// Brings `layout`, of sheet `index` of `old`, up to date with `new` by laying
+/// out only the rows that differ — what pasting into a part of a sheet, or
+/// taking that back, leaves to do. `false`, leaving `layout` alone, when
+/// something else differs too, or so many rows that laying the sheet out in
+/// full is as quick; the caller then does.
+pub fn relayout_changes(
+    layout: &mut SheetLayout,
+    old: &jade_xlsx_reader::Workbook,
+    new: &jade_xlsx_reader::Workbook,
+    index: usize,
+    options: &LayoutOptions,
+) -> bool {
+    let (Some(was), Some(is)) = (old.sheets.get(index), new.sheets.get(index)) else {
+        return false;
+    };
+    // The grid's extent is what is used, once that is past the least shown.
+    let same_extent = |old: u32, new: u32, least: u32| old.max(least) == new.max(least);
+    if !same_extent(
+        was.used_row_count(),
+        is.used_row_count(),
+        options.min_row_count,
+    ) || !same_extent(
+        was.used_column_count(),
+        is.used_column_count(),
+        options.min_column_count,
+    ) || old.date_system != new.date_system
+        || old.defined_names != new.defined_names
+        || old.pivots != new.pivots
+        || !styles_keep_their_meaning(&old.styles, &new.styles)
+        || was.comments != is.comments
+        || was.sparkline_groups != is.sparkline_groups
+    {
+        return false;
+    }
+    let Some(mut rows) = differing_rows(was, is, (is.rows.len() / 2).max(16)) else {
+        return false;
+    };
+    differing_keys(&was.rich_text, &is.rich_text, &mut rows);
+    differing_keys(&was.phonetic_readings, &is.phonetic_readings, &mut rows);
+    let none = std::collections::BTreeSet::new();
+    rows_only(was, &none) == rows_only(is, &none)
+        && relayout_rows(layout, new, index, options, &rows)
+}
+
+/// Whether every style index both tables have means the same in each: an edit
+/// adds to the tables and leaves what they held, and Undo takes that away.
+fn styles_keep_their_meaning(old: &StyleTable, new: &StyleTable) -> bool {
+    let StyleTable {
+        fonts,
+        fills,
+        borders,
+        cell_formats,
+        style_formats,
+        normal_style_index,
+        differential_styles,
+        number_formats,
+        theme_colors,
+        table_styles,
+        default_pivot_style,
+    } = old;
+    fn agree<T: PartialEq>(old: &[T], new: &[T]) -> bool {
+        old.iter().zip(new).all(|(old, new)| old == new)
+    }
+    agree(fonts, &new.fonts)
+        && agree(fills, &new.fills)
+        && agree(borders, &new.borders)
+        && agree(cell_formats, &new.cell_formats)
+        && new.style_formats == *style_formats
+        && new.normal_style_index == *normal_style_index
+        && new.differential_styles == *differential_styles
+        && number_formats
+            .iter()
+            .all(|(id, code)| new.number_formats.get(id).is_none_or(|new| new == code))
+        && new.theme_colors == *theme_colors
+        && new.table_styles == *table_styles
+        && new.default_pivot_style == *default_pivot_style
+}
+
+/// The rows whose cells differ; `None` when there are more than `most`, or
+/// when one also has another format of its own, which its blank cells show.
+fn differing_rows(
+    old: &Sheet,
+    new: &Sheet,
+    most: usize,
+) -> Option<std::collections::BTreeSet<u32>> {
+    let format = |row: Option<&jade_xlsx_reader::Row>| {
+        row.filter(|row| row.custom_format)
+            .and_then(|row| row.style_index)
+    };
+    let mut rows = std::collections::BTreeSet::new();
+    let (mut old, mut new) = (old.rows.iter().peekable(), new.rows.iter().peekable());
+    loop {
+        let at = match (old.peek(), new.peek()) {
+            (Some(was), Some(is)) => was.index.min(is.index),
+            (Some(row), None) | (None, Some(row)) => row.index,
+            (None, None) => return Some(rows),
+        };
+        let was = old.next_if(|row| row.index == at);
+        let is = new.next_if(|row| row.index == at);
+        if was != is {
+            rows.insert(at);
+            if rows.len() > most || format(was) != format(is) {
+                return None;
+            }
+        }
+    }
+}
+
+/// Adds the rows of the cells that map to something else in `new`.
+fn differing_keys<T: PartialEq>(
+    old: &BTreeMap<CellRef, T>,
+    new: &BTreeMap<CellRef, T>,
+    rows: &mut std::collections::BTreeSet<u32>,
+) {
+    if old == new {
+        return;
+    }
+    for (one, other) in [(old, new), (new, old)] {
+        rows.extend(
+            one.iter()
+                .filter(|(at, value)| other.get(at) != Some(value))
+                .map(|(at, _)| at.row),
+        );
+    }
+}
+
 /// Lays out again only `rows` of `layout`, after values changed in them and
 /// nothing else on the sheet did — what typing into a sheet does, a cell and
 /// the formulas reading it. The rows' cells are placed afresh, from a sheet

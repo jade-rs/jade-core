@@ -231,6 +231,9 @@ impl HeadlessError {
 
 pub type Result<T> = std::result::Result<T, HeadlessError>;
 
+/// What tells a written package from any other.
+pub type PackageFingerprint = Vec<jade_opc::EntryFingerprint>;
+
 /// How many cells one `range` call will materialise.
 ///
 /// A caller that asks for `A1:XFD1048576` means the used range, not seventeen
@@ -2409,6 +2412,21 @@ impl HeadlessWorkbook {
         let changes = self.typed_changes.take()?;
         (now.as_ref() == Some(&changes.after) && shown.as_ref() == Some(&changes.before))
             .then_some(changes.cells)
+    }
+
+    /// What tells the workbook as it is now from any other: a view laid out
+    /// from one with the same shows this one.
+    pub fn package_fingerprint(&self) -> Option<PackageFingerprint> {
+        jade_opc::package_fingerprint(&self.source).ok()
+    }
+
+    /// The workbook the last write or Undo replaced, when it is still at hand,
+    /// with its [`Self::package_fingerprint`]: a view of it can be brought up
+    /// to date from what differs.
+    pub fn replaced_workbook(&self) -> Option<(&PackageFingerprint, &Workbook)> {
+        self.displaced
+            .as_ref()
+            .map(|(package, workbook)| (package, workbook))
     }
 
     /// Rows hidden by hand under each sheet's filter, which SUBTOTAL skips.

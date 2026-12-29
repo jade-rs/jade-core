@@ -1,6 +1,8 @@
 //! Laying out only the rows typing changed gives what a full layout gives.
 
-use jade_xlsx_layout::{conditional_format, layout_workbook_sheet, relayout_rows, LayoutOptions};
+use jade_xlsx_layout::{
+    conditional_format, layout_workbook_sheet, relayout_changes, relayout_rows, LayoutOptions,
+};
 use jade_xlsx_reader::conditional_format::{ConditionalFormatting, ConditionalRule, RuleRanking};
 use jade_xlsx_reader::ignored_errors::IgnoredError;
 use jade_xlsx_reader::sparkline::{Sparkline, SparklineGroup};
@@ -152,4 +154,81 @@ fn laying_out_a_row_gives_the_whole_layout_whatever_reads_it() {
         }
     }
     assert_eq!(kept.len(), 7, "{kept:?}");
+}
+
+/// Edits of a few rows — values, formats, cells gone and rows gone — in
+/// sheets with everything a layout draws: what differs is found, and laying
+/// it out gives what a full layout gives, there and back.
+#[test]
+fn laying_out_what_differs_gives_the_whole_layout() {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let (mut updated, mut refused) = (0, 0);
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+        "visual-conditional-workbook.xlsx",
+        "charts-workbook.xlsx",
+        "objects-workbook.xlsx",
+        "pivot-style-compat.xlsx",
+    ] {
+        let bytes = std::fs::read(format!("{directory}/{name}")).unwrap();
+        let mut old = read_xlsx(&bytes).unwrap();
+        for (index, sheet) in old.sheets.iter_mut().enumerate() {
+            if name.starts_with("grid") {
+                read_across_rows(sheet, index);
+            }
+        }
+        for index in 0..old.sheets.len() {
+            let count = old.sheets[index].rows.len();
+            for (least, step) in [(0, 0), (100, 1), (100, 2), (0, 3), (100, 4), (100, 5)] {
+                let options = LayoutOptions {
+                    min_row_count: least,
+                    min_column_count: least / 4,
+                    ..Default::default()
+                };
+                let mut new = old.clone();
+                let styles = new.styles.cell_formats.len() as u32;
+                let format = new.styles.cell_formats.first().cloned();
+                new.styles.cell_formats.extend(format.map(|mut format| {
+                    format.alignment.wrap_text = true;
+                    format
+                }));
+                let sheet = &mut new.sheets[index];
+                for at in [count / 3, count / 2, count.saturating_sub(1)] {
+                    let Some(row) = sheet.rows.get_mut(at) else {
+                        continue;
+                    };
+                    match step {
+                        0 => row.cells.clear(),
+                        1 => row
+                            .cells
+                            .iter_mut()
+                            .for_each(|cell| cell.style_index = Some(styles)),
+                        2 => row.cells.iter_mut().for_each(|cell| {
+                            cell.value = CellValue::Text("A longer text than before".into())
+                        }),
+                        3 => drop(sheet.rows.remove(at)),
+                        4 => {
+                            row.custom_format = true;
+                            row.style_index = Some(styles);
+                        }
+                        _ => row.height_points = Some(77.0),
+                    }
+                }
+                let mut layout = layout_workbook_sheet(&old, index, &options).unwrap();
+                for (from, to) in [(&old, &new), (&new, &old)] {
+                    let full = layout_workbook_sheet(to, index, &options).unwrap();
+                    if relayout_changes(&mut layout, from, to, index, &options) {
+                        assert!(layout == full, "{name} sheet {index} edit {step}");
+                        updated += 1;
+                    } else {
+                        layout = full;
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(updated > 40 && refused > 20, "{updated} {refused}");
 }
