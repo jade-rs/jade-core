@@ -115,11 +115,17 @@ pub(super) fn children(xml: &str, root: &str) -> Result<(Node, Vec<Node>)> {
     ))
 }
 pub(crate) fn head_attribute(head: &str, key: &str, value: &str) -> Result<String> {
-    let mut reader = NsReader::from_str(head);
-    let element = match reader.read_event()? {
-        Event::Start(ref element) | Event::Empty(ref element) => element.clone().into_owned(),
-        _ => return Err(WriteError::AutoFilter("invalid XML head".into())),
-    };
+    // Read as a tag on its own: a sort asks this of every cell it moves, and
+    // a reader costs far more than the tag.
+    let content = head
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix("/>").or_else(|| rest.strip_suffix('>')))
+        .filter(|content| !content.starts_with(['/', '!', '?']))
+        .ok_or_else(|| WriteError::AutoFilter("invalid XML head".into()))?;
+    let name = content
+        .find([' ', '\t', '\r', '\n'])
+        .unwrap_or(content.len());
+    let element = quick_xml::events::BytesStart::from_content(content, name);
     let raw: &[u8] = element.as_ref();
     for attr in element.attributes() {
         let attr = attr?;

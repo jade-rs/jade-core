@@ -1391,6 +1391,12 @@ pub enum HeadlessCommand {
     },
     /// Applies or removes a first-letter drop cap on exact current-state body
     /// paragraph indices. `kind: null` removes it; Word's default is 3 lines.
+    ///
+    /// As in Word, the letter becomes a framed paragraph of its own before the
+    /// text it was taken from. Each drop cap added moves the paragraphs from
+    /// its text on one index up, and each one removed moves them back down.
+    /// Either of the two paragraphs addresses an existing drop cap, which is
+    /// changed rather than added to. Refused while changes are being tracked.
     SetDropCap {
         start_paragraph: usize,
         end_paragraph: usize,

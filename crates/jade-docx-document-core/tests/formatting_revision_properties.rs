@@ -349,7 +349,7 @@ fn edits() -> impl Strategy<Value = Vec<Edit>> {
     prop::collection::vec(
         (
             0usize..3,
-            0u8..30,
+            0u8..29,
             0u8..8,
             0usize..4,
             1usize..5,
@@ -443,9 +443,7 @@ impl Edit {
             28 => {
                 json!({"type": "set_paragraph_typography", "typography": {"kinsoku": self.value.is_multiple_of(2), "wordWrap": false, "overflowPunctuation": false, "topLinePunctuation": true, "autoSpaceDe": false, "autoSpaceDn": false}})
             }
-            _ => {
-                json!({"type": "set_drop_cap", "kind": if self.value.is_multiple_of(3) { None } else { Some(if self.value.is_multiple_of(2) { "drop" } else { "margin" }) }, "lines": 2 + self.value % 4})
-            }
+            _ => unreachable!("kind {}", self.kind),
         };
         command["start_paragraph"] = json!(self.paragraph);
         command["end_paragraph"] = json!(self.paragraph);
@@ -934,7 +932,7 @@ fn same_font_size_then_disjoint_bold_can_be_rejected() {
 
 #[test]
 fn formatting_commands_redo_keep_revision_identity() {
-    for kind in [5, 27, 28, 29] {
+    for kind in [5, 27, 28] {
         let mut word = fixture();
         track(&mut word);
         let original = snapshot(&reload(&word));
@@ -1071,10 +1069,7 @@ fn clearing_existing_special_indent_is_tracked_and_reversible() {
 
 #[test]
 fn every_paragraph_format_keeps_original_ppr_and_unrelated_mark_and_section() {
-    for kind in (0..18)
-        .chain([28, 29])
-        .filter(|kind| !(8..=10).contains(kind))
-    {
+    for kind in (0..18).chain([28]).filter(|kind| !(8..=10).contains(kind)) {
         let mut word = fixture();
         let original = snapshot(&word);
         track(&mut word);
@@ -1556,7 +1551,7 @@ proptest! {
 
     #[test]
     fn text_and_formatting_revisions_review_together(
-        paragraph in 0usize..3, before in 0u8..30, after in 0u8..30,
+        paragraph in 0usize..3, before in 0u8..29, after in 0u8..29,
         value in 0u8..8, insert in any::<bool>(), boundary in 0usize..5, roundtrip in any::<bool>()
     ) {
         let mut word = fixture();
@@ -1592,7 +1587,7 @@ proptest! {
 
     #[test]
     fn paragraph_breaks_keep_reviewed_formatting_reversible(
-        paragraph in 0usize..3, before in 0u8..30, after in 0u8..30,
+        paragraph in 0usize..3, before in 0u8..29, after in 0u8..29,
         value in 0u8..8, boundary in 0usize..5, roundtrip in any::<bool>()
     ) {
         let mut word = fixture();
@@ -1630,7 +1625,7 @@ proptest! {
 
     #[test]
     fn deleted_paragraph_breaks_review_with_both_paragraphs_formatting(
-        paragraph in 0usize..2, first in 0u8..30, second in 0u8..30,
+        paragraph in 0usize..2, first in 0u8..29, second in 0u8..29,
         value in 0u8..8, roundtrip in any::<bool>()
     ) {
         let mut word = fixture();
@@ -1735,7 +1730,7 @@ proptest! {
 
     #[test]
     fn cross_paragraph_ranges_preserve_review_baselines(
-        edits in prop::collection::vec((0u8..30, 0u8..8, 0usize..2, 1usize..3, 0usize..5, 0usize..5, any::<bool>()), 1..12)
+        edits in prop::collection::vec((0u8..29, 0u8..8, 0usize..2, 1usize..3, 0usize..5, 0usize..5, any::<bool>()), 1..12)
     ) {
         let mut word = fixture();
         let original = snapshot(&word);

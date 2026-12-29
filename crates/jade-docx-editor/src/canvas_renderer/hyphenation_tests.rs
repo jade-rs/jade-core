@@ -91,6 +91,51 @@ fn render_body(body_xml: &str, auto: bool) -> Vec<Op> {
 }
 
 #[test]
+fn a_full_capture_reports_the_painted_line_end_hyphens() {
+    let cell = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+    );
+    for body in [format!("<w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p>"), cell] {
+        let data = super::section_tests::build_docx_with_body(&body);
+        let model = futures::executor::block_on(WordDocument::load(&data, &Options::default()))
+            .expect("load");
+        let mut document = (**model.document.as_ref().expect("document")).clone();
+        document.hyphenation.auto = true;
+        let painter = RecordingPainter::with_width_per_char(10.0);
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(RecordingHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("recording renderer");
+        renderer
+            .render(&Rc::new(document), &Options::default())
+            .expect("render");
+        let painted = painter
+            .ops()
+            .iter()
+            .filter_map(|op| match op {
+                Op::FillText(text, x, y) if text == "-" => Some((*x, *y)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!painted.is_empty());
+        let captured = renderer
+            .capture_full_layout_debug()
+            .expect("capture")
+            .line_hyphens
+            .iter()
+            .map(|hyphen| {
+                assert_eq!(hyphen.page, 0);
+                (hyphen.x, hyphen.baseline)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(captured, painted);
+    }
+}
+
+#[test]
 fn text_in_a_table_cell_is_hyphenated_and_draws_its_hyphens() {
     let body = format!(
         r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#

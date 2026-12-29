@@ -237,18 +237,23 @@ fn hit_mismatches(a: &Doc, b: &Doc) -> usize {
 #[test]
 fn a_keystroke_in_a_paragraph_that_runs_past_the_bound_reflows_its_tail() {
     let mut document = open_fixture("public/fixtures/word-mac-probe-squeeze-comma.docx");
-    let paragraph = 30;
-    let length = document.paragraph_text(paragraph).unwrap().len();
-    let start = document.position_rect(paragraph, 0).unwrap();
-    let end = document.position_rect(paragraph, length).unwrap();
-    let (first_page, last_page) = (
-        document.page_and_offset(start.document_y).0,
-        document.page_and_offset(end.document_y).0,
-    );
-    assert!(
-        last_page > first_page,
-        "paragraph {paragraph} runs onto the next page"
-    );
+    // Which paragraph straddles a page break follows the line ends, so find
+    // one rather than name it.
+    let pages = |document: &mut Doc, paragraph: usize| {
+        let length = document.paragraph_text(paragraph)?.len();
+        let start = document.position_rect(paragraph, 0)?;
+        let end = document.position_rect(paragraph, length)?;
+        Some((
+            document.page_and_offset(start.document_y).0,
+            document.page_and_offset(end.document_y).0,
+        ))
+    };
+    let (paragraph, first_page) = (0..document.paragraph_count())
+        .find_map(|paragraph| {
+            let (first_page, last_page) = pages(&mut document, paragraph)?;
+            (last_page > first_page).then_some((paragraph, first_page))
+        })
+        .expect("a paragraph that runs onto the next page");
     for letters in 1..=3 {
         document
             .insert_text(paragraph, 0, "a", first_page + 1)

@@ -283,6 +283,12 @@ pub trait Painter {
         Ok(None)
     }
 
+    /// How far below the top of its vertical advance the font puts the
+    /// horizontal baseline of one upright grapheme, in pixels, where it says so.
+    fn measure_upright_vertical_origin(&self, _text: &str) -> Result<Option<f64>, Self::Error> {
+        Ok(None)
+    }
+
     // ---- rectangles --------------------------------------------------------
 
     fn fill_rect(&self, x: f64, y: f64, width: f64, height: f64);

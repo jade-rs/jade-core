@@ -45,7 +45,7 @@ impl HeadlessWorkbook {
 
     pub(crate) fn replace_parts_from_bytes(&mut self, written: Vec<u8>) -> Result<()> {
         let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        self.workbook = workbook;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -143,7 +143,7 @@ impl HeadlessWorkbook {
         follow: impl FnOnce(&mut BTreeMap<String, crate::auto_filter::FilterRowState>),
     ) -> Result<()> {
         let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        self.workbook = workbook;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         follow(&mut self.filter_row_state);

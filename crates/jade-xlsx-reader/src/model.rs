@@ -48,12 +48,12 @@ impl CellRef {
         };
         let mut column: u32 = 0;
         let mut letters = 0usize;
-        let mut digits = String::new();
+        let mut row = None::<u32>;
         for c in value.chars() {
             match c {
                 '$' => continue,
                 'A'..='Z' | 'a'..='z' => {
-                    if !digits.is_empty() {
+                    if row.is_some() {
                         return Err(bad());
                     }
                     let index = u32::from(c.to_ascii_uppercase() as u8 - b'A') + 1;
@@ -63,14 +63,18 @@ impl CellRef {
                         .ok_or_else(bad)?;
                     letters += 1;
                 }
-                '0'..='9' => digits.push(c),
+                '0'..='9' => {
+                    row = Some(
+                        row.unwrap_or(0)
+                            .checked_mul(10)
+                            .and_then(|row| row.checked_add(u32::from(c as u8 - b'0')))
+                            .ok_or_else(bad)?,
+                    )
+                }
                 _ => return Err(bad()),
             }
         }
-        if letters == 0 || digits.is_empty() {
-            return Err(bad());
-        }
-        let row: u32 = digits.parse().map_err(|_| bad())?;
+        let row = row.filter(|_| letters > 0).ok_or_else(bad)?;
         if row == 0 || row > MAX_ROW_COUNT || column > MAX_COLUMN_COUNT {
             return Err(bad());
         }

@@ -644,15 +644,29 @@ pub(crate) fn parse_color(element: &BytesStart<'_>) -> Result<Option<Color>> {
 }
 
 pub(crate) fn apply_theme_colors(table: &mut StyleTable, theme: &ThemePalette) {
-    table.theme_colors = (0..12).map(|index| theme.color(index)).collect();
+    apply_palette(table, (0..12).map(|index| theme.color(index)).collect());
+}
+
+fn apply_palette(table: &mut StyleTable, colors: Vec<Option<[u8; 3]>>) {
     each_color(table, &mut |color: &mut Color| {
         if let Color::Theme {
             index, resolved, ..
         } = color
         {
-            *resolved = theme.color(*index);
+            *resolved = colors.get(*index as usize).copied().flatten();
         }
     });
+    table.theme_colors = colors;
+}
+
+/// The table a rewritten styles part holds, on the theme `current` was read
+/// with — what an editor adding formats reads instead of the whole package.
+pub fn read_changed_styles(xml: &str, current: &StyleTable) -> Result<StyleTable> {
+    let mut table = parse_styles(xml)?;
+    if !current.theme_colors.is_empty() {
+        apply_palette(&mut table, current.theme_colors.clone());
+    }
+    Ok(table)
 }
 
 /// `FFRRGGBB`, and the 6-digit form some writers emit (alpha implied opaque).

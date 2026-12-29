@@ -39,7 +39,16 @@ struct RawCell {
     end: usize,
     xml: String,
 }
-fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
+/// The owned cells of `range`, with their XML when `text` asks for it.
+fn cells(xml: &str, range: CellRange, text: bool) -> Result<Vec<RawCell>> {
+    // What the sheet itself declares holds wherever a cell goes. Only when
+    // some row declares a namespace can a cell lose, or change, a prefix by
+    // moving, and then it takes along all it could see.
+    let rows_declare = text
+        && xml
+            .find("sheetData")
+            .zip(xml.rfind("sheetData"))
+            .is_some_and(|(start, end)| xml[start..end].contains("xmlns"));
     let mut reader = NsReader::from_str(xml);
     let mut stack = Vec::<(String, Option<Vec<u8>>, BTreeMap<String, String>)>::new();
     let mut root_ns = None;
@@ -61,7 +70,7 @@ fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
                     .last()
                     .map(|(_, _, attrs)| attrs.clone())
                     .unwrap_or_default();
-                for attr in element.attributes() {
+                for attr in element.attributes().filter(|_| rows_declare) {
                     let attr = attr?;
                     let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
                     if key == "xmlns" || key.starts_with("xmlns:") {
@@ -104,21 +113,26 @@ fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
                         .unwrap_or(CellRef::new(next_column, row));
                     next_column = at.column + 1;
                     let head = reader.buffer_position() as usize;
-                    let mut cell_head = xml[start..head].to_string();
-                    // A row can supply aliases absent at the destination row.
-                    for (key, value) in &declarations {
-                        cell_head = head_attribute(&cell_head, key, value)?;
-                    }
                     if !empty {
                         reader.read_to_end(QName(name.as_ref()))?;
                     }
                     let end = reader.buffer_position() as usize;
                     if range.contains(at) {
+                        let mut moved = String::new();
+                        if text {
+                            moved.push_str(&xml[start..head]);
+                            // A row can supply aliases absent at the
+                            // destination row.
+                            for (key, value) in &declarations {
+                                moved = head_attribute(&moved, key, value)?;
+                            }
+                            moved.push_str(&xml[head..end]);
+                        }
                         cells.push(RawCell {
                             at,
                             start,
                             end,
-                            xml: format!("{cell_head}{}", &xml[head..end]),
+                            xml: moved,
                         });
                     }
                     continue;
@@ -137,6 +151,13 @@ fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
     Ok(cells)
 }
 fn relocate_cell(raw: &str, to: CellRef, style: u32, formula: Option<&str>) -> Result<String> {
+    // Without a formula only the tag changes.
+    if !raw.contains("<f") && !raw.contains(":f") {
+        if let Some(head) = tag_end(raw) {
+            let tag = head_attribute(&raw[..head], "r", &reference_text(to))?;
+            return Ok(head_attribute(&tag, "s", &style.to_string())? + &raw[head..]);
+        }
+    }
     let mut reader = NsReader::from_str(raw);
     let mut root_ns = None;
     let mut depth = 0;
@@ -193,7 +214,25 @@ fn relocate_cell(raw: &str, to: CellRef, style: u32, formula: Option<&str>) -> R
     Ok(apply(raw, splices))
 }
 
+/// Where the tag opening `xml` ends, `>` in an attribute's value aside.
+fn tag_end(xml: &str) -> Option<usize> {
+    let mut quote = None;
+    for (at, byte) in xml.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if open == byte => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'>') => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn check_formula_regions(xml: &str, range: CellRange) -> Result<()> {
+    if !xml.contains("array") && !xml.contains("dataTable") {
+        return Ok(());
+    }
     let mut reader = NsReader::from_str(xml);
     let mut root_ns = None;
     let mut stack = Vec::<(String, Option<Vec<u8>>)>::new();
@@ -337,20 +376,21 @@ pub fn permute(
     }) {
         return Err(error("protected/pivot sheets cannot yet be sorted"));
     }
-    let raw = cells(&xml, range)?;
-    let touched: Vec<_> = raw
-        .iter()
-        .filter(|cell| range.contains(cell.at))
-        .map(|cell| CellEdit {
-            reference: cell.at,
-            value: NewValue::Blank,
-            style_index: None,
-        })
-        .collect();
-    let expanded = detach_edited_shared_formulas(&xml, &touched)?;
-    let raw: BTreeMap<_, _> = cells(&expanded, range)?
+    let expanded = if xml.contains("shared") {
+        let touched: Vec<_> = cells(&xml, range, false)?
+            .iter()
+            .map(|cell| CellEdit {
+                reference: cell.at,
+                value: NewValue::Blank,
+                style_index: None,
+            })
+            .collect();
+        detach_edited_shared_formulas(&xml, &touched)?
+    } else {
+        xml
+    };
+    let raw: BTreeMap<_, _> = cells(&expanded, range, true)?
         .into_iter()
-        .filter(|cell| range.contains(cell.at))
         .map(|cell| (cell.at, cell.xml))
         .collect();
     let model: BTreeMap<_, _> = sheet
@@ -396,7 +436,7 @@ pub fn permute(
         }
     }
     let skeleton = crate::patch_sheet(&expanded, &edits)?;
-    let splices = cells(&skeleton, range)?
+    let splices = cells(&skeleton, range, false)?
         .into_iter()
         .filter_map(|cell| {
             moved.remove(&cell.at).map(|text| Splice {
@@ -708,6 +748,9 @@ struct SavedSort {
     xml: String,
 }
 fn saved_sorts(xml: &str) -> Result<Vec<SavedSort>> {
+    if !xml.contains("sortState") {
+        return Ok(Vec::new());
+    }
     let mut reader = NsReader::from_str(xml);
     let mut root_ns = None;
     let mut stack = Vec::<(String, BTreeMap<String, String>, bool)>::new();
