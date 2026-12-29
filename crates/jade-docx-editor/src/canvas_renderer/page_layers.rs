@@ -397,6 +397,13 @@ where
         self.page_layers_supported() && self.should_draw_current_page_for_render()
     }
 
+    /// Whether a drawing painted between two lines still ends up over, or
+    /// behind, the text of both.
+    pub(super) fn page_layers_hold_drawing(&self, behind_text: bool) -> bool {
+        !self.should_draw_current_page_for_render()
+            || self.page_layers_supported() && (!behind_text || self.host.layers.body_open.get())
+    }
+
     /// Called once the header is on the page: on a page that may get objects
     /// behind text, hold the body so they can go under it.
     pub(super) fn begin_page_body_layer(&mut self) {

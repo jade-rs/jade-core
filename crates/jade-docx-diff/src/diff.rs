@@ -5,7 +5,9 @@
 //! 総当たりするので、長い文書でも現実的な時間で終わる。
 
 use diff_support::{MAX_LCS_CELLS, trimmed_lcs_diff};
-use jade_diff_align::{Pairing, Step, lcs_diff, pair_with_anchors, similarity};
+use jade_diff_align::{
+    Pairing, Ruri30m, Step, lcs_diff, pair_with_anchors, ruri_paragraph_score, similarity,
+};
 use serde::Serialize;
 use std::hash::Hash;
 
@@ -213,7 +215,57 @@ pub fn diff_documents(
     new: &DocumentIr,
     options: &DiffOptions,
 ) -> DocumentDiff {
-    let blocks = diff_blocks(&old.blocks, &new.blocks, options);
+    diff_documents_with_embeddings(old_file, new_file, old, new, options, &Ruri30m::default())
+}
+
+/// Compare documents with ruri-30m assistance for changed Japanese text.
+pub fn diff_documents_with_ruri(
+    old_file: &str,
+    new_file: &str,
+    old: &DocumentIr,
+    new: &DocumentIr,
+    options: &DiffOptions,
+) -> anyhow::Result<DocumentDiff> {
+    let embeddings = Ruri30m::load(alignment_texts(old), alignment_texts(new))?;
+    Ok(diff_documents_with_embeddings(
+        old_file,
+        new_file,
+        old,
+        new,
+        options,
+        &embeddings,
+    ))
+}
+
+fn alignment_texts(document: &DocumentIr) -> Vec<String> {
+    fn collect(blocks: &[BlockIr], out: &mut Vec<String>) {
+        for block in blocks {
+            out.push(normalize(&block.text()));
+            if let BlockIr::Table(table) = block {
+                for row in &table.rows {
+                    out.push(normalize(&row.text()));
+                    for cell in &row.cells {
+                        collect(&cell.blocks, out);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut texts = Vec::new();
+    collect(&document.blocks, &mut texts);
+    texts
+}
+
+fn diff_documents_with_embeddings(
+    old_file: &str,
+    new_file: &str,
+    old: &DocumentIr,
+    new: &DocumentIr,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> DocumentDiff {
+    let blocks = diff_blocks(&old.blocks, &new.blocks, options, embeddings);
 
     let mut summary = DiffSummary::default();
     for block in &blocks {
@@ -235,7 +287,12 @@ pub fn diff_documents(
 }
 
 /// 本文の並びを対応付けて比べる。表の中のセルからも呼ばれる。
-fn diff_blocks(old: &[BlockIr], new: &[BlockIr], options: &DiffOptions) -> Vec<BlockChange> {
+fn diff_blocks(
+    old: &[BlockIr],
+    new: &[BlockIr],
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> Vec<BlockChange> {
     let old_keys: Vec<_> = old.iter().map(anchor_key).collect();
     let new_keys: Vec<_> = new.iter().map(anchor_key).collect();
 
@@ -244,7 +301,7 @@ fn diff_blocks(old: &[BlockIr], new: &[BlockIr], options: &DiffOptions) -> Vec<B
         &new_keys,
         options.paragraph_match_score,
         options.max_pairwise,
-        |i, j| block_score(&old[i], &new[j]),
+        |i, j| block_score(&old[i], &new[j], embeddings),
     );
     recover_moves(&mut pairings, &old_keys, &new_keys, old, new);
 
@@ -255,7 +312,7 @@ fn diff_blocks(old: &[BlockIr], new: &[BlockIr], options: &DiffOptions) -> Vec<B
                 old: o,
                 new: n,
                 moved,
-            } => out.push(diff_block(&old[o], &new[n], moved, options)),
+            } => out.push(diff_block(&old[o], &new[n], moved, options, embeddings)),
             Pairing::Removed(o) => out.push(one_sided_block(&old[o], true)),
             Pairing::Added(n) => out.push(one_sided_block(&new[n], false)),
         }
@@ -379,7 +436,7 @@ fn anchor_key(block: &BlockIr) -> AnchorKey<'_> {
 /// 足りずに破綻する。「第3回」と「第4回」は共通の bigram が 1 つも無いので
 /// 0.0 になってしまう。表のセルはこの長さのものばかりなので、短いときは
 /// 文字単位の一致数 (LCS) で測り直す。
-fn score_text(old: &str, new: &str) -> f64 {
+fn lexical_score(old: &str, new: &str) -> f64 {
     const SHORT: usize = 8;
 
     let dice = similarity(old, new);
@@ -403,8 +460,12 @@ fn score_text(old: &str, new: &str) -> f64 {
     ratio.max(dice)
 }
 
+fn score_table_text(old: &str, new: &str, embeddings: &Ruri30m) -> f64 {
+    lexical_score(old, new).max(embeddings.score(old, new))
+}
+
 /// 錨で決まらなかった隙間を埋めるためのスコア。
-fn block_score(old: &BlockIr, new: &BlockIr) -> f64 {
+fn block_score(old: &BlockIr, new: &BlockIr, embeddings: &Ruri30m) -> f64 {
     match (old, new) {
         (BlockIr::Paragraph(a), BlockIr::Paragraph(b)) => {
             // paraId が一致するなら、文面がどれだけ変わっていても同じ段落。
@@ -414,23 +475,35 @@ fn block_score(old: &BlockIr, new: &BlockIr) -> f64 {
             {
                 return 1.0;
             }
-            score_text(&normalize(&a.text), &normalize(&b.text))
+            let old = normalize(&a.text);
+            let new = normalize(&b.text);
+            ruri_paragraph_score(
+                embeddings.get(&old),
+                embeddings.get(&new),
+                lexical_score(&old, &new),
+            )
         }
         (BlockIr::Table(a), BlockIr::Table(b)) => {
-            score_text(&normalize(&a.text()), &normalize(&b.text()))
+            score_table_text(&normalize(&a.text()), &normalize(&b.text()), embeddings)
         }
         // 段落と表は別物。
         _ => 0.0,
     }
 }
 
-fn diff_block(old: &BlockIr, new: &BlockIr, moved: bool, options: &DiffOptions) -> BlockChange {
+fn diff_block(
+    old: &BlockIr,
+    new: &BlockIr,
+    moved: bool,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> BlockChange {
     match (old, new) {
         (BlockIr::Paragraph(a), BlockIr::Paragraph(b)) => {
             BlockChange::Paragraph(diff_paragraph(a, b, moved))
         }
         (BlockIr::Table(a), BlockIr::Table(b)) => {
-            BlockChange::Table(diff_table(a, b, moved, options))
+            BlockChange::Table(diff_table(a, b, moved, options, embeddings))
         }
         // 対応付けが段落と表を組ませることはない (スコアが 0)。念のため
         // 片側ずつに割っておく。
@@ -472,7 +545,13 @@ fn diff_paragraph(old: &ParagraphIr, new: &ParagraphIr, moved: bool) -> Paragrap
     }
 }
 
-fn diff_table(old: &TableIr, new: &TableIr, moved: bool, options: &DiffOptions) -> TableChange {
+fn diff_table(
+    old: &TableIr,
+    new: &TableIr,
+    moved: bool,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> TableChange {
     let old_keys: Vec<String> = old.rows.iter().map(row_key).collect();
     let new_keys: Vec<String> = new.rows.iter().map(row_key).collect();
 
@@ -482,9 +561,10 @@ fn diff_table(old: &TableIr, new: &TableIr, moved: bool, options: &DiffOptions) 
         options.row_match_score,
         options.max_pairwise,
         |i, j| {
-            score_text(
+            score_table_text(
                 &normalize(&old.rows[i].text()),
                 &normalize(&new.rows[j].text()),
+                embeddings,
             )
         },
     );
@@ -496,7 +576,13 @@ fn diff_table(old: &TableIr, new: &TableIr, moved: bool, options: &DiffOptions) 
                 old: o,
                 new: n,
                 moved,
-            } => rows.push(diff_row(&old.rows[o], &new.rows[n], moved, options)),
+            } => rows.push(diff_row(
+                &old.rows[o],
+                &new.rows[n],
+                moved,
+                options,
+                embeddings,
+            )),
             Pairing::Removed(o) => rows.push(one_sided_row(&old.rows[o], true)),
             Pairing::Added(n) => rows.push(one_sided_row(&new.rows[n], false)),
         }
@@ -533,7 +619,13 @@ fn row_key(row: &RowIr) -> String {
     format!("r:{}", normalize(&row.text()))
 }
 
-fn diff_row(old: &RowIr, new: &RowIr, moved: bool, options: &DiffOptions) -> RowChange {
+fn diff_row(
+    old: &RowIr,
+    new: &RowIr,
+    moved: bool,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> RowChange {
     // セルは位置で突き合わせる。列の並びは表の形そのものなので、内容で
     // 入れ替えると見た目と対応しなくなる。
     let width = old.cells.len().max(new.cells.len());
@@ -542,7 +634,7 @@ fn diff_row(old: &RowIr, new: &RowIr, moved: bool, options: &DiffOptions) -> Row
         let old_cell = old.cells.get(index);
         let new_cell = new.cells.get(index);
         cells.push(match (old_cell, new_cell) {
-            (Some(a), Some(b)) => diff_cell(a, b, options),
+            (Some(a), Some(b)) => diff_cell(a, b, options, embeddings),
             (Some(a), None) => one_sided_cell(a, true),
             (None, Some(b)) => one_sided_cell(b, false),
             (None, None) => unreachable!("width はどちらかの長さ"),
@@ -565,8 +657,13 @@ fn diff_row(old: &RowIr, new: &RowIr, moved: bool, options: &DiffOptions) -> Row
     }
 }
 
-fn diff_cell(old: &CellIr, new: &CellIr, options: &DiffOptions) -> CellChange {
-    let blocks = diff_blocks(&old.blocks, &new.blocks, options);
+fn diff_cell(
+    old: &CellIr,
+    new: &CellIr,
+    options: &DiffOptions,
+    embeddings: &Ruri30m,
+) -> CellChange {
+    let blocks = diff_blocks(&old.blocks, &new.blocks, options, embeddings);
     let changed = blocks
         .iter()
         .any(|block| block.kind() != ChangeKind::Unchanged);

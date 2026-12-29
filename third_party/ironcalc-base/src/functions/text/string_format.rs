@@ -9,6 +9,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
+    locale::Locale,
     model::Model,
 };
 
@@ -126,20 +127,11 @@ impl<'a> Model<'a> {
         if args.is_empty() || args.len() > 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let mut operands = Vec::with_capacity(3);
-        for index in 0..3 {
-            let value = match args.get(index) {
-                Some(arg) if index == 0 || !matches!(arg, Node::EmptyArgKind) => {
-                    match self.text_arg(arg, cell) {
-                        Ok(value) => value,
-                        Err(error) => return error,
-                    }
-                }
-                _ => TextArg::Scalar(ArrayNode::String(if index == 1 {
-                    self.locale.numbers.symbols.decimal.clone()
-                } else {
-                    self.locale.numbers.symbols.group.clone()
-                })),
+        let mut operands = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = match self.text_arg(arg, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             };
             operands.push(value);
         }
@@ -148,10 +140,20 @@ impl<'a> Model<'a> {
             let values: Option<Vec<_>> = operands.iter().map(|arg| arg.elem(i, j)).collect();
             let values = values.ok_or(Error::NA)?;
             let text = array_node_to_string(values[0])?;
-            let decimal = array_node_to_string(values[1])?;
-            let group = array_node_to_string(values[2])?;
+            let decimal = values
+                .get(1)
+                .map(|value| array_node_to_string(value))
+                .transpose()?;
+            let group = values
+                .get(2)
+                .map(|value| array_node_to_string(value))
+                .transpose()?;
             Ok(crate::cast::calc_result_to_array_node(parse_numbervalue(
-                text, decimal, group, cell,
+                text,
+                decimal.as_deref(),
+                group.as_deref(),
+                self.locale,
+                cell,
             )))
         })
     }
@@ -217,13 +219,28 @@ impl<'a> Model<'a> {
 }
 fn parse_numbervalue(
     text: String,
-    decimal_sep: String,
-    group_sep: String,
+    decimal_sep: Option<&str>,
+    group_sep: Option<&str>,
+    locale: &Locale,
     cell: CellReferenceIndex,
 ) -> CalcResult {
-    let (Some(decimal_sep), Some(group_sep)) = (
-        decimal_sep.encode_utf16().next(),
-        group_sep.encode_utf16().next(),
+    let symbols = &locale.numbers.symbols;
+    let decimal = symbols
+        .decimal
+        .encode_utf16()
+        .next()
+        .unwrap_or(u16::from(b'.'));
+    let group = symbols
+        .group
+        .encode_utf16()
+        .next()
+        .unwrap_or(u16::from(b','));
+    let Some(decimal_sep) = decimal_sep.map_or(Some(decimal), |s| s.encode_utf16().next()) else {
+        return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".into());
+    };
+    let Some(group_sep) = group_sep.map_or_else(
+        || Some(if decimal_sep == group { decimal } else { group }),
+        |s| s.encode_utf16().next(),
     ) else {
         return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".into());
     };
@@ -231,7 +248,7 @@ fn parse_numbervalue(
         return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".to_string());
     }
 
-    match normalize_numbervalue(&text, decimal_sep, group_sep)
+    match normalize_numbervalue(&text, decimal_sep, group_sep, group)
         .and_then(|text| parse_numbervalue_text(&text))
     {
         Some(value) => CalcResult::Number(value),
@@ -239,7 +256,12 @@ fn parse_numbervalue(
     }
 }
 
-fn normalize_numbervalue(text: &str, decimal_sep: u16, group_sep: u16) -> Option<String> {
+fn normalize_numbervalue(
+    text: &str,
+    decimal_sep: u16,
+    group_sep: u16,
+    locale_group: u16,
+) -> Option<String> {
     let mut cleaned = String::with_capacity(text.len());
     let mut decimal_seen = false;
     for c in text.chars() {
@@ -257,6 +279,8 @@ fn normalize_numbervalue(text: &str, decimal_sep: u16, group_sep: u16) -> Option
             if decimal_seen {
                 return None;
             }
+        } else if unit == locale_group || (c == '，' && locale_group == u16::from(b',')) {
+            cleaned.push(',');
         } else {
             // The numeric parser also accepts a period after custom
             // separators have been processed.
@@ -352,6 +376,14 @@ fn parse_numbervalue_magnitude(magnitude: &str) -> Option<f64> {
     if exponent > 308 {
         return None;
     }
+    let integer = mantissa
+        .split_once('.')
+        .map_or(mantissa, |(integer, _)| integer);
+    if integer.split_once(',').is_some_and(|(first, groups)| {
+        first.bytes().all(|byte| byte == b'0') || groups.split(',').any(|group| group.len() < 3)
+    }) {
+        return None;
+    }
     let mut digits = 0_i64;
     let mut decimal = None;
     let mut first_nonzero = None;
@@ -360,6 +392,7 @@ fn parse_numbervalue_magnitude(magnitude: &str) -> Option<f64> {
     for byte in mantissa.bytes() {
         match byte {
             b'.' if decimal.is_none() => decimal = Some(digits),
+            b',' if decimal.is_none() => {}
             b'0'..=b'9' => {
                 if byte != b'0' && first_nonzero.is_none() {
                     first_nonzero = Some(digits);

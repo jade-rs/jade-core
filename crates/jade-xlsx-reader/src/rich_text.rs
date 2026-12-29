@@ -72,7 +72,7 @@ pub fn sheet_runs(
     shared: &[Option<Vec<TextRun>>],
 ) -> Result<BTreeMap<CellRef, Vec<TextRun>>> {
     let mut found = BTreeMap::new();
-    if !xml.contains("inlineStr") && shared.iter().all(Option::is_none) {
+    if !(xml.contains("inlineStr") && has_run(xml)) && shared.iter().all(Option::is_none) {
         return Ok(found);
     }
     let content = crate::cell_content::worksheet(xml)?;
@@ -154,6 +154,19 @@ pub fn sheet_runs(
         buf.clear();
     }
     Ok(found)
+}
+
+/// Whether an `<r>` element, under any prefix, could be in `xml`.
+fn has_run(xml: &str) -> bool {
+    let named_r = |opening: &str| {
+        xml.match_indices(opening).any(|(at, _)| {
+            matches!(
+                xml.as_bytes().get(at + opening.len()),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        })
+    };
+    named_r("<r") || named_r(":r")
 }
 
 /// Reads `<r>` runs from the events inside an `<si>` or `<is>`.

@@ -1,6 +1,8 @@
 //! Bookmark management and bookmark-backed cross-reference commands.
 
+use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
+use crate::document::Bookmark;
 use crate::word_document::{CrossReferenceKind, CrossReferenceTarget, WordDocumentSnapshot};
 use jade_docx_layout::selection::SelectionRange;
 
@@ -27,7 +29,7 @@ fn restore(ctx: &mut CommandContext<'_>, state: SnapshotState) {
 pub struct CreateBookmarkCommand {
     paragraph: usize,
     name: String,
-    previous: Option<SnapshotState>,
+    previous: Option<(EditCheckpoint, Vec<Bookmark>, Option<SelectionRange>)>,
 }
 
 impl CreateBookmarkCommand {
@@ -46,28 +48,42 @@ impl Command for CreateBookmarkCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let previous = snapshot(ctx)?;
+        let bookmarks = ctx
+            .document
+            .document
+            .as_ref()
+            .map(|document| document.bookmarks.clone())
+            .unwrap_or_default();
+        let selection = *ctx.selection;
+        let scope = EditScope::Paragraphs(Some((self.paragraph, self.paragraph)));
+        let checkpoint = EditCheckpoint::begin(ctx, scope)?;
         match ctx
             .document
             .create_bookmark_at_paragraph(self.paragraph, &self.name)
         {
             Ok(()) => {
-                self.previous = Some(previous);
+                self.previous = Some((checkpoint.finish(ctx), bookmarks, selection));
                 Ok(())
             }
             Err(error) => {
-                restore(ctx, previous);
+                checkpoint.abort(ctx)?;
+                *ctx.selection = selection;
                 Err(CommandError::Custom(error))
             }
         }
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let previous = self
+        let (checkpoint, bookmarks, selection) = self
             .previous
             .take()
             .ok_or_else(|| CommandError::Custom("bookmark snapshot is missing".into()))?;
-        restore(ctx, previous);
+        checkpoint.undo(ctx)?;
+        ctx.document
+            .document_mut()
+            .ok_or(CommandError::DocumentUnavailable)?
+            .bookmarks = bookmarks;
+        *ctx.selection = selection;
         Ok(())
     }
 }

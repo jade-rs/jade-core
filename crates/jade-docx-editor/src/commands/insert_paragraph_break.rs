@@ -4,7 +4,7 @@ use super::paragraph_property_sync::{
 use super::raw_xml_undo::RawXmlUndo;
 use super::set_numbering::{tracked_change_supplies_numbering, NUMBERING_OFF};
 use super::text_edit::append_runs;
-use super::{Command, CommandContext, CommandError, CommandResult};
+use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Numbering, Paragraph};
 use crate::word_document::{keep_declared_paragraph_properties, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -19,6 +19,16 @@ fn next_story_paragraph(ctx: &CommandContext<'_>, paragraph_index: usize) -> Opt
         return (paragraph_index + 1 < count).then_some(paragraph_index + 1);
     }
     (paragraph_index + 1..count).find(|&index| ctx.document.is_body_paragraph_surface(index))
+}
+
+/// Whether `paragraph` carries text boxes or note references, whose own
+/// paragraphs are listed by where it stands and which of its runs holds them.
+fn places_other_stories(paragraph: &Paragraph) -> bool {
+    paragraph.runs.iter().any(|run| {
+        run.text_box.is_some()
+            || !run.footnote_reference_ids.is_empty()
+            || !run.endnote_reference_ids.is_empty()
+    })
 }
 
 fn merge_paragraph_with_next(
@@ -40,10 +50,12 @@ fn merge_paragraph_with_next(
         std::mem::take(&mut paragraph.runs)
     };
 
-    let _ = ctx.document.remove_paragraph_at(next_index);
-    // remove_paragraph_at() can report false for paragraphs without node_id.
-    // Rebuild surfaces and validate by paragraph-count delta instead.
-    ctx.document.rebuild_paragraph_surfaces();
+    // A removal keeps the surfaces current, but it can report false for
+    // paragraphs without node_id, and then leaves them alone. Rebuild them
+    // there, and validate by paragraph-count delta instead.
+    if !ctx.document.remove_paragraph_at(next_index) {
+        ctx.document.rebuild_paragraph_surfaces();
+    }
     let after_count = ctx.document.paragraph_count();
     if before_count != after_count + 1 + hosted {
         return Err(CommandError::ParagraphUnavailable);
@@ -54,7 +66,11 @@ fn merge_paragraph_with_next(
         .paragraph_mut(paragraph_index)
         .ok_or(CommandError::ParagraphUnavailable)?;
     append_runs(&mut paragraph.runs, moved_runs);
-    ctx.document.rebuild_paragraph_surfaces();
+    // Joining runs moves no body paragraph. Only the stories they carry, or
+    // ones the join skipped over, are listed anew.
+    if next_index != paragraph_index + 1 || places_other_stories(paragraph) {
+        ctx.document.rebuild_paragraph_surfaces();
+    }
     ctx.document.sync_paragraph_text(paragraph_index);
 
     Ok(())
@@ -110,6 +126,9 @@ impl SplitUndo {
     ) -> CommandResult<()> {
         self.raw_xml_undo.finish(ctx, true);
         let paragraph = self.paragraph;
+        // Without a merge this puts back a split that failed part-way, whose
+        // surfaces are not known to match the body.
+        let relist = count == 0 || places_other_stories(&paragraph);
         self.raw_xml_undo.undo(ctx, |ctx| {
             // Each split-off paragraph is the body paragraph after the one
             // before it; merging the last first leaves the earlier indices.
@@ -133,7 +152,11 @@ impl SplitUndo {
             Ok(())
         })?;
         ctx.document.restore_revision_id_counter(self.revision_id);
-        ctx.document.rebuild_paragraph_surfaces();
+        if relist {
+            ctx.document.rebuild_paragraph_surfaces();
+        } else {
+            ctx.document.mark_paragraph_text_metrics_dirty(start);
+        }
         // The merge rebuilt the section ranges before the original paragraph,
         // with its section break, was put back: Enter then undo at the start
         // of a section left every range one paragraph too long, and the
@@ -195,6 +218,12 @@ impl InsertParagraphBreaksCommand {
 }
 
 impl Command for InsertParagraphBreakCommand {
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        HistoryRenderFootprint::FromParagraph {
+            index: self.range.focus.paragraph,
+        }
+    }
+
     fn name(&self) -> &'static str {
         "insert_paragraph_break"
     }
@@ -483,6 +512,12 @@ const CHARACTER_FORMATTING_TAGS: &[&str] = &[
 ];
 
 impl Command for InsertParagraphBreaksCommand {
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        HistoryRenderFootprint::FromParagraph {
+            index: self.range.focus.paragraph,
+        }
+    }
+
     fn name(&self) -> &'static str {
         "insert_paragraph_breaks"
     }
@@ -1323,6 +1358,72 @@ mod tests {
                     doc.paragraph_count(),
                     "{fixture}/{count}"
                 );
+            }
+        }
+    }
+
+    /// Undoing Enter in an ordinary paragraph lists no paragraph of the
+    /// document again, and the list it keeps is the one a rebuild makes. A
+    /// paragraph with a text box or a footnote is listed anew.
+    #[test]
+    fn undoing_a_break_keeps_the_paragraph_list_a_rebuild_makes() {
+        let listed = |doc: &WordDocument| {
+            (0..doc.paragraph_count())
+                .map(|index| {
+                    format!(
+                        "{:?} {:?}",
+                        doc.story_position_for_surface(index),
+                        doc.paragraph(index)
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = build_docx_with_body(
+            r#"<w:p><w:r><w:t>前</w:t></w:r></w:p><w:p><w:r><w:t>秘密保持</w:t></w:r></w:p><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>表</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>後</w:t></w:r></w:p>"#,
+        );
+        let fixture = |name| std::fs::read(fixture_path(name)).expect("read fixture");
+        for (name, data, paragraph, rebuilds_nothing) in [
+            ("plain", plain, 1, true),
+            ("text box", fixture("textbox.docx"), 0, false),
+            ("footnote", fixture("footnote.docx"), 0, false),
+        ] {
+            for (count, offset) in [(1, 0), (1, 3), (3, 3)] {
+                let mut doc = executor::block_on(WordDocument::load(&data, &Options::default()))
+                    .expect("load");
+                let original = listed(&doc);
+                let metrics = doc.document_text_metrics();
+                let range = SelectionRange::collapsed(
+                    doc.model_to_rendered_text_position(TextPosition::new(paragraph, offset)),
+                );
+                let command: Box<dyn Command> = if count == 1 {
+                    Box::new(InsertParagraphBreakCommand::new(range))
+                } else {
+                    Box::new(InsertParagraphBreaksCommand::new(range, count))
+                };
+                let mut selection = Some(range);
+                let mut executor = CommandExecutor::new();
+                executor
+                    .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
+                    .expect("break");
+                doc.document_text_metrics();
+
+                let rebuilds = || crate::word_document::SURFACE_REBUILDS.with(|count| count.get());
+                let before = rebuilds();
+                assert!(executor
+                    .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                    .expect("undo"));
+                if rebuilds_nothing {
+                    assert_eq!(rebuilds(), before, "{name}/{count}/{offset}");
+                }
+                assert_eq!(
+                    doc.document_text_metrics(),
+                    metrics,
+                    "{name}/{count}/{offset}"
+                );
+                let kept = listed(&doc);
+                assert_eq!(kept, original, "{name}/{count}/{offset}");
+                doc.rebuild_paragraph_surfaces();
+                assert_eq!(kept, listed(&doc), "{name}/{count}/{offset}");
             }
         }
     }

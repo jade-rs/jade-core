@@ -1,5 +1,5 @@
+use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::word_document::WordDocumentSnapshot;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Inserts a fresh empty table after a top-level paragraph, or appends it as a
@@ -20,7 +20,7 @@ pub struct InsertTableCommand {
     /// A table style to give the new table — Word's 挿入 ▸ 表 gives
     /// `Table Grid` — added to `styles.xml` when the package lacks it.
     style: Option<String>,
-    backup: Option<WordDocumentSnapshot>,
+    backup: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -73,10 +73,13 @@ impl Command for InsertTableCommand {
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
-        let snapshot = ctx
+        // Next to a top-level paragraph, only that paragraph can change; the
+        // other forms rewrite a table, a text box or a note.
+        let scope = ctx
             .document
-            .snapshot_including_package()
-            .ok_or(CommandError::DocumentUnavailable)?;
+            .top_level_body_index(self.after_paragraph)
+            .map_or(EditScope::Document, EditScope::BodyElement);
+        let checkpoint = EditCheckpoint::begin(ctx, scope)?;
         let result = (|| {
             if ctx.document.is_note_paragraph_surface(self.after_paragraph) {
                 if ctx.document.revision_session().is_some() {
@@ -158,22 +161,21 @@ impl Command for InsertTableCommand {
             Ok(None) => {}
             Err(error) => {
                 // Structural edits stay atomic if model or XML validation fails.
-                ctx.document.restore_snapshot(snapshot);
+                checkpoint.abort(ctx)?;
                 return Err(CommandError::Custom(error));
             }
         }
 
-        self.backup = Some(snapshot);
+        self.backup = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .backup
+        self.backup
             .take()
-            .ok_or_else(|| CommandError::Custom("insert_table backup is missing".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+            .ok_or_else(|| CommandError::Custom("insert_table backup is missing".into()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
@@ -450,6 +452,51 @@ mod tests {
         assert_eq!(word_doc.document.as_ref().unwrap().sections[0].end, 2);
         let table = word_doc.table_by_order(0).expect("redo restored table");
         assert_eq!(table.rows.len(), 2);
+    }
+
+    /// Undo keeps one body element rather than a copy of the document, so it
+    /// has to put back all the insertion changed: the split, the section
+    /// ranges, the XML with its node ids, and the style it may have added.
+    #[test]
+    fn undoing_a_table_insertion_restores_the_document_exactly() {
+        for name in ["hello.docx", "table2x2.docx"] {
+            let data = std::fs::read(fixture_path(name)).expect("read fixture");
+            let mut word_doc =
+                futures::executor::block_on(WordDocument::load(&data, &Default::default()))
+                    .expect("load fixture");
+            let state = |doc: &WordDocument| {
+                (
+                    format!("{:?}", doc.document),
+                    format!("{:?}", doc.raw_document.as_ref().map(|raw| raw.root())),
+                    doc.paragraph_count(),
+                    doc.revision_id_counter(),
+                    doc.export_docx().expect("export"),
+                )
+            };
+            for paragraph in 0..word_doc.paragraph_count() {
+                let length = word_doc.paragraph_text_len_at(paragraph).unwrap_or(0);
+                for offset in [0, 1.min(length), length] {
+                    let mut selection = None;
+                    let mut executor = CommandExecutor::new();
+                    let before = state(&word_doc);
+                    let command = InsertTableCommand::at_caret(paragraph, offset, 2, 2, Vec::new())
+                        .with_style("Table Grid");
+                    let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
+                    executor.execute(Box::new(command), &mut ctx).unwrap();
+                    let after = state(&word_doc).4;
+                    let label = format!("{name}: paragraph {paragraph}, offset {offset}");
+                    let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
+                    assert!(executor.undo(&mut ctx).unwrap());
+                    assert!(before == state(&word_doc), "{label}: undo");
+                    let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
+                    assert!(executor.redo(&mut ctx).unwrap());
+                    assert!(after == state(&word_doc).4, "{label}: redo");
+                    let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
+                    assert!(executor.undo(&mut ctx).unwrap());
+                    assert!(before == state(&word_doc), "{label}: second undo");
+                }
+            }
+        }
     }
 
     #[test]

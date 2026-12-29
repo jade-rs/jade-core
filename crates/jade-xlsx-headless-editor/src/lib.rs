@@ -68,7 +68,7 @@ fn formula_value_state(value: &CellValue, needs_recalculation: bool) -> FormulaS
     }
 }
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use charts::{chart_kind, chart_series, ChartChange, ChartKind, LegendPosition};
 pub use conditional_formats::{ConditionalFormatView, ConditionalStyle, NewConditionalRule};
@@ -271,6 +271,12 @@ pub struct HeadlessWorkbook {
     /// a view to lay out again only where they are (see
     /// [`Self::take_typed_changes`]).
     typed_changes: Option<TypedChanges>,
+    /// The formula values the last recalculation on its own replaced, with the
+    /// package it found, for fitting only their rows again.
+    recalculated: Option<(Vec<jade_opc::EntryFingerprint>, TypedReversal)>,
+    /// The model the last write replaced, with the package it was read from:
+    /// Undo and Redo go back to it rather than reading that package again.
+    displaced: Option<(Vec<jade_opc::EntryFingerprint>, Workbook)>,
     /// The package as it was when a view last asked for the typed changes,
     /// and so laid itself out.
     laid_out: Option<Vec<jade_opc::EntryFingerprint>>,
@@ -309,6 +315,8 @@ struct TypedReversal {
     formulas: Vec<(usize, CellRef, CellValue)>,
     full_calculation_on_load: bool,
     calculation: (jade_xlsx_reader::CalculationMode, bool),
+    /// The style table before the write, when the write was a format change.
+    styles: Option<jade_xlsx_reader::StyleTable>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,13 +355,23 @@ impl TypedCell {
 impl TypedReversal {
     /// The model put back as it was before the write.
     fn apply(&self, workbook: &mut Workbook) {
+        self.apply_to(&mut workbook.sheets);
+        workbook.full_calculation_on_load = self.full_calculation_on_load;
+        if let Some(styles) = &self.styles {
+            workbook.styles = styles.clone();
+        }
+    }
+
+    /// The sheets' cells put back, whether they hold every row or only the
+    /// ones the write changed.
+    fn apply_to(&self, sheets: &mut [Sheet]) {
         for (index, at, value) in &self.formulas {
-            if let Some(cell) = workbook.sheets[*index].cell_at_mut(*at) {
+            if let Some(cell) = sheets[*index].cell_at_mut(*at) {
                 cell.value = value.clone();
             }
         }
         for typed in self.cells.iter().rev() {
-            let sheet = &mut workbook.sheets[typed.sheet];
+            let sheet = &mut sheets[typed.sheet];
             if let Ok(row) = sheet
                 .rows
                 .binary_search_by_key(&typed.at.row, |row| row.index)
@@ -382,7 +400,17 @@ impl TypedReversal {
                 None => sheet.phonetic_readings.remove(&typed.at),
             };
         }
-        workbook.full_calculation_on_load = self.full_calculation_on_load;
+    }
+
+    /// The rows the write changed, by sheet index.
+    fn rows(&self) -> BTreeMap<usize, BTreeSet<u32>> {
+        let typed = self.cells.iter().map(|typed| (typed.sheet, typed.at));
+        let formulas = self.formulas.iter().map(|(sheet, at, _)| (*sheet, *at));
+        let mut rows = BTreeMap::<usize, BTreeSet<u32>>::new();
+        for (sheet, at) in typed.chain(formulas) {
+            rows.entry(sheet).or_default().insert(at.row);
+        }
+        rows
     }
 }
 
@@ -403,6 +431,87 @@ struct TypedChanges {
     before: Vec<jade_opc::EntryFingerprint>,
     after: Vec<jade_opc::EntryFingerprint>,
     cells: Vec<(usize, CellRef)>,
+}
+
+/// New automatic heights in points, by row, for each sheet having any.
+type RowHeightUpdates = Vec<(String, BTreeMap<u32, f32>)>;
+
+/// The automatic rows of `sheet` whose needed height the change moved away
+/// from what they hold.
+fn refitted_rows(
+    sheet: &Sheet,
+    old_fit: &jade_xlsx_layout::resize::RowHeightFit,
+    new_fit: &jade_xlsx_layout::resize::RowHeightFit,
+) -> Option<(String, BTreeMap<u32, f32>)> {
+    let needs = |fit: &jade_xlsx_layout::resize::RowHeightFit, row: u32| {
+        fit.overrides
+            .get(&row)
+            .copied()
+            .unwrap_or(fit.default_points)
+    };
+    let sizes: BTreeMap<u32, f32> = sheet
+        .rows
+        .iter()
+        .filter(|row| !row.custom_height)
+        .filter_map(|row| {
+            let needed = needs(new_fit, row.index);
+            let current = row
+                .height_points
+                .or(sheet.default_row_height_points)
+                .unwrap_or(jade_xlsx_layout::units::DEFAULT_ROW_HEIGHT_POINTS);
+            (needed != needs(old_fit, row.index) && needed != current)
+                .then_some((row.index, needed))
+        })
+        .collect();
+    (!sizes.is_empty()).then(|| (sheet.name.clone(), sizes))
+}
+
+/// The rows that are not the same in both sheets.
+fn differing_rows(old: &Sheet, new: &Sheet) -> BTreeSet<u32> {
+    let mut rows = BTreeSet::new();
+    let (mut old, mut new) = (old.rows.iter().peekable(), new.rows.iter().peekable());
+    loop {
+        match (old.peek(), new.peek()) {
+            (Some(was), Some(is)) if was.index == is.index => {
+                if was != is {
+                    rows.insert(is.index);
+                }
+                old.next();
+                new.next();
+            }
+            (Some(was), Some(is)) if was.index < is.index => {
+                rows.insert(was.index);
+                old.next();
+            }
+            (Some(was), None) => {
+                rows.insert(was.index);
+                old.next();
+            }
+            (_, Some(is)) => {
+                rows.insert(is.index);
+                new.next();
+            }
+            (None, None) => return rows,
+        }
+    }
+}
+
+/// Whether every format index of `old` means in `new` what it meant: a
+/// format change appends to the tables and leaves what they held.
+fn styles_only_grew(
+    old: &jade_xlsx_reader::StyleTable,
+    new: &jade_xlsx_reader::StyleTable,
+) -> bool {
+    new.fonts.starts_with(&old.fonts)
+        && new.cell_formats.starts_with(&old.cell_formats)
+        && old.style_formats == new.style_formats
+        && old.normal_style_index == new.normal_style_index
+        && old.differential_styles == new.differential_styles
+        && old.table_styles == new.table_styles
+        && old
+            .number_formats
+            .iter()
+            .all(|(id, code)| new.number_formats.get(id) == Some(code))
 }
 
 /// The width, in characters, Excel gives a column of a Calibri 11 sheet that
@@ -426,6 +535,8 @@ impl HeadlessWorkbook {
                 // The engine's model is not copied; the next typing builds it.
                 calc_session: None,
                 typed_changes: None,
+                recalculated: None,
+                displaced: None,
                 laid_out: None,
                 calculation_time_zone: self.calculation_time_zone.clone(),
                 document: self.document.clone(),
@@ -455,57 +566,17 @@ impl HeadlessWorkbook {
         let Some(base) = self.automatic_height_base.as_ref() else {
             return Ok(false);
         };
-        let before = jade_xlsx_reader::read_xlsx(base)?;
-        let mut updates = Vec::new();
-        for sheet in &self.workbook.sheets {
-            let Some(old) = before
-                .sheets
-                .iter()
-                .find(|old| old.part_name == sheet.part_name)
-            else {
-                continue;
-            };
-            if !sheet.rows.iter().any(|row| !row.custom_height) {
-                continue;
+        let updates = match self.typed_row_heights(base, options)? {
+            Some(updates) => {
+                debug_assert_eq!(
+                    updates,
+                    self.changed_row_heights(base, options)?,
+                    "the rows typing changed fit as reading both packages has them"
+                );
+                updates
             }
-            if old.rows == sheet.rows
-                && old.columns == sheet.columns
-                && old.merges == sheet.merges
-                && old.conditional_formats == sheet.conditional_formats
-                && old.default_column_width_chars == sheet.default_column_width_chars
-                && old.default_row_height_points == sheet.default_row_height_points
-                && old.default_row_custom_height == sheet.default_row_custom_height
-                && before.styles == self.workbook.styles
-            {
-                continue;
-            }
-            let old_fit = jade_xlsx_layout::resize::auto_fit_all_rows(old, &before.styles, options);
-            let fit =
-                jade_xlsx_layout::resize::auto_fit_all_rows(sheet, &self.workbook.styles, options);
-            let mut sizes = BTreeMap::new();
-            for row in sheet.rows.iter().filter(|row| !row.custom_height) {
-                let needed = fit
-                    .overrides
-                    .get(&row.index)
-                    .copied()
-                    .unwrap_or(fit.default_points);
-                let previous = old_fit
-                    .overrides
-                    .get(&row.index)
-                    .copied()
-                    .unwrap_or(old_fit.default_points);
-                let current = row
-                    .height_points
-                    .or(sheet.default_row_height_points)
-                    .unwrap_or(jade_xlsx_layout::units::DEFAULT_ROW_HEIGHT_POINTS);
-                if needed != previous && needed != current {
-                    sizes.insert(row.index, needed);
-                }
-            }
-            if !sizes.is_empty() {
-                updates.push((sheet.name.clone(), sizes));
-            }
-        }
+            None => self.changed_row_heights(base, options)?,
+        };
         let changed = !updates.is_empty();
         let mut bytes = self.source.clone();
         for (sheet, sizes) in updates {
@@ -523,7 +594,137 @@ impl HeadlessWorkbook {
             self.workbook = workbook;
         }
         self.automatic_height_base = None;
+        self.recalculated = None;
         Ok(changed)
+    }
+
+    /// The heights to refresh after a typing write alone, from the rows it
+    /// changed and what it overwrote there: the package before it is not read
+    /// again, nor the rest of the sheet measured. `None` when more than that
+    /// write happened since `base`, or another row can decide a height.
+    fn typed_row_heights(
+        &self,
+        base: &[u8],
+        options: &jade_xlsx_layout::LayoutOptions,
+    ) -> Result<Option<RowHeightUpdates>> {
+        let print = jade_opc::package_fingerprint(&self.source)?;
+        let typed = self
+            .history
+            .last()
+            .and_then(|snapshot| Some((snapshot, snapshot.typed.as_ref()?)))
+            .filter(|(snapshot, reversal)| reversal.after == print && snapshot.bytes == base)
+            .map(|(_, reversal)| reversal);
+        let reversal = match (typed, &self.recalculated) {
+            (Some(reversal), _) => reversal,
+            (None, Some((before, reversal)))
+                if reversal.after == print && jade_opc::package_fingerprint(base)? == *before =>
+            {
+                reversal
+            }
+            _ => return Ok(None),
+        };
+        let changed = reversal.rows();
+        let none = BTreeSet::new();
+        let current: Vec<Sheet> = self
+            .workbook
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(index, sheet)| {
+                jade_xlsx_layout::resize::listed_rows(sheet, changed.get(&index).unwrap_or(&none))
+            })
+            .collect();
+        let mut before = current.clone();
+        reversal.apply_to(&mut before);
+        let styles = &self.workbook.styles;
+        let mut updates = Vec::new();
+        for (index, rows) in &changed {
+            if !self.workbook.sheets[*index].conditional_formats.is_empty() {
+                return Ok(None);
+            }
+            let (old, new) = (&before[*index], &current[*index]);
+            if new.rows.iter().all(|row| row.custom_height) {
+                continue;
+            }
+            let fit = |sheet| {
+                jade_xlsx_layout::resize::auto_fit_listed_rows(sheet, styles, rows, options)
+            };
+            let (Some(old_fit), Some(new_fit)) = (fit(old), fit(new)) else {
+                return Ok(None);
+            };
+            updates.extend(refitted_rows(new, &old_fit, &new_fit));
+        }
+        Ok(Some(updates))
+    }
+
+    /// The heights to refresh after any other write, reading `base` to see
+    /// what changed.
+    fn changed_row_heights(
+        &self,
+        base: &[u8],
+        options: &jade_xlsx_layout::LayoutOptions,
+    ) -> Result<RowHeightUpdates> {
+        use jade_xlsx_layout::resize::{auto_fit_all_rows, auto_fit_listed_rows};
+        let before = jade_xlsx_reader::read_xlsx(base)?;
+        let same_styles = before.styles == self.workbook.styles;
+        let grown_styles = same_styles || styles_only_grew(&before.styles, &self.workbook.styles);
+        let mut updates = Vec::new();
+        for sheet in &self.workbook.sheets {
+            let Some(old) = before
+                .sheets
+                .iter()
+                .find(|old| old.part_name == sheet.part_name)
+            else {
+                continue;
+            };
+            if !sheet.rows.iter().any(|row| !row.custom_height) {
+                continue;
+            }
+            let same_grid = old.columns == sheet.columns
+                && old.merges == sheet.merges
+                && old.conditional_formats == sheet.conditional_formats
+                && old.default_column_width_chars == sheet.default_column_width_chars
+                && old.default_row_height_points == sheet.default_row_height_points
+                && old.default_row_custom_height == sheet.default_row_custom_height;
+            if same_grid && same_styles && old.rows == sheet.rows {
+                continue;
+            }
+            // A row that reads as it did, on the same columns and in the same
+            // formats, still needs the height it needed.
+            let rows = (same_grid
+                && grown_styles
+                && old.tables == sheet.tables
+                && old.auto_filter == sheet.auto_filter
+                && old.show_formulas == sheet.show_formulas
+                && old.show_zeros == sheet.show_zeros
+                && old.rich_text == sheet.rich_text
+                && old.phonetic_readings == sheet.phonetic_readings)
+                .then(|| differing_rows(old, sheet));
+            let full_fit = || {
+                (
+                    auto_fit_all_rows(old, &before.styles, options),
+                    auto_fit_all_rows(sheet, &self.workbook.styles, options),
+                )
+            };
+            let listed = rows.as_ref().and_then(|rows| {
+                Some((
+                    auto_fit_listed_rows(old, &before.styles, rows, options)?,
+                    auto_fit_listed_rows(sheet, &self.workbook.styles, rows, options)?,
+                ))
+            });
+            #[cfg(debug_assertions)]
+            if let Some((old_fit, new_fit)) = &listed {
+                let (old_full, new_full) = full_fit();
+                debug_assert_eq!(
+                    refitted_rows(sheet, old_fit, new_fit),
+                    refitted_rows(sheet, &old_full, &new_full),
+                    "the rows that differ fit as the whole sheet has them"
+                );
+            }
+            let (old_fit, new_fit) = listed.unwrap_or_else(full_fit);
+            updates.extend(refitted_rows(sheet, &old_fit, &new_fit));
+        }
+        Ok(updates)
     }
 
     /// An environment-dependent view; raw document/history bytes stay intact.
@@ -710,7 +911,7 @@ impl HeadlessWorkbook {
             written = jade_xlsx_writer::mark_for_recalculation(&written)?;
             workbook = jade_xlsx_reader::read_xlsx(&written)?;
         }
-        self.workbook = workbook;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         if let Some(state) = filter_state {
@@ -843,13 +1044,23 @@ impl HeadlessWorkbook {
     /// subsequent edits and explicit recalculation.
     pub fn open_in_time_zone(bytes: &[u8], time_zone: &str) -> Result<Self> {
         jade_xlsx_calc::validate_time_zone(time_zone)?;
-        static ORIGINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         // Reading the sheets finds which are in order, so the first edit
         // need not read its sheet through to the end to find out.
         let (workbook, in_order) = jade_xlsx_reader::read_xlsx_noting_order(bytes)?;
         let ordered_sheets = jade_opc::entry_fingerprints(bytes, &in_order)?
             .into_iter()
             .collect();
+        Ok(Self::with_model(workbook, bytes, ordered_sheets, time_zone))
+    }
+
+    /// A workbook over `bytes`, already read as `workbook`.
+    fn with_model(
+        workbook: Workbook,
+        bytes: &[u8],
+        ordered_sheets: HashSet<jade_opc::EntryFingerprint>,
+        time_zone: &str,
+    ) -> Self {
+        static ORIGINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         let mut opened = Self {
             sheet_states: BTreeMap::new(),
             range_grants: Vec::new(),
@@ -863,6 +1074,8 @@ impl HeadlessWorkbook {
             ordered_sheets,
             calc_session: None,
             typed_changes: None,
+            recalculated: None,
+            displaced: None,
             laid_out: None,
             calculation_time_zone: time_zone.to_string(),
             document: Default::default(),
@@ -873,7 +1086,26 @@ impl HeadlessWorkbook {
         };
         opened.initialize_filter_row_state();
         opened.refresh_sheet_states();
-        Ok(opened)
+        opened
+    }
+
+    /// Reads a written package as the model, noting which of its sheets are in
+    /// order: the next write to one need not find that out again.
+    fn adopt_written(&mut self, written: &[u8]) -> Result<()> {
+        let (workbook, in_order) = jade_xlsx_reader::read_xlsx_noting_order(written)?;
+        self.ordered_sheets
+            .extend(jade_opc::entry_fingerprints(written, &in_order)?);
+        self.adopt(workbook);
+        Ok(())
+    }
+
+    /// Makes `workbook` the model, keeping the one it replaces for Undo. To be
+    /// called while `source` is still the package the old model reads as.
+    fn adopt(&mut self, workbook: Workbook) {
+        let replaced = std::mem::replace(&mut self.workbook, workbook);
+        self.displaced = jade_opc::package_fingerprint(&self.source)
+            .ok()
+            .map(|print| (print, replaced));
     }
 
     pub fn calculation_time_zone(&self) -> &str {
@@ -1034,8 +1266,29 @@ impl HeadlessWorkbook {
         Ok(())
     }
 
-    fn restored_snapshot(&self, snapshot: &HistorySnapshot) -> Result<Self> {
-        let mut restored = Self::open_in_time_zone(&snapshot.bytes, &self.calculation_time_zone)?;
+    fn restored_snapshot(&mut self, snapshot: &HistorySnapshot) -> Result<Self> {
+        let known = match self.displaced.take() {
+            Some((print, workbook)) if print == jade_opc::package_fingerprint(&snapshot.bytes)? => {
+                Some(workbook)
+            }
+            _ => None,
+        };
+        let mut restored = match known {
+            Some(workbook) => {
+                debug_assert_eq!(
+                    Some(&workbook),
+                    jade_xlsx_reader::read_xlsx(&snapshot.bytes).ok().as_ref(),
+                    "the model kept for a package reads as the package does"
+                );
+                Self::with_model(
+                    workbook,
+                    &snapshot.bytes,
+                    HashSet::new(),
+                    &self.calculation_time_zone,
+                )
+            }
+            None => Self::open_in_time_zone(&snapshot.bytes, &self.calculation_time_zone)?,
+        };
         restored.document = self.document.clone();
         restored.filter_row_state = snapshot.filter_row_state.clone();
         restored.source_time_zone = snapshot.time_zone.clone();
@@ -1070,11 +1323,12 @@ impl HeadlessWorkbook {
         if self.undo_typing()? {
             return Ok(true);
         }
-        let Some(previous) = self.history.last() else {
+        let Some(previous) = self.history.last().cloned() else {
             return Ok(false);
         };
-        let restored = self.restored_snapshot(previous)?;
+        let restored = self.restored_snapshot(&previous)?;
         self.history.pop();
+        self.adopt(restored.workbook);
         let current = HistorySnapshot {
             bytes: std::mem::replace(&mut self.source, restored.source),
             time_zone: std::mem::replace(&mut self.source_time_zone, restored.source_time_zone),
@@ -1085,7 +1339,6 @@ impl HeadlessWorkbook {
             typed: None,
         };
         self.future.push(std::sync::Arc::new(current));
-        self.workbook = restored.workbook;
         self.sheet_states = restored.sheet_states;
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
@@ -1157,11 +1410,12 @@ impl HeadlessWorkbook {
 
     /// Reapplies the last undone write. Returns `false` when there is none.
     pub fn redo(&mut self) -> Result<bool> {
-        let Some(next) = self.future.last() else {
+        let Some(next) = self.future.last().cloned() else {
             return Ok(false);
         };
-        let restored = self.restored_snapshot(next)?;
+        let restored = self.restored_snapshot(&next)?;
         self.future.pop();
+        self.adopt(restored.workbook);
         let current = HistorySnapshot {
             bytes: std::mem::replace(&mut self.source, restored.source),
             time_zone: std::mem::replace(&mut self.source_time_zone, restored.source_time_zone),
@@ -1172,7 +1426,6 @@ impl HeadlessWorkbook {
             typed: None,
         };
         self.history.push(std::sync::Arc::new(current));
-        self.workbook = restored.workbook;
         self.sheet_states = restored.sheet_states;
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
@@ -1614,6 +1867,14 @@ impl HeadlessWorkbook {
         {
             return Ok(());
         }
+        if !charts
+            && parts.is_empty()
+            && base.is_none()
+            && blocked.is_empty()
+            && self.write_formats(&sheets, styles.as_ref())?
+        {
+            return Ok(());
+        }
         let mut written = jade_xlsx_writer::write_xlsx_with_parts(
             base.unwrap_or(&self.source),
             styles
@@ -1678,7 +1939,7 @@ impl HeadlessWorkbook {
                 written = jade_xlsx_writer::spills::write_spills(&written, &marks, false)?;
             }
         }
-        self.workbook = if plain {
+        if plain {
             let mut workbook = std::mem::take(&mut self.workbook);
             for edits in &sheets {
                 if let Some(sheet) = workbook
@@ -1701,10 +1962,10 @@ impl HeadlessWorkbook {
                 jade_xlsx_reader::read_xlsx(&written).ok().as_ref(),
                 "values taken in place read as the written package does"
             );
-            workbook
+            self.workbook = workbook;
         } else {
-            jade_xlsx_reader::read_xlsx(&written)?
-        };
+            self.adopt_written(&written)?;
+        }
         let before = std::mem::replace(&mut self.source, written);
         // One undo step per write; the recalculation below folds into it.
         self.remember(before);
@@ -1714,6 +1975,113 @@ impl HeadlessWorkbook {
         // `fullCalcOnLoad` keeps other applications honest about it.
         self.recalculate_after_edit();
         Ok(())
+    }
+
+    /// Cells given another format and nothing else: the model takes the
+    /// indices and the grown style table in place, and since no value moves,
+    /// nothing is recalculated. `false`, with nothing written, when the edits
+    /// do more than that or something in the workbook reads formats.
+    fn write_formats(
+        &mut self,
+        sheets: &[SheetEdits],
+        styles: Option<&(String, String)>,
+    ) -> Result<bool> {
+        let formats_only = !sheets.is_empty()
+            && sheets.iter().all(|edits| {
+                edits.cells.iter().all(|edit| {
+                    matches!(edit.value, NewValue::Unchanged) && edit.style_index.is_some()
+                })
+            });
+        // `CELL` reports formats, and a pending calculation is done by any edit.
+        if !formats_only
+            || self.workbook.full_calculation_on_load
+            || self
+                .workbook
+                .sheets
+                .iter()
+                .flat_map(|sheet| &sheet.rows)
+                .flat_map(|row| &row.cells)
+                .filter_map(|cell| cell.formula.as_deref())
+                .any(|formula| formula.to_ascii_uppercase().contains("CELL("))
+        {
+            return Ok(false);
+        }
+        let grown = match styles {
+            Some((_, xml)) => {
+                let grown = jade_xlsx_reader::read_changed_styles(xml, &self.workbook.styles)?;
+                if !styles_only_grew(&self.workbook.styles, &grown) {
+                    return Ok(false);
+                }
+                Some(grown)
+            }
+            None => None,
+        };
+        let mut targets = Vec::with_capacity(sheets.len());
+        for edits in sheets {
+            let Some(index) = self
+                .workbook
+                .sheets
+                .iter()
+                .position(|sheet| sheet.part_name == edits.part_name)
+            else {
+                return Ok(false);
+            };
+            targets.push((index, edits));
+        }
+        let (written, fast) = jade_opc::with_fast_compression(|| {
+            jade_xlsx_writer::write_xlsx_with_parts(
+                &self.source,
+                styles.map(|(name, xml)| (name.as_str(), xml.as_str())),
+                sheets,
+                &[],
+            )
+        });
+        let written = written?;
+        let print = jade_opc::package_fingerprint(&self.source)?;
+        let after = jade_opc::package_fingerprint(&written)?;
+        self.fast_entries
+            .extend(jade_opc::entry_fingerprints(&written, &fast)?);
+        let mut reversal = TypedReversal {
+            after: after.clone(),
+            cells: Vec::new(),
+            formulas: Vec::new(),
+            full_calculation_on_load: self.workbook.full_calculation_on_load,
+            calculation: (
+                self.workbook.calculation_mode,
+                self.workbook.calculate_on_save,
+            ),
+            styles: None,
+        };
+        let mut cells = Vec::new();
+        for (index, edits) in targets {
+            let sheet = &mut self.workbook.sheets[index];
+            for edit in &edits.cells {
+                reversal
+                    .cells
+                    .push(TypedCell::of(sheet, index, edit.reference));
+                cells.push((index, edit.reference));
+                put_style(sheet, edit.reference, edit.style_index);
+            }
+        }
+        if let Some(grown) = grown {
+            reversal.styles = Some(std::mem::replace(&mut self.workbook.styles, grown));
+        }
+        debug_assert_eq!(
+            Some(&self.workbook),
+            jade_xlsx_reader::read_xlsx(&written).ok().as_ref(),
+            "formats taken in place read as the written package does"
+        );
+        self.typed_changes = Some(TypedChanges {
+            before: print,
+            after,
+            cells,
+        });
+        let before = std::mem::replace(&mut self.source, written);
+        self.remember(before);
+        if let Some(snapshot) = self.history.last_mut().and_then(std::sync::Arc::get_mut) {
+            snapshot.typed = Some(reversal);
+        }
+        Ok(true)
     }
 
     /// Plain typed values (see [`Self::write_edits_with_base`]) and the
@@ -1746,6 +2114,7 @@ impl HeadlessWorkbook {
                 self.workbook.calculation_mode,
                 self.workbook.calculate_on_save,
             ),
+            styles: None,
         };
         for edits in sheets {
             if let Some(index) = self
@@ -2037,7 +2406,7 @@ impl HeadlessWorkbook {
     /// cell changed.
     fn replace_parts(&mut self, parts: Vec<(String, String)>) -> Result<()> {
         let written = jade_xlsx_writer::write_xlsx_with_parts(&self.source, None, &[], &parts)?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -2465,7 +2834,7 @@ impl HeadlessWorkbook {
     /// recalculation, since no cell changed.
     fn replace_package(&mut self, package: jade_opc::OpcPackage) -> Result<()> {
         let written = package.write()?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -2734,7 +3103,7 @@ impl HeadlessWorkbook {
                 change,
             )?;
             let cells = result.cells.into_iter().map(format_reference).collect();
-            self.workbook = jade_xlsx_reader::read_xlsx(&result.bytes)?;
+            self.adopt_written(&result.bytes)?;
             let before_bytes = std::mem::replace(&mut self.source, result.bytes);
             self.remember(before_bytes);
             return Ok(SetFormatSummary {
@@ -2894,7 +3263,7 @@ impl HeadlessWorkbook {
             error => HeadlessError::Write(error),
         })?;
         let written = jade_xlsx_writer::restructure(&self.source, &self.workbook, &change)?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         if axis == Axis::Rows {
@@ -3064,13 +3433,40 @@ impl HeadlessWorkbook {
             if request {
                 written = jade_xlsx_writer::mark_for_recalculation(&written)?;
             }
+            // New values in the cells there are leave a sheet in order.
+            let refreshed: Vec<String> =
+                sheets.iter().map(|sheet| sheet.part_name.clone()).collect();
+            let in_order: Vec<String> = jade_opc::entry_fingerprints(&self.source, &refreshed)?
+                .into_iter()
+                .filter(|entry| self.ordered_sheets.contains(entry))
+                .map(|(name, _, _)| name)
+                .collect();
+            self.ordered_sheets
+                .extend(jade_opc::entry_fingerprints(&written, &in_order)?);
             let workbook = if in_place {
+                let before = jade_opc::package_fingerprint(&self.source)?;
+                let mut reversal = TypedReversal {
+                    after: jade_opc::package_fingerprint(&written)?,
+                    cells: Vec::new(),
+                    formulas: Vec::with_capacity(updates.len()),
+                    full_calculation_on_load: self.workbook.full_calculation_on_load,
+                    calculation: (
+                        self.workbook.calculation_mode,
+                        self.workbook.calculate_on_save,
+                    ),
+                    styles: None,
+                };
                 let mut workbook = std::mem::take(&mut self.workbook);
                 for (index, reference, value) in updates {
                     if let Some(cell) = workbook.sheets[index].cell_at_mut(reference) {
-                        cell.value = value;
+                        reversal.formulas.push((
+                            index,
+                            reference,
+                            std::mem::replace(&mut cell.value, value),
+                        ));
                     }
                 }
+                self.recalculated = Some((before, reversal));
                 if withdraw {
                     workbook.full_calculation_on_load = false;
                 }
@@ -3939,7 +4335,7 @@ impl HeadlessWorkbook {
         };
         let (written, range) =
             jade_xlsx_writer::clipboard::paste_snapshot(&self.source, &clipboard.bytes, &request)?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         self.recalculate_after_edit();
@@ -3965,6 +4361,8 @@ fn plain_value(value: &NewValue) -> Option<CellValue> {
         NewValue::Number(number) if number.is_finite() => Some(CellValue::Number(*number)),
         NewValue::Text(text) if !text.is_empty() => Some(CellValue::Text(text.clone())),
         NewValue::Bool(flag) => Some(CellValue::Bool(*flag)),
+        // The writer leaves the cell, with its style and nothing in it.
+        NewValue::Blank => Some(CellValue::Empty),
         _ => None,
     }
 }
@@ -3973,6 +4371,22 @@ fn plain_value(value: &NewValue) -> Option<CellValue> {
 /// part: the cell (and its row) made when missing, its style kept unless
 /// `style` names one, and the runs and reading of the text it replaces gone.
 fn put_value(sheet: &mut Sheet, at: CellRef, value: CellValue, style: Option<u32>) {
+    let cell = cell_entry(sheet, at);
+    cell.value = value;
+    cell.style_index = style.or(cell.style_index);
+    cell.formula = None;
+    sheet.rich_text.remove(&at);
+    sheet.phonetic_readings.remove(&at);
+}
+
+/// Gives a cell a format, content untouched; an absent cell becomes an empty
+/// one, as the writer leaves it.
+fn put_style(sheet: &mut Sheet, at: CellRef, style: Option<u32>) {
+    cell_entry(sheet, at).style_index = style;
+}
+
+/// The cell at `at`, made empty, with its row, when the sheet has none.
+fn cell_entry(sheet: &mut Sheet, at: CellRef) -> &mut Cell {
     let row = match sheet.rows.binary_search_by_key(&at.row, |row| row.index) {
         Ok(row) => row,
         Err(position) => {
@@ -3992,25 +4406,22 @@ fn put_value(sheet: &mut Sheet, at: CellRef, value: CellValue, style: Option<u32
         }
     };
     let cells = &mut sheet.rows[row].cells;
-    match cells.binary_search_by_key(&at.column, |cell| cell.reference.column) {
-        Ok(found) => {
-            let cell = &mut cells[found];
-            cell.value = value;
-            cell.style_index = style.or(cell.style_index);
-            cell.formula = None;
+    let position = match cells.binary_search_by_key(&at.column, |cell| cell.reference.column) {
+        Ok(found) => found,
+        Err(position) => {
+            cells.insert(
+                position,
+                Cell {
+                    reference: at,
+                    value: CellValue::Empty,
+                    style_index: None,
+                    formula: None,
+                },
+            );
+            position
         }
-        Err(position) => cells.insert(
-            position,
-            Cell {
-                reference: at,
-                value,
-                style_index: style,
-                formula: None,
-            },
-        ),
-    }
-    sheet.rich_text.remove(&at);
-    sheet.phonetic_readings.remove(&at);
+    };
+    &mut cells[position]
 }
 
 /// The model's value for a cached value the writer stores.

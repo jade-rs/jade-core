@@ -138,8 +138,9 @@ fn test_fn_t_inv_2t_smoke() {
     model._set("A5", "=T.INV.2T(0.1, 10, 1)");
 
     // Domain errors:
-    // p <= 0 or p > 1
+    // p <= 0 or p >= 2
     model._set("A6", "=T.INV.2T(0, 10)");
+    model._set("A9", "=T.INV.2T(2, 10)");
     // df < 1
     model._set("A8", "=T.INV.2T(0.1, 0)");
 
@@ -149,12 +150,11 @@ fn test_fn_t_inv_2t_smoke() {
     assert_eq!(model._get_text("A2"), *"2.228138852");
     assert_eq!(model._get_text("A3"), *"0");
 
-    // NB: Excel returns -0.699812061 for T.INV.2T(1.5, 10)
-    // which seems inconsistent with its documented behavior
-    assert_eq!(model._get_text("A7"), *"#NUM!");
+    assert_eq!(model._get_text("A7"), *"-0.699812061");
 
     assert_eq!(model._get_text("A4"), *"#ERROR!");
     assert_eq!(model._get_text("A5"), *"#ERROR!");
     assert_eq!(model._get_text("A6"), *"#NUM!");
+    assert_eq!(model._get_text("A9"), *"#NUM!");
     assert_eq!(model._get_text("A8"), *"#NUM!");
 }
