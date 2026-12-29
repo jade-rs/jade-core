@@ -107,13 +107,65 @@ fn objects(renderer: &CanvasRenderer<RecordingPainter>) -> serde_json::Value {
     serde_json::to_value(&*renderer.object_debug_regions.borrow()).unwrap()
 }
 
-/// Whether two values are equal, but for the rounding of positions summed in a
+/// Whether two positions are equal, but for the rounding of sums taken in a
 /// different order.
+fn close(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() < 1e-6
+}
+
+/// Whether two of the ops `painted` keeps are equal, but for the rounding of
+/// their coordinates.
+fn same_op_but_for_rounding(actual: &Op, expected: &Op) -> bool {
+    match (actual, expected) {
+        (Op::FillText(text, x, y), Op::FillText(other, other_x, other_y)) => {
+            text == other && close(*x, *other_x) && close(*y, *other_y)
+        }
+        (
+            Op::FillShapedText(text, clusters, y),
+            Op::FillShapedText(other, other_clusters, other_y),
+        ) => {
+            text == other
+                && close(*y, *other_y)
+                && clusters.len() == other_clusters.len()
+                && clusters.iter().zip(other_clusters).all(
+                    |((start, x), (other_start, other_x))| {
+                        start == other_start && close(*x, *other_x)
+                    },
+                )
+        }
+        (Op::FillRect(x, y, w, h), Op::FillRect(other_x, other_y, other_w, other_h)) => {
+            close(*x, *other_x) && close(*y, *other_y) && close(*w, *other_w) && close(*h, *other_h)
+        }
+        _ => actual == expected,
+    }
+}
+
+/// Asserts that two screens have the same pages, and each page the same ops in
+/// the same order, but for the rounding of coordinates.
+fn assert_same_pages(actual: &[Vec<Op>], expected: &[Vec<Op>], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: page count");
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        let page = index + 1;
+        for (op, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                same_op_but_for_rounding(actual, expected),
+                "{label}: page {page}, op {op}\n{actual:?}\n{expected:?}"
+            );
+        }
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{label}: page {page} op count"
+        );
+    }
+}
+
+/// Whether two values are equal, but for the rounding of positions.
 fn same_but_for_rounding(actual: &serde_json::Value, expected: &serde_json::Value) -> bool {
     use serde_json::Value;
     match (actual, expected) {
         (Value::Number(actual), Value::Number(expected)) => {
-            (actual.as_f64().unwrap() - expected.as_f64().unwrap()).abs() < 1e-6
+            close(actual.as_f64().unwrap(), expected.as_f64().unwrap())
         }
         (Value::Array(actual), Value::Array(expected)) => {
             actual.len() == expected.len()
@@ -215,9 +267,7 @@ fn check(objects_in: &[Object], mode: Option<u32>, edits: &[Edit]) -> usize {
                     *screen = ops;
                 }
             }
-            for (index, (actual, expected)) in screen.iter().zip(&expected).enumerate() {
-                assert_eq!(actual, expected, "{label}: page {}", index + 1);
-            }
+            assert_same_pages(&screen, &expected, &label);
             let (actual, expected) = (objects(&renderer), objects(&fresh));
             assert!(
                 same_but_for_rounding(&actual, &expected),
@@ -241,7 +291,7 @@ fn check(objects_in: &[Object], mode: Option<u32>, edits: &[Edit]) -> usize {
             renderer.mark_full_repaint();
             renderer.render(&document, &options()).unwrap();
             screen = pages.iter().map(painted).collect();
-            assert_eq!(screen, expected, "{label}: laid out again");
+            assert_same_pages(&screen, &expected, &format!("{label}: laid out again"));
         }
     }
     kept

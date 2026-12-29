@@ -23,9 +23,13 @@ use quick_xml::name::QName;
 use quick_xml::Reader;
 
 use jade_opc::OpcPackage;
-use jade_xlsx_reader::{shift_formula, Axis, CellRange, CellRef, Sheet, StructureChange, Workbook};
+use jade_xlsx_reader::{
+    plain_grid::WithoutRows, shift_formula, Axis, CellRange, CellRef, Sheet, StructureChange,
+    Workbook,
+};
 
-use crate::patch::{apply, attribute, escape, local, Splice};
+use crate::patch::{apply, attribute, escape, local, push_head, Splice};
+use crate::sort::tag_end;
 use crate::{Result, WriteError};
 
 /// Applies `change` to the whole workbook and returns the new `.xlsx` bytes.
@@ -176,6 +180,163 @@ pub fn shift_sheet(
             None
         };
     let xml = feature_formulas.as_deref().unwrap_or(xml);
+    if let Some(rows) = shift_plain_rows(xml, sheet, changed, change)? {
+        if let Some(around) = WithoutRows::of(xml) {
+            let around = shift_whole(&around.text, sheet, changed, change)?;
+            if let Some(moved) = WithoutRows::with_rows(&around, &rows) {
+                debug_assert_eq!(
+                    read_back(sheet, &moved),
+                    read_back(sheet, &shift_whole(xml, sheet, changed, change)?),
+                    "rows moved in one scan read as the walk leaves them"
+                );
+                return Ok(moved);
+            }
+        }
+    }
+    shift_whole(xml, sheet, changed, change)
+}
+
+#[cfg(debug_assertions)]
+fn read_back(sheet: &Sheet, xml: &str) -> Option<Sheet> {
+    jade_xlsx_reader::sheet::parse_sheet(&sheet.name, &sheet.part_name, xml, &[]).ok()
+}
+#[cfg(not(debug_assertions))]
+fn read_back(_: &Sheet, _: &str) -> Option<Sheet> {
+    None
+}
+
+/// The rows of a sheet as [`shift_whole`] would leave them, when one scan
+/// finds them and no shared formula has to be written out in full. `None`
+/// otherwise.
+fn shift_plain_rows(
+    xml: &str,
+    sheet: &Sheet,
+    changed: bool,
+    change: &StructureChange,
+) -> Result<Option<String>> {
+    let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
+        return Ok(None);
+    };
+    let mut out = String::with_capacity(grid.range.len() + grid.range.len() / 16);
+    let mut copied = grid.range.start;
+    let mut cells = grid.cells.iter().peekable();
+    for (position, &(start, index)) in grid.rows.iter().enumerate() {
+        let end = grid
+            .rows
+            .get(position + 1)
+            .map_or(grid.range.end, |(next, _)| *next);
+        let Some(head_end) = tag_end(&xml[start..end]).map(|length| start + length) else {
+            return Ok(None);
+        };
+        let mut mapped_row = index;
+        if changed && change.axis == Axis::Rows {
+            let Some(mapped) = change.map_index(index) else {
+                out.push_str(&xml[copied..start]);
+                copied = end;
+                while cells.next_if(|cell| cell.at.row == index).is_some() {}
+                continue;
+            };
+            mapped_row = mapped;
+            if mapped != index {
+                out.push_str(&xml[copied..start]);
+                push_head(
+                    &mut out,
+                    &xml[start..head_end],
+                    &mut [(" r=\"", &(mapped + 1).to_string())],
+                );
+                copied = head_end;
+            }
+        } else if changed {
+            // The column span hint no longer fits, and is optional.
+            if let Some(at) = xml[start..head_end].find(" spans=\"") {
+                let value = start + at + " spans=\"".len();
+                out.push_str(&xml[copied..start + at]);
+                copied = value + xml[value..head_end].find('"').unwrap_or(0) + 1;
+            }
+        }
+        while let Some(cell) = cells.next_if(|cell| cell.at.row == index) {
+            let mapped = match (changed, change.axis) {
+                (false, _) => Some(cell.at),
+                (true, Axis::Rows) => Some(CellRef::new(cell.at.column, mapped_row)),
+                (true, Axis::Columns) => change.map_cell(cell.at),
+            };
+            let Some(mapped) = mapped else {
+                out.push_str(&xml[copied..cell.start]);
+                copied = cell.end;
+                continue;
+            };
+            let Some(cell_head) = tag_end(&xml[cell.start..cell.end]).map(|end| cell.start + end)
+            else {
+                return Ok(None);
+            };
+            if mapped != cell.at {
+                out.push_str(&xml[copied..cell.start]);
+                push_head(
+                    &mut out,
+                    &xml[cell.start..cell_head],
+                    &mut [(" r=\"", &reference_text(mapped))],
+                );
+                copied = cell_head;
+            }
+            let content = &xml[cell_head..cell.end];
+            let Some(formula) = content.find("<f").map(|at| cell_head + at) else {
+                continue;
+            };
+            // One formula to a cell, with nothing of its own to follow.
+            let Some(formula_head) = tag_end(&xml[formula..cell.end]).map(|end| formula + end)
+            else {
+                return Ok(None);
+            };
+            if xml[formula_head..cell.end].contains("<f") {
+                return Ok(None);
+            }
+            let head = &xml[formula..formula_head];
+            // Its master may be going away: written out in full instead.
+            if changed && !change.inserted && head.contains("shared") {
+                return Ok(None);
+            }
+            if let Some(at) = head.find(" ref=\"").filter(|_| changed) {
+                let value = &head[at + " ref=\"".len()..];
+                let range = value.split('"').next().map(CellRange::parse);
+                let Some(moved) = range.and_then(|range| change.map_range(range.ok()?)) else {
+                    return Ok(None);
+                };
+                out.push_str(&xml[copied..formula]);
+                push_head(&mut out, head, &mut [(" ref=\"", &range_text(moved))]);
+                copied = formula_head;
+            }
+            if head.ends_with("/>") {
+                continue;
+            }
+            let Some(close) = xml[formula_head..cell.end].find("</f>") else {
+                return Ok(None);
+            };
+            if let Some(splice) = shifted_content(
+                xml,
+                formula_head,
+                formula_head + close,
+                &sheet.name,
+                change,
+                None,
+            )? {
+                out.push_str(&xml[copied..splice.start]);
+                out.push_str(&splice.text);
+                copied = splice.end;
+            }
+        }
+    }
+    out.push_str(&xml[copied..grid.range.end]);
+    Ok(Some(out))
+}
+
+/// [`shift_sheet`] by walking the whole sheet, the formulas of its features
+/// already rewritten.
+fn shift_whole(
+    xml: &str,
+    sheet: &Sheet,
+    changed: bool,
+    change: &StructureChange,
+) -> Result<String> {
     let grid = jade_xlsx_reader::cell_content::compatible_worksheet_source(xml)?;
     let processed = jade_xlsx_reader::process_content::processed_elements(xml)?;
     let extensions = jade_xlsx_reader::worksheet_extensions::sources(xml)?;
@@ -1284,7 +1445,9 @@ fn namespace_prefix(name: &[u8]) -> String {
 }
 
 pub(crate) fn reference_text(at: CellRef) -> String {
-    format!("{}{}", column_label(at.column), at.row + 1)
+    let mut text = column_label(at.column);
+    text.push_str(&(at.row + 1).to_string());
+    text
 }
 
 pub(crate) fn range_text(range: CellRange) -> String {
@@ -1308,4 +1471,70 @@ fn column_label(index: u32) -> String {
         value = (value - 1) / 26;
     }
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHEET: &str = concat!(
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+        "<dimension ref=\"A1:C6\"/><sheetData>",
+        "<row r=\"1\" spans=\"1:3\"><c r=\"A1\"><v>1</v></c><c r=\"B1\" s=\"2\"><f>A3*2</f><v>6</v></c></row>\n",
+        "<row r=\"3\" ht=\"20\" customHeight=\"1\" spans=\"1:3\"><c r=\"A3\" t=\"str\"><v>r=</v></c><c r=\"C3\"/></row>",
+        "<row r=\"4\"/><row r=\"5\"><c r=\"A5\"><f>IF(A1&lt;2,\"x\",Other!A9)</f><v>1</v></c>",
+        "<c r=\"B5\"><f>SUM(A1:A4)</f></c><c r=\"C5\"><f/></c></row></sheetData>",
+        "<mergeCells count=\"1\"><mergeCell ref=\"A5:B6\"/></mergeCells></worksheet>",
+    );
+    const SHARED: &str = concat!(
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+        "<row r=\"2\"><c r=\"A2\"><f t=\"shared\" ref=\"A2:A3\" si=\"0\">B2+1</f><v>1</v></c></row>",
+        "<row r=\"3\"><c r=\"A3\"><f t=\"shared\" si=\"0\"/><v>1</v></c></row></sheetData></worksheet>",
+    );
+
+    fn change(axis: Axis, at: u32, count: u32, inserted: bool) -> StructureChange {
+        StructureChange {
+            sheet: "Sheet1".into(),
+            axis,
+            at,
+            count,
+            inserted,
+        }
+    }
+
+    #[test]
+    fn rows_moved_in_one_scan_are_written_as_the_walk_writes_them() {
+        let mut changes = vec![];
+        for axis in [Axis::Rows, Axis::Columns] {
+            for at in 0..6 {
+                for count in 1..3 {
+                    changes.push(change(axis, at, count, true));
+                    changes.push(change(axis, at, count, false));
+                }
+            }
+        }
+        for xml in [SHEET, SHARED] {
+            let sheet =
+                jade_xlsx_reader::sheet::parse_sheet("Sheet1", "sheet1.xml", xml, &[]).unwrap();
+            for change in &changes {
+                for changed in [true, false] {
+                    let Some(rows) = shift_plain_rows(xml, &sheet, changed, change).unwrap() else {
+                        assert!(xml == SHARED && changed && !change.inserted, "{change:?}");
+                        continue;
+                    };
+                    let around = WithoutRows::of(xml).unwrap().text;
+                    let around = shift_whole(&around, &sheet, changed, change).unwrap();
+                    // Only what separates a removed row from the next may differ.
+                    let walked = shift_whole(xml, &sheet, changed, change).unwrap();
+                    assert_eq!(
+                        WithoutRows::with_rows(&around, &rows)
+                            .unwrap()
+                            .replace('\n', ""),
+                        walked.replace('\n', ""),
+                        "{change:?} {changed}"
+                    );
+                }
+            }
+        }
+    }
 }

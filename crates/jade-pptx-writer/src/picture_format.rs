@@ -1320,7 +1320,7 @@ pub fn compress_pictures(
         if only.is_some_and(|(s, _)| s != slide) {
             continue;
         }
-        let (_, _, xml) = crate::slide_xml(&current, slide)?;
+        let xml = crate::read_slide_xml(&current, slide)?;
         let ids: Vec<u32> = all_pictures(&xml)?
             .into_iter()
             .map(|(id, _)| id)

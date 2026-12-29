@@ -65,6 +65,7 @@ pub mod range_notes;
 pub(crate) mod raw_xml_undo;
 pub mod replace_equation;
 pub mod replace_image;
+pub(crate) mod replace_in_paragraph;
 pub mod reset_paragraph_formatting;
 pub mod resize_table_column;
 pub mod resize_table_row;
@@ -135,6 +136,16 @@ pub enum HistoryRenderFootprint {
     FromParagraph { index: usize },
     /// The edit may reflow other content or shift surviving paragraph indices.
     Structural,
+}
+
+/// The consecutive body paragraphs an edit changed, every other paragraph and
+/// story being only moved. Undo puts `before` of them back at `first`, redo
+/// leaves `after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangedParagraphs {
+    pub first: usize,
+    pub before: usize,
+    pub after: usize,
 }
 
 /// Generic error type produced by editing commands.
@@ -247,6 +258,12 @@ pub trait Command {
     /// document.
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
         HistoryRenderFootprint::Structural
+    }
+
+    /// The only paragraphs this entry changed, where that was noted; see
+    /// [`CommandExecutor::note_latest_changed_paragraphs`].
+    fn changed_paragraphs(&self) -> Option<ChangedParagraphs> {
+        None
     }
 }
 
@@ -479,6 +496,11 @@ impl CommandExecutor {
         }
     }
 
+    /// Whether the commands applied now are recorded as one history entry.
+    pub(crate) fn is_grouping(&self) -> bool {
+        self.group.is_some()
+    }
+
     /// Closes the group opened by [`CommandExecutor::begin_group`] and records
     /// it as a single history entry (a lone command is recorded as itself, and
     /// a group that applied nothing records nothing).
@@ -568,8 +590,39 @@ impl CommandExecutor {
             self.undo_stack.push(Box::new(RenderedFromCommand {
                 inner,
                 from: Some(index),
+                changed: None,
             }));
         }
+    }
+
+    /// Notes that the entry recorded since `previous_revision` changed only
+    /// the paragraphs in `changed`, so its undo and redo may keep what is
+    /// known about the rest of the document.
+    pub fn note_latest_changed_paragraphs(
+        &mut self,
+        previous_revision: u64,
+        changed: ChangedParagraphs,
+    ) {
+        if self.recorded != previous_revision.saturating_add(1) {
+            return;
+        }
+        if let Some(inner) = self.undo_stack.pop() {
+            self.undo_stack.push(Box::new(RenderedFromCommand {
+                inner,
+                from: None,
+                changed: Some(changed),
+            }));
+        }
+    }
+
+    /// Paragraphs the next undo changes, if noted.
+    pub fn next_undo_changed_paragraphs(&self) -> Option<ChangedParagraphs> {
+        self.undo_stack.last()?.changed_paragraphs()
+    }
+
+    /// Paragraphs the next redo changes, if noted.
+    pub fn next_redo_changed_paragraphs(&self) -> Option<ChangedParagraphs> {
+        self.redo_stack.last()?.changed_paragraphs()
     }
 
     pub fn can_redo(&self) -> bool {
@@ -664,12 +717,16 @@ impl CommandExecutor {
     }
 }
 
-/// An applied command that changed nothing before a known paragraph; see
-/// [`CommandExecutor::limit_latest_render_footprint`].
+/// An applied command with what is known about its reach; see
+/// [`CommandExecutor::limit_latest_render_footprint`] and
+/// [`CommandExecutor::note_latest_changed_paragraphs`]. Both are `None` once
+/// another edit joined this entry.
 struct RenderedFromCommand {
     inner: Box<dyn Command>,
-    /// `None` once another edit joined this entry.
+    /// Nothing before this paragraph changed.
     from: Option<usize>,
+    /// Nothing but these paragraphs changed.
+    changed: Option<ChangedParagraphs>,
 }
 
 impl Command for RenderedFromCommand {
@@ -679,6 +736,7 @@ impl Command for RenderedFromCommand {
     ) -> Result<(), Box<dyn Command>> {
         self.inner.append_history_command(command)?;
         self.from = None;
+        self.changed = None;
         Ok(())
     }
 
@@ -711,6 +769,10 @@ impl Command for RenderedFromCommand {
             || self.inner.history_render_footprint(),
             |index| HistoryRenderFootprint::FromParagraph { index },
         )
+    }
+
+    fn changed_paragraphs(&self) -> Option<ChangedParagraphs> {
+        self.changed.or_else(|| self.inner.changed_paragraphs())
     }
 }
 
@@ -1137,6 +1199,48 @@ mod tests {
             executor.next_undo_render_footprint(),
             Some(HistoryRenderFootprint::Structural)
         );
+    }
+
+    #[test]
+    fn noted_paragraphs_cover_only_the_entry_they_were_noted_for() {
+        let mut document = sample_document("Hello");
+        let mut selection = None;
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        let mut executor = CommandExecutor::new();
+        let changed = ChangedParagraphs {
+            first: 3,
+            before: 1,
+            after: 2,
+        };
+
+        let before = executor.history_revision();
+        executor.execute(Box::new(NoopCommand), &mut ctx).unwrap();
+        assert_eq!(executor.next_undo_changed_paragraphs(), None);
+        executor.limit_latest_render_footprint(before, 3);
+        executor.note_latest_changed_paragraphs(before, changed);
+        assert_eq!(executor.next_undo_changed_paragraphs(), Some(changed));
+        // The render footprint underneath still shows.
+        assert_eq!(
+            executor.next_undo_render_footprint(),
+            Some(HistoryRenderFootprint::FromParagraph { index: 3 })
+        );
+        executor.undo(&mut ctx).unwrap();
+        assert_eq!(executor.next_redo_changed_paragraphs(), Some(changed));
+        executor.redo(&mut ctx).unwrap();
+        assert_eq!(executor.next_undo_changed_paragraphs(), Some(changed));
+
+        // An edit that recorded nothing leaves the entry before it alone, and
+        // one that joins it can reach further.
+        let other = ChangedParagraphs {
+            first: 0,
+            ..changed
+        };
+        executor.note_latest_changed_paragraphs(executor.history_revision(), other);
+        assert_eq!(executor.next_undo_changed_paragraphs(), Some(changed));
+        let before = executor.history_revision();
+        executor.execute(Box::new(NoopCommand), &mut ctx).unwrap();
+        assert!(executor.join_latest_undo(before));
+        assert_eq!(executor.next_undo_changed_paragraphs(), None);
     }
 
     #[test]

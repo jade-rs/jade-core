@@ -48,6 +48,7 @@ use jade_docx_editor::render_host::{
 };
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
+use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
 use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOptions};
 use jade_painter::{Painter, TextMetrics};
 use jade_skia_painter::{RasterBandCapture, SkiaPainter};
@@ -383,8 +384,6 @@ impl SkiaRenderHost {
     }
 
     fn configure_word_vector_surface(surface: &SkiaPainter) {
-        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-
         match word_layout_platform() {
             WordLayoutPlatform::Windows => {
                 surface.set_text_output_dpi(Some(600.0));
@@ -446,9 +445,23 @@ impl SkiaRenderHost {
     }
 
     /// Register the usable embedded fonts before laying out or drawing a document.
+    /// Call this after registering the installed faces: Word for Mac uses an
+    /// embedded font only for a family it has no face of.
     pub fn register_embedded_fonts(&mut self, document: &WordDocument) -> usize {
+        let installed: Vec<String> = if word_layout_platform() == WordLayoutPlatform::Mac {
+            let faces = self.faces.borrow();
+            faces
+                .iter()
+                .map(|face| face.family.to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut registered = 0;
         for font in document.embedded_fonts() {
+            if installed.contains(&font.family.to_lowercase()) {
+                continue;
+            }
             let weight = if font.style.is_bold() { 700 } else { 400 };
             let result = LoadedFont::from_bytes(font.data.into(), 0).and_then(|loaded| {
                 self.register_loaded_font(

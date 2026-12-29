@@ -2,15 +2,17 @@ use crate::document::*;
 use crate::docx_xml::XmlNodeId;
 use crate::draw_command::executor::{execute_commands_with_font_state, FontStateTracker};
 use crate::draw_command::{
-    DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle, TextStyle as CmdTextStyle,
+    paragraph_mark_font_descriptor, DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle,
+    TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
 };
 use crate::number_format::{format_note_marker, format_number};
 use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingLevel, NumberingPart};
 use crate::render_host::{BoxedRenderHost, DomRenderHost, ImageCropMapping};
 use crate::theme::ThemePart;
 use crate::word_document::{
-    BackgroundHeaderStories, FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
-    HeaderFooterRole, HeaderLine, HeaderTextRun, SectionHeaderFooters, WordDocument,
+    BackgroundHeaderStories, ExpandedTableRowSelection, FloatingObjectKind, FloatingObjectTarget,
+    FloatingObjectTransform, HeaderFooterRole, HeaderLine, HeaderTextRun, SectionHeaderFooters,
+    WordDocument,
 };
 use crate::Options;
 use base64::{engine::general_purpose, Engine as _};
@@ -256,6 +258,15 @@ pub(crate) struct CellSelectionTarget {
     pub(crate) column_span: usize,
     /// The fragment in page-surface coordinates: `(x, y, width, height)`.
     pub(crate) rect: (f64, f64, f64, f64),
+    /// Bottom of this physical row fragment on the page.
+    pub(crate) row_bottom: f64,
+}
+
+impl CellSelectionTarget {
+    fn row_rect(&self) -> (f64, f64, f64, f64) {
+        let (x, y, width, height) = self.rect;
+        (x, y, width, height.min((self.row_bottom - y).max(0.0)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2993,6 +3004,10 @@ pub struct TableLayoutInfo {
     save_resolved_grid: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub row_heights: Vec<f64>,
+    // Hit-testing records the owner as one cell across its vertical span.
+    // Row selection needs the part painted on each physical row instead.
+    #[serde(skip)]
+    vertical_merge_row_rects: Vec<(usize, SelectionRect)>,
 }
 
 impl Clone for TableLayoutInfo {
@@ -3006,6 +3021,7 @@ impl Clone for TableLayoutInfo {
             resize_geometry: self.resize_geometry.clone(),
             save_resolved_grid: self.save_resolved_grid,
             row_heights: self.row_heights.clone(),
+            vertical_merge_row_rects: self.vertical_merge_row_rects.clone(),
         }
     }
 
@@ -3018,6 +3034,8 @@ impl Clone for TableLayoutInfo {
         self.resize_geometry.clone_from(&source.resize_geometry);
         self.save_resolved_grid = source.save_resolved_grid;
         self.row_heights.clone_from(&source.row_heights);
+        self.vertical_merge_row_rects
+            .clone_from(&source.vertical_merge_row_rects);
     }
 }
 
@@ -6999,6 +7017,8 @@ where
     /// When true, skip drawing selection highlight on the main canvas
     /// (used when JS-side selection overlay is active to avoid double rendering).
     use_selection_overlay: bool,
+    /// Whole rows painted inline when a Word selection crosses a table edge.
+    inline_table_row_selection: Option<ExpandedTableRowSelection>,
     /// Inline highlights changed since the last paint and can affect retained pages.
     inline_selection_paint_dirty: bool,
     /// Cache for paragraph render results (DrawCommand + selection layout).
@@ -13570,6 +13590,7 @@ where
             dirty_region_tracker: RefCell::new(DirtyRegionTracker::new()),
             selection_overlay: RefCell::new(SelectionOverlay::new()),
             use_selection_overlay: true, // Default to using JS-side overlay
+            inline_table_row_selection: None,
             inline_selection_paint_dirty: false,
             paragraph_render_cache: RefCell::new(ParagraphRenderCache::default()),
             decoration_registry: crate::plugins::DecorationRegistry::new(),
@@ -19717,6 +19738,35 @@ where
         }
     }
 
+    /// Reuse feature scans when an edit changed only the `count` consecutive
+    /// body paragraphs from `first` on, counted after the edit: an Enter that
+    /// split one paragraph, a join that left one, formatting inside a range.
+    /// The caller must know that every other paragraph and story is unchanged;
+    /// other body paragraphs may have moved. Surface counts and the note maps
+    /// are not carried, since a split or join shifts them.
+    pub(crate) fn restore_body_paragraphs_edit_cache(
+        &mut self,
+        cache: LocalTextEditCache,
+        model: &WordDocument,
+        first: usize,
+        count: usize,
+    ) {
+        let Some(document) = model.document.as_ref() else {
+            return;
+        };
+        let paragraphs = (first..first.saturating_add(count))
+            .map(|index| {
+                model
+                    .is_body_paragraph_surface(index)
+                    .then(|| model.paragraph(index))
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(paragraphs) = paragraphs {
+            self.restore_edit_feature_cache(cache, document, &paragraphs);
+        }
+    }
+
     fn restore_edit_feature_cache(
         &mut self,
         cache: LocalTextEditCache,
@@ -19748,12 +19798,18 @@ where
             self.last_document_deleted_runs_witness = deleted_runs_witness;
             self.last_document = Some(Rc::clone(document));
         }
-        let witness = cache.horizontal_float_wrap_witness.filter(|&index| {
-            document
-                .body
-                .as_ref()
-                .and_then(|body| body.elements.get(index))
-                .is_some_and(body_element_has_horizontal_float_wrap)
+        // Any element that wraps now is a witness, so also look where a split
+        // or a join of an earlier paragraph moved the old one.
+        let witness = cache.horizontal_float_wrap_witness.and_then(|index| {
+            let elements = &document.body.as_ref()?.elements;
+            [Some(index), index.checked_add(1), index.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .find(|&index| {
+                    elements
+                        .get(index)
+                        .is_some_and(body_element_has_horizontal_float_wrap)
+                })
         });
         if witness.is_some()
             || (cache.no_horizontal_float_wrap
@@ -20300,15 +20356,21 @@ where
     /// Optimized to only iterate over paragraphs within the selection range,
     /// not all paragraphs in the document.
     pub fn collect_selection_overlay(&self) -> Vec<SelectionRect> {
+        self.collect_selection_rects(None)
+    }
+
+    fn collect_selection_rects(
+        &self,
+        crossing: Option<&ExpandedTableRowSelection>,
+    ) -> Vec<SelectionRect> {
         let Some(range) = self.selection.selection_range() else {
             return Vec::new();
         };
 
-        if range.is_collapsed() && self.selection.selected_cell_ids_rect().is_none() {
+        let selected_cells = self.selection.selected_cell_ids_rect();
+        if range.is_collapsed() && selected_cells.is_none() {
             return Vec::new();
         }
-
-        let mut cell_rects = Vec::new();
 
         // When a rectangular cell-range selection is active the underlying
         // text range still runs linearly from the anchor cell's paragraph to
@@ -20317,29 +20379,19 @@ where
         // row-wise highlight. Emit one rect per *cell* using the cell
         // geometry — this also correctly covers empty cells (no text
         // fragments).
-        let cell_rect_ids: Option<std::collections::HashSet<usize>> =
-            self.selection.selected_cell_ids_rect().map(|ids| {
-                for &cell_id in &ids {
-                    if let Some(cell) = self.selection.cell_layout(cell_id) {
-                        let x = cell.left.min(cell.right);
-                        let y = cell.top.min(cell.bottom);
-                        let width = (cell.right - cell.left).abs().max(1.0);
-                        let height = (cell.bottom - cell.top).abs().max(1.0);
-                        let page = self.page_for_y(y);
-                        // Cell layouts are document-space; overlay rects, like
-                        // the text rects below, are relative to their page.
-                        let y = y - self.page_top_y(page);
-                        cell_rects.push(SelectionRect::new(x, y, width, height, page));
-                    }
-                }
-                ids.into_iter().collect()
-            });
+        let has_cell_selection = selected_cells.is_some();
+        let mut cell_rects: Vec<_> = selected_cells
+            .into_iter()
+            .flatten()
+            .filter_map(|cell_id| self.selection.cell_layout(cell_id))
+            .map(|cell| self.cell_overlay_rect(cell))
+            .collect();
 
         // Notes are interleaved with body paragraph surfaces. A range whose
         // endpoints remain in the same table represents cell units only;
         // walking its intervening surfaces would highlight unrelated notes.
         // Keep the text walk below for a drag that leaves the table.
-        if cell_rect_ids.is_some()
+        if has_cell_selection
             && self
                 .selection
                 .cell_id_for_paragraph(range.anchor.paragraph)
@@ -20352,6 +20404,10 @@ where
                 .is_some_and(|(anchor, focus)| anchor.table_id == focus.table_id)
         {
             return cell_rects;
+        }
+
+        if let Some(crossing) = crossing {
+            cell_rects.extend(self.crossed_table_row_rects(crossing));
         }
 
         // Walk the linear text range for paragraphs too. When a cell
@@ -20375,7 +20431,10 @@ where
             .take(end_para + 1)
             .skip(start_para)
         {
-            if cell_rect_ids.is_some()
+            if crossing.is_some_and(|rows| rows.paragraphs.get(&paragraph_index) != Some(&false)) {
+                continue;
+            }
+            if has_cell_selection
                 && self
                     .selection
                     .cell_id_for_paragraph(paragraph_index)
@@ -20480,6 +20539,92 @@ where
     /// Returns all selection rectangles.
     pub fn get_selection_rects(&self) -> Vec<SelectionRect> {
         self.collect_selection_overlay()
+    }
+
+    /// Word selections crossing a table edge select whole physical rows.
+    pub fn get_word_selection_rects(&self, document: &WordDocument) -> Vec<SelectionRect> {
+        let crossing = self
+            .selection
+            .selection_range()
+            .filter(|range| !range.is_collapsed() && self.selected_cell_span().is_none())
+            .and_then(|range| document.expanded_rendered_table_row_selection(range));
+        self.collect_selection_rects(crossing.as_ref())
+    }
+
+    fn cell_overlay_rect(&self, cell: &CellLayout) -> SelectionRect {
+        let x = cell.left.min(cell.right);
+        let y = cell.top.min(cell.bottom);
+        let width = (cell.right - cell.left).abs().max(1.0);
+        let height = (cell.bottom - cell.top).abs().max(1.0);
+        let page = self.page_for_y(y);
+        SelectionRect::new(x, y - self.page_top_y(page), width, height, page)
+    }
+
+    fn table_row_is_selected(
+        &self,
+        crossing: &ExpandedTableRowSelection,
+        table_id: usize,
+        row: usize,
+    ) -> bool {
+        let Some(layout) = self.table_layouts.get(table_id) else {
+            return false;
+        };
+        crossing.tables.iter().any(|table| {
+            let same_table = match (layout.node_id, table.table_node_id) {
+                (Some(layout), Some(model)) => model.raw() == layout,
+                _ => table.table_order == layout.order,
+            };
+            same_table && table.rows.contains(&row)
+        })
+    }
+
+    fn crossed_table_row_rects<'a>(
+        &'a self,
+        crossing: &'a ExpandedTableRowSelection,
+    ) -> impl Iterator<Item = SelectionRect> + 'a {
+        let cells = if crossing.tables.is_empty() {
+            &[]
+        } else {
+            self.selection.cell_layouts()
+        };
+        let merged = self.table_layouts.iter().flat_map(move |table| {
+            table
+                .vertical_merge_row_rects
+                .iter()
+                .filter(move |(row, _)| self.table_row_is_selected(crossing, table.index, *row))
+                .map(|(_, rect)| *rect)
+        });
+        cells
+            .iter()
+            .filter(move |cell| {
+                cell.row_span <= 1 && self.table_row_is_selected(crossing, cell.table_id, cell.row)
+            })
+            .map(move |cell| self.cell_overlay_rect(cell))
+            .chain(merged)
+    }
+
+    /// Page span of the whole rows reached by a Word selection.
+    pub fn crossed_table_row_pages(
+        &self,
+        document: &WordDocument,
+        range: SelectionRange,
+    ) -> Option<(usize, usize)> {
+        let crossing = document.expanded_rendered_table_row_selection(range)?;
+        self.crossed_table_row_rects(&crossing)
+            .map(|rect| (rect.page, rect.page))
+            .reduce(|(top, bottom), (a, b)| (top.min(a), bottom.max(b)))
+    }
+
+    fn record_vertical_merge_row_rect(&mut self, target: &CellSelectionTarget) {
+        let (x, y, width, height) = target.row_rect();
+        if width > 0.0 && height > 0.0 {
+            self.table_layouts[target.table_id]
+                .vertical_merge_row_rects
+                .push((
+                    target.row,
+                    SelectionRect::new(x, y, width, height, self.current_page_number - 1),
+                ));
+        }
     }
 
     /// Clears the selection overlay dirty flag.
@@ -31872,8 +32017,7 @@ where
                 // the paragraph's line height, which a small paragraph mark
                 // or tight spacing makes shorter than that font: note it.
                 self.band_note_control_marks.set(true);
-                let mark_width =
-                    self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                let mark_width = self.measure_text_cached(symbol, style.mark_font(symbol))?;
                 self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
                     cache_commands.push(DrawCommand::ControlMark {
@@ -39463,7 +39607,7 @@ where
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
                         let context = self.host.painter();
                         let mark_width =
-                            self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                            self.measure_text_cached(symbol, style.mark_font(symbol))?;
                         self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                         if let Some(buf) = commands_out.as_deref_mut() {
                             buf.push(DrawCommand::ControlMark {
@@ -49507,6 +49651,14 @@ where
             return Ok(());
         }
 
+        if self
+            .inline_table_row_selection
+            .as_ref()
+            .is_some_and(|rows| rows.paragraphs.get(&paragraph_index) != Some(&false))
+        {
+            return Ok(());
+        }
+
         // Inside a table cell, the cell decides: its fill already covers the
         // line, or the line waits until the cell knows whether it is whole.
         match self.cell_selection_frames.borrow().last() {
@@ -49703,6 +49855,12 @@ where
                 return Ok(false);
             }
             CellSelectionFrame::SuppressAll
+        } else if let Some(crossing) = &self.inline_table_row_selection {
+            if !self.table_row_is_selected(crossing, target.table_id, target.row) {
+                return Ok(false);
+            }
+            self.draw_cell_highlight(target.row_rect())?;
+            CellSelectionFrame::SuppressAll
         } else {
             if range.is_collapsed() {
                 return Ok(false);
@@ -49743,6 +49901,9 @@ where
             || !self.should_draw_current_page_for_render()
         {
             return Ok(());
+        }
+        if self.inline_table_row_selection.is_some() {
+            return self.paint_crossed_vertical_merge_row(target);
         }
         let Some(range) = self.selection.selection_range() else {
             return Ok(());
@@ -49791,6 +49952,26 @@ where
         };
         if selected {
             self.draw_cell_highlight(target.rect)?;
+        }
+        Ok(())
+    }
+
+    fn paint_crossed_vertical_merge_row(
+        &self,
+        target: &CellSelectionTarget,
+    ) -> Result<(), JsValue> {
+        if self
+            .inline_table_row_selection
+            .as_ref()
+            .is_some_and(|crossing| {
+                self.table_row_is_selected(crossing, target.table_id, target.row)
+            })
+            && !matches!(
+                self.cell_selection_frames.borrow().last(),
+                Some(CellSelectionFrame::Suppress(_) | CellSelectionFrame::SuppressAll)
+            )
+        {
+            self.draw_cell_highlight(target.row_rect())?;
         }
         Ok(())
     }
@@ -50419,6 +50600,7 @@ where
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
+            paragraph_mark_font: OnceCell::new(),
             font_hint,
             resolved,
         }
@@ -53474,7 +53656,7 @@ where
         context.save();
         context.set_fill_style_str(CONTROL_MARK_COLOR);
         context.set_text_baseline("alphabetic");
-        context.set_font(style.control_mark_descriptor());
+        context.set_font(style.mark_font(symbol));
         let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
         let baseline_lift = points_to_px(reduction_points);
         let text_y = baseline_y + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
@@ -53765,6 +53947,18 @@ where
         changed
     }
 
+    /// Sets the native paint selection along with any whole rows it covers.
+    pub fn set_word_selection_for_render(
+        &mut self,
+        document: &WordDocument,
+        range: Option<SelectionRange>,
+    ) {
+        self.set_selection_range_for_render(range);
+        self.inline_table_row_selection = range
+            .filter(|range| !range.is_collapsed() && self.selected_cell_span().is_none())
+            .and_then(|range| document.expanded_rendered_table_row_selection(range));
+    }
+
     pub fn clear_selection(&mut self) -> bool {
         self.set_selection_range(None)
     }
@@ -53774,6 +53968,9 @@ where
         previous: Option<SelectionRange>,
         changed: bool,
     ) {
+        if changed {
+            self.inline_table_row_selection = None;
+        }
         if !self.use_selection_overlay
             && changed
             && [previous, self.selection.selection_range()]
@@ -60800,6 +60997,8 @@ struct AppliedRunStyle {
     /// Font inputs are fixed when this cached style is constructed. Resolve the
     /// mark descriptor only if it is drawn; clones share the resulting string.
     control_mark_font: OnceCell<Rc<str>>,
+    /// Cached separately because only paragraph marks need fallback faces.
+    paragraph_mark_font: OnceCell<Rc<str>>,
     font_hint: Option<FontHint>,
     /// Pre-computed `ResolvedRunStyle` to avoid re-creating it per segment.
     resolved: Rc<ResolvedRunStyle>,
@@ -61113,6 +61312,18 @@ impl AppliedRunStyle {
             let size = (f64::from(self.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
             Rc::from(self.descriptor_with_size(ScriptCategory::Latin, size))
         })
+    }
+
+    fn mark_font(&self, symbol: &str) -> &str {
+        if symbol == PARAGRAPH_MARK_SYMBOL {
+            self.paragraph_mark_font.get_or_init(|| {
+                Rc::from(paragraph_mark_font_descriptor(
+                    self.control_mark_descriptor(),
+                ))
+            })
+        } else {
+            self.control_mark_descriptor()
+        }
     }
 }
 
@@ -62015,7 +62226,7 @@ fn formatting_mark_symbol(kind: LineBreakKind) -> Option<&'static str> {
     match kind {
         LineBreakKind::Hard(_) => Some("\u{2193}"),
         LineBreakKind::Page | LineBreakKind::Column => Some("\u{21D3}"),
-        LineBreakKind::ParagraphEnd => Some("\u{21B5}"),
+        LineBreakKind::ParagraphEnd => Some(PARAGRAPH_MARK_SYMBOL),
         LineBreakKind::Soft => None,
     }
 }
@@ -62631,6 +62842,7 @@ mod tests {
                 row_heights: (0..rows)
                     .map(|r| (i + r) as f64 + f64::from(phase) + 0.5)
                     .collect(),
+                vertical_merge_row_rects: Vec::new(),
             })
             .collect();
         renderer.table_handles = (0..count * columns)
@@ -62743,6 +62955,7 @@ mod tests {
             node_id: Some(42),
             column_widths: vec![72.0, 144.0],
             row_heights: vec![18.0, 24.0],
+            vertical_merge_row_rects: Vec::new(),
         };
         let mut target = source.clone();
         let columns = target.column_widths.as_ptr();
@@ -77750,6 +77963,7 @@ mod tests {
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
+            paragraph_mark_font: OnceCell::new(),
             font_hint: None,
             resolved,
         }

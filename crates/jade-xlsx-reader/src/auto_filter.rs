@@ -92,6 +92,9 @@ pub fn parse(xml: &str, root: &[u8]) -> Result<(Option<AutoFilter>, Option<bool>
     if !xml.contains("autoFilter") && !xml.contains("filterMode") {
         return Ok((None, None));
     }
+    // Neither stands among the rows.
+    let without = crate::plain_grid::WithoutRows::of(xml);
+    let xml = without.as_ref().map_or(xml, |sheet| &sheet.text);
     let mut reader = NsReader::from_str(xml);
     let mut depth = 0usize;
     let mut namespace = None;

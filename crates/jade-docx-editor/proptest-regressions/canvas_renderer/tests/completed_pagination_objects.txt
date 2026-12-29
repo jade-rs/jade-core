@@ -5,4 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc cb6b7c96d706e86a6b9564be13f8b8aab8b5188e7ac03fab596ba92c1bd829e3 # shrinks to objects = [Object { anchor: 25, wrap: None, from: "paragraph", offset: 0.0, behind: false }], mode = None, edits = [Edit { paragraph: 78, typed: 1 }]
+cc 661fe6dec2b6afcea9feb3941209c2a74ec1254b97f77c3276601e0bb9c0706e # shrinks to objects = [Object { anchor: 26, wrap: Square, from: "paragraph", offset: 0.0, behind: false }], mode = None, edits = [Edit { paragraph: 27, typed: 1 }]
 cc 65db1775fd638918d309edabb5a1ba9c0534a1d1f11cf93f33c03af523d7e8f7 # shrinks to objects = [Object { anchor: 63, wrap: TopAndBottom, from: "paragraph", offset: 0.0, behind: false }, Object { anchor: 54, wrap: TopAndBottom, from: "page", offset: 212.67209105112295, behind: false }], mode = None, edits = [Edit { paragraph: 64, typed: 1 }]

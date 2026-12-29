@@ -325,6 +325,7 @@ Pages, lists and fields:
 | `w:divId` | Adds the left margin of the `div` to the paragraph's indent |
 | `EQ \o` with two strings | As wide as the wider one; `\ad` spreads both, the others align the narrower |
 | `EQ \o\ac` enclosure | Each argument keeps its own font, size and position, and the line holds both |
+| Embedded font (`w:embedRegular`) | Used only when Word has no face of that family. An installed face or one Office can fetch wins, also over a different version |
 
 ## Running and updating
 
