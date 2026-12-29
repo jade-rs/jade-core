@@ -714,6 +714,8 @@ pub(super) struct CellParagraph {
     /// Page fragments paint with the same character grid as the original cell.
     print_grid_px: f64,
     print_grid_rules: jade_docx_layout::windows_print::PrintGridRules,
+    /// A lone decimal stop can place even lines without a tab character.
+    print_decimal_stop: Option<f64>,
     // Keep uncommon column geometry out of every cached paragraph.
     vertical_layout: Option<Box<VerticalTextLayout>>,
     /// Byte boundary already painted by an earlier page of this paragraph.
@@ -851,6 +853,7 @@ impl CellParagraph {
             justify: self.justify,
             print_grid_px: self.print_grid_px,
             print_grid_rules: self.print_grid_rules,
+            print_decimal_stop: self.print_decimal_stop,
             vertical_layout: self.vertical_layout.clone(),
             segment_start,
             keep_lines: self.keep_lines,
@@ -10268,6 +10271,12 @@ where
             // The wrapper can already position the first glyph at a decimal
             // stop, even when there is no explicit tab in the text.
             _ if line.glyphs.first()?.x.abs() > 1e-5 => PrintAlignment::Start,
+            // A narrow nested cell may be smaller than a single glyph.
+            // The table layout already put the overflowing line at its
+            // left inset. Do not right-align it into the preceding cell.
+            // The full logical width can also include trailing spaces,
+            // which the printer leaves outside the right-aligned text.
+            TextAlign::Right if line.glyphs.first()?.width > available => PrintAlignment::Start,
             TextAlign::Left if paragraph.justify && line.break_kind == LineBreakKind::Soft => {
                 PrintAlignment::Justified {
                     right: left + available,
@@ -10320,7 +10329,27 @@ where
                 .iter()
                 .find(|tab| tab.end_offset == line.glyphs[first].start)
                 .and_then(|tab| tab.print_stop);
-            let align = if let Some((kind, stop)) = field {
+            // The wrapper has already aligned the decimal point, the glyph
+            // after the first number or the end of the field in logical
+            // units. Preserve the edge it chose when rounding to print dots.
+            // A line constrained by the cell edge may not reach the stop.
+            let decimal = paragraph.print_decimal_stop.and_then(|stop| {
+                if first != 0 || !matches!(align, TextAlign::Left) || glyphs[0].offset_px <= 0.0 {
+                    return None;
+                }
+                let target = cell_start + stop - placement.start_x;
+                let at = glyphs[..limit]
+                    .iter()
+                    .map(|glyph| glyph.offset_px)
+                    .chain(std::iter::once(
+                        glyphs.get(limit).map_or(end, |glyph| glyph.offset_px),
+                    ))
+                    .position(|x| (x - target).abs() < 1e-5)?;
+                Some(PrintAlignment::CellDecimal { stop, at })
+            });
+            let align = if let Some(align) = decimal {
+                align
+            } else if let Some((kind, stop)) = field {
                 PrintAlignment::Tab {
                     stop,
                     centered: kind == TabAlignment::Center,
@@ -23007,6 +23036,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         ) = jade_docx_layout::windows_print::PrintSpacing::paragraph_grid(
                             &paragraph_style,
                         );
+                        cell_paragraph.print_decimal_stop = paragraph_style.cell_decimal_stop_px();
                         cell_paragraph.align = paragraph_text_align_for_direction(
                             paragraph,
                             cell.text_direction,

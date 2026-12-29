@@ -127818,6 +127818,142 @@
     {
       "fixture": "word-windows-feature-shared-cell-padding-m15-s8-p60-top-exact",
       "docx_sha256": "6cac91233836f635846295ae910d053f733b09922b2ce72c647879eea8ea1f87"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-pair-k0-s18",
+      "docx_sha256": "4a4c9c5c6d8e16586430b44154fbc0ebe48e88d039fd64e5c4a76ea15b469f6e"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-pair-k0-s20",
+      "docx_sha256": "9fd274e65442b755532ab3cd96d79bb443fe2897f8cee15f24864a9062ea2474"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-pair-k0-s24",
+      "docx_sha256": "cf91c77a3687061a303799fc128432c68fdcf44721e256709246c4be9332cf59"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-pair-k2-s18",
+      "docx_sha256": "6a5439812feee0aae688a6c82f3a542a59a14e861529e62629a900ccf9610d62"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-pair-k2-s20",
+      "docx_sha256": "26c212decb77b1d19a042fdd4047c81c5bd0fbf6323e237dd0b72d5817489c0d"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-pair-k2-s24",
+      "docx_sha256": "913280b4e63cce1741e2ff27428bc8cdd9709035abc32f50d682a323f2c040e2"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-arial-edited",
+      "docx_sha256": "8dbd1d89ae0f559b2e6e5e6867320660c52c28aac5d014b8a14c81438185354f"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-arial-one",
+      "docx_sha256": "bb5f71c32a2efb524a840842e4fda0da6b085f068b3db0f488d67f62cf267795"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-arial-split",
+      "docx_sha256": "73867b0dc53c6985cf1ebaf1c3147f0b3aea6eaa2037559e442c06f856653ccf"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-default-edited",
+      "docx_sha256": "7c9b26f66a5fef13471e80aabe0a929fcc1ca270cbbd7062fe18848e984c581e"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-default-one",
+      "docx_sha256": "3f6789c5123dd2db5d81f4bc916c2b0c2352590d72a50837208001aa15c4a597"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-default-split",
+      "docx_sha256": "dce9a2b96c4ed059a18203442cd17bd7e6ee914649f89b429df9056c5a0b3bbd"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-times-edited",
+      "docx_sha256": "82d9e353769e94b8b2c12c2bd2414cfad0b8987b3918a5641357e8d347cbebc1"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-times-one",
+      "docx_sha256": "d605f9fa48ceb6643ab8301781ae4fa81fc593968896e46353e0be886474398f"
+    },
+    {
+      "fixture": "word-windows-feature-print-record-boundary-space-times-split",
+      "docx_sha256": "1dd6303be5db020533d1952dd34004673cb6ab24bb1287d9d4cfeeec5b2d1cca"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-both",
+      "docx_sha256": "716922f1c4c5e27c44e4496ed450fec9ab0b400fada38acf021db1705d9463ce"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-default",
+      "docx_sha256": "6cb7df1a748adbf98e452e8f647de3254f04793ac8ba2b43c7be3772790d25f9"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-edit",
+      "docx_sha256": "6ee3636bb949136436818ebe102d1114952bc2fbaed5357e0658c800a423ca05"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-equal",
+      "docx_sha256": "8a5a6d3d67d09749f31e8d47d7188ed47d9a0944bb2a000462c449a25c67c856"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-insert",
+      "docx_sha256": "c1610be3d6410a0a9207fe0d0598350b22a7792f45278d7583626841e6730422"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-left",
+      "docx_sha256": "ca763992f84581f1328a1b0ab9feb2e369254afd2026687bfa199dc844423b80"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-new-edit",
+      "docx_sha256": "12db2260771cc0aefa42e2a4d78724df0f0269e381fa926c0dbd84b5920aec67"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-new-run",
+      "docx_sha256": "fd44071b4221566a036857a32dd93cd8f3a6eccb01959c34b3ab4d4c14c6b4d5"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-none",
+      "docx_sha256": "cd6d071b9069743328960834b19dd1869b44f12870c355a3b8c9ecd3679f3374"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-right",
+      "docx_sha256": "0f9a35705f4b70892026b3467f5aab5d5a0b05bab66122f30dd5257d07d487a5"
+    },
+    {
+      "fixture": "word-windows-feature-print-edit-session-unset",
+      "docx_sha256": "e0a52583d1a5701938fd94eefa3927a1d03e5cf387ea30a7378d42cdb3626bc5"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-decimal-cell-w2000",
+      "docx_sha256": "8616da95e07f972b6c5fdcfb13dd348f2424e1b4c7bdda56caa739e5be7e0cad"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-decimal-cell-w2040",
+      "docx_sha256": "ecf5434d9014be441e8f023a09007ecbc9a79ee8d3bb72a6fb00951570957af6"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-decimal-cell-w2080",
+      "docx_sha256": "ebd41b1c5538a9096df51f1532a8360389b154de764c2bb1a703c10f45cbb84d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-decimal-cell-w2120",
+      "docx_sha256": "e822dcfedd979c8c31f4103a36879d58066b283bc5f47b88d44575e5e3098f03"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-reflow-combined",
+      "docx_sha256": "f32cbebc7799fd114b63e2d20665025d1355ece494b119e48bfd5fe1e0ec921c"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-reflow-digits",
+      "docx_sha256": "922de6cb6cb576692bd5195fa658776efb5a18099347ddc6c2e9509b98d41fa7"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-reflow-dotted",
+      "docx_sha256": "24daf7f1902bfbd6b1d6aa56371376cd94d3498b7dad4d01904366b826330de4"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-reflow-text",
+      "docx_sha256": "85e082caafe573d17c7f65406bf0b5a4be2b25554bba20b0730d5a99f1b80001"
     }
   ]
 }

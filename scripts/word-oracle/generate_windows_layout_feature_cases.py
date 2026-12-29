@@ -4687,6 +4687,126 @@ def asymmetric_horizontal_rule_cases():
     yield from _shared_horizontal_rules((15,), (4, 8), insets, (1,))
 
 
+def print_record_boundary_cases():
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+                '<w:compatSetting w:name="enableOpenTypeFeatures" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>')
+    line = '<w:spacing w:line="340" w:lineRule="exact" w:after="0"/>'
+    # Compare a space with identical adjacent formatting, a separately
+    # edited space, and a continuous run with the same text.
+    for label, family in (('default', None), ('arial', 'Arial'), ('times', 'Times New Roman')):
+        fmt = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}"/><w:sz w:val="22"/>'
+               if family else '')
+        for split in ('one', 'split', 'edited'):
+            gap = run(' ', fmt)
+            if split == 'edited':
+                gap = gap.replace('<w:r>', '<w:r w:rsidRPr="002B516E">')
+            body = ''
+            for text in ('Sea wall', 'Roof tile', 'Road map', 'Lamp post'):
+                row = run(' '.join([text] * 6), fmt) if split == 'one' else gap.join([run(text, fmt)] * 6)
+                body += para(row, line)
+            yield f'space-{label}-{split}', package(body, settings=settings)
+
+    # Printer pairs on an installed proportional face. The disabled
+    # setting keeps the same letters as an unkerned control.
+    for kern in (0, 2):
+        for size in (18, 20, 24):
+            fmt = ('<w:rFonts w:ascii="Cambria" w:hAnsi="Cambria"/>'
+                   f'<w:kern w:val="{kern}"/><w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+            body = ''
+            for align in ('left', 'center', 'right', 'both'):
+                body += para(run('AVALON Yard To Work Wave Travel AT View', fmt),
+                             line + f'<w:jc w:val="{align}"/><w:rPr>{fmt}</w:rPr>')
+            yield f'pair-k{kern}-s{size}', package(body, settings=settings)
+
+
+def space_revision_cases():
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+                '<w:compatSetting w:name="enableOpenTypeFeatures" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>')
+    fmt = '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="22"/>'
+    prop = '<w:spacing w:line="340" w:lineRule="exact" w:after="0"/>'
+    edit = ' w:rsidRPr="002B516E"'
+    other = ' w:rsidRPr="002713A9"'
+    insert = ' w:rsidR="004900F1"'
+    def tagged(s, attr):
+        return run(s, fmt).replace('<w:r>', f'<w:r{attr}>')
+    controls = (
+        ('none', '', '', '', ''),
+        ('edit', '', edit, '', ''),
+        ('insert', '', insert, '', ''),
+        ('equal', edit, edit, edit, ''),
+        ('new-edit', edit, other, edit, ''),
+        ('new-run', insert, '', insert, ''),
+        ('left', edit, edit, '', ''),
+        ('right', '', edit, edit, ''),
+        ('default', '', insert, '', insert),
+        ('both', insert, insert + edit, insert, insert),
+        ('unset', '', '', insert, insert),
+    )
+    for name, left, middle, right, default in controls:
+        body = ''
+        for a, b, c in (('Road', ' ', 'map '), ('Room', 'in', 'ess '),
+                        ('Modern', ' text', ' plan '), ('Steel', '0', 'work ')):
+            part = ''.join(tagged(a, left) + tagged(b, middle) + tagged(c, right)
+                           for _ in range(4))
+            row = para(part, prop)
+            if default:
+                attrs = default.replace('w:rsidR', 'w:rsidRDefault')
+                row = row.replace('<w:p>', f'<w:p{attrs}>')
+            body += row
+        yield name, package(body, settings=settings)
+
+
+def print_cell_decimal_cases():
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+                '<w:compatSetting w:name="enableOpenTypeFeatures" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>')
+    line = '<w:spacing w:line="340" w:lineRule="exact" w:after="0"/>'
+    # A decimal field containing both Western digits and Japanese text
+    # abuts the right edge of a fixed cell.
+    for width in (2000, 2040, 2080, 2120):
+        fmt = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="MS Mincho"/>'
+               '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        content = (run('45例', fmt) + '<w:r><w:tab/></w:r>' + run('5.625項目', fmt))
+        tabs = '<w:tabs><w:tab w:val="decimal" w:pos="1460"/></w:tabs>'
+        cell = para(content, tabs + line + f'<w:rPr>{fmt}</w:rPr>')
+        table = (f'<w:tbl><w:tblPr><w:tblW w:w="{width}" w:type="dxa"/>'
+                 '<w:tblLayout w:type="fixed"/></w:tblPr>'
+                 f'<w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid><w:tr><w:tc>'
+                 f'<w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                 + cell + '</w:tc></w:tr></w:tbl>')
+        yield f'cell-w{width}', package(table + para(''), settings=settings)
+
+
+def print_tab_reflow_cases():
+    # Move the cell edge across the first ideograph after a decimal tab.
+    # Text preceding the stop must not introduce digit spacing after it.
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+                '<w:compatSetting w:name="enableOpenTypeFeatures" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>')
+    fmt = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="MS Mincho"/>'
+           '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    line = '<w:spacing w:line="340" w:lineRule="exact" w:after="0"/>'
+    tabs = '<w:tabs><w:tab w:val="decimal" w:pos="1460"/></w:tabs>'
+    page = section(size='<w:pgSz w:w="12240" w:h="31500"/>')
+    for label, before in [('combined', '45例'), ('digits', '45'), ('dotted', '45.1'), ('text', '例')]:
+        text = run(before, fmt) + '<w:r><w:tab/></w:r>' + run('5.625項目', fmt)
+        cell = para(text, tabs + line + f'<w:rPr>{fmt}</w:rPr>')
+        body = ''
+        for width in range(2320, 2440, 5):
+            body += (f'<w:tbl><w:tblPr><w:tblW w:w="{width}" w:type="dxa"/>'
+                     '<w:tblLayout w:type="fixed"/></w:tblPr>'
+                     f'<w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid><w:tr><w:tc>'
+                     f'<w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                     + cell + '</w:tc></w:tr></w:tbl>' + para('', line))
+        yield label, package(body, final_section=page, settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -4932,6 +5052,10 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-tab-reflow': ('print-tab-reflow-', print_tab_reflow_cases),
+    'feature-print-cell-decimal': ('print-cell-decimal-', print_cell_decimal_cases),
+    'feature-print-edit-session': ('print-edit-session-', space_revision_cases),
+    'feature-print-record-boundary': ('print-record-boundary-', print_record_boundary_cases),
     'feature-shared-cell-padding': ('shared-cell-padding-', asymmetric_horizontal_rule_cases),
     'feature-shared-cell-rule': ('shared-cell-rule-', shared_horizontal_rule_cases),
     'feature-hyphen-dictionary': ('hyphen-dictionary-', print_english_breakpoint_cases),

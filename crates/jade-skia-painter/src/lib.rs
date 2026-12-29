@@ -217,6 +217,11 @@ struct RegisteredTypeface {
     document_font: bool,
 }
 
+enum PdfInkClip {
+    Outside,
+    Sliver(Path),
+}
+
 struct TextSegment<'a> {
     font: Font,
     text: &'a str,
@@ -1087,22 +1092,18 @@ impl SkiaPainter {
     // overlap that conservative box while its actual outline lies wholly
     // beyond a fractional PDF cell edge. Retain that culled text too, using
     // the existing clipped/invisible text layer, without changing any ink.
-    fn exact_ink_outside_pdf_clip(
+    fn clipped_pdf_ink(
         &self,
         canvas: &skia_safe::Canvas,
         font: &Font,
         glyphs: &[u16],
         origin: (f32, f32),
         bounds: &Rect,
-    ) -> bool {
-        let Some(clip) = self.shared.style.borrow().pdf_rect_clip else {
-            return false;
-        };
-        let Some([a, b, c, d, e, f]) = canvas.local_to_device_as_3x3().to_affine() else {
-            return false;
-        };
+    ) -> Option<PdfInkClip> {
+        let clip = self.shared.style.borrow().pdf_rect_clip?;
+        let [a, b, c, d, e, f] = canvas.local_to_device_as_3x3().to_affine()?;
         if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
-            return false;
+            return None;
         }
         let mapped = |rect: Rect| {
             let mut left = f32::INFINITY;
@@ -1132,16 +1133,14 @@ impl SkiaPainter {
             && conservative.right() <= clip.right()
             && conservative.bottom() <= clip.bottom()
         {
-            return false;
+            return None;
         }
         let mut widths = vec![0.0; glyphs.len()];
         font.get_widths(glyphs, &mut widths);
         let mut ink: Option<Rect> = None;
         let mut advance = 0.0;
         for (&glyph, width) in glyphs.iter().zip(widths) {
-            let Some(path) = font.get_path(glyph) else {
-                return false;
-            };
+            let path = font.get_path(glyph)?;
             if !path.is_empty() {
                 let next = path.bounds().with_offset((advance, 0.0));
                 ink = Some(ink.map_or(next, |old| {
@@ -1155,16 +1154,29 @@ impl SkiaPainter {
             }
             advance += width;
         }
-        let Some(ink) = ink.map(mapped) else {
-            return false;
-        };
-        [ink.left(), ink.top(), ink.right(), ink.bottom()]
+        let ink = ink.map(mapped)?;
+        if ![ink.left(), ink.top(), ink.right(), ink.bottom()]
             .iter()
             .all(|v| v.is_finite())
-            && (ink.right() <= clip.left()
-                || ink.left() >= clip.right()
-                || ink.bottom() <= clip.top()
-                || ink.top() >= clip.bottom())
+        {
+            return None;
+        }
+        if ink.right() <= clip.left()
+            || ink.left() >= clip.right()
+            || ink.bottom() <= clip.top()
+            || ink.top() >= clip.bottom()
+        {
+            return Some(PdfInkClip::Outside);
+        }
+        // The PDF backend may also cull a single glyph whose outline
+        // intersects a fractional clip by less than a device pixel. Emit
+        // that sliver as a clipped outline and retain the character once.
+        if let [glyph] = glyphs {
+            if clip.right() - ink.left() < 1.0 || ink.right() - clip.left() < 1.0 {
+                return font.get_path(*glyph).map(PdfInkClip::Sliver);
+            }
+        }
+        None
     }
 
     fn draw_glyphs(
@@ -1281,20 +1293,21 @@ impl SkiaPainter {
                 }
             }
             if !path_text && editor_scale.is_none() {
-                if vector_pdf
+                let clipped = if vector_pdf
                     && self.shared.preserve_clipped_pdf_text.get()
                     && !decorative
                     && glyphs.len() == text.chars().count()
                     && !text.chars().all(char::is_whitespace)
-                    && (canvas.quick_reject(&blob.bounds().with_offset((x, y)))
-                        || self.exact_ink_outside_pdf_clip(
-                            canvas,
-                            font,
-                            glyphs,
-                            (x, y),
-                            blob.bounds(),
-                        ))
                 {
+                    if canvas.quick_reject(&blob.bounds().with_offset((x, y))) {
+                        Some(PdfInkClip::Outside)
+                    } else {
+                        self.clipped_pdf_ink(canvas, font, glyphs, (x, y), blob.bounds())
+                    }
+                } else {
+                    None
+                };
+                if let Some(clipped) = clipped {
                     let clip = self.shared.style.borrow().pdf_rect_clip;
                     let typeface = font.typeface();
                     if let (Some(clip), Some(data)) = (clip, Self::shaping_data(&typeface)) {
@@ -1326,6 +1339,13 @@ impl SkiaPainter {
                                         clip,
                                     },
                                 );
+                                if let PdfInkClip::Sliver(outline) = clipped {
+                                    canvas.save();
+                                    canvas.translate((x, y));
+                                    canvas.draw_path(&outline, paint);
+                                    canvas.restore();
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2864,9 +2884,15 @@ impl Painter for SkiaPainter {
         canvas.clear(Color::TRANSPARENT);
         canvas.scale(((w as f64 / width) as f32, (h as f64 / height) as f32));
         canvas.translate((-(x as f32), -(y as f32)));
+        // An empty rotated shape has no text pixels. Do not emit a
+        // transparent image over the vector outline in that case.
+        let before = layer.generation_id();
         let parent = self.shared.surface.replace(PaintSurface::Raster(layer));
         let result = draw();
         if let PaintSurface::Raster(mut layer) = self.shared.surface.replace(parent) {
+            if layer.generation_id() == before {
+                return result;
+            }
             let image = layer.image_snapshot();
             let rect = Rect::from_xywh(x as f32, y as f32, width as f32, height as f32);
             self.with_canvas(|canvas| {
@@ -3718,14 +3744,15 @@ mod print_target_tests {
 
     #[test]
     fn only_oblique_windows_print_stories_are_rasterized() {
-        for (units, windows, raster) in [
-            (0, true, false),
-            (1, true, true),
-            (5_399_999, true, true),
-            (5_400_000, true, false),
-            (-5_400_000, true, false),
-            (5_400_001, true, true),
-            (1_800_000, false, false),
+        for (units, windows, raster, empty) in [
+            (0, true, false, false),
+            (1, true, true, false),
+            (5_399_999, true, true, false),
+            (5_400_000, true, false, false),
+            (-5_400_000, true, false, false),
+            (5_400_001, true, true, false),
+            (1_800_000, false, false, false),
+            (1_800_000, true, true, true),
         ] {
             let painter = SkiaPainter::new_recording(160.0, 160.0).unwrap();
             if windows {
@@ -3743,7 +3770,9 @@ mod print_target_tests {
                     matches!(&*painter.shared.surface.borrow(), PaintSurface::Raster(_)),
                     raster
                 );
-                routed.fill_rect(2.0, 2.0, 36.0, 7.0);
+                if !empty {
+                    routed.fill_rect(2.0, 2.0, 36.0, 7.0);
+                }
             });
             routed.restore();
             routed.with_text_box_layer(bounds, || {
@@ -3764,7 +3793,7 @@ mod print_target_tests {
                         == Some(b"Image".as_slice())
                 })
             });
-            assert_eq!(has_image, raster, "angle {units}");
+            assert_eq!(has_image, raster && !empty, "angle {units}, empty {empty}");
         }
     }
 

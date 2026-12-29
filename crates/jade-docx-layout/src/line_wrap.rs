@@ -1247,7 +1247,7 @@ impl ParagraphStyle {
     /// 16.0.19127.20936 and Word for Mac 16.118 do so only when that stop is the
     /// paragraph's single custom one: a second stop of any kind, even a bar,
     /// turns it off.
-    fn cell_decimal_stop_px(&self) -> Option<f64> {
+    pub fn cell_decimal_stop_px(&self) -> Option<f64> {
         if !self.in_table_cell {
             return None;
         }
@@ -8561,7 +8561,11 @@ fn legacy_square_restart(
                 continue;
             }
             let retry_bottom = if left && right {
+                // While the upper drawing spans the whole line, both
+                // exclusions narrow this band together. A restart is
+                // possible only on the band that reaches its lower edge.
                 if upper.top > line_top + UNIT
+                    || upper.bottom > line_bottom + UNIT
                     || lower.top < line_top - UNIT
                     || lower.top <= upper.top + UNIT
                 {
@@ -12875,7 +12879,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // is complete (`align_lines_on_cell_decimal_stop`); no tab adds
                 // to it.
                 if let Some(stop) = cell_decimal_stop {
-                    let gap = if current_line_tab_stops.is_empty()
+                    let mut cursor_x = cursor_x;
+                    let mut gap = if current_line_tab_stops.is_empty()
                         && !is_end_alignment(&paragraph_style.alignment)
                     {
                         (stop - current_line_indent - decimal_prefix(&current_line_clusters, false))
@@ -12884,6 +12889,57 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     } else {
                         0.0
                     };
+                    // Move the tab with a decimal number that fits at the
+                    // stop on its own line. Cutting through the number first
+                    // would align the continuation digits independently.
+                    if current_width > 0.0 && gap > 0.0 {
+                        let start = grapheme_end_abs - base_offset;
+                        let field = &text[start..];
+                        if field.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                            let suffix = field.trim_start_matches(|c: char| {
+                                c.is_ascii_digit() || matches!(c, '.' | ',')
+                            });
+                            let end = text.len() - suffix.len();
+                            let (width, _) = measure_tab_segment(
+                                ctx,
+                                &text[..end],
+                                run_styles,
+                                run_index,
+                                grapheme_end_abs,
+                                base_offset,
+                                paragraph_style,
+                                &mut snap_to_chars_cell_width_cache,
+                                None,
+                            )?;
+                            let next = lines.len() + 1;
+                            let indent = paragraph_style.line_indent(next);
+                            let available = paragraph_style
+                                .available_width_for_line(frame_available, next)
+                                .max(1.0);
+                            let shift = (stop - indent).max(0.0);
+                            if current_width + gap + width
+                                > current_available + WRAP_FIT_TOLERANCE_PX
+                                && shift + width <= available + WRAP_FIT_TOLERANCE_PX
+                            {
+                                lines.push(WrappedLine {
+                                    segments: std::mem::take(&mut current_line),
+                                    break_kind: LineBreakKind::Soft,
+                                    break_range: None,
+                                    break_properties: None,
+                                    leaders: std::mem::take(&mut current_line_leaders),
+                                    tab_stops: std::mem::take(&mut current_line_tab_stops),
+                                    clusters: std::mem::take(&mut current_line_clusters),
+                                    hyphen: None,
+                                });
+                                current_width = 0.0;
+                                pending_leading_width = 0.0;
+                                current_available = available;
+                                current_line_indent = indent;
+                                cursor_x = paragraph_style.line_base_x(frame_base_x, next) + indent;
+                                gap = shift;
+                            }
+                        }
+                    }
                     current_line_tab_stops.push(TabStopSegment {
                         start_offset: grapheme_start_abs,
                         end_offset: grapheme_end_abs,
@@ -13829,7 +13885,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // back to the line edge, align their printed advance at
                 // that edge. The decimal prefix is no longer the anchor.
                 // Rounding the logical start instead can lose several dots.
+                // Cell bounds are already rounded by the table formatter;
+                // their decimal fields retain the measured start.
                 let mut print_stop = if normal_windows_tabs
+                    && !paragraph_style.in_table_cell
                     && explicit_decimal
                     && gap_end > gap_start
                     && decimal_prefix_width
@@ -18641,7 +18700,8 @@ fn is_end_alignment(alignment: &str) -> bool {
 
 /// Width of a cell line before its decimal point, after its first number when
 /// that has no point, or up to its first tab or its end. Word for Mac also
-/// counts fullwidth digits and the auto space after the number.
+/// counts fullwidth digits. Both printers count the auto space after
+/// the number when the following ideograph aligns with the stop.
 fn decimal_prefix(clusters: &[InlineCluster], mac: bool) -> f64 {
     let mut width = 0.0;
     let mut number_end = None;
@@ -18652,7 +18712,7 @@ fn decimal_prefix(clusters: &[InlineCluster], mac: bool) -> f64 {
             .all(|ch| ch.is_ascii_digit() || mac && matches!(ch, '０'..='９'));
         let after_number = number_end.is_some() && !digit && cluster.text != ",";
         if cluster.kind == InlineClusterKind::Tab || cluster.text == "." || after_number {
-            if mac && after_number {
+            if after_number {
                 width += cluster.auto_space_leading;
             }
             break;
@@ -19547,12 +19607,24 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         if segment.text.is_empty() {
             continue;
         }
+        // A tab has its own measured advance. In particular, the last CJK
+        // letter before a decimal field is not adjacent to its first digit.
+        // Preserve that boundary when rechecking a tentative line break.
+        let starts_field = |offset| {
+            !line.tab_stops.is_empty()
+                && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                && line.tab_stops.iter().any(|tab| tab.end_offset == offset)
+        };
+        if starts_field(segment.start) {
+            state = TextAdvanceState::default();
+        }
         width += segment.leading_width;
         let style = ctx.resolve_run_style_rc(segment.properties.as_ref())?;
         let next_grapheme_after_segment = line
             .segments
             .iter()
             .skip(segment_index + 1)
+            .take_while(|next| !starts_field(next.start))
             .find_map(|next| next.text.graphemes(true).next());
         let segment_width = {
             let mut segment_width = 0.0;

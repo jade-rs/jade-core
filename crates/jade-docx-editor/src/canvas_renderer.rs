@@ -2083,7 +2083,28 @@ struct LineAnchoredDrawing<'a> {
     resolved: Option<(usize, FloatingObjectTransform)>,
 }
 
+/// A character-relative drawing follows the logical advance before Word
+/// rounds the glyphs for the printer. Keep only the requested anchors,
+/// leaving the printed glyph positions available for selection.
+struct PictureCharacter {
+    offset: usize,
+    preceding: usize,
+    position: Option<(usize, f64)>,
+}
+
+impl PictureCharacter {
+    fn x(anchors: &[Self], offset: usize, page: usize) -> Option<f64> {
+        anchors
+            .iter()
+            .find(|a| a.offset == offset)?
+            .position
+            .filter(|&(p, _)| p == page)
+            .map(|(_, x)| x)
+    }
+}
+
 struct TextRelativePictures<'a> {
+    characters: Vec<PictureCharacter>,
     pictures: Vec<DeferredTextAnchoredPicture<'a>>,
     drawings: Vec<LineAnchoredDrawing<'a>>,
     /// The page and column the paragraph is in, and its top there.
@@ -2092,6 +2113,21 @@ struct TextRelativePictures<'a> {
     paragraph_top: f64,
     line_height: f64,
     column: Option<(f64, f64)>,
+}
+
+impl TextRelativePictures<'_> {
+    fn record_characters(&mut self, segments: &[PreparedSegment<'_, '_>], page: usize) {
+        for anchor in &mut self.characters {
+            if let Some(fragment) = segments
+                .iter()
+                .map(|segment| &segment.fragment)
+                .find(|f| f.start <= anchor.preceding && anchor.preceding < f.end)
+            {
+                let x = fragment.x + fragment.relative_x_for_start(anchor.preceding);
+                anchor.position = Some((page, x));
+            }
+        }
+    }
 }
 
 struct FloatingImageAnchors {
@@ -28557,13 +28593,12 @@ where
         let mut run_layout_starts: Vec<usize> = Vec::with_capacity(paragraph.runs.len());
         for (run_index, run) in paragraph.runs.iter().enumerate() {
             run_layout_starts.push(layout_text.len());
-            // Word can coalesce equal formatting inside a word. An isolated
-            // separator run has its own PDF text matrix on both sides.
+            // Equal styles may share a text matrix across runs. A change
+            // in either editing session resets its origin on Windows.
             if print_run == Some(run_index)
                 || (paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                    && (run.text == " "
-                        || run_index > 0 && paragraph.runs[run_index - 1].text == " "))
+                    && run.starts_print_record())
             {
                 paragraph_style.record_windows_print_boundary(layout_text.len());
             }
@@ -28842,8 +28877,24 @@ where
                 {
                     return 0.0;
                 }
-                let style =
-                    renderer.resolve_applied_run_style_cached_rc(resolved_run_properties.as_ref());
+                // An explicitly formatted paragraph mark supplies the
+                // pitch of a picture-only line, even when the drawing
+                // runs declare other sizes. Otherwise use the run face.
+                let mark = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|p| p.mark_run_properties.as_ref())
+                    .filter(|mark| {
+                        mark.font_size.is_some()
+                            || mark.fonts.is_some()
+                            || mark.font_family.is_some()
+                    })
+                    .and_then(|p| renderer.effective_run_properties(paragraph, Some(p)));
+                let style = if let Some(mark) = &mark {
+                    renderer.resolve_applied_run_style_cached(Some(mark))
+                } else {
+                    renderer.resolve_applied_run_style_cached_rc(resolved_run_properties.as_ref())
+                };
                 word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
                     .map_or(0.0, |pt| points_to_px(pt) as f32)
             };
@@ -31000,7 +31051,11 @@ where
             && has_column_break
             || paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                && has_page_break;
+                && has_page_break
+                // An earlier column boundary belongs to the source flow.
+                // Replan the break and its floating anchor in that column.
+                && (!has_column_break || layout_text.find(PAGE_BREAK_CHAR)
+                      < layout_text.find(jade_docx_reader::COLUMN_BREAK_CHAR));
         let replan_fixed_breaks = owns_fixed_clearance
             || destination_page_lookahead.is_some()
             || keep_fixed_leading_columns
@@ -31058,6 +31113,7 @@ where
         // anchor line and still paint on that line's page. Reserve sequence
         // numbers before capture so equal relativeHeight draws keep run order.
         let mut text_anchored_pictures = TextRelativePictures {
+            characters: Vec::new(),
             pictures: Vec::new(),
             drawings: Vec::new(),
             flow_top: (
@@ -31095,13 +31151,27 @@ where
                 anchor_offset: offset,
             } = object
             {
+                let preceding_offset = || {
+                    layout_text
+                        .get(..offset)
+                        .and_then(|prefix| prefix.grapheme_indices(true).next_back())
+                        .map_or(offset, |(preceding, _)| preceding)
+                };
+                if !mac
+                    && image.layout.position_h.as_ref().is_some_and(|pos| {
+                        pos.relative_from.as_deref() == Some("character") && pos.offset_px.is_some()
+                    })
+                {
+                    text_anchored_pictures.characters.push(PictureCharacter {
+                        offset,
+                        preceding: preceding_offset(),
+                        position: None,
+                    });
+                }
                 if let Some(sequence) = sequence
                     .filter(|_| Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
                 {
-                    let preceding_offset = layout_text
-                        .get(..offset)
-                        .and_then(|prefix| prefix.grapheme_indices(true).next_back())
-                        .map_or(offset, |(preceding, _)| preceding);
+                    let preceding_offset = preceding_offset();
                     text_anchored_pictures
                         .pictures
                         .push(DeferredTextAnchoredPicture {
@@ -32242,12 +32312,18 @@ where
                     image,
                     anchor_offset,
                 } => {
+                    let character_x = PictureCharacter::x(
+                        &text_anchored_pictures.characters,
+                        anchor_offset,
+                        self.current_page_number,
+                    );
                     let mut text_anchor = early_picture_anchor.or_else(|| {
                         self.floating_picture_text_anchor(
                             paragraph_index,
                             anchor_offset,
                             &image.layout,
                         )
+                        .map(|(x, y)| (character_x.unwrap_or(x), y))
                     });
                     if self.current_page_number == float_anchor_page {
                         if let Some(provisional) = text_anchored_picture_exclusions.get(&run_index)
@@ -32261,6 +32337,7 @@ where
                                 line_height,
                                 drawing_column,
                                 provisional,
+                                character_x,
                             );
                         }
                     }
@@ -35553,7 +35630,9 @@ where
                 return None;
             }
             let object_pitch = line.object_face_height_px();
-            font_pitch = if object_pitch > 0.0 {
+            // At-least spacing still supplies the minimum line pitch
+            // for an aligned picture on a line of its own.
+            font_pitch = if object_pitch > 0.0 && minimum.is_none() {
                 object_pitch
             } else {
                 mark_line_height?
@@ -39151,10 +39230,10 @@ where
                     },
                 )
             });
-            let baseline = printed_line
-                .map_or(top + top_leading - min_top_offset, |(page, line)| {
-                    page.baseline(line)
-                });
+            // Inline drawings use the unrounded line geometry. Applying
+            // printer rounding twice can enlarge the raster by a pixel.
+            let layout_baseline = top + top_leading - min_top_offset;
+            let baseline = printed_line.map_or(layout_baseline, |(page, line)| page.baseline(line));
             let absolute_top = self.page_offset_y + top;
             let (paint_top, paint_bottom) = if uses_word_alignment_anchor {
                 let text_bounds = prepared_segments.iter().map(|prepared| {
@@ -39945,7 +40024,7 @@ where
                             let (x, y, width, height) = inline_picture_draw_rect(
                                 image,
                                 cursor_x,
-                                baseline
+                                layout_baseline
                                     + object_shift
                                     + object_top
                                     + picture_offset
@@ -40014,6 +40093,8 @@ where
                     positions.push(position);
                 }
                 printed_hyphen = print_page.and_then(|page| {
+                    text_anchored_pictures
+                        .record_characters(&prepared_segments, self.current_page_number);
                     position_windows_text(
                         page.in_column(column_origin_x, base_x - column_origin_x),
                         paragraph_style,
@@ -40345,6 +40426,8 @@ where
                     } else {
                         paragraph_style
                     };
+                    text_anchored_pictures
+                        .record_characters(&prepared_segments, self.current_page_number);
                     printed_hyphen = position_windows_text(
                         page.in_column(column_origin_x, base_x - column_origin_x),
                         print_style,
@@ -41599,7 +41682,14 @@ where
                     continue;
                 }
                 Some((
-                    line.floating_character_x(picture.offset, picture.preceding_offset),
+                    PictureCharacter::x(
+                        &anchors.characters,
+                        picture.offset,
+                        self.current_page_number,
+                    )
+                    .unwrap_or_else(|| {
+                        line.floating_character_x(picture.offset, picture.preceding_offset)
+                    }),
                     line.top,
                 ))
             } else {
@@ -56075,11 +56165,13 @@ where
         line_height: f64,
         anchor_column: Option<(f64, f64)>,
         provisional: &FloatExclusion,
+        character_x: Option<f64>,
     ) -> Option<(f64, f64)> {
         if provisional.top < self.current_y {
             return None;
         }
-        let text_anchor = self.floating_text_anchor_on_current_page(paragraph_index, offset)?;
+        let (x, y) = self.floating_text_anchor_on_current_page(paragraph_index, offset)?;
+        let text_anchor = (character_x.unwrap_or(x), y);
         let bounds = self.floating_object_wrap_exclusion_in_column(
             FloatingObjectTarget {
                 paragraph_index,

@@ -12547,6 +12547,64 @@ CAPTURES = {
             'shared-cell-padding-m15-s8-p60-top-exact',
         },
     ),
+    'feature-print-record-boundary': (
+        'feature-print-record-boundary',
+        'cf860cd8a28283c73a84744308613f362464a5d705a5f04acc09ed58086a5002',
+        {
+            'print-record-boundary-pair-k0-s18',
+            'print-record-boundary-pair-k0-s20',
+            'print-record-boundary-pair-k0-s24',
+            'print-record-boundary-pair-k2-s18',
+            'print-record-boundary-pair-k2-s20',
+            'print-record-boundary-pair-k2-s24',
+            'print-record-boundary-space-arial-edited',
+            'print-record-boundary-space-arial-one',
+            'print-record-boundary-space-arial-split',
+            'print-record-boundary-space-default-edited',
+            'print-record-boundary-space-default-one',
+            'print-record-boundary-space-default-split',
+            'print-record-boundary-space-times-edited',
+            'print-record-boundary-space-times-one',
+            'print-record-boundary-space-times-split',
+        },
+    ),
+    'feature-print-edit-session': (
+        'feature-print-edit-session',
+        '71f7174a3a29ca2abf64946ac8c373fcddb04f92b92d3965836758f692b37b39',
+        {
+            'print-edit-session-both',
+            'print-edit-session-default',
+            'print-edit-session-edit',
+            'print-edit-session-equal',
+            'print-edit-session-insert',
+            'print-edit-session-left',
+            'print-edit-session-new-edit',
+            'print-edit-session-new-run',
+            'print-edit-session-none',
+            'print-edit-session-right',
+            'print-edit-session-unset',
+        },
+    ),
+    'feature-print-cell-decimal': (
+        'feature-print-cell-decimal',
+        '3524718db1b83211f56c5749514340f55cb5e0b0fcf808bcbb8511e575cf9b16',
+        {
+            'print-cell-decimal-cell-w2000',
+            'print-cell-decimal-cell-w2040',
+            'print-cell-decimal-cell-w2080',
+            'print-cell-decimal-cell-w2120',
+        },
+    ),
+    'feature-print-tab-reflow': (
+        'feature-print-tab-reflow',
+        'a9ac97b245cac1b50a384d8cdd596b0fb9be11e7e9fad6b63169c735bde75d18',
+        {
+            'print-tab-reflow-combined',
+            'print-tab-reflow-digits',
+            'print-tab-reflow-dotted',
+            'print-tab-reflow-text',
+        },
+    ),
 }
 
 
@@ -12578,6 +12636,10 @@ REVISION_VIEWS = {
 
 
 EXACT_PDF_COHORTS = {
+    'feature-print-tab-reflow',
+    'feature-print-cell-decimal',
+    'feature-print-edit-session',
+    'feature-print-record-boundary',
     'feature-shared-cell-padding',
     'feature-shared-cell-rule',
     'feature-hyphen-dictionary',

@@ -50956,6 +50956,7 @@ impl WordDocument {
                 symbols,
                 source_alternate: None,
                 in_field_result: false,
+                starts_print_record: false,
             })
         });
         Some((combined, pieces.len()))

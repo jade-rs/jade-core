@@ -959,6 +959,40 @@ fn paragraph_line_height_points<C: LineWrapContext>(
         .properties
         .as_ref()
         .and_then(|props| props.spacing.as_ref());
+    // On Windows a blank line uses the paragraph mark's face. There is no
+    // text run to contribute its metrics to paragraph_word_font_lines_pt.
+    if text.is_empty()
+        && crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Windows
+        && word_east_asian_font_line_box_applies(
+            spacing,
+            snap_to_grid,
+            document.east_asian_line_breaking.use_east_asian_layout,
+        )
+    {
+        if let Some(mark) = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.mark_run_properties.as_ref())
+        {
+            let effective = layout_context.formatting_styles.and_then(|styles| {
+                let style = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.style.as_deref());
+                styles.resolve_effective_run_properties(style, Some(mark))
+            });
+            let resolved = layout_context
+                .context
+                .resolve_run_style(effective.as_ref().or(Some(mark)))?;
+            if let Some(height) = crate::line_metrics::word_face_line_height_pt(
+                &resolved.font_descriptor_latin_ascii,
+                true,
+            ) {
+                return Ok((height, None));
+            }
+        }
+    }
     let line_height = resolve_line_height_points_with_default_multiplier(
         font_size,
         spacing,

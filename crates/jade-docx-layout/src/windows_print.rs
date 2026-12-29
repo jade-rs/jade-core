@@ -382,6 +382,11 @@ pub enum PrintAlignment {
         stop: f64,
         centered: bool,
     },
+    /// Align a field at a glyph origin, or at its end if `at` is its length.
+    CellDecimal {
+        stop: f64,
+        at: usize,
+    },
     /// Offset measured on the final field of a tabbed line. Earlier
     /// fields retain their own stops and share this translation.
     Offset {
@@ -1008,6 +1013,13 @@ impl PrintPage {
             // table present in the installed face. Only apply a system
             // kerning pair to host-measured text if the measured width
             // agrees, allowing the same subpixel rounding as below.
+            // Cambria wraps at its isolated scalar widths. Word uses the
+            // system face's pair table when printing those same glyphs,
+            // even if the layout didn't include the pair adjustment.
+            let use_printer_pairs = native.is_some_and(|m| m.kerning_em != 0.0)
+                && substituted_family.is_none()
+                && device_face
+                    .is_some_and(|(_, family, _, _)| family.eq_ignore_ascii_case("Cambria"));
             let native = native.map(|mut metrics| {
                 if let Some(width) = embedded_width {
                     metrics.width_em = width / em_px;
@@ -1020,7 +1032,7 @@ impl PrintPage {
                     metrics.pdf_width = None;
                     metrics.has_latin_positioning = true;
                 } else if balanced_latin_cell.is_some()
-                    || ((ascii.is_none() || text == " " && spacing.latin_east_asia
+                    || ((ascii.is_none() && !use_printer_pairs || text == " " && spacing.latin_east_asia
                         && matches!(alignment, PrintAlignment::Start))
                     && text.is_ascii()
                     && metrics.kerning_em != 0.0
@@ -1799,6 +1811,14 @@ impl PrintPage {
             let count = (error.abs() as usize).min(length);
             for (i, x) in result[..length].iter_mut().rev().take(count).enumerate() {
                 *x += (count - i - 1) as f64 * error.signum();
+            }
+        }
+        if let PrintAlignment::CellDecimal { stop, at } = alignment {
+            // Round the stop separately from the device advances up to it.
+            let target = self.column_dots + dots(position_units(stop));
+            let shift = target - result.get(at).copied().unwrap_or(end);
+            for x in &mut result {
+                *x += shift;
             }
         }
         if let PrintAlignment::Tab { stop, centered } = alignment {

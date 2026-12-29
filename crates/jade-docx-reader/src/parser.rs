@@ -526,6 +526,9 @@ impl DocumentParser {
         // editable paragraph shifts every later editor coordinate by one.
         let mut current_paragraph_is_math_wrapper = false;
         let mut current_run: Option<Run> = None;
+        let mut paragraph_session = 0;
+        let mut run_sessions = (0, 0);
+        let mut previous_sessions = None;
         let mut current_run_image: Option<RunImage> = None;
         // Where each of the run's drawings came among its text, and
         // whether one of them floats.
@@ -625,6 +628,8 @@ impl DocumentParser {
                             });
                             current_paragraph_props = Some(ParagraphProperties::default());
                             current_paragraph_para_id = Self::parse_para_id(e.attributes());
+                            paragraph_session = Self::default_run_session(e);
+                            previous_sessions = None;
                             current_paragraph_run_props = None;
                             paragraph_text_len = 0;
                             // Comment ranges may span multiple paragraphs. A range
@@ -1362,6 +1367,7 @@ impl DocumentParser {
                             }
                         }
                         b"w:r" => {
+                            run_sessions = Self::run_session_ids(e, paragraph_session);
                             current_run = Some(Run {
                                 text: String::new(),
                                 properties: None,
@@ -4015,6 +4021,15 @@ impl DocumentParser {
                         if let (Some(mut run), Some(ref mut paragraph)) =
                             (current_run.take(), &mut current_paragraph)
                         {
+                            if !run.text.is_empty()
+                                && previous_sessions
+                                    .replace(run_sessions)
+                                    .is_some_and(|prev| prev != run_sessions)
+                            {
+                                run.text_controls
+                                    .get_or_insert_with(Default::default)
+                                    .starts_print_record = true;
+                            }
                             run.properties = current_run_props.take();
                             run.image = current_run_image.take();
                             run.text_box = current_run_text_box.take();
@@ -9419,11 +9434,14 @@ impl DocumentParser {
         Some(format!("#{}", value.to_ascii_uppercase()))
     }
 
-    /// Reads the `w:color` of a `<w:background>` element (a `<w:document>`
-    /// child, ECMA-376 Part 1 §17.2.1) and normalizes it to `#RRGGBB`. Returns
-    /// `None` for `auto` / missing / empty so the page keeps its default.
-    /// Reads the `w14:paraId` attribute (matched by local name, ignoring the
-    /// namespace prefix) off a `<w:p>` element, if present and non-empty.
+    // Editing session identifiers are eight hexadecimal digits.
+    fn session_id(value: &[u8]) -> u32 {
+        std::str::from_utf8(value)
+            .ok()
+            .and_then(|id| u32::from_str_radix(id, 16).ok())
+            .unwrap_or_default()
+    }
+
     fn parse_para_id(attributes: Attributes<'_>) -> Option<String> {
         for attr in attributes.flatten() {
             let key = attr.key.as_ref();
@@ -9436,6 +9454,57 @@ impl DocumentParser {
             }
         }
         None
+    }
+
+    /// Word normally writes the paragraph ID first and the default session
+    /// near the end. Avoid decoding all the intervening attributes. Delegate
+    /// mixed quoting and noncanonical whitespace to the XML reader.
+    fn default_run_session(element: &BytesStart<'_>) -> u32 {
+        const KEY: &[u8] = b"w:rsidRDefault";
+        let raw = element.attributes_raw();
+        let Some(start) = memchr::memmem::find(raw, KEY) else {
+            return 0;
+        };
+        let rest = &raw[start + KEY.len()..];
+        if start > 0
+            && raw[start - 1].is_ascii_whitespace()
+            && rest.starts_with(b"=\"")
+            && rest.get(10) == Some(&b'"')
+            && !raw[..start].contains(&b'\'')
+        {
+            return Self::session_id(&rest[2..10]);
+        }
+        element
+            .attributes()
+            .flatten()
+            .find(|attr| attr.key.as_ref() == KEY)
+            .map_or(0, |attr| Self::session_id(&attr.value))
+    }
+
+    /// The insertion and formatting sessions of a text run. Word starts
+    /// another print record when either changes, including within a word.
+    fn run_session_ids(element: &BytesStart<'_>, default_session: u32) -> (u32, u32) {
+        let raw = element.attributes_raw();
+        if raw.is_empty() {
+            return (default_session, 0);
+        }
+        // A lone formatting session is common in documents saved by Word.
+        if let Some(value) = raw
+            .strip_prefix(b" w:rsidRPr=\"")
+            .and_then(|s| s.strip_suffix(b"\""))
+            .filter(|s| s.len() == 8)
+        {
+            return (default_session, Self::session_id(value));
+        }
+        let mut sessions = (default_session, 0);
+        for attr in element.attributes().flatten() {
+            match attr.key.as_ref() {
+                b"w:rsidR" => sessions.0 = Self::session_id(&attr.value),
+                b"w:rsidRPr" => sessions.1 = Self::session_id(&attr.value),
+                _ => {}
+            }
+        }
+        sessions
     }
 
     /// `v:background` (its `fillcolor`) and its `v:fill` under
@@ -16330,6 +16399,49 @@ mod tests {
             _ => panic!("expected paragraph"),
         };
         assert_eq!(paragraph.runs[0].text, "abc\u{2011}def");
+    }
+
+    #[test]
+    fn insertion_session_respects_xml_attribute_boundaries() {
+        for attrs in [
+            r#"w14:paraId="12345678" w:rsidRDefault="00aB1200" w:rsidP="00000001""#,
+            "w:rsidRDefault = '00AB1200'",
+            r#"note=' w:rsidRDefault="11223344"' w:rsidRDefault="00AB1200""#,
+            r#"xw:rsidRDefault="11223344" w:rsidRDefault="00AB1200""#,
+        ] {
+            let source = format!("<w:p {attrs}/>");
+            let mut reader = Reader::from_str(&source);
+            let Event::Empty(element) = reader.read_event().unwrap() else {
+                panic!("empty paragraph")
+            };
+            assert_eq!(DocumentParser::default_run_session(&element), 0x00ab1200);
+        }
+    }
+
+    #[test]
+    fn only_a_change_of_editing_session_starts_a_print_record() {
+        let document = parse_document_from_body(
+            r#"<w:p w:rsidRDefault="003E01F1">
+          <w:r><w:t>A</w:t></w:r>
+          <w:r w:rsidR="003E01F1"><w:t xml:space="preserve"> </w:t></w:r>
+          <w:r w:rsidRPr="00557C51"><w:t xml:space="preserve"> </w:t></w:r>
+          <w:r w:rsidR="003E01F1" w:rsidRPr = "00557c51"><w:t>B</w:t></w:r>
+          <w:r w:rsidRPr="003E01F1"><w:t>AT</w:t></w:r>
+          <w:r w:rsidRPr="003E01F1" w:rsidR="001243AB"><w:t>C</w:t></w:r>
+        </w:p><w:p><w:r><w:t>D</w:t></w:r></w:p>"#,
+        );
+        let body = document.body.unwrap();
+        let runs = &body.elements[0].as_paragraph().unwrap().runs;
+        assert_eq!(
+            runs.iter()
+                .map(Run::starts_print_record)
+                .collect::<Vec<_>>(),
+            [false, false, true, false, true, true]
+        );
+        assert!(runs[4].with_text_range(0..1).starts_print_record());
+        assert!(!runs[4].with_text_range(1..2).starts_print_record());
+        assert!(runs[2].with_text_range(0..0).text_controls.is_none());
+        assert!(!body.elements[1].as_paragraph().unwrap().runs[0].starts_print_record());
     }
 
     #[test]
