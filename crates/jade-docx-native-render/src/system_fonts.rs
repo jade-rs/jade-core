@@ -243,6 +243,20 @@ impl FontLibrary {
         })
     }
 
+    /// Resolve an Office or application font already selected from the
+    /// Windows inventory. A printer lookup must not scan the host a second time.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn indexed_face(family: &str, bold: bool, italic: bool) -> Option<FontFace> {
+        let library = Self::system_cache().get()?;
+        let weight = if bold { 700 } else { 400 };
+        library
+            .faces_for([family])
+            .0
+            .into_iter()
+            .filter(|face| face.italic == italic && (face.weight >= 600) == bold)
+            .min_by_key(|face| face.weight.abs_diff(weight))
+    }
+
     /// The faces in `directories` only.
     pub fn in_directories(directories: &[PathBuf]) -> Self {
         let mut database = fontdb::Database::new();

@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -513,7 +514,8 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                   native_executable, system_fonts, native_options, *,
                   page_size_tolerance=0.0, require_pdf_reading_order=False,
                   compare_vector_shapes=None, project_text_clipping=False,
-                  independent_print_layout=False, print_layout_only=False):
+                  independent_print_layout=False, print_layout_only=False,
+                  supplemental_fonts=None):
     if CAPTURE_SHARE is not None and not CAPTURE_SHARE.takes(len(remaining)):
         return
     require(sha256(capture_path.read_bytes()) == capture_hash, f'{capture_path}: Word capture changed')
@@ -634,7 +636,17 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                     extract_fonts(word_pdf, fonts_dir)
                 argv.extend(['--fonts-directory', str(fonts_dir)])
             try:
-                subprocess.run(argv, check=True, timeout=60)
+                environment = None
+                if supplemental_fonts is not None:
+                    # Only the decoded font directory enters the renderer.
+                    # Keep the process environment isolated per document.
+                    fonts = supplemental_fonts(name, case_dir)
+                    environment = os.environ.copy()
+                    existing = environment.get('JADE_OFFICE_FONT_DIR')
+                    environment['JADE_OFFICE_FONT_DIR'] = (
+                        os.pathsep.join([str(fonts), existing]) if existing else str(fonts)
+                    )
+                subprocess.run(argv, check=True, timeout=60, env=environment)
                 snapshot = json.loads(native_json.read_bytes())
                 require(snapshot['input_sha256'] == original['input_sha256'],
                         f'{name}: renderer opened different DOCX bytes')

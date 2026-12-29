@@ -7,10 +7,13 @@ so a renderer fix can add a group without replacing an earlier archive.
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
-from check_platform_coordinates import pdf_origins, require
+from check_platform_coordinates import extract_fonts, pdf_origins, require
 from check_windows_manual_page_breaks import (
     CAPTURE_ROOT, FIXTURES, WORD_VERSION, check_capture,
 )
@@ -12896,15 +12899,98 @@ def check_print_origins(word_pdf, native_pdf, name):
                 f'{name}: PDF glyph {index}, Word {expected}, renderer {actual}')
 
 
+# These controls use optional Windows language packs or Office typefaces.
+# Keep the other installed families available for font substitution. PDF
+# subsets lack the shaping tables used by the kern and kana controls. The
+# charset controls predate the PDF captures and have only a print EMF.
+PDF_FONT_GROUPS = {
+    'feature-number-label-space',
+    'feature-print-balanced-numbers',
+    'feature-print-baseline',
+    'feature-print-descent',
+    'feature-print-enclosed-characters',
+    'feature-print-font-list',
+    'feature-print-font-rounding',
+    'feature-print-grid-cells',
+    'feature-print-literal-number',
+    'feature-print-missing-font',
+    'feature-print-multiple',
+    'feature-print-multiple-space',
+    'feature-print-origin',
+    'feature-print-proportional-japanese',
+    'feature-print-spaces',
+    'feature-print-synthetic-century',
+    'feature-print-wave-dash',
+    'feature-tab-leader-weight',
+}
+
+XPS_FONT_GROUPS = {
+    'feature-font-charset',
+    'feature-print-device-kern',
+    'feature-print-kana-features',
+}
+XPS_FONT_SHA256 = 'dbd47be315d043657e58fa8ad41fde420081ca72f9cdd8ecae0fd6cc8cdf00b7'
+
+
+def xps_font_directories(group, names, directory):
+    """Use an original XPS once for each byte-identical set of font programs."""
+    from windows_xps_fonts import extract_xps_fonts
+
+    archive = CAPTURE_ROOT / 'layout-feature-fonts' / f'word-{WORD_VERSION}-fonts.zip'
+    require(sha256(archive.read_bytes()).hexdigest() == XPS_FONT_SHA256, 'Changed XPS font controls')
+    directories = {}
+    with ZipFile(archive) as bundle:
+        manifest = json.loads(bundle.read('manifest.json'))
+        require(set(manifest) == XPS_FONT_GROUPS, 'Unexpected XPS control groups')
+        for number, entry in enumerate(manifest[group]):
+            source = entry['source']
+            captures = entry['captures']
+            require(source == captures[0]['name'] and source in names, 'Unknown XPS source')
+            xps = bundle.read(f'{source}.xps')
+            require(sha256(xps).hexdigest() == captures[0]['xps_sha256'], 'Changed Word XPS')
+            original = directory / f'{number}.xps'
+            original.write_bytes(xps)
+            fonts = directory / f'fonts-{number}'
+            extract_xps_fonts(original, fonts)
+            programs = sorted(sha256(path.read_bytes()).hexdigest() for path in fonts.iterdir()
+                              if path.suffix in {'.ttf', '.otf', '.ttc'})
+            require(programs and programs == entry['programs'], 'Changed XPS font programs')
+            for record in captures:
+                name = record['name']
+                require(name in names and name not in directories, f'Unexpected font control {name}')
+                require(record['product_version'] == WORD_VERSION, f'{name}: wrong Word version')
+                require(sha256((FIXTURES / f'{name}.docx').read_bytes()).hexdigest()
+                        == record['input_sha256'], f'{name}: different font control input')
+                directories[name] = fonts
+    require(set(directories) == names, f'{group}: incomplete XPS coverage')
+    return directories
+
+
 def check_group(group, entry, output_directory, native_executable):
     cohort, digest, names = entry
     archive = CAPTURE_ROOT / group / f'word-{WORD_VERSION}-print-layout.zip'
     view = (REVISION_VIEWS[cohort],) if cohort in REVISION_VIEWS else ()
     exact = cohort in EXACT_PDF_COHORTS
-    check_capture(archive, digest, {f'{PREFIX}{name}' for name in names}, output_directory,
-                  native_executable, True, ('--without-page-image', *view),
-                  print_layout_only=not exact, independent_print_layout=exact,
-                  compare_vector_shapes=check_print_origins if exact else None)
+    controls = {f'{PREFIX}{name}' for name in names}
+    with TemporaryDirectory() as tmp:
+        supplemental = None
+        if native_executable and group in XPS_FONT_GROUPS:
+            directories = xps_font_directories(group, controls, Path(tmp))
+
+            def supplemental(name, _case_dir):
+                return directories[name]
+        elif native_executable and group in PDF_FONT_GROUPS:
+            require(exact, f'{group}: original PDFs are required for embedded fonts')
+
+            def supplemental(name, case_dir):
+                fonts = Path(tmp) / name
+                extract_fonts(case_dir / 'word.pdf', fonts)
+                return fonts
+        check_capture(archive, digest, controls, output_directory,
+                      native_executable, True, ('--without-page-image', *view),
+                      print_layout_only=not exact, independent_print_layout=exact,
+                      compare_vector_shapes=check_print_origins if exact else None,
+                      supplemental_fonts=supplemental)
 
 
 def check(output_directory, native_executable, jobs=1):

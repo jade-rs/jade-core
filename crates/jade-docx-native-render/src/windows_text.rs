@@ -165,19 +165,72 @@ impl Face {
             if font.GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE {
                 return None;
             }
-            let face = font.CreateFontFace().ok()?;
-            let mut metrics = DWRITE_FONT_METRICS::default();
-            face.GetMetrics(&mut metrics);
-            let units = f64::from(metrics.designUnitsPerEm);
-            (units > 0.0).then(|| Self {
-                kerning: face.cast().ok(),
-                positioning: OnceCell::new(),
-                pdf_widths: OnceCell::new(),
-                face,
-                units,
-                advances: HashMap::new(),
-            })
+            Self::from_face(font.CreateFontFace().ok()?)
         }
+    }
+
+    /// Office's font cache can contain a face which Windows has not installed.
+    /// Use the same outline as the renderer for hinting, including its face
+    /// index in a collection. Never install the file or substitute a GDI face.
+    fn from_file(family: &str, bold: bool, italic: bool) -> Option<Self> {
+        let source = crate::system_fonts::FontLibrary::indexed_face(family, bold, italic)?;
+        Self::open(&source.path, source.index)
+    }
+
+    fn open(path: &std::path::Path, index: u32) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        let path = std::path::absolute(path).ok()?;
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut supported = BOOL::default();
+        let mut file_type = DWRITE_FONT_FILE_TYPE::default();
+        let mut face_type = DWRITE_FONT_FACE_TYPE::default();
+        let mut count = 0;
+        // SAFETY: the path is null-terminated and lives through the call.
+        // DirectWrite fills the four out parameters before their use below.
+        let face = unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let file = factory
+                .CreateFontFileReference(PCWSTR(path.as_ptr()), None)
+                .ok()?;
+            file.Analyze(
+                &mut supported,
+                &mut file_type,
+                Some(&mut face_type),
+                &mut count,
+            )
+            .ok()?;
+            if !supported.as_bool() || index >= count {
+                return None;
+            }
+            factory
+                .CreateFontFace(
+                    face_type,
+                    &[Some(file)],
+                    index,
+                    DWRITE_FONT_SIMULATIONS_NONE,
+                )
+                .ok()?
+        };
+        let result = Self::from_face(face)?;
+        // CreateFontIndirect can silently map an uninstalled font name to
+        // a different typeface. Keep the embedded face's actual widths.
+        result.pdf_widths.set(None).ok()?;
+        Some(result)
+    }
+
+    fn from_face(face: IDWriteFontFace) -> Option<Self> {
+        let mut metrics = DWRITE_FONT_METRICS::default();
+        // SAFETY: DirectWrite initializes the metrics for this live face.
+        unsafe { face.GetMetrics(&mut metrics) };
+        let units = f64::from(metrics.designUnitsPerEm);
+        (units > 0.0).then(|| Self {
+            kerning: face.cast().ok(),
+            positioning: OnceCell::new(),
+            pdf_widths: OnceCell::new(),
+            face,
+            units,
+            advances: HashMap::new(),
+        })
     }
 
     fn measure(&self, em: u32, ch: char, next: Option<char>) -> Option<DeviceGlyph> {
@@ -346,7 +399,8 @@ impl Cache {
                 self.entries.push_front(entry);
             }
             None => {
-                let face = Face::get(&self.fonts, family, bold, italic);
+                let face = Face::get(&self.fonts, family, bold, italic)
+                    .or_else(|| Face::from_file(family, bold, italic));
                 self.entries.push_front(Entry {
                     family: family.to_owned(),
                     bold,
@@ -385,4 +439,23 @@ pub(super) fn advance(
             .as_mut()?
             .advance(family, bold, italic, em, ch, next)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Face;
+
+    #[test]
+    fn read_file_metrics_without_using_the_gdi_substitute() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf");
+        let face = Face::open(&path, 0).expect("open bundled Japanese font");
+        let glyph = face
+            .measure(100, '国', None)
+            .expect("measure a full-width ideograph");
+        assert_eq!(glyph.width_em, 1.0);
+        assert_eq!(glyph.advance_dots, 100.0);
+        assert_eq!(face.measure(100, 'A', None).unwrap().pdf_width, None);
+        assert!(Face::open(&path, 1).is_none());
+    }
 }
