@@ -1,4 +1,5 @@
 use super::lookup_and_reference::array_node_to_calc_result;
+use crate::formatter::format::{parse_conversion_number_text, parse_mixed_fraction_text};
 use crate::tz::Tz;
 use chrono::DateTime;
 use chrono::Datelike;
@@ -6,6 +7,7 @@ use chrono::Months;
 use chrono::NaiveDateTime;
 use chrono::NaiveTime;
 use chrono::Timelike;
+use std::borrow::Cow;
 
 const SECONDS_PER_DAY: i32 = 86_400;
 const SECONDS_PER_DAY_F64: f64 = SECONDS_PER_DAY as f64;
@@ -21,7 +23,11 @@ fn date_formula_serial([year, month, day]: [f64; 3]) -> Option<i32> {
         year += 1900;
     }
 
-    let month_index = (i64::from(year) * 12).checked_add((month.floor() as i64).checked_sub(1)?)?;
+    let month = month.floor() as i64;
+    if !(-32767..=32766).contains(&month) {
+        return None;
+    }
+    let month_index = i64::from(year) * 12 + month - 1;
     let month_year = i32::try_from(month_index.div_euclid(12)).ok()?;
     let month_of_year = month_index.rem_euclid(12) as u32 + 1;
     let month_start = date_to_serial_number(1, month_of_year, month_year).ok()?;
@@ -58,7 +64,7 @@ fn last_day_of_feb(year: i32) -> u32 {
 // leap-year bug") so DAYS360 matches Excel for early-1900 serials. Returns
 // `None` when the serial is outside `0..=MAXIMUM_DATE_SERIAL_NUMBER`, which Excel
 // reports as `#NUM!`.
-fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
+pub(super) fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
     if crate::date_system::is_1904() {
         let date = from_excel_date(serial).ok()?;
         return Some((date.year(), date.month(), date.day()));
@@ -87,10 +93,12 @@ fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
     Some((date.year(), date.month(), date.day()))
 }
 
-// Converts a raw numeric argument to a date serial (date part) for DAYS360,
-// rounding the time-of-day to the nearest second before discarding it. Excel
-// rolls e.g. 46000.999999 up to 46001 when extracting the date part.
-fn days360_serial(raw: f64) -> i64 {
+// DAYS360 and WEEKDAY round the time to the nearest second before taking the date.
+fn rounded_calendar_serial(raw: f64) -> i64 {
+    // Keep an out-of-range negative date below serial zero after rounding.
+    if raw < 0.0 {
+        return raw.floor() as i64;
+    }
     ((raw * SECONDS_PER_DAY_F64).round() / SECONDS_PER_DAY_F64).floor() as i64
 }
 
@@ -117,7 +125,7 @@ fn days360_us(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
 
 // Days d1→d2 via the European 30/360 convention used by DAYS360 (method = TRUE):
 // any day-of-month equal to 31 becomes 30, with no February handling.
-fn days360_eu(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
+pub(super) fn days360_eu(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
     let (y1, m1, day1) = start;
     let (y2, m2, day2) = end;
     let day1 = (day1 as i32).min(30);
@@ -179,15 +187,20 @@ macro_rules! date_part_fn {
             if args.len() != 1 {
                 return CalcResult::new_args_number_error(cell);
             }
-            // Read the serial as Excel does — 0 is 0 January 1900 and 60 the
-            // fictional 29 February — and return the requested component.
-            // Broadcasts element-wise over ranges/arrays.
-            self.apply_number_unary(&args[0], cell, |f| {
-                match excel_serial_to_ymd(f.floor() as i64) {
-                    Some(ymd) => Ok(ymd.$part as f64),
-                    None => Err(Error::NUM),
-                }
-            })
+            self.apply_number_unary_with_coercion(
+                &args[0],
+                cell,
+                true,
+                |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+                |serial| {
+                    if !serial.is_finite() || serial < 0.0 {
+                        return Err(Error::NUM);
+                    }
+                    excel_serial_to_ymd(rounded_calendar_serial(serial))
+                        .map(|ymd| ymd.$part as f64)
+                        .ok_or(Error::NUM)
+                },
+            )
         }
     };
 }
@@ -201,17 +214,29 @@ macro_rules! time_part_fn {
             if args.len() != 1 {
                 return CalcResult::new_args_number_error(cell);
             }
-            self.map_scalar_values(&args[0], cell, |model, value| {
-                if let CalcResult::String(text) = &value {
-                    if let Some(seconds) = parse_time_component_text(text, model.locale) {
-                        return CalcResult::Number(($extract)(seconds) as f64);
+            self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+                let normalized = match &values[0] {
+                    CalcResult::String(text) if !text.is_ascii() && text.contains([':', '：']) => {
+                        Some(CalcResult::String(super::japanese::to_halfwidth(text)))
                     }
-                }
-                let value = match model.cast_to_number(value, cell) {
+                    _ => None,
+                };
+                let value = normalized.as_ref().unwrap_or(&values[0]);
+                let clock = match value {
+                    CalcResult::String(text) if !text.starts_with(char::is_whitespace) => {
+                        parse_timevalue_clock(text)
+                    }
+                    _ => None,
+                };
+                let number =
+                    clock.map_or_else(|| model.cast_to_formatted_argument_number(value, cell), Ok);
+                let value = match number {
                     Ok(value) => value,
                     Err(error) => return error,
                 };
-                let maximum = f64::from(crate::date_system::maximum_serial()) + 1.0;
+                // Rounding to a whole second can carry the last date past the limit.
+                let maximum = f64::from(crate::date_system::maximum_serial()) + 1.0
+                    - 0.5 / SECONDS_PER_DAY_F64;
                 if !(0.0..maximum).contains(&value) {
                     return CalcResult::new_error(Error::NUM, cell, "Invalid time".into());
                 }
@@ -336,6 +361,10 @@ fn parse_time_string(text: &str) -> Option<f64> {
         }
     }
 
+    parse_time_datetime(text)
+}
+
+fn parse_time_datetime(text: &str) -> Option<f64> {
     let patterns_dt = [
         // ISO formats
         "%Y-%m-%d %H:%M:%S",
@@ -369,25 +398,14 @@ fn parse_time_string(text: &str) -> Option<f64> {
     None
 }
 
-fn localized_date_time_clock<'a>(text: &'a str, locale: &crate::locale::Locale) -> Option<&'a str> {
-    let text = text.trim();
-    let colon = text.find(':')?;
-    // The whitespace immediately before the clock separates it from a date
-    // whose month name may itself be surrounded by spaces.
-    let boundary = text[..colon].rfind(char::is_whitespace)?;
+fn split_worksheet_date_clock(text: &str) -> Option<(&str, &str)> {
+    let clock_head = text
+        .split_once(':')
+        .map(|(head, _)| head)
+        .or_else(|| split_clock_meridiem(text).map(|(clock, _)| clock))?;
+    let boundary = clock_head.trim_end().rfind(' ')?;
     let (date, clock) = text.split_at(boundary);
-    parse_datevalue_text(date, locale).ok()?;
-    Some(clock.trim_start())
-}
-
-fn parse_time_component_text(text: &str, locale: &crate::locale::Locale) -> Option<i64> {
-    let text = text.trim();
-    let clock = localized_date_time_clock(text, locale).unwrap_or(text);
-    let serial = parse_component_clock_seconds(clock)
-        .map(|seconds| seconds / SECONDS_PER_DAY_F64)
-        .or_else(|| parse_time_string(clock))
-        .or_else(|| parse_time_string(text))?;
-    Some(rounded_seconds_of_day(serial))
+    Some((date.trim_end(), clock.trim_start()))
 }
 
 fn rounded_seconds_of_day(serial: f64) -> i64 {
@@ -538,7 +556,16 @@ fn parse_conversion_clock_field(field: &str) -> Option<f64> {
     field.parse().ok()
 }
 
-fn parse_conversion_clock(clock: &str) -> Option<f64> {
+enum ConversionClockContext {
+    Standalone,
+    Dated,
+}
+
+fn elapsed_clock_fields_overflow(hours: f64, minutes: f64, seconds: f64) -> bool {
+    (hours >= 24.0 && (minutes >= 60.0 || seconds >= 60.0)) || (minutes >= 60.0 && seconds >= 60.0)
+}
+
+fn parse_conversion_clock(clock: &str, context: ConversionClockContext) -> Option<f64> {
     let (clock, meridiem) = match split_clock_meridiem(clock) {
         Some((clock, is_pm)) => (clock, Some(is_pm)),
         None => (clock, None),
@@ -551,6 +578,7 @@ fn parse_conversion_clock(clock: &str) -> Option<f64> {
     if hours.contains('.') || (minutes.contains('.') && seconds.contains('.')) {
         return None;
     }
+    let integer_fields = !minutes.contains('.') && !seconds.contains('.');
     let mut hours = parse_conversion_clock_field(hours)?;
     let minutes = parse_conversion_clock_field(minutes)?;
     let seconds = parse_conversion_clock_field(seconds)?;
@@ -559,12 +587,87 @@ fn parse_conversion_clock(clock: &str) -> Option<f64> {
             return None;
         }
         hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
+    } else if matches!(context, ConversionClockContext::Standalone)
+        && integer_fields
+        && elapsed_clock_fields_overflow(hours, minutes, seconds)
+    {
+        return None;
     }
     let total_seconds = hours * 3600.0 + minutes * 60.0 + seconds;
     if total_seconds >= 10_000.0 * 3600.0 {
         return None;
     }
     Some((total_seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64))
+}
+
+pub(super) fn parse_timevalue_clock(text: &str) -> Option<f64> {
+    let text = super::japanese::to_halfwidth(text);
+    let text = text.trim_matches(' ');
+    if text
+        .chars()
+        .any(|character| character != ' ' && character.is_whitespace())
+    {
+        return None;
+    }
+    let (clock, meridiem) = split_clock_meridiem(text)
+        .map(|(clock, is_pm)| (clock, Some(is_pm)))
+        .unwrap_or((text, None));
+    if meridiem.is_some() && clock.ends_with([':', '.']) {
+        return None;
+    }
+    let mut fields = clock.split(':').map(|field| field.trim_matches(' '));
+    let first = fields.next()?;
+    let second = fields.next();
+    let third = fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
+
+    let has_fraction = |field: &str| {
+        field
+            .split_once('.')
+            .is_some_and(|(_, fractional)| !fractional.is_empty())
+    };
+    let elapsed_minutes =
+        matches!((second, third), (Some(field), None | Some("")) if has_fraction(field));
+    let (hours, minutes, seconds) = match (second, third) {
+        (None, None) if meridiem.is_some() => (first, "0", "0"),
+        (Some(field), Some("")) if field.ends_with('.') => return None,
+        (Some(second), _) if elapsed_minutes => ("0", first, second),
+        (Some(""), None) => (first, "0", "0"),
+        (Some(second), third) => (
+            first,
+            second,
+            third.filter(|field| !field.is_empty()).unwrap_or("0"),
+        ),
+        _ => return None,
+    };
+    if hours.contains('.') || (minutes.contains('.') && has_fraction(seconds)) {
+        return None;
+    }
+    let minutes_fraction = minutes
+        .split_once('.')
+        .map(|(_, fraction)| fraction)
+        .filter(|fraction| !fraction.is_empty() || !matches!(third, None | Some("")));
+    let mut hours = parse_conversion_clock_field(hours)?;
+    let mut minutes = parse_conversion_clock_field(minutes)?;
+    let mut seconds = parse_conversion_clock_field(seconds)?;
+    if let Some(fraction) = minutes_fraction {
+        // An explicit seconds field validates the syntax, but the minute fraction supplies the seconds.
+        let whole = fraction.parse::<f64>().ok()?;
+        seconds = whole + minutes.fract();
+        minutes = minutes.trunc();
+    }
+    if let Some(is_pm) = meridiem {
+        if hours > 12.0 || minutes >= 60.0 || seconds >= 60.0 {
+            return None;
+        }
+        hours = hours % 12.0 + if is_pm { 12.0 } else { 0.0 };
+    } else if elapsed_clock_fields_overflow(hours, minutes, seconds) {
+        return None;
+    }
+    let seconds = hours * 3600.0 + minutes * 60.0 + seconds;
+    Some((seconds * 1000.0).round() / (1000.0 * SECONDS_PER_DAY_F64))
 }
 
 fn parse_day_simple(day_str: &str) -> Result<u32, String> {
@@ -647,6 +750,13 @@ fn parse_year_simple(year_str: &str) -> Result<i32, String> {
     }
 }
 
+fn iso_clock_separator(text: &str) -> Option<usize> {
+    text.as_bytes()
+        .windows(3)
+        .position(|part| part[0].is_ascii_digit() && part[1] == b'T' && part[2].is_ascii_digit())
+        .map(|idx| idx + 1)
+}
+
 pub(crate) fn parse_datevalue_text(
     value: &str,
     locale: &crate::locale::Locale,
@@ -654,12 +764,7 @@ pub(crate) fn parse_datevalue_text(
     // A month name can contain T and dates can contain spaces. Only remove
     // an ISO time separator or the whitespace preceding a clock value.
     let mut date_str = value.trim();
-    if let Some(idx) = date_str
-        .as_bytes()
-        .windows(3)
-        .position(|part| part[0].is_ascii_digit() && part[1] == b'T' && part[2].is_ascii_digit())
-        .map(|idx| idx + 1)
-    {
+    if let Some(idx) = iso_clock_separator(date_str) {
         date_str = &date_str[..idx];
     }
     if let Some(idx) = date_str.find(':') {
@@ -686,7 +791,7 @@ pub(crate) fn parse_datevalue_text(
     } else {
         date_str.split(separator).map(|s| s.trim()).collect()
     };
-    if parts.len() != 3 {
+    if parts.len() != 3 || parts.iter().any(|part| part.starts_with(['+', '-'])) {
         return Err("Not a valid date".to_string());
     }
 
@@ -756,6 +861,31 @@ pub(crate) fn parse_datevalue_text(
             Ok(n)
         }
         _ => Err("Not a valid date".to_string()),
+    }
+}
+
+fn compact_numeric_date(text: &str) -> Cow<'_, str> {
+    let mut normalized = String::new();
+    let mut start = 0;
+    for (at, separator) in text.match_indices(['/', '-']) {
+        let left = &text[start..at];
+        let right = &text[at + separator.len()..];
+        let trimmed_left = left.trim_end_matches(' ');
+        let trimmed_right = right.trim_start_matches(' ');
+        if (trimmed_left.len() < left.len() || trimmed_right.len() < right.len())
+            && trimmed_left.ends_with(|character: char| character.is_ascii_digit())
+            && trimmed_right.starts_with(|character: char| character.is_ascii_digit())
+        {
+            normalized.push_str(trimmed_left);
+            normalized.push_str(separator);
+            start = text.len() - trimmed_right.len();
+        }
+    }
+    if start == 0 {
+        Cow::Borrowed(text)
+    } else {
+        normalized.push_str(&text[start..]);
+        Cow::Owned(normalized)
     }
 }
 
@@ -855,6 +985,14 @@ fn parse_holiday_without_year(
 
 impl<'a> Model<'a> {
     pub(crate) fn conversion_temporal_number(&self, text: &str) -> Option<f64> {
+        self.conversion_temporal_number_with_date_offset(text, 0.0)
+    }
+
+    pub(crate) fn conversion_temporal_number_with_date_offset(
+        &self,
+        text: &str,
+        date_offset: f64,
+    ) -> Option<f64> {
         if text.starts_with(' ')
             || text
                 .chars()
@@ -863,7 +1001,7 @@ impl<'a> Model<'a> {
             return None;
         }
         let text = text.trim_end_matches(' ');
-        if let Some(clock) = parse_conversion_clock(text) {
+        if let Some(clock) = parse_conversion_clock(text, ConversionClockContext::Standalone) {
             return Some(clock);
         }
 
@@ -874,7 +1012,10 @@ impl<'a> Model<'a> {
         };
         let (date, clock) = if let Some(clock_head) = clock_head {
             let (date, _) = clock_head.trim_end_matches(' ').rsplit_once(' ')?;
-            let clock = parse_conversion_clock(text[date.len()..].trim_start_matches(' '))?;
+            let clock = parse_conversion_clock(
+                text[date.len()..].trim_start_matches(' '),
+                ConversionClockContext::Dated,
+            )?;
             (date.trim_end_matches(' '), Some(clock))
         } else {
             (text, None)
@@ -883,6 +1024,8 @@ impl<'a> Model<'a> {
             return None;
         }
 
+        let date = compact_numeric_date(date);
+        let date = date.as_ref();
         let japanese = date.contains('年') && date.contains('月');
         let normalized = if japanese {
             if clock.is_some() {
@@ -910,7 +1053,7 @@ impl<'a> Model<'a> {
         if date < 0.0 || (date == 0.0 && !crate::date_system::is_1904()) {
             return None;
         }
-        Some(date + clock.unwrap_or(0.0))
+        Some(date + clock.unwrap_or(0.0) + date_offset)
     }
 
     fn worksheet_date_number(&self, text: &str) -> Option<f64> {
@@ -976,6 +1119,134 @@ impl<'a> Model<'a> {
         Ok(serial)
     }
 
+    fn cast_date_difference_serial(
+        &mut self,
+        value: CalcResult,
+        trim_leading_spaces: bool,
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        let value = if let CalcResult::String(text) = value {
+            let normalized = super::japanese::to_halfwidth(&text);
+            let text = if trim_leading_spaces {
+                normalized.trim_start_matches(' ')
+            } else {
+                &normalized
+            };
+            let number = parse_conversion_number_text(text, self.locale)
+                .or_else(|| parse_mixed_fraction_text(text))
+                .or_else(|| self.formatted_calendar_number(text))
+                .or_else(|| super::japanese::era_text_serial(text, self.locale))
+                .or_else(|| {
+                    if text.contains(':') && !text.starts_with(' ') {
+                        parse_timevalue_clock(text)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Invalid date text".into())
+                })?;
+            CalcResult::Number(number)
+        } else {
+            value
+        };
+        self.cast_date_serial(value, cell)
+    }
+
+    pub(crate) fn cast_to_localized_argument_number(
+        &mut self,
+        value: &CalcResult,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        match value {
+            CalcResult::String(text) => self.formatted_scalar_number(text).ok_or_else(|| {
+                CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+            }),
+            value => self.cast_to_number(value.clone(), cell),
+        }
+    }
+
+    pub(crate) fn formatted_scalar_number(&self, text: &str) -> Option<f64> {
+        let text = super::japanese::to_halfwidth(text);
+        parse_conversion_number_text(&text, self.locale)
+            .or_else(|| parse_mixed_fraction_text(&text))
+            .or_else(|| self.formatted_calendar_number(&text))
+            .or_else(|| super::japanese::era_text_serial(&text, self.locale))
+            .or_else(|| {
+                let clock = text.trim_end_matches(' ');
+                if clock.ends_with(':') && !clock.starts_with(char::is_whitespace) {
+                    parse_timevalue_clock(clock)
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(super) fn formatted_calendar_number(&self, text: &str) -> Option<f64> {
+        let (date, suffix) = split_worksheet_date_clock(text)
+            .map_or((text, ""), |(date, _)| (date, &text[date.len()..]));
+        let partial = date.split_once(['/', '-']).and_then(|(first, month)| {
+            Some((
+                parse_day_simple(first.trim_end_matches(' ')).ok()?,
+                month.trim_matches(' '),
+            ))
+        });
+        self.conversion_temporal_number(text).or_else(|| {
+            let (first, month) = partial?;
+            if text.starts_with(' ')
+                || month.len() > 2
+                || !month.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            self.partial_day_or_year_number(
+                first,
+                parse_month_simple(month).ok()?,
+                suffix,
+                self.locale.dates.date_formats.short.starts_with('d'),
+            )
+        })
+    }
+
+    pub(super) fn partial_numeric_date_number(&self, text: &str, day_first: bool) -> Option<f64> {
+        let (date, clock) = split_worksheet_date_clock(text)
+            .map_or((text, ""), |(date, _)| (date, &text[date.len()..]));
+        let date = compact_numeric_date(date);
+        let (first, month) = date.split_once(['/', '-'])?;
+        if ![first, month].into_iter().all(|part| {
+            (1..=2).contains(&part.len()) && part.bytes().all(|digit| digit.is_ascii_digit())
+        }) {
+            return None;
+        }
+        self.partial_day_or_year_number(first.parse().ok()?, month.parse().ok()?, clock, day_first)
+    }
+
+    pub(crate) fn partial_day_or_year_number(
+        &self,
+        first: u32,
+        month: u32,
+        clock: &str,
+        day_first: bool,
+    ) -> Option<f64> {
+        if !(1..=12).contains(&month) || !(13..=99).contains(&first) {
+            return None;
+        }
+        if first <= 31 {
+            let (first, second) = if day_first {
+                (first, month)
+            } else {
+                (month, first)
+            };
+            if let Some(serial) =
+                self.conversion_temporal_number(&format!("{first}/{second}{clock}"))
+            {
+                return Some(serial);
+            }
+        }
+        let year = first + if first < 30 { 2000 } else { 1900 };
+        self.conversion_temporal_number(&format!("{year}/{month}/1{clock}"))
+    }
+
     // -----------------------------------------------------------------------
     // Auto-generated DATE part helpers (DAY / MONTH / YEAR)
     // -----------------------------------------------------------------------
@@ -987,6 +1258,19 @@ impl<'a> Model<'a> {
         self.month_shift(args, cell, true)
     }
 
+    fn month_shift_text_number(&self, text: &str) -> Option<f64> {
+        parse_conversion_number_text(text, self.locale)
+            .or_else(|| parse_mixed_fraction_text(text))
+            .or_else(|| self.conversion_temporal_number(text))
+            .or_else(|| {
+                // The date helper also parses raw floats. Rejected numeric text must stay invalid.
+                if text.trim().parse::<f64>().is_ok() {
+                    return None;
+                }
+                self.worksheet_date_number(text)
+            })
+    }
+
     fn month_shift(
         &mut self,
         args: &[Node],
@@ -996,7 +1280,7 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             use crate::constants::{EXCEL_DATE_BASE, MAXIMUM_DATE_SERIAL_NUMBER};
             use crate::date_system::{base, maximum_serial, with_date_system, DateSystem};
             use crate::formatter::dates::convert_to_serial_number;
@@ -1014,7 +1298,7 @@ impl<'a> Model<'a> {
                         "Expected numeric date".into(),
                     );
                 }
-                CalcResult::String(text) => match model.worksheet_date_number(text) {
+                CalcResult::String(text) => match model.month_shift_text_number(text) {
                     Some(number) => number.floor(),
                     None => {
                         return CalcResult::new_error(
@@ -1048,9 +1332,21 @@ impl<'a> Model<'a> {
             if matches!(values[1], CalcResult::Boolean(_)) {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected numeric months".into());
             }
-            let months = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(number) => number.trunc(),
-                Err(error) => return error,
+            let months = match &values[1] {
+                CalcResult::String(text) => match model.month_shift_text_number(text) {
+                    Some(number) => number.trunc(),
+                    None => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Invalid month text".into(),
+                        );
+                    }
+                },
+                value => match model.cast_to_number(value.clone(), cell) {
+                    Ok(number) => number.trunc(),
+                    Err(error) => return error,
+                },
             };
             if !months.is_finite() || months.abs() > f64::from(u32::MAX) {
                 return out_of_range();
@@ -1094,10 +1390,10 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
             let mut components = [0.0; 3];
             for (index, value) in values.iter().enumerate() {
-                components[index] = match model.cast_to_number(value.clone(), cell) {
+                components[index] = match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
@@ -1268,56 +1564,60 @@ impl<'a> Model<'a> {
         {
             return error.clone();
         }
-        self.map_scalar_arguments(
-            &args[..args.len().min(scalar_count)],
-            cell,
-            |model, values| {
-                let numeric = |model: &mut Self, value: &CalcResult| match model
-                    .cast_to_number(value.clone(), cell)
-                {
-                    Ok(number) if number.is_finite() => Ok(number.floor() as i64),
-                    Ok(_) => Err(CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )),
-                    Err(error) => Err(error),
-                };
-                let start = match numeric(model, &values[0]) {
-                    Ok(value) => value,
-                    Err(error) => return error,
-                };
-                let end = match numeric(model, &values[1]) {
-                    Ok(value) => value,
-                    Err(error) => return error,
-                };
-                let weekend = match Self::weekend_mask_value(
-                    values.get(2).cloned().unwrap_or(CalcResult::EmptyArg),
+        let operands = &args[..args.len().min(scalar_count)];
+        let epoch_shift = i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let calculate = |model: &mut Self, values: &[CalcResult], origins: &[bool]| {
+            let numeric = |model: &mut Self, value: &CalcResult| match model
+                .cast_to_formatted_argument_number_no_bools(value, cell)
+            {
+                Ok(number) if number.is_finite() => Ok(number.floor() as i64),
+                Ok(_) => Err(CalcResult::new_error(
+                    Error::NUM,
                     cell,
-                ) {
-                    Ok(mask) => mask,
-                    Err(error) => return error,
-                };
-                let holidays = match &holidays {
-                    Ok(holidays) => holidays,
-                    Err(error) => return error.clone(),
-                };
-                model.networkdays_result(start, end, &weekend, holidays, cell)
-            },
-        )
+                    DATE_OUT_OF_RANGE_MESSAGE.into(),
+                )),
+                Err(error) => Err(error),
+            };
+            let start = match numeric(model, &values[0]) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let end = match numeric(model, &values[1]) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let weekend = match Self::weekend_mask_value(
+                values.get(2).cloned().unwrap_or(CalcResult::EmptyArg),
+                cell,
+            ) {
+                Ok(mask) => mask,
+                Err(error) => return error,
+            };
+            let holidays = match &holidays {
+                Ok(holidays) => holidays,
+                Err(error) => return error.clone(),
+            };
+            if !is_valid_calendar_serial(start) || !is_valid_calendar_serial(end) {
+                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+            }
+            let adjust = |serial: i64, index: usize| {
+                if !origins[index] && matches!(values[index], CalcResult::String(_)) {
+                    serial - epoch_shift
+                } else {
+                    serial
+                }
+            };
+            Self::networkdays_result(adjust(start, 0), adjust(end, 1), &weekend, holidays)
+        };
+        self.map_scalar_arguments_with_reference_origins(operands, cell, operands.len(), calculate)
     }
 
     fn networkdays_result(
-        &self,
         start: i64,
         end: i64,
         weekend: &[bool; 7],
         holidays: &std::collections::HashSet<i64>,
-        cell: CellReferenceIndex,
     ) -> CalcResult {
-        if !is_valid_calendar_serial(start) || !is_valid_calendar_serial(end) {
-            return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-        }
         let (from, to, sign) = if start <= end {
             (start, end, 1.0)
         } else {
@@ -1398,7 +1698,7 @@ impl<'a> Model<'a> {
                 "Invalid weekend".to_string(),
             )),
             e @ CalcResult::Error { .. } => Err(e),
-            CalcResult::Range { .. } => Err(CalcResult::Error {
+            CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => Err(CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,
                 message: "Invalid weekend".to_string(),
@@ -1504,16 +1804,16 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let hour = match model.cast_to_number(values[0].clone(), cell) {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let hour = match model.cast_to_formatted_argument_number(&values[0], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
-            let minute = match model.cast_to_number(values[1].clone(), cell) {
+            let minute = match model.cast_to_formatted_argument_number(&values[1], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
-            let second = match model.cast_to_number(values[2].clone(), cell) {
+            let second = match model.cast_to_formatted_argument_number(&values[2], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
@@ -1551,14 +1851,30 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| {
+        self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| {
             let text = match model.cast_to_string(value, cell) {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            match parse_time_string(&text).or_else(|| {
-                localized_date_time_clock(&text, model.locale).and_then(parse_time_string)
-            }) {
+            let normalized = super::japanese::to_halfwidth(&text);
+            let normalized = normalized.trim();
+            let time = parse_timevalue_clock(&text).map(f64::fract).or_else(|| {
+                if let Some((date, clock)) = split_worksheet_date_clock(normalized) {
+                    if date.contains('年') && date.contains('月') {
+                        return None;
+                    }
+                    let serial = f64::from(model.datevalue_calendar_serial(date)?);
+                    return Some((serial + parse_timevalue_clock(clock)?).fract());
+                }
+                if normalized.contains(':') {
+                    return parse_time_datetime(normalized);
+                }
+                if split_clock_meridiem(normalized).is_some() {
+                    return None;
+                }
+                model.conversion_temporal_number(normalized).map(|_| 0.0)
+            });
+            match time {
                 Some(value) => CalcResult::Number(value),
                 None => CalcResult::Error {
                     error: Error::VALUE,
@@ -1569,18 +1885,61 @@ impl<'a> Model<'a> {
         })
     }
 
+    fn datevalue_serial(&self, text: &str) -> Option<i32> {
+        let text = super::japanese::to_halfwidth(text);
+        let text = text.trim();
+        if iso_clock_separator(text).is_some() {
+            return None;
+        }
+        if let Some(clock) = parse_timevalue_clock(text) {
+            return Some(clock.floor() as i32);
+        }
+        let (date, extra_days) = match split_worksheet_date_clock(text) {
+            Some((date, clock)) => (date, parse_timevalue_clock(clock)?.floor() as i32),
+            None => (text, 0),
+        };
+        let date = compact_numeric_date(date);
+        self.datevalue_calendar_serial(&date)
+            .or_else(|| {
+                parse_holiday_without_year(&date, self.locale, &self.tz).map(|serial| serial as i32)
+            })
+            .or_else(|| {
+                let day_first = self.locale.dates.date_formats.short.starts_with('d');
+                self.partial_numeric_date_number(&date, day_first)
+                    .map(|serial| serial as i32)
+            })?
+            .checked_add(extra_days)
+    }
+
+    fn datevalue_calendar_serial(&self, date: &str) -> Option<i32> {
+        parse_datevalue_text(date, self.locale).ok().or_else(|| {
+            let year_and_month = date.split_once(['/', '-']).is_some_and(|(year, month)| {
+                year.len() == 4
+                    && year.bytes().all(|byte| byte.is_ascii_digit())
+                    && (1..=2).contains(&month.len())
+                    && month.bytes().all(|byte| byte.is_ascii_digit())
+            });
+            if year_and_month || (date.contains('年') && date.ends_with(['月', '日'])) {
+                self.conversion_temporal_number(date)
+                    .map(|serial| serial as i32)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn fn_datevalue(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_values(&args[0], cell, |model, value| {
+        self.map_scalar_values_with_singleton_references(&args[0], cell, |model, value| {
             let text = match model.cast_to_string(value, cell) {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            match parse_datevalue_text(&text, model.locale) {
-                Ok(n) => CalcResult::Number(n as f64),
-                Err(_) => CalcResult::Error {
+            match model.datevalue_serial(&text) {
+                Some(serial) => CalcResult::Number(f64::from(serial)),
+                None => CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
                     message: "Invalid date".to_string(),
@@ -1594,12 +1953,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let start = match model.cast_date_serial(values[0].clone(), cell) {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let start = match model.cast_date_difference_serial(values[0].clone(), false, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
-            let end = match model.cast_date_serial(values[1].clone(), cell) {
+            let end = match model.cast_date_difference_serial(values[1].clone(), false, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
@@ -1664,12 +2023,12 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let end = match model.cast_date_serial(values[0].clone(), cell) {
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let end = match model.cast_date_difference_serial(values[0].clone(), true, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
-            let start = match model.cast_date_serial(values[1].clone(), cell) {
+            let start = match model.cast_date_difference_serial(values[1].clone(), true, cell) {
                 Ok(serial) => serial,
                 Err(error) => return error,
             };
@@ -1681,9 +2040,9 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let start_serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(c) if c.is_finite() => days360_serial(c),
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let start_serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
+                Ok(c) if c.is_finite() => rounded_calendar_serial(c),
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1693,8 +2052,8 @@ impl<'a> Model<'a> {
                 }
                 Err(s) => return s,
             };
-            let end_serial = match model.cast_to_number(values[1].clone(), cell) {
-                Ok(c) if c.is_finite() => days360_serial(c),
+            let end_serial = match model.cast_to_formatted_argument_number(&values[1], cell) {
+                Ok(c) if c.is_finite() => rounded_calendar_serial(c),
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1742,9 +2101,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(number) if number.is_finite() => number.floor() as i64,
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let serial = match model.cast_to_formatted_argument_number(&values[0], cell) {
+                Ok(number) if number.is_finite() && number >= 0.0 => {
+                    rounded_calendar_serial(number)
+                }
                 Ok(_) => {
                     return CalcResult::new_error(
                         Error::NUM,
@@ -1758,7 +2119,7 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             }
             let return_type = if values.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
+                match model.cast_to_formatted_argument_number(&values[1], cell) {
                     Ok(number) if number.is_finite() => number as i32,
                     Ok(_) => {
                         return CalcResult::new_error(
@@ -1783,70 +2144,102 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(c) if c.is_finite() => c.floor() as i64,
-                Ok(_) => {
+        self.map_scalar_arguments_with_reference_origins(
+            args,
+            cell,
+            args.len(),
+            |model, values, origins| {
+                let serial =
+                    match model.cast_to_formatted_argument_number_no_bools(&values[0], cell) {
+                        Ok(c) if c.is_finite() => c.floor() as i64,
+                        Ok(_) => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                DATE_OUT_OF_RANGE_MESSAGE.into(),
+                            )
+                        }
+                        Err(s) => return s,
+                    };
+                if !is_valid_calendar_serial(serial) {
                     return CalcResult::new_error(
                         Error::NUM,
                         cell,
                         DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
+                    );
                 }
-                Err(s) => return s,
-            };
-            let Some((year, _, _)) = excel_serial_to_ymd(serial) else {
-                return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            };
-            let return_type = if args.len() == 2 {
-                match model.cast_to_number(values[1].clone(), cell) {
-                    Ok(f) if f.is_finite() => f as i32,
-                    Ok(_) => {
+                let return_type = if args.len() == 2 {
+                    match model.cast_to_formatted_argument_number_no_bools(&values[1], cell) {
+                        Ok(f) if f.is_finite() => f as i32,
+                        Ok(_) => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                "Invalid return_type".into(),
+                            )
+                        }
+                        Err(s) => return s,
+                    }
+                } else {
+                    1
+                };
+                let calculate = || {
+                    let Some((year, _, _)) = excel_serial_to_ymd(serial) else {
                         return CalcResult::new_error(
                             Error::NUM,
                             cell,
-                            "Invalid return_type".into(),
-                        )
+                            DATE_OUT_OF_RANGE_MESSAGE.into(),
+                        );
+                    };
+                    if return_type == 21 {
+                        return match iso_week_number(serial) {
+                            Ok(week) => CalcResult::Number(week),
+                            Err(error) => {
+                                CalcResult::new_error(error, cell, DATE_OUT_OF_RANGE_MESSAGE.into())
+                            }
+                        };
                     }
-                    Err(s) => return s,
-                }
-            } else {
-                1
-            };
-            if return_type == 21 {
-                return match iso_week_number(serial) {
-                    Ok(week) => CalcResult::Number(week),
-                    Err(error) => {
-                        CalcResult::new_error(error, cell, DATE_OUT_OF_RANGE_MESSAGE.into())
-                    }
+                    let start_offset = match return_type {
+                        1 => 6,
+                        2 => 0,
+                        11..=17 => i64::from(return_type - 11),
+                        _ => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                "Invalid return_type".to_string(),
+                            )
+                        }
+                    };
+                    let first = match date_to_serial_number(1, 1, year) {
+                        Ok(value) => i64::from(value),
+                        Err(_) => {
+                            return CalcResult::new_error(
+                                Error::NUM,
+                                cell,
+                                DATE_OUT_OF_RANGE_MESSAGE.into(),
+                            )
+                        }
+                    };
+                    let offset = (serial_weekday(first) as i64 - start_offset).rem_euclid(7);
+                    let week = (serial - first + offset).div_euclid(7) + 1;
+                    CalcResult::Number(week as f64)
                 };
-            }
-            let start_offset = match return_type {
-                1 => 6,
-                2 => 0,
-                11..=17 => i64::from(return_type - 11),
-                _ => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        "Invalid return_type".to_string(),
+                // Excel parses direct text in the workbook's epoch, then numbers
+                // that serial's week on the 1900 calendar.
+                if crate::date_system::is_1904()
+                    && !origins[0]
+                    && matches!(values[0], CalcResult::String(_))
+                {
+                    crate::date_system::with_date_system(
+                        crate::date_system::DateSystem::Excel1900,
+                        calculate,
                     )
+                } else {
+                    calculate()
                 }
-            };
-            let first = match date_to_serial_number(1, 1, year) {
-                Ok(value) => i64::from(value),
-                Err(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-            };
-            let offset = (serial_weekday(first) as i64 - start_offset).rem_euclid(7);
-            let week = (serial - first + offset).div_euclid(7) + 1;
-            CalcResult::Number(week as f64)
-        })
+            },
+        )
     }
 
     pub(crate) fn fn_isoweeknum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -1854,12 +2247,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         // Broadcasts element-wise over a range/array date argument.
-        self.apply_number_unary(&args[0], cell, |serial| {
-            if !serial.is_finite() {
-                return Err(Error::NUM);
-            }
-            iso_week_number(serial.floor() as i64)
-        })
+        self.apply_number_unary_with_coercion(
+            &args[0],
+            cell,
+            true,
+            |model, value, cell| model.cast_to_formatted_argument_number(&value, cell),
+            |serial| {
+                if !serial.is_finite() {
+                    return Err(Error::NUM);
+                }
+                iso_week_number(serial.floor() as i64)
+            },
+        )
     }
 
     pub(crate) fn fn_workday(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -1886,25 +2285,32 @@ impl<'a> Model<'a> {
             return error.clone();
         }
         let operands = &args[..args.len().min(scalar_count)];
-        self.map_scalar_arguments(operands, cell, |model, values| {
-            let start_serial = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(number) if number.is_finite() => number.floor() as i64,
-                Ok(_) => {
-                    return CalcResult::new_error(
-                        Error::NUM,
-                        cell,
-                        DATE_OUT_OF_RANGE_MESSAGE.into(),
-                    )
-                }
-                Err(error) => return error,
-            };
+        let epoch_shift = i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let calculate = |model: &mut Self, values: &[CalcResult], origins: &[bool]| {
+            let start_serial =
+                match model.cast_to_formatted_argument_number_no_bools(&values[0], cell) {
+                    Ok(number) if number.is_finite() => number.floor() as i64,
+                    Ok(_) => {
+                        return CalcResult::new_error(
+                            Error::NUM,
+                            cell,
+                            DATE_OUT_OF_RANGE_MESSAGE.into(),
+                        )
+                    }
+                    Err(error) => return error,
+                };
             if !is_valid_calendar_serial(start_serial) {
                 return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
             }
+            let start_serial = if !origins[0] && matches!(values[0], CalcResult::String(_)) {
+                start_serial - epoch_shift
+            } else {
+                start_serial
+            };
             if matches!(values[1], CalcResult::EmptyArg) {
                 return CalcResult::new_error(Error::NA, cell, "Missing day offset".into());
             }
-            let days = match model.cast_to_number_no_bools(values[1].clone(), cell) {
+            let days = match model.cast_to_formatted_argument_number_no_bools(&values[1], cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -1926,7 +2332,8 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Invalid weekend mask".into());
             }
             model.workday_result(start_serial, days, &weekend, holidays, cell)
-        })
+        };
+        self.map_scalar_arguments_with_reference_origins(operands, cell, operands.len(), calculate)
     }
 
     fn workday_result(
@@ -1988,7 +2395,11 @@ impl<'a> Model<'a> {
                 low = middle + 1;
             }
         }
-        CalcResult::Number((start + direction * low) as f64)
+        let serial = start + direction * low;
+        if !is_valid_calendar_serial(serial) {
+            return invalid();
+        }
+        CalcResult::Number(serial as f64)
     }
 
     fn get_holiday_set(
@@ -2015,115 +2426,144 @@ impl<'a> Model<'a> {
         self.workday_arguments(args, cell, true)
     }
 
+    pub(super) fn cast_year_fraction_date(
+        &mut self,
+        value: CalcResult,
+        from_reference: bool,
+        cell: CellReferenceIndex,
+    ) -> Result<i64, CalcResult> {
+        match value {
+            CalcResult::EmptyArg => Err(CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Missing date".into(),
+            )),
+            CalcResult::Boolean(_) => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected numeric date".into(),
+            )),
+            value => {
+                let offset = if !from_reference && matches!(value, CalcResult::String(_)) {
+                    // The serial is validated in the workbook epoch before text is shifted.
+                    i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE)
+                } else {
+                    0
+                };
+                self.cast_date_difference_serial(value, false, cell)
+                    .map(|serial| serial - offset)
+            }
+        }
+    }
+
+    pub(super) fn year_fraction(
+        start: i64,
+        end: i64,
+        basis: f64,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let invalid_basis = || CalcResult::new_error(Error::NUM, cell, "Invalid basis".into());
+        if !(0.0..5.0).contains(&basis) {
+            return invalid_basis();
+        }
+        let basis = basis as i32;
+        let calendar_offset =
+            i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
+        let days = (end - start) as f64;
+        let invalid_date =
+            || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+        let fraction = match basis {
+            0 | 4 => {
+                if start == end {
+                    return CalcResult::Number(0.0);
+                }
+                let (Some(early), Some(late)) = (
+                    excel_serial_to_ymd(start + calendar_offset),
+                    excel_serial_to_ymd(end + calendar_offset),
+                ) else {
+                    return invalid_date();
+                };
+                let count = if basis == 4 {
+                    days360_eu(early, late)
+                } else {
+                    // YEARFRAC uses the bond convention, so the fictional
+                    // 29 February 1900 is not a Gregorian February month-end.
+                    let (y1, m1, mut d1) = early;
+                    let (y2, m2, mut d2) = late;
+                    let start_is_feb_end = m1 == 2 && d1 == last_day_of_feb(y1);
+                    let end_is_feb_end = m2 == 2 && d2 == last_day_of_feb(y2);
+                    if (start_is_feb_end && end_is_feb_end) || (d2 == 31 && d1 >= 30) {
+                        d2 = 30;
+                    }
+                    if d1 == 31 || start_is_feb_end {
+                        d1 = 30;
+                    }
+                    f64::from(
+                        (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + d2 as i32 - d1 as i32,
+                    )
+                };
+                count / 360.0
+            }
+            1 => {
+                let (Some((y1, m1, d1)), Some((y2, m2, d2))) = (
+                    excel_serial_to_ymd(start + calendar_offset),
+                    excel_serial_to_ymd(end + calendar_offset),
+                ) else {
+                    return invalid_date();
+                };
+                let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m1, d1) >= (m2, d2));
+                let days_in_year = if !within_a_year {
+                    let total: i64 = (y1..=y2)
+                        .map(|y| if is_leap_year(y) { 366 } else { 365 })
+                        .sum();
+                    total as f64 / f64::from(y2 - y1 + 1)
+                } else if (is_leap_year(y1) && (y1 == y2 || m1 <= 2))
+                    || (is_leap_year(y2) && (m2, d2) >= (2, 29))
+                {
+                    366.0
+                } else {
+                    365.0
+                };
+                days / days_in_year
+            }
+            2 => days / 360.0,
+            3 => days / 365.0,
+            _ => return invalid_basis(),
+        };
+        CalcResult::Number(fraction)
+    }
+
     pub(crate) fn fn_yearfrac(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let calendar_offset =
-                i64::from(crate::date_system::base() - crate::constants::EXCEL_DATE_BASE);
-            let date = |model: &mut Self, value: &CalcResult| match value {
-                CalcResult::EmptyArg => Err(CalcResult::new_error(
-                    Error::NA,
-                    cell,
-                    "Missing date".into(),
-                )),
-                CalcResult::Boolean(_) => Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Expected numeric date".into(),
-                )),
-                value => model.cast_date_serial(value.clone(), cell).map(|serial| {
-                    // Excel validates a text value before applying the 1904 offset.
-                    if matches!(value, CalcResult::String(_)) {
-                        serial - calendar_offset
-                    } else {
-                        serial
-                    }
-                }),
-            };
-            let serial_a = match date(model, &values[0]) {
-                Ok(serial) => serial,
-                Err(error) => return error,
-            };
-            let serial_b = match date(model, &values[1]) {
-                Ok(serial) => serial,
-                Err(error) => return error,
-            };
-            let invalid_basis = || CalcResult::new_error(Error::NUM, cell, "Invalid basis".into());
-            let basis = match values.get(2) {
-                None => 0,
-                Some(value) => match model.cast_to_number_no_bools(value.clone(), cell) {
-                    Ok(number) if (0.0..5.0).contains(&number) => number as i32,
-                    Ok(_) => return invalid_basis(),
-                    Err(error) => return error,
-                },
-            };
-
-            let (start, end) = (serial_a.min(serial_b), serial_a.max(serial_b));
-            let days = (end - start) as f64;
-            let invalid_date =
-                || CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
-            let fraction = match basis {
-                0 | 4 => {
-                    if start == end {
-                        return CalcResult::Number(0.0);
-                    }
-                    let (Some(early), Some(late)) = (
-                        excel_serial_to_ymd(start + calendar_offset),
-                        excel_serial_to_ymd(end + calendar_offset),
-                    ) else {
-                        return invalid_date();
+        self.map_scalar_arguments_with_reference_origins(
+            args,
+            cell,
+            args.len(),
+            |model, values, origins| {
+                let serial_a =
+                    match model.cast_year_fraction_date(values[0].clone(), origins[0], cell) {
+                        Ok(serial) => serial,
+                        Err(error) => return error,
                     };
-                    let count = if basis == 4 {
-                        days360_eu(early, late)
-                    } else {
-                        // YEARFRAC uses the bond convention, so the fictional
-                        // 29 February 1900 is not a Gregorian February month-end.
-                        let (y1, m1, mut d1) = early;
-                        let (y2, m2, mut d2) = late;
-                        let start_is_feb_end = m1 == 2 && d1 == last_day_of_feb(y1);
-                        let end_is_feb_end = m2 == 2 && d2 == last_day_of_feb(y2);
-                        if (start_is_feb_end && end_is_feb_end) || (d2 == 31 && d1 >= 30) {
-                            d2 = 30;
+                let serial_b =
+                    match model.cast_year_fraction_date(values[1].clone(), origins[1], cell) {
+                        Ok(serial) => serial,
+                        Err(error) => return error,
+                    };
+                let basis = match values.get(2) {
+                    None => 0.0,
+                    Some(value) => {
+                        match model.cast_to_formatted_argument_number_no_bools(value, cell) {
+                            Ok(number) => number,
+                            Err(error) => return error,
                         }
-                        if d1 == 31 || start_is_feb_end {
-                            d1 = 30;
-                        }
-                        f64::from(
-                            (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + d2 as i32 - d1 as i32,
-                        )
-                    };
-                    count / 360.0
-                }
-                1 => {
-                    let (Some((y1, m1, d1)), Some((y2, m2, d2))) = (
-                        excel_serial_to_ymd(start + calendar_offset),
-                        excel_serial_to_ymd(end + calendar_offset),
-                    ) else {
-                        return invalid_date();
-                    };
-                    let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m1, d1) >= (m2, d2));
-                    let days_in_year = if !within_a_year {
-                        let total: i64 = (y1..=y2)
-                            .map(|y| if is_leap_year(y) { 366 } else { 365 })
-                            .sum();
-                        total as f64 / f64::from(y2 - y1 + 1)
-                    } else if (is_leap_year(y1) && (y1 == y2 || m1 <= 2))
-                        || (is_leap_year(y2) && (m2, d2) >= (2, 29))
-                    {
-                        366.0
-                    } else {
-                        365.0
-                    };
-                    days / days_in_year
-                }
-                2 => days / 360.0,
-                3 => days / 365.0,
-                _ => return invalid_basis(),
-            };
-            CalcResult::Number(fraction)
-        })
+                    }
+                };
+                Self::year_fraction(serial_a.min(serial_b), serial_a.max(serial_b), basis, cell)
+            },
+        )
     }
 }
 
@@ -2184,12 +2624,6 @@ mod tests {
 
     #[test]
     fn networkdays_week_counts_match_daily_serial_iteration() {
-        let model = crate::test::util::new_empty_model();
-        let cell = CellReferenceIndex {
-            sheet: 0,
-            row: 1,
-            column: 1,
-        };
         for system in [
             crate::date_system::DateSystem::Excel1900,
             crate::date_system::DateSystem::Excel1904,
@@ -2215,8 +2649,7 @@ mod tests {
                             if start > end {
                                 expected = -expected;
                             }
-                            let actual =
-                                model.networkdays_result(start, end, &weekend, &holidays, cell);
+                            let actual = Model::networkdays_result(start, end, &weekend, &holidays);
                             assert!(
                                 matches!(actual, CalcResult::Number(value) if value == expected as f64),
                                 "mask={bits}, start={start}, end={end}"

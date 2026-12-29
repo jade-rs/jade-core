@@ -85,7 +85,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_number(value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
@@ -129,25 +129,37 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_number(value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number.floor(),
                 Err(error) => return error,
             };
-            if !number.is_finite() || !(1.0..=0x10ffff as f64).contains(&number) {
+            if !(1.0..=f64::from(i32::MAX)).contains(&number) {
                 return CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "Invalid Unicode code point".into(),
                 );
             }
-            match char::from_u32(number as u32) {
+            let code = number as u32;
+            // Excel checks noncharacters before checking the Unicode upper bound.
+            if (0xfdd0..=0xfdef).contains(&code) || (code & 0xffff) >= 0xfffe {
+                return CalcResult::new_error(Error::NA, cell, "Unicode noncharacter".into());
+            }
+            if code > 0x10ffff {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Invalid Unicode code point".into(),
+                );
+            }
+            match char::from_u32(code) {
                 Some(c) => CalcResult::String(c.to_string()),
                 None => CalcResult::new_error(Error::NA, cell, "Partial surrogate".into()),
             }
         })
     }
 
-    /// CLEAN(text) — Removes all non-printable characters (code points 0-31) from text.
+    /// CLEAN(text) — Removes the C0 and C1 control ranges from text.
     pub(crate) fn fn_clean(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
@@ -157,7 +169,11 @@ impl<'a> Model<'a> {
                 Ok(text) => text,
                 Err(error) => return error,
             };
-            CalcResult::String(text.chars().filter(|&c| (c as u32) >= 32).collect())
+            CalcResult::String(
+                text.chars()
+                    .filter(|&character| !matches!(character, '\0'..='\u{001f}' | '\u{0080}'..='\u{009f}'))
+                    .collect(),
+            )
         })
     }
 

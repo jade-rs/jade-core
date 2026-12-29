@@ -880,6 +880,37 @@ fn breaking_a_comment_in_a_hyperlink_field_result_keeps_its_range_end() {
     );
 }
 
+/// Replacing the text of a whole comment leaves its range empty. The end was
+/// put after the text before it and the start in front of the text after it,
+/// so the end came first.
+#[test]
+fn replacing_all_the_text_of_a_comment_keeps_its_range_in_order() {
+    for (start, end) in [(1, 3), (1, 5), (0, 5)] {
+        for text in ["", "x", "\n", "x\n", "\nx"] {
+            for before in ["", "\n"] {
+                apply_to_fixture(
+                    "hyperlink-field-edge-cases.docx",
+                    vec![
+                        comment(0, 1, 3),
+                        HeadlessCommand::InsertText {
+                            paragraph: 0,
+                            offset: 1,
+                            text: before.into(),
+                        },
+                        HeadlessCommand::ReplaceRange {
+                            start_paragraph: 0,
+                            start_offset: start + before.len(),
+                            end_paragraph: 0,
+                            end_offset: end + before.len(),
+                            text: text.into(),
+                        },
+                    ],
+                );
+            }
+        }
+    }
+}
+
 /// Enter before a simple field with a comment inside it: the sync rebuilds
 /// the moved field from the model, which dropped the comment's range.
 #[test]

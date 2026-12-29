@@ -51,6 +51,30 @@ fn f_two_df_log_tail(x: f64, df2: f64) -> f64 {
     }
 }
 
+fn f_two_denominator_density(x: f64, df1: f64) -> f64 {
+    // The beta density has second shape 1, so its normalization reduces to the first shape.
+    let shape = df1 / 2.0;
+    let weighted_x = shape * x;
+    let log_ratio = if weighted_x < 1.0 {
+        weighted_x.ln() - weighted_x.ln_1p()
+    } else {
+        -weighted_x.recip().ln_1p()
+    };
+    // Excel evaluates the scaled beta term before dividing by x. If the
+    // term rounds to zero, the division cannot recover a nonzero density.
+    let log_kernel = shape * log_ratio + shape.ln() - weighted_x.ln_1p();
+    if log_kernel.exp() == 0.0 {
+        return 0.0;
+    }
+    let log_scale = (x + shape.recip()).ln();
+    let density = ((shape - 1.0) * log_ratio - 2.0 * log_scale).exp();
+    if density.is_subnormal() {
+        0.0
+    } else {
+        density
+    }
+}
+
 fn f_large_df_probability(x: f64, df1: f64, df2: f64, central: bool) -> Option<f64> {
     if df1 == 1.0 {
         // The square of a Student t variable has an F(1, df2) law.
@@ -125,7 +149,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_values(&args[0], cell, |model, value| {
-            let number = match model.cast_to_number(value, cell) {
+            let number = match model.cast_to_localized_argument_number(&value, cell) {
                 Ok(number) => number,
                 Err(error) => return error,
             };
@@ -158,16 +182,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -188,6 +212,13 @@ impl<'a> Model<'a> {
                 Error::NUM,
                 cell,
                 "degrees of freedom must be in [1, 10^10] in F.DIST".to_string(),
+            );
+        }
+        if (df1 * x).is_infinite() {
+            return CalcResult::new_error(
+                if cumulative { Error::DIV } else { Error::NUM },
+                cell,
+                "Weighted F value exceeds the numeric range".into(),
             );
         }
 
@@ -216,6 +247,8 @@ impl<'a> Model<'a> {
                 2.0 => 1.0,
                 _ => 0.0,
             }
+        } else if df2 == 2.0 {
+            f_two_denominator_density(x, df1)
         } else if df1 == 2.0 && df2 >= 1.0e9 {
             let ratio = x / (df2 / 2.0);
             (f_two_df_log_tail(x, df2) - ratio.ln_1p()).exp()
@@ -244,16 +277,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -275,6 +308,18 @@ impl<'a> Model<'a> {
             );
         }
 
+        let weighted_x = df1 * x;
+        if weighted_x.is_infinite() {
+            return CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "Weighted F value exceeds the numeric range".into(),
+            );
+        }
+        // Excel flushes the beta argument before it evaluates the right tail.
+        if (df2 / (weighted_x + df2)).is_subnormal() {
+            return CalcResult::Number(0.0);
+        }
         let result = f_right_tail(x, df1, df2);
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
@@ -294,15 +339,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -339,15 +384,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let df1 = match self.get_number(&args[1], cell) {
+        let df1 = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number(&args[2], cell) {
+        let df2 = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };

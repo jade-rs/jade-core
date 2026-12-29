@@ -9,6 +9,14 @@ use crate::{
 const NEGATIVE_BINOMIAL_SMALL_COUNT: f64 = 16.0;
 const NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
+fn negative_binomial_probability_result(probability: f64) -> CalcResult {
+    CalcResult::Number(if probability.is_subnormal() {
+        0.0
+    } else {
+        probability
+    })
+}
+
 fn negative_binomial_small_failures(
     failures: u32,
     successes: f64,
@@ -52,13 +60,31 @@ fn negative_binomial_wide_mass(failures: u32, successes: f64, p: f64) -> f64 {
         let half_mass = (0.5 * log_mass).exp();
         (half_mass, half_mass)
     };
-    let mass =
-        negative_binomial_failure_recurrence(failures, successes, 1.0 - p, seed, false) * scale;
-    if mass.is_subnormal() {
-        0.0
+    negative_binomial_failure_recurrence(failures, successes, 1.0 - p, seed, false) * scale
+}
+
+fn wide_binomial_deviance(observed: f64, expected: f64) -> f64 {
+    let difference = observed - expected;
+    let ratio = observed / expected;
+    if (difference / observed).abs() >= 0.1 && ratio.is_normal() {
+        observed * ratio.ln() - difference
     } else {
-        mass
+        probability_deviance(observed, expected, difference)
     }
+}
+
+fn negative_binomial_wide_density(trials: f64, successes: f64, failures: f64, p: f64) -> f64 {
+    let q = 1.0 - p;
+    let expected_successes = p * trials;
+    let expected_failures = q * trials;
+    let exponent = stirling_correction(trials)
+        - stirling_correction(successes)
+        - stirling_correction(failures)
+        - wide_binomial_deviance(successes, expected_successes)
+        - wide_binomial_deviance(failures, expected_failures);
+    let scale = std::f64::consts::TAU.sqrt() * ((successes / trials) * failures).sqrt();
+    // The beta-density representation is p times this binomial mass.
+    p * exponent.exp() / scale
 }
 
 fn negative_binomial_small_successes(
@@ -226,43 +252,25 @@ fn binomial_interval(dist: &Binomial, n: u64, p: f64, lower: u64, upper: u64) ->
 const BINOMIAL_TRIAL_LIMIT: f64 = i32::MAX as f64;
 
 impl<'a> Model<'a> {
-    fn get_finite_binomial_number(
-        &mut self,
-        arg: &Node,
-        cell: CellReferenceIndex,
-    ) -> Result<f64, CalcResult> {
-        let value = self.evaluate_node_in_context(arg, cell);
-        let is_text = matches!(value, CalcResult::String(_));
-        let number = self.cast_to_number(value, cell)?;
-        if is_text && !number.is_finite() {
-            return Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Expecting finite number text".into(),
-            ));
-        }
-        Ok(number)
-    }
-
     pub(crate) fn fn_binom_dist(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
         }
 
         // number_s
-        let number_s = match self.get_number(&args[0], cell) {
+        let number_s = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // trials
-        let trials = match self.get_finite_binomial_number(&args[1], cell) {
+        let trials = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // probability_s
-        let p = match self.get_number(&args[2], cell) {
+        let p = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -343,19 +351,19 @@ impl<'a> Model<'a> {
         }
 
         // trials
-        let trials = match self.get_finite_binomial_number(&args[0], cell) {
+        let trials = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // probability_s
-        let p = match self.get_number(&args[1], cell) {
+        let p = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // number_s (lower)
-        let number_s = match self.get_number(&args[2], cell) {
+        let number_s = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -363,7 +371,7 @@ impl<'a> Model<'a> {
         // number_s2 (upper, optional)
         let number_s2 = match args.get(3) {
             None | Some(Node::EmptyArgKind) => number_s,
-            Some(upper) => match self.get_number(upper, cell) {
+            Some(upper) => match self.get_localized_argument_number(upper, cell) {
                 Ok(value) => value,
                 Err(error) => return error,
             },
@@ -426,19 +434,19 @@ impl<'a> Model<'a> {
         }
 
         // trials
-        let trials = match self.get_finite_binomial_number(&args[0], cell) {
+        let trials = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // probability_s
-        let p = match self.get_number(&args[1], cell) {
+        let p = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         // alpha
-        let alpha = match self.get_number(&args[2], cell) {
+        let alpha = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -504,15 +512,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let number_f = match self.get_finite_binomial_number(&args[0], cell) {
+        let number_f = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let number_s = match self.get_finite_binomial_number(&args[1], cell) {
+        let number_s = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let probability_s = match self.get_finite_binomial_number(&args[2], cell) {
+        let probability_s = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -538,7 +546,7 @@ impl<'a> Model<'a> {
 
         let failures = number_f.trunc();
         if failures == 0.0 {
-            // Both tails at zero failures are exactly the first probability mass.
+            // Both modes retain the first probability mass in dependent formulas.
             return CalcResult::Number((number_s * probability_s.ln()).exp());
         }
         if number_s == 1.0 {
@@ -546,9 +554,9 @@ impl<'a> Model<'a> {
             let result = if cumulative {
                 -((failures + 1.0) * log_failure).exp_m1()
             } else {
-                (failures * log_failure + probability_s.ln()).exp()
+                probability_s * (failures * log_failure).exp()
             };
-            return CalcResult::Number(result);
+            return negative_binomial_probability_result(result);
         }
 
         let total = failures + number_s;
@@ -561,7 +569,7 @@ impl<'a> Model<'a> {
                     cumulative,
                 )
             } else if failures < NEGATIVE_BINOMIAL_SMALL_COUNT
-                && total < NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT
+                && (cumulative || total < NEGATIVE_BINOMIAL_EXACT_COUNT_LIMIT)
             {
                 negative_binomial_small_failures(
                     failures as u32,
@@ -573,7 +581,7 @@ impl<'a> Model<'a> {
                 None
             };
             if let Some(result) = stable_probability {
-                return CalcResult::Number(result);
+                return negative_binomial_probability_result(result);
             }
         }
 
@@ -581,7 +589,8 @@ impl<'a> Model<'a> {
             // Excel forms the beta density using binomial counts (s + (f + 1)) - 2
             // and s - 1. The remainder loses precision when those counts are wide.
             let trials = (number_s + (failures + 1.0)) - 2.0;
-            let effective_failures = trials - (number_s - 1.0);
+            let beta_successes = number_s - 1.0;
+            let effective_failures = trials - beta_successes;
             if effective_failures <= 0.0 {
                 return CalcResult::new_error(
                     Error::NUM,
@@ -589,12 +598,24 @@ impl<'a> Model<'a> {
                     "Negative binomial trial counts round to the same value".into(),
                 );
             }
-            if effective_failures <= 64.0 {
-                return CalcResult::Number(negative_binomial_wide_mass(
+            let wide_mass = if effective_failures <= 64.0 {
+                Some(negative_binomial_wide_mass(
                     effective_failures as u32,
                     number_s,
                     probability_s,
-                ));
+                ))
+            } else if beta_successes >= NEGATIVE_BINOMIAL_SMALL_COUNT && trials.is_finite() {
+                Some(negative_binomial_wide_density(
+                    trials,
+                    beta_successes,
+                    effective_failures,
+                    probability_s,
+                ))
+            } else {
+                None
+            };
+            if let Some(mass) = wide_mass.filter(|mass| mass.is_finite()) {
+                return negative_binomial_probability_result(mass);
             }
         }
 
@@ -634,7 +655,7 @@ impl<'a> Model<'a> {
             };
         }
 
-        CalcResult::Number(result)
+        negative_binomial_probability_result(result)
     }
 
     // NEGBINOMDIST(number_f, number_s, probability_s) — always PMF (cumulative=FALSE), 3 args

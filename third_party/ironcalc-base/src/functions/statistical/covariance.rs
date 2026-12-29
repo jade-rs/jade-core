@@ -15,7 +15,7 @@ enum PairedInput {
         columns: u64,
     },
     Array(Vec<ArrayNode>),
-    Scalar(CalcResult),
+    Scalar(f64),
 }
 
 impl PairedInput {
@@ -50,7 +50,7 @@ impl PairedInput {
                     _ => Ok(None),
                 };
             }
-            Self::Scalar(value) => value.clone(),
+            Self::Scalar(value) => return Ok(Some(*value)),
         };
         match value {
             CalcResult::Number(value) => Ok(Some(value)),
@@ -87,13 +87,12 @@ impl PairedMoments {
         // squaring the scale of the centered sums.
         let left = self.left_squares;
         let right = self.right_squares;
-        self.check_divisor(left, cell)?;
-        self.check_divisor(right, cell)?;
+        self.check_divisors(&[left, right], cell)?;
         Ok(self.products / (left.sqrt() * right.sqrt()))
     }
 
     pub(super) fn slope(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
-        self.check_divisor(self.right_squares, cell)?;
+        self.check_divisors(&[self.right_squares], cell)?;
         Ok(self.products / self.right_squares)
     }
 
@@ -102,7 +101,9 @@ impl PairedMoments {
     }
 
     pub(super) fn forecast(&self, x: f64, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
-        Ok(self.left_mean + self.slope(cell)? * (x - self.right_mean))
+        let slope = self.slope(cell)?;
+        let intercept = self.left_mean - slope * self.right_mean;
+        Ok(intercept + slope * x)
     }
 
     pub(super) fn standard_error(&self, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
@@ -113,21 +114,31 @@ impl PairedMoments {
                 "Insufficient numeric pairs".into(),
             ));
         }
-        self.check_divisor(self.right_squares, cell)?;
+        self.check_finite_variances(&[self.left_squares], cell)?;
+        self.check_divisors(&[self.right_squares], cell)?;
         let explained_squares = paired_product(self.products, self.products) / self.right_squares;
         let residual_squares = self.left_squares - explained_squares;
         Ok((residual_squares / (self.count - 2) as f64).sqrt())
     }
 
-    fn check_divisor(&self, value: f64, cell: CellReferenceIndex) -> Result<(), CalcResult> {
-        if !value.is_finite() || !self.products.is_finite() {
+    fn check_finite_variances(
+        &self,
+        values: &[f64],
+        cell: CellReferenceIndex,
+    ) -> Result<(), CalcResult> {
+        if values.iter().any(|value| !value.is_finite()) || !self.products.is_finite() {
             return Err(CalcResult::new_error(
                 Error::NUM,
                 cell,
                 "Paired moments out of range".into(),
             ));
         }
-        if self.count < 2 || value == 0.0 {
+        Ok(())
+    }
+
+    fn check_divisors(&self, values: &[f64], cell: CellReferenceIndex) -> Result<(), CalcResult> {
+        self.check_finite_variances(values, cell)?;
+        if self.count < 2 || values.contains(&0.0) {
             return Err(CalcResult::new_error(
                 Error::DIV,
                 cell,
@@ -153,7 +164,11 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<PairedInput, CalcResult> {
-        match self.evaluate_node_in_context(node, cell) {
+        let value = match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        match value {
             CalcResult::Range { left, right } if left.sheet == right.sheet => {
                 Ok(PairedInput::Range {
                     left,
@@ -164,9 +179,7 @@ impl<'a> Model<'a> {
             CalcResult::Array(values) => {
                 Ok(PairedInput::Array(values.into_iter().flatten().collect()))
             }
-            value @ (CalcResult::Number(_) | CalcResult::Boolean(_) | CalcResult::String(_)) => {
-                Ok(PairedInput::Scalar(value))
-            }
+            CalcResult::Number(value) => Ok(PairedInput::Scalar(value)),
             error @ CalcResult::Error { .. } => Err(error),
             _ => Err(CalcResult::new_error(
                 Error::VALUE,

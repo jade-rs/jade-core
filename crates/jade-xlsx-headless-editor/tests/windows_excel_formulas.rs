@@ -5,6 +5,108 @@ use jade_xlsx_reader::ArrayFormulaKind;
 const RELATIVE_NUMBER_TOLERANCE: f64 = 2e-14;
 
 #[test]
+fn windows_excel_reference_union_aggregation() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-aggregation.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_union_index() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-index.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_union_errors() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_union_scalars() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-union-scalars.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_range_endpoint_errors() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-range-endpoint-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_qualified_defined_names() {
+    compare_formulas_from_saved_and_entered_text(include_bytes!(
+        "../../../public/fixtures/windows-excel-qualified-defined-names.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_backslash_defined_names() {
+    compare_formulas_from_saved_and_entered_text(include_bytes!(
+        "../../../public/fixtures/windows-excel-backslash-defined-names.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sheet_reference_case() {
+    compare_formulas_from_saved_and_entered_text(include_bytes!(
+        "../../../public/fixtures/windows-excel-sheet-reference-case.xlsx"
+    ));
+}
+
+fn compare_formulas_from_saved_and_entered_text(bytes: &[u8]) {
+    compare_imported_and_reauthored_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+    let rows = workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = (2..=rows)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let edits: Vec<_> = (2..=rows)
+        .map(|row| {
+            let formula = workbook
+                .cell("Cases", &format!("A{row}"))
+                .unwrap()
+                .text
+                .unwrap();
+            (format!("C{row}"), CellInput::Formula(formula))
+        })
+        .collect();
+    workbook.set_cells("Cases", &edits).unwrap();
+    compare_exported_formula_results(&workbook, &expected, 'C', RELATIVE_NUMBER_TOLERANCE, |_| {
+        0.0
+    });
+}
+
+fn compare_imported_and_reauthored_formulas(bytes: &[u8]) {
+    compare_formulas(bytes);
+    compare_imported_formulas(bytes);
+}
+
+fn compare_imported_formulas(bytes: &[u8]) {
+    compare_imported_formulas_with_relative_tolerance(bytes, RELATIVE_NUMBER_TOLERANCE);
+}
+
+fn compare_imported_formulas_with_relative_tolerance(bytes: &[u8], relative_tolerance: f64) {
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel capture");
+    let rows = workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = (2..=rows)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let summary = workbook
+        .recalculate()
+        .expect("recalculate imported Excel formulas");
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    compare_exported_formula_results(&workbook, &expected, 'B', relative_tolerance, |_| 0.0);
+}
+
+#[test]
 fn rounding_arguments_match_windows_excel() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-rounding-formulas.xlsx"
@@ -474,6 +576,13 @@ fn textsplit_array_inputs_match_windows_excel() {
 }
 
 #[test]
+fn windows_excel_count_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-count-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_order_statistics() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-order-statistics.xlsx"
@@ -498,6 +607,20 @@ fn windows_excel_pivotby_headings() {
 fn windows_excel_match() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-match.xlsx"
+    ));
+}
+
+#[test]
+fn match_argument_error_priority_matches_windows_excel() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-match-error-priority.xlsx"
+    ));
+}
+
+#[test]
+fn match_formatted_type_matches_windows_excel() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-match-formatted-type.xlsx"
     ));
 }
 
@@ -635,6 +758,39 @@ fn windows_excel_coupon_arguments() {
 }
 
 #[test]
+fn coupon_selectors_match_windows_excel_in_the_1900_system() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-coupon-selectors.xlsx");
+    compare_in_place_formulas(bytes, 2..=169, 4, 0);
+}
+
+#[test]
+fn coupon_selectors_match_windows_excel_in_the_1904_system() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-coupon-selectors-1904.xlsx");
+    compare_in_place_formulas(bytes, 2..=169, 4, 0);
+}
+
+#[test]
+fn bond_duration_arguments_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-bond-duration-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=183, 2, 0);
+}
+
+#[test]
+fn bond_duration_array_arguments_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-bond-duration-array-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=53, 0, 0);
+}
+
+#[test]
+fn bond_duration_cse_matches_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-bond-duration-cse.xlsx");
+    // Column B refers to every result, including the array followers.
+    compare_in_place_formulas(bytes, 2..=101, 50, 50);
+}
+
+#[test]
 fn windows_excel_coupon_references() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-coupon-references.xlsx"
@@ -718,6 +874,13 @@ fn windows_excel_regression_cse_options() {
 }
 
 #[test]
+fn cse_output_axes_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-cse-output-axes.xlsx");
+    // Column B refers to every result, including the array followers.
+    compare_in_place_formulas(bytes, 2..=153, 32, 32);
+}
+
+#[test]
 fn windows_excel_npv_cse() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-npv-cse.xlsx");
     compare_in_place_formulas(bytes, 2..=4, 5, 3);
@@ -727,6 +890,95 @@ fn windows_excel_annuity_arrays() {
     let bytes = include_bytes!("../../../public/fixtures/windows-excel-annuity-arrays.xlsx");
     compare_in_place_formulas(bytes, 2..=25, 0, 24);
 }
+
+#[test]
+fn windows_excel_formula_info_cse() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-formula-info-cse.xlsx");
+    compare_in_place_formulas(bytes, 2..=57, 5, 56);
+}
+
+#[test]
+fn windows_excel_formula_query_nested() {
+    compare_imported_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-query-nested.xlsx"
+    ));
+}
+
+#[test]
+fn unary_full_columns_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-unary-full-columns-cse.xlsx");
+    compare_in_place_formulas(bytes, 2..=10, 0, 9);
+}
+
+#[test]
+fn choose_single_cell_indices_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-choose-single-cell-indices.xlsx");
+    compare_in_place_formulas(bytes, 2..=148, 8, 147);
+}
+
+#[test]
+fn choose_fraction_indices_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-choose-fraction-indices.xlsx");
+    compare_in_place_formulas(bytes, 2..=180, 2, 0);
+}
+
+#[test]
+fn choose_clock_indices_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-choose-clock-indices.xlsx");
+    compare_in_place_formulas(bytes, 2..=330, 2, 0);
+}
+
+#[test]
+fn countblank_reference_arguments_match_windows_excel() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-countblank-reference-arguments.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=35, 8, 34);
+}
+
+#[test]
+fn cell_reference_errors_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-cell-reference-errors.xlsx");
+    compare_in_place_formulas(bytes, 2..=300, 4, 0);
+}
+
+#[test]
+fn cell_reference_unions_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-cell-reference-unions.xlsx");
+    compare_in_place_formulas(bytes, 2..=270, 1, 0);
+}
+
+#[test]
+fn index_argument_error_order_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-argument-error-order.xlsx"
+    ));
+}
+
+#[test]
+fn sqrtpi_reference_arguments_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-sqrtpi-reference-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=28, 2, 27);
+}
+
+#[test]
+fn sum_index_reference_arguments_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-index-reference-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn index_cse_reference_form_matches_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-index-cse-reference-form.xlsx");
+    compare_in_place_formulas(bytes, 2..=217, 3, 216);
+}
+
 fn compare_in_place_formulas(
     bytes: &[u8],
     rows: std::ops::RangeInclusive<usize>,
@@ -778,16 +1030,22 @@ fn windows_excel_trimmean_controls() {
 
 #[test]
 fn windows_excel_offset_geometry() {
-    compare_formulas(include_bytes!(
+    compare_imported_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-offset-geometry.xlsx"
     ));
 }
 
 #[test]
 fn windows_excel_offset_fractions() {
-    compare_formulas(include_bytes!(
+    compare_imported_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-offset-fractions.xlsx"
     ));
+}
+
+#[test]
+fn offset_operand_text_matches_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-offset-operand-text.xlsx");
+    compare_in_place_formulas(bytes, 2..=340, 2, 0);
 }
 
 #[test]
@@ -815,6 +1073,90 @@ fn windows_excel_index_reference() {
 fn windows_excel_index_reference_controls() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-index-reference-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_formatted_selectors_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-formatted-selectors-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_formatted_selectors_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-formatted-selectors-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_era_selectors_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-era-selectors-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_era_selectors_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-era-selectors-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_index_integer_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-integer-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn three_dimensional_reference_geometry_matches_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-three-dimensional-geometry.xlsx");
+    compare_in_place_formulas(bytes, 2..=131, 0, 0);
+}
+
+#[test]
+fn row_and_column_references_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-row-column-references.xlsx");
+    compare_in_place_formulas(bytes, 2..=55, 2, 0);
+}
+
+#[test]
+fn row_and_column_references_in_cse_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-row-column-references-cse.xlsx");
+    compare_in_place_formulas(bytes, 2..=61, 2, 60);
+}
+
+#[test]
+fn rows_and_columns_reference_extents_match_windows_excel() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-rows-columns-reference-extents.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=77, 4, 0);
+}
+
+#[test]
+fn isref_three_dimensional_references_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-isref-three-dimensional.xlsx");
+    compare_in_place_formulas(bytes, 2..=56, 1, 0);
+}
+
+#[test]
+fn isref_three_dimensional_references_in_cse_match_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-isref-three-dimensional-cse.xlsx");
+    compare_in_place_formulas(bytes, 2..=56, 1, 55);
+}
+
+#[test]
+fn windows_excel_choose_grid() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-choose-grid.xlsx"
     ));
 }
 
@@ -1062,6 +1404,13 @@ fn windows_excel_npv_overflow() {
 }
 
 #[test]
+fn windows_excel_discrete_distribution_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-discrete-distribution-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_binom_range() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-binom-range.xlsx"
@@ -1128,6 +1477,20 @@ fn windows_excel_workday_offset_1900() {
 fn windows_excel_workday_offset_1904() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-workday-offset-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_workday_formatted_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-workday-formatted-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_workday_formatted_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-workday-formatted-operands-1904.xlsx"
     ));
 }
 
@@ -1216,6 +1579,20 @@ fn windows_excel_networkdays_scalar_holidays_1904() {
 }
 
 #[test]
+fn windows_excel_networkdays_text_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-networkdays-text-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_networkdays_text_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-networkdays-text-origin-1904.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_holiday_text_1904() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-holiday-text-1904.xlsx"
@@ -1279,6 +1656,13 @@ fn windows_excel_chisq_tails() {
 }
 
 #[test]
+fn windows_excel_chisq_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-chisq-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_chisq_controls() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-chisq-controls.xlsx"
@@ -1296,6 +1680,34 @@ fn windows_excel_days_1900() {
 fn windows_excel_days_1904() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-days-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days_datedif_formatted_text_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-datedif-formatted-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days_datedif_formatted_text_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-datedif-formatted-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days_datedif_locale_text_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-datedif-locale-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days_datedif_locale_text_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days-datedif-locale-text-1904.xlsx"
     ));
 }
 
@@ -1412,6 +1824,27 @@ fn windows_excel_chisq_nearzero() {
 }
 
 #[test]
+fn windows_excel_f_weighted_overflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-weighted-overflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_f_denominator_density() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-denominator-density.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_f_numeric_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-numeric-text.xlsx"
+    ));
+}
+
+#[test]
 fn windows_excel_f_inverse_boundaries() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-f-inverse-boundaries.xlsx"
@@ -1430,7 +1863,11 @@ fn windows_excel_cumulative_interest_total() {
     let bytes =
         include_bytes!("../../../public/fixtures/windows-excel-cumulative-interest-total.xlsx");
     compare_formulas_with_tolerance(bytes, false, |formula| {
-        if formula.starts_with("CUMIPMT(1E-") && !formula.contains('=') {
+        let rate = formula
+            .strip_prefix("CUMIPMT(")
+            .and_then(|args| args.split_once(','))
+            .and_then(|(rate, _)| rate.parse::<f64>().ok());
+        if rate.is_some_and(|rate| rate > 0.0 && rate <= 1e-6) && !formula.contains('=') {
             // These cases subtract payment and principal totals on a $1,000 loan.
             // The Boolean identity controls below the direct values remain exact.
             f64::EPSILON * 1_000.0
@@ -1471,6 +1908,13 @@ fn windows_excel_t_origin_threshold() {
 fn windows_excel_weibull_scale() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-weibull-scale.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gamma_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gamma-formatted-arguments.xlsx"
     ));
 }
 
@@ -1569,6 +2013,13 @@ fn windows_excel_hypgeom_probabilities() {
 fn windows_excel_hypgeom_bounds() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-hypgeom-bounds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_inverse_probability_floor() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-inverse-probability-floor.xlsx"
     ));
 }
 
@@ -1713,6 +2164,18 @@ fn windows_excel_irr_guess_bounds() {
 }
 
 #[test]
+fn irr_formatted_guess_matches_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-irr-formatted-guess.xlsx");
+    compare_in_place_formulas(bytes, 2..=62, 5, 0);
+}
+
+#[test]
+fn fvschedule_arguments_match_windows_excel() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-fvschedule-arguments.xlsx");
+    compare_in_place_formulas(bytes, 2..=158, 16, 0);
+}
+
+#[test]
 fn windows_excel_xirr_nonfinite_text() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-xirr-nonfinite-text.xlsx"
@@ -1751,6 +2214,76 @@ fn windows_excel_db_matched_errors() {
 fn windows_excel_address_grid() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-address-grid.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_r1c1_offsets() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-r1c1-offsets.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_mixed_fractions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-mixed-fractions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_clock_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-clock-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_integer_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-integer-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_dated_clock_1900() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-dated-clock-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_dated_clock_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-dated-clock-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_scientific_text() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-scientific-text.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_year_month_1900() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-year-month-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_year_month_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-year-month-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_address_nonfinite_text_errors() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-address-nonfinite-text-errors.xlsx"
     ));
 }
 
@@ -1854,7 +2387,7 @@ fn windows_excel_indirect_a1() {
 
 #[test]
 fn windows_excel_indirect_r1c1() {
-    compare_formulas(include_bytes!(
+    compare_imported_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-indirect-r1c1.xlsx"
     ));
 }
@@ -1927,6 +2460,13 @@ fn windows_excel_indirect_defined_names() {
     compare_formulas(include_bytes!(
         "../../../public/fixtures/windows-excel-indirect-defined-names.xlsx"
     ));
+}
+
+#[test]
+fn indirect_reference_padding_matches_windows_excel() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-indirect-reference-padding.xlsx");
+    compare_in_place_formulas(bytes, 2..=248, 2, 0);
 }
 
 #[test]
@@ -2328,6 +2868,3219 @@ fn windows_excel_negative_binomial_wide_mass() {
     ));
 }
 
+#[test]
+fn windows_excel_complex_grammar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-grammar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_complex_grammar_edges() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-grammar-edges.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_complex_notation() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-notation.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_complex_polar_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-polar-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_complex_polar_axes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-polar-axes.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_wide_cdf() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-wide-cdf.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_first_mass_dependents() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-first-mass-dependents.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_first_probability() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-first-probability.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_general_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-general-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_wide_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-wide-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_wide_density() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-wide-density.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_negative_binomial_wide_balanced() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-negative-binomial-wide-balanced.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gcd_lcm_exact_threshold() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-exact-threshold.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_if_legacy_array_modes() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-if-legacy-array-modes.xlsx");
+    let mut workbook = HeadlessWorkbook::open(bytes).expect("open Excel IF capture");
+    let expected: Vec<_> = (2..=18)
+        .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
+        .collect();
+    let summary = workbook
+        .recalculate()
+        .expect("recalculate each formula mode");
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    assert_eq!(summary.refreshed + summary.unchanged, expected.len());
+    compare_exported_formula_results(&workbook, &expected, 'B', RELATIVE_NUMBER_TOLERANCE, |_| {
+        0.0
+    });
+
+    let array_formula = &expected[1];
+    workbook
+        .set(
+            "Cases",
+            "C2",
+            CellInput::Formula(array_formula.formula.clone().unwrap()),
+        )
+        .expect("author the array calculation");
+    compare_exported_formula_results(
+        &workbook,
+        std::slice::from_ref(array_formula),
+        'C',
+        RELATIVE_NUMBER_TOLERANCE,
+        |_| 0.0,
+    );
+    let mut reopened = HeadlessWorkbook::open(&workbook.export_bytes().unwrap()).unwrap();
+    reopened
+        .recalculate()
+        .expect("recalculate authored formula from its saved mode");
+    assert_eq!(
+        reopened.cell("Cases", "C2").unwrap().number,
+        array_formula.number
+    );
+}
+
+#[test]
+fn windows_excel_complex_quadrant_rounding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-complex-quadrant-rounding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trig_quadrant_neighbors() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-quadrant-neighbors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trig_reduction_range() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-reduction-range.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_hyperbolic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-hyperbolic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_hyperbolic_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-hyperbolic-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_stat_a_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-stat-a-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_avedev_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-avedev-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_inverse_circular_sweep() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-inverse-circular-sweep.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_inverse_circular_holdout() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-inverse-circular-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_inverse_hyperbolic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-inverse-hyperbolic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_asinh_midpoints() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-asinh-midpoints.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_underflow_f_distribution() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-underflow-f-distribution.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_underflow_arithmetic() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-underflow-arithmetic.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_f_density_underflow_bracket() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-f-density-underflow-bracket.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_isref_operands() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-isref-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_formula_info_reference_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-info-reference-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_values() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-values.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sln_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sln-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_syd_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-syd-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amorlinc_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amorlinc-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amordegrc_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amordegrc-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amordegrc_life_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amordegrc-life-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_intercept_rounding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-intercept-rounding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_paired_scalar_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-paired-scalar-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_dimensions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-dimensions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-calendar-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_axis_vectors() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-reference-axis-vectors.xlsx");
+    compare_imported_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+    workbook
+        .set_cells(
+            "Cases",
+            &[
+                ("D2".to_string(), CellInput::Formula("=ROW(Z2:Z4)".into())),
+                (
+                    "E2".to_string(),
+                    CellInput::Formula("=COLUMN(Z2:AB2)".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    let reopened = HeadlessWorkbook::open(&workbook.export_bytes().unwrap()).unwrap();
+    for book in [&workbook, &reopened] {
+        for (cell, coordinate) in [
+            ("D2", 2.0),
+            ("D3", 3.0),
+            ("D4", 4.0),
+            ("E2", 26.0),
+            ("F2", 27.0),
+            ("G2", 28.0),
+        ] {
+            assert_eq!(book.cell("Cases", cell).unwrap().number, Some(coordinate));
+        }
+    }
+}
+
+#[test]
+fn windows_excel_reference_axis_legacy() {
+    compare_imported_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-axis-legacy.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_date_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-date-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_early_calendar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-early-calendar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_bracket_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-bracket-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_calendar_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-calendar-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-calendar-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_max_offset_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-max-offset-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amor_modern_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amor-modern-calendar-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amordegrc_calendar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amordegrc-calendar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_amorlinc_calendar() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-amorlinc-calendar.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reference_axis_cse() {
+    compare_imported_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reference-axis-cse.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_standardize() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-standardize.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_standardize_array() {
+    let bytes = include_bytes!("../../../public/fixtures/windows-excel-standardize-array.xlsx");
+    compare_in_place_formulas(bytes, 2..=9, 0, 8);
+}
+
+#[test]
+fn windows_excel_dollarde_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dollarde-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dollarfr_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dollarfr-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_fixed_arguments_and_rounding() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-fixed-arguments-and-rounding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_fixed_array_defaults() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-fixed-array-defaults.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_harmonic_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-harmonic-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_harmonic_magnitudes_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-harmonic-magnitudes.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_mean_binary_holdout_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-mean-binary-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_harmonic_mean_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-harmonic-mean-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_harmonic_tiny_threshold_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-harmonic-tiny-threshold.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_geometric_mean_tiny_pairs_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-geometric-mean-tiny-pairs.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rept_count_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-rept-count-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_clean_controls() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-clean-controls.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_trim_spaces() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-trim-spaces.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_trim_mixed() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-trim-mixed.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_proper_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-proper-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unicode_proper_alpha_marks() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-proper-alpha-marks.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_disc_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-disc-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_intrate_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-intrate-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_pricedisc_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pricedisc-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_pricemat_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-pricemat-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_received_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-received-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_security_date_text_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-security-date-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_security_date_text_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-security-date-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yielddisc_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yielddisc-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yieldmat_stable_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yieldmat-stable-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_mean_extreme_holdout_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mean-extreme-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_disc_epoch_edge_1904_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-disc-epoch-edge-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_disc_epoch_edge_1900_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-disc-epoch-edge-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_direct_errors_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-direct-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_devsq_precision_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-devsq-precision.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_overflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-overflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_moments_variance_holdout_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-moments-variance-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn r20_replace_boundaries_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-replace-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reciprocal_trig_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reciprocal-trig-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_reciprocal_trig_nested_limits() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-reciprocal-trig-nested-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trig_output_underflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trig-output-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_index_epsilon_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-index-epsilon.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_index_thresholds_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-index-thresholds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_indices_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-indices.xlsx"
+    ));
+}
+
+#[test]
+fn legacy_lookup_formatted_indices_match_windows_excel() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-formatted-indices.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_coercion_arrays() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-coercion-arrays.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_finite_number_text() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-finite-number-text.xlsx"
+    ));
+}
+
+#[test]
+fn r20_replace_formatted_positions_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-replace-formatted-positions.xlsx"
+    ));
+}
+
+#[test]
+fn r20_replacement_formatted_controls_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-replacement-formatted-controls.xlsx"
+    ));
+}
+
+#[test]
+fn r20_substitute_boundaries_match_windows_excel() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-r20-substitute-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lookup_scalar_arguments_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-scalar-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lookup_result_projection_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-result-projection.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lookup_result_grid_edge_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-lookup-result-grid-edge.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_slicing_position_arguments_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-slicing-position-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_mid_index_integer_boundaries_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-mid-index-integer-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_slicing_supplementary_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-slicing-supplementary.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_key_types_matches() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-key-types.xlsx"
+    ));
+}
+
+#[test]
+fn round_decimal_text_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-round-decimal-text.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_division_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_division_finite_limits_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-finite-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_division_errors_and_arrays_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-division-errors-and-arrays.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_mod_canonical_remainders_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mod-canonical-remainders.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_correlation_variance_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-correlation-variance-bounds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_rounding_subnormal_nested_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-subnormal-nested.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_rounding_underflow_transition_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-underflow-transition.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_target_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-target-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_target_coercion() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-target-coercion.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numeric_arguments_slash_date_fallback() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numeric-arguments-slash-date-fallback.xlsx"
+    ));
+}
+
+#[test]
+fn index_position_text_matches_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-index-position-text.xlsx"
+    ));
+}
+
+#[test]
+fn logarithm_formatted_arguments_match_windows_excel() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-logarithm-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_arithmetic_formatted_operands_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arithmetic-formatted-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_power_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-power-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_search_formatted_start() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-search-formatted-start.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_product_sumsq_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-product-sumsq-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_product_sumsq_reference_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-product-sumsq-reference-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_compounding_operand_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-compounding-operand-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_effect_period_power_boundary_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-effect-period-power-boundary.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_growth_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-growth-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_growth_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-growth-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_character_code_formatted_number() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-character-code-formatted-number.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_information_predicate_unions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-information-predicate-unions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rounding_multiple_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-multiple-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rounding_precise_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-precise-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rounding_legacy_multiple_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-legacy-multiple-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_financial_arithmetic_order_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-financial-arithmetic-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_ispmt_argument_types_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ispmt-argument-types.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_ispmt_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ispmt-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn text_number_reference_arguments_match_windows_excel() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-text-number-reference-arguments-cse.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=135, 5, 134);
+}
+
+#[test]
+fn windows_excel_dbcs_search_byte_start() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-search-byte-start.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_search_supplementary_positions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-search-supplementary-positions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rounding_modern_multiple_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-rounding-modern-multiple-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_power_observed_underflow_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-power-observed-underflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_combinatorial_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-combinatorial-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_factorial_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-factorial-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_searchb_single_byte_wildcard() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-searchb-single-byte-wildcard.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_formatted_clocks_trailing_colon() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formatted-clocks-trailing-colon.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_slice_byte_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-slice-byte-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_loan_payment_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-loan-payment-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_loan_value_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-loan-value-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_cumulative_loan_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-cumulative-loan-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_slice_formatted_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-slice-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_slice_integer_limits() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-slice-integer-limits.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_angular_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-angular-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_replaceb_split_byte_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-replaceb-split-byte-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_principal_compounding_order_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-principal-compounding-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_atan2_underflow_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-atan2-underflow-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_normal_distribution_formatted_arguments_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-normal-distribution-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gcd_lcm_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_formatted_clock_overflow() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formatted-clock-overflow.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_quantile_probability_boundaries_matches() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-quantile-probability-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_searchb_two_byte_literal_wildcard() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-searchb-two-byte-literal-wildcard.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_rounding_clock_fractions() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-clock-fractions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_error_function_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-error-function-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_base_zero_padding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-base-zero-padding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_engineering_comparison_formatted_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-engineering-comparison-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_rept_formatted_count() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-rept-formatted-count.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sln_syd_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sln-syd-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bessel_formatted_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-bessel-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_fixed_dollar_formatted_arguments() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-fixed-dollar-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_error_function_underflow_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-error-function-underflow-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_db_ddb_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-ddb-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_npv_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-npv-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_xnpv_mirr_rate_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-xnpv-mirr-rate-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_db_fractional_period_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-fractional-period-bounds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_ddb_direct_depreciation() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-ddb-direct-depreciation.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_distributions_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-distributions-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_math_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-math-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trigonometry_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trigonometry-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_formatted_value() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-formatted-value.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_db_ddb_underflow_boundaries() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-db-ddb-underflow-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_wide_intervals() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-wide-intervals.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unichar_noncharacters() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-unichar-noncharacters.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_concatenate_length_limit() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-concatenate-length-limit.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_vdb_fractional_salvage_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-fractional-salvage-bounds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_vdb_subannual_life() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-subannual-life.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_vdb_terminal_switch() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-terminal-switch.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_vdb_straight_line_span() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-straight-line-span.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_vdb_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-vdb-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_student_inverse_tiny_probabilities() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-student-inverse-tiny-probabilities.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sln_syd_underflow_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sln-syd-underflow-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_prefix_percent_text() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-prefix-percent-text.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_unquoted_literals() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-unquoted-literals.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_fisher_student_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-fisher-student-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_student_density_truncated_degrees() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-student-density-truncated-degrees.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_student_density_large_degrees() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-student-density-large-degrees.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_prob_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-prob-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_aggregate_subtotal_formatted_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-aggregate-subtotal-formatted-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_order_statistics_formatted_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-order-statistics-formatted-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_bracketed_currency() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-bracketed-currency.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_bracketed_currency_fractions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-bracketed-currency-fractions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_fraction_literals() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-fraction-literals.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_accounting_currency_fractions() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-accounting-currency-fractions.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_conditional_negative_sections() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-conditional-negative-sections.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gauss_phi_native_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gauss-phi-native-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_interpolation_boundaries() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-interpolation-boundaries.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrued_interest_number_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrued-interest-number-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_t_test_formatted_operands() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-test-formatted-operands.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bahttext_formatted_rounding() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bahttext-formatted-rounding.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_randbetween_bounds() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-randbetween-bounds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bahttext_full_magnitude() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bahttext-full-magnitude.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_formatted_options() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-formatted-options.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_localized_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-localized-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_localized_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-localized-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_season_length() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-season-length.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_confidence_window() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-confidence-window.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numberstring_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numberstring-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_epoch_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-epoch-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_epoch_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-epoch-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numberstring_large_magnitudes() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numberstring-large-magnitudes.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_monthly_confidence_window() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-monthly-confidence-window.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numberstring_decimal_precision() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numberstring-decimal-precision.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_phonetic_source_cells() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-phonetic-source-cells.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_formatted_text_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-formatted-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_formatted_text_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-formatted-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_phonetic_reference_errors() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-phonetic-reference-errors.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_era_text_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-era-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datestring_era_text_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datestring-era-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_multimonth_confidence_window() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-multimonth-confidence-window.xlsx"
+    ));
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-multimonth-confidence-window-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_parity_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-parity-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_week_formatted_arguments_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-week-formatted-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_week_formatted_arguments_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-week-formatted-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_confidence_window_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-confidence-window-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_confidence_window() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-confidence-window.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_seriessum_formatted_arguments() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum-formatted-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days360_formatted_arguments_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days360-formatted-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days360_formatted_arguments_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days360-formatted-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weekday_midnight_rounding_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weekday-midnight-rounding-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weekday_midnight_rounding_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weekday-midnight-rounding-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_parts_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-parts-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_parts_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-parts-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weeknum_logical_arguments_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-logical-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weeknum_logical_arguments_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-logical-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_sparse_calendar_timeline_1904() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-sparse-calendar-timeline-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_sparse_calendar_timeline() {
+    compare_formulas_exactly(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-sparse-calendar-timeline.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_calendar_spacing_ties_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-calendar-spacing-ties-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_calendar_spacing_ties_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-calendar-spacing-ties-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_numeric_observations() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-numeric-observations.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_monthly_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-monthly-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_monthly_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-monthly-step-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_even_target_boundaries_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-even-target-boundaries-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_even_target_boundaries_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-even-target-boundaries-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_short_month_anchors_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-short-month-anchors-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_short_month_anchors_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-short-month-anchors-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_monthly_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-monthly-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_monthly_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-monthly-step-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_monthly_projection_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-monthly-projection-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_monthly_projection_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-monthly-projection-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_monthly_day_shift_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-monthly-day-shift-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_monthly_day_shift_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-monthly-day-shift-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_aligned_31_day_timeline_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-aligned-31-day-timeline-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_aligned_31_day_timeline_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-aligned-31-day-timeline-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_bimonthly_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-bimonthly-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_bimonthly_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-bimonthly-step-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_multi_month_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-multi-month-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_dense_multi_month_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-dense-multi-month-step-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_clamped_monthly_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-clamped-monthly-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_clamped_monthly_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-clamped-monthly-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_multi_month_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-multi-month-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_gapped_multi_month_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-gapped-multi-month-step-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_tied_even_step_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-tied-even-step-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_tied_even_step_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-tied-even-step-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_affine_seasonal_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-affine-seasonal-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_affine_seasonal_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-affine-seasonal-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_exact_linear_weights_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-exact-linear-weights-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_exact_linear_weights_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-exact-linear-weights-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_ets_sparse_even_timeline() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-ets-sparse-even-timeline.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weeknum_text_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-text-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_weeknum_text_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-weeknum-text-origin-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_formatted_components_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-formatted-components-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_formatted_components_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-formatted-components-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_formatted_components_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-formatted-components-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_formatted_components_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-formatted-components-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_formatted_numbers_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-formatted-numbers-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_formatted_numbers_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-formatted-numbers-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_serial_ceiling_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-serial-ceiling-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_serial_ceiling_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-serial-ceiling-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days360_midnight_bounds_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days360-midnight-bounds-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_days360_midnight_bounds_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-days360-midnight-bounds-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yearfrac_formatted_reference_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-formatted-reference-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_yearfrac_formatted_reference_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-yearfrac-formatted-reference-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_clock_syntax_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-clock-syntax-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_clock_syntax_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-clock-syntax-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_dated_clock_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-dated-clock-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_dated_clock_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-dated-clock-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_singleton_shapes_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-singleton-shapes-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_time_parts_singleton_shapes_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-time-parts-singleton-shapes-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_calendar_singleton_references_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calendar-singleton-references-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_calendar_singleton_references_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-calendar-singleton-references-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_value_clock_milliseconds_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-value-clock-milliseconds-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_value_clock_milliseconds_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-value-clock-milliseconds-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datevalue_clock_and_partial_date_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-clock-and-partial-date-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_datevalue_clock_and_partial_date_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-clock-and-partial-date-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_singleton_references_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-singleton-references-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_conversion_singleton_references_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-conversion-singleton-references-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_convert_formatted_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-convert-formatted-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_convert_formatted_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-convert-formatted-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrintm_settlement_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrintm-settlement-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrintm_settlement_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrintm-settlement-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_offset_localized_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-offset-localized-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_offset_localized_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-offset-localized-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrintm_date_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrintm-date-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrintm_date_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrintm-date-origin-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_scalar_formatted_data_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-scalar-formatted-data-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_scalar_formatted_data_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-scalar-formatted-data-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_calc_method_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-calc-method-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_calc_method_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-calc-method-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_indirect_reference_arguments_cse() {
+    let bytes = include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-reference-arguments-cse.xlsx"
+    );
+    compare_in_place_formulas(bytes, 2..=126, 5, 125);
+}
+
+#[test]
+fn windows_excel_indirect_reference_arguments() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-indirect-reference-arguments.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_cutoff_ties() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-cutoff-ties.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_range_sum_order() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-range-sum-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_trimmean_untrimmed_order() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-trimmean-untrimmed-order.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_date_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-date-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_date_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-date-origin-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sheet_argument_kinds() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sheet-argument-kinds.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_signed_date_components_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-signed-date-components-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_signed_date_components_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-signed-date-components-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_next_coupon_limit_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-next-coupon-limit-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_next_coupon_limit_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-next-coupon-limit-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bit_formatted_text_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bit-formatted-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_bit_formatted_text_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-bit-formatted-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_actual360_stub_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-actual360-stub-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_actual360_stub_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-actual360-stub-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_delimiter_spaces_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-delimiter-spaces-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_delimiter_spaces_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-delimiter-spaces-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_arithmetic_localized_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arithmetic-localized-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_arithmetic_localized_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-arithmetic-localized-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_rounding_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_decimal_rounding_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-decimal-rounding-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_multiple_rounding_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-multiple-rounding-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_multiple_rounding_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-multiple-rounding-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_regular_coupon_floor_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-regular-coupon-floor-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_regular_coupon_floor_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-regular-coupon-floor-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_issue_coupon_floor_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-issue-coupon-floor-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_issue_coupon_floor_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-issue-coupon-floor-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_binary_math_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binary-math-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_binary_math_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binary-math-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_math_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-math-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_math_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-math-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_combinatorial_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-combinatorial-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_combinatorial_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-combinatorial-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_actualactual_forward_epoch_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-actualactual-forward-epoch-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_actualactual_forward_epoch_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-actualactual-forward-epoch-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_power_integer_squaring() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-power-integer-squaring.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_plus_array_modes() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-unary-plus-array-modes.xlsx");
+    compare_in_place_formulas(bytes, 2..=34, 19, 17);
+}
+
+#[test]
+fn windows_excel_unary_plus_values_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-plus-values-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_plus_values_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-plus-values-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_1904_calendar_floor_mixed() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-1904-calendar-floor-mixed.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_1904_calendar_floor() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-1904-calendar-floor.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_localized_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-localized-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_radix_localized_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-radix-localized-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gcd_lcm_localized_values_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-localized-values-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gcd_lcm_localized_values_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gcd-lcm-localized-values-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_accrint_1900_leap_day() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-accrint-1900-leap-day.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_count_localized_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-count-localized-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_count_localized_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-count-localized-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_average_median_extrema_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-average-median-extrema-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_average_median_extrema_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-average-median-extrema-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_reducer_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-reducer-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_reducer_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-reducer-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_binary_operator_localized_values_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binary-operator-localized-values-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_binary_operator_localized_values_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-binary-operator-localized-values-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_and_parity_localized_values_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-and-parity-localized-values-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_unary_and_parity_localized_values_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-unary-and-parity-localized-values-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_average_terminal_cancellation_holdout() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-average-terminal-cancellation-holdout.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_average_terminal_cancellation() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-average-terminal-cancellation.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_seriessum_localized_values_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum-localized-values-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_seriessum_localized_values_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-seriessum-localized-values-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sum_native_arguments_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-native-arguments-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_sum_native_arguments_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-sum-native-arguments-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_isblank_omitted_branches() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-isblank-omitted-branches.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_mixed_fraction_limits_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mixed-fraction-limits-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_mixed_fraction_limits_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-mixed-fraction-limits-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_scientific_percent_limits_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-scientific-percent-limits-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_scientific_percent_limits_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-scientific-percent-limits-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_value_localized_text_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-value-localized-text-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_value_localized_text_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-value-localized-text-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_transforms_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-transforms-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_transforms_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-transforms-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_financial_loans_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-financial-loans-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_financial_loans_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-financial-loans-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_selectors_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-selectors-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_statistical_selectors_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-statistical-selectors-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn reauthored_legacy_lookup_selectors_keep_ordinary_formula_context() {
+    use jade_xlsx_reader::CellRef;
+
+    for bytes in [
+        &include_bytes!(
+            "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1900.xlsx"
+        )[..],
+        &include_bytes!(
+            "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1904.xlsx"
+        )[..],
+    ] {
+        let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+        let rows = [224, 225, 228, 229];
+        let edits: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                let formula = workbook
+                    .cell("Cases", &format!("B{row}"))
+                    .unwrap()
+                    .formula
+                    .unwrap();
+                (format!("C{row}"), CellInput::Formula(formula))
+            })
+            .collect();
+        workbook.set_cells("Cases", &edits).unwrap();
+        let saved = workbook.export_bytes().unwrap();
+        let reopened = HeadlessWorkbook::open(&saved).unwrap();
+        for row in rows {
+            let address = format!("C{row}");
+            assert_eq!(reopened.cell("Cases", &address).unwrap().display, "#REF!");
+            let anchor = CellRef::parse(&address).unwrap();
+            assert!(
+                reopened.workbook().sheets[0]
+                    .array_formulas
+                    .iter()
+                    .all(|array| array.anchor != anchor),
+                "{address} must retain the ordinary lookup context when Excel recalculates"
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_excel_legacy_lookup_selector_origins_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_selector_origins_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-selector-origins-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_width_order_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-width-order-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_width_order_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-width-order-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_ascii_word_order_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-ascii-word-order-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_ascii_word_order_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-ascii-word-order-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_match_ascii_word_order_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-match-ascii-word-order-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_match_ascii_word_order_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-match-ascii-word-order-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_linear_localized_target_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-linear-localized-target-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_forecast_linear_localized_target_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-forecast-linear-localized-target-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_flag_scalarization() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-flag-scalarization.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_character_codes_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-character-codes-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_character_codes_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-character-codes-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_localized_tables_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-localized-tables-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_localized_tables_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-localized-tables-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_legacy_lookup_key_origins() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-legacy-lookup-key-origins.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_cumprinc_finite_principal() {
+    let bytes =
+        include_bytes!("../../../public/fixtures/windows-excel-cumprinc-finite-principal.xlsx");
+    // Discounting up to 120 periods compounds differences in logarithm and
+    // exponential rounding. A relative bound still checks tiny principal values.
+    let relative_tolerance = 256.0 * f64::EPSILON;
+    compare_formulas_with_number_tolerances(bytes, false, relative_tolerance, |_| 0.0);
+    compare_imported_formulas_with_relative_tolerance(bytes, relative_tolerance);
+}
+
+#[test]
+fn windows_excel_continuous_distributions_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-continuous-distributions-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_continuous_distributions_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-continuous-distributions-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_period_payment() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-period-payment.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_zero_present_value_payment_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-zero-present-value-payment-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_zero_present_value_payment_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-zero-present-value-payment-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_zero_present_value_interest_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-zero-present-value-interest-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_zero_present_value_interest_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-zero-present-value-interest-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_zero_present_value_interest_due_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-zero-present-value-interest-due-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_zero_present_value_interest_due_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-zero-present-value-interest-due-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_tail_distributions_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-tail-distributions-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_tail_distributions_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-tail-distributions-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dollar_fractions_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dollar-fractions-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dollar_fractions_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dollar-fractions-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_operations_localized_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-operations-localized-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_operations_localized_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-operations-localized-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_inv_reflected_integer_shape_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-inv-reflected-integer-shape-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_beta_inv_reflected_integer_shape_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-beta-inv-reflected-integer-shape-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_t_inverse_reflected_probability_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-inverse-reflected-probability-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_t_inverse_reflected_probability_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-t-inverse-reflected-probability-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gamma_large_integer_quantile_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gamma-large-integer-quantile-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_gamma_large_integer_quantile_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-gamma-large-integer-quantile-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_array_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-array-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_array_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-array-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_interest_nonzero_present_value_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-interest-nonzero-present-value-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_interest_nonzero_present_value_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-interest-nonzero-present-value-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_more_unary_math_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-more-unary-math-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_more_unary_math_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-more-unary-math-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_interest_subnormal_discount_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-interest-subnormal-discount-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_long_interest_subnormal_discount_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-long-interest-subnormal-discount-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numbervalue_fallback_arrays_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numbervalue-fallback-arrays-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numbervalue_fallback_arrays_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numbervalue-fallback-arrays-1904.xlsx"
+    ));
+}
+
 fn compare_formulas(bytes: &[u8]) {
     compare_formulas_with_tolerance(bytes, false, |_| 0.0);
 }
@@ -2445,4 +6198,282 @@ fn compare_exported_formula_results(
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     reopened
+}
+
+#[test]
+fn windows_excel_r21_timevalue_clock() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-timevalue-clock-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_month_shift_coercion_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-month-shift-coercion-1900-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_month_shift_coercion_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-month-shift-coercion-1904-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_datevalue_calendar_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-calendar-1900-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_datevalue_calendar_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-datevalue-calendar-1904-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_timevalue_dated_clock_1900() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-timevalue-dated-clock-1900-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_r21_timevalue_dated_clock_1904() {
+    compare_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-timevalue-dated-clock-1904-r21.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lenb_array_operands_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-lenb-array-operands-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_lenb_array_operands_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-lenb-array-operands-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_nested_arrays_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-nested-arrays-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_dbcs_nested_arrays_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-dbcs-nested-arrays-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_search_nested_arrays_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-search-nested-arrays-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_search_nested_arrays_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-search-nested-arrays-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_slice_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-slice-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_slice_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-slice-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_normalization_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-normalization-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_normalization_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-normalization-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_formatting_codes_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-formatting-codes-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_text_formatting_codes_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-text-formatting-codes-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numeric_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numeric-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_numeric_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-numeric-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_time_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-time-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_date_time_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-date-time-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_logical_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-logical-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_logical_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-logical-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_inspection_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-inspection-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_inspection_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-inspection-nested-ranges-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_n_t_reference_origin_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-n-t-reference-origin-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_n_t_reference_origin_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-n-t-reference-origin-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_formula_queries_extents_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-queries-extents-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_formula_queries_extents_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-formula-queries-extents-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_formula_modes_1900() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_formula_modes_1904() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-1904.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_error_type_nested_ranges_1900() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-error-type-nested-ranges-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_error_type_nested_ranges_1904() {
+    compare_imported_and_reauthored_formulas(include_bytes!(
+        "../../../public/fixtures/windows-excel-error-type-nested-ranges-1904.xlsx"
+    ));
+}
+
+fn compare_type_formula_modes(bytes: &[u8]) {
+    compare_imported_formulas(bytes);
+
+    let mut workbook = HeadlessWorkbook::open(bytes).unwrap();
+    let rows = 2..=workbook.workbook().sheets[0].rows.len();
+    let expected: Vec<_> = rows
+        .clone()
+        .map(|row| workbook.cell("Cases", &format!("D{row}")).unwrap())
+        .collect();
+    let edits: Vec<_> = rows
+        .map(|row| {
+            let cell = workbook.cell("Cases", &format!("B{row}")).unwrap();
+            (format!("C{row}"), CellInput::Formula(cell.formula.unwrap()))
+        })
+        .collect();
+    workbook.set_cells("Cases", &edits).unwrap();
+    compare_exported_formula_results(&workbook, &expected, 'C', 0.0, |_| 0.0);
+}
+
+#[test]
+fn windows_excel_type_formula_modes_computed_1900() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-computed-1900.xlsx"
+    ));
+}
+
+#[test]
+fn windows_excel_type_formula_modes_computed_1904() {
+    compare_type_formula_modes(include_bytes!(
+        "../../../public/fixtures/windows-excel-type-formula-modes-computed-1904.xlsx"
+    ));
 }

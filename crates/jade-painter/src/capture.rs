@@ -516,6 +516,10 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         self.inner.measure_upright_vertical_advance(text)
     }
 
+    fn measure_upright_vertical_origin(&self, text: &str) -> Result<Option<f64>, Self::Error> {
+        self.inner.measure_upright_vertical_origin(text)
+    }
+
     fn measure_text_metrics(&self, text: &str) -> Result<TextMetrics, Self::Error> {
         self.inner.measure_text_metrics(text)
     }
@@ -684,6 +688,11 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         if !self.record(|| PaintOp::UseFillStyleForStroke) {
             self.inner.use_fill_style_for_stroke();
         }
+    }
+
+    #[inline]
+    fn min_glyph_run_batch_len(&self) -> usize {
+        self.inner.min_glyph_run_batch_len()
     }
 
     /// A capture declines the batch so the caller draws glyph by glyph; the

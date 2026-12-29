@@ -2,7 +2,7 @@ mod beta;
 mod binom;
 mod chisq;
 mod correl;
-mod count_and_average;
+pub(super) mod count_and_average;
 mod covariance;
 mod devsq;
 mod ets;

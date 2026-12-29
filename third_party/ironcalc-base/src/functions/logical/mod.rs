@@ -62,9 +62,10 @@ fn calc_result_to_array_node(result: CalcResult) -> ArrayNode {
         CalcResult::String(s) => ArrayNode::String(s),
         CalcResult::Error { error, .. } => ArrayNode::Error(error),
         CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Empty,
-        CalcResult::Lambda(_) | CalcResult::Range { .. } | CalcResult::Array(_) => {
-            ArrayNode::Error(Error::VALUE)
-        }
+        CalcResult::Lambda(_)
+        | CalcResult::Range { .. }
+        | CalcResult::ReferenceUnion(_)
+        | CalcResult::Array(_) => ArrayNode::Error(Error::VALUE),
     }
 }
 
@@ -113,6 +114,19 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn evaluate_if(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        preserve_reference: bool,
+    ) -> CalcResult {
+        // An enclosing array consumer does not lift formula queries in IF's
+        // arguments. A legacy array formula still evaluates them as arrays.
+        self.with_formula_query_array_caller(None, |model| {
+            model.evaluate_if_inner(args, cell, preserve_reference)
+        })
+    }
+
+    fn evaluate_if_inner(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,

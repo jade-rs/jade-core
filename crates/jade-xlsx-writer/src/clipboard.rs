@@ -40,7 +40,14 @@ pub fn paste_snapshot(
         ));
     }
     let source_book = jade_xlsx_reader::read_xlsx(snapshot)?;
-    let target_book = jade_xlsx_reader::read_xlsx(original)?;
+    // Pasted straight after copying, both are the same package.
+    let edited;
+    let target_book = if original == snapshot {
+        &source_book
+    } else {
+        edited = jade_xlsx_reader::read_xlsx(original)?;
+        &edited
+    };
     let source = source_book
         .sheets
         .iter()
@@ -106,7 +113,7 @@ pub fn paste_snapshot(
         destination,
         (request.cut && source.part_name == target.part_name).then_some(range),
     )?;
-    crate::pivots::guard_values(&target_book, &target.part_name, destination)?;
+    crate::pivots::guard_values(target_book, &target.part_name, destination)?;
     if request.cut {
         crate::pivots::guard_cut_source(&OpcPackage::open(snapshot)?, &source_book, source, range)?;
     }
@@ -574,7 +581,7 @@ pub fn paste_snapshot(
             "paste exceeds the {CLIPBOARD_CELL_LIMIT} metadata/cell limit"
         )));
     }
-    let parts = crate::table::follow_table_headers(original, &target_book, &mut sheets)?;
+    let parts = crate::table::follow_table_headers(original, target_book, &mut sheets)?;
     let headers_changed = !parts.is_empty();
     let mut package = crate::prepare_xlsx_with_parts(
         original,
@@ -633,7 +640,7 @@ pub fn paste_snapshot(
         package.replace(&source.part_name, patch_merges(&xml, &merges)?.into_bytes());
     }
     if request.cut {
-        follow_cut_references(&mut package, &target_book, request)?;
+        follow_cut_references(&mut package, target_book, request)?;
     }
     let workbook_part = crate::workbook_part_name(&package)?;
     crate::shift::drop_calc_chain(&mut package, &workbook_part)?;
@@ -658,8 +665,8 @@ pub fn paste_snapshot(
                 .collect(),
         })
         .collect::<Vec<_>>();
-    written = crate::tables::after_cell_entries(&target_book, &written, &entries)?;
-    written = crate::tables::follow_total_cells(&target_book, &written, &sheets)?;
+    written = crate::tables::after_cell_entries(target_book, &written, &entries)?;
+    written = crate::tables::follow_total_cells(target_book, &written, &sheets)?;
     if !target_book
         .sheets
         .iter()

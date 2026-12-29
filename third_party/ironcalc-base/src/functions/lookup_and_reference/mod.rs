@@ -1,18 +1,21 @@
-use crate::calc_result::Range;
+use crate::arithmetic::bcast_idx;
+use crate::calc_result::{CalcResult, Range};
 use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::formatter::format::parse_mixed_fraction_text;
 use crate::implicit_intersection::implicit_intersection;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
-    utils::ParsedReference,
+    expressions::parser::Node, expressions::token::Error, model::Model, utils::ParsedReference,
 };
 
-use super::binary_search::binary_search_on_array;
+use super::date_and_time::parse_timevalue_clock;
+use super::japanese::to_halfwidth;
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
+mod ascii_word_order;
 mod choosecols_chooserows;
 mod drop_take;
 mod expand;
@@ -23,6 +26,37 @@ mod transpose;
 mod trimrange;
 mod wrapcols_wraprows;
 pub(super) mod xmatch;
+
+fn floor_integer_argument(number: f64) -> f64 {
+    // Excel rounds up just below an integer, with a narrower interval on the negative side.
+    const POSITIVE_THRESHOLD: f64 = 2049.0 / (1_u64 << 33) as f64;
+    let threshold = if number > 0.0 {
+        POSITIVE_THRESHOLD
+    } else {
+        POSITIVE_THRESHOLD / 2.0
+    };
+    let ceiling = number.ceil();
+    if number >= ceiling - threshold {
+        ceiling
+    } else {
+        number.floor()
+    }
+}
+
+fn coerce_choose_index(index: CalcResult) -> CalcResult {
+    match index {
+        CalcResult::String(text) => {
+            let number = parse_mixed_fraction_text(&to_halfwidth(&text)).or_else(|| {
+                if text.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                parse_timevalue_clock(&text)
+            });
+            number.map_or(CalcResult::String(text), CalcResult::Number)
+        }
+        value => value,
+    }
+}
 
 /// Converts a single array element into a scalar [`CalcResult`].
 pub(super) fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> CalcResult {
@@ -89,6 +123,22 @@ impl LookupTable {
         }
     }
 
+    fn get_broadcast(
+        &self,
+        model: &mut Model,
+        row: usize,
+        column: usize,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        match (
+            bcast_idx(self.rows() as usize, row),
+            bcast_idx(self.columns() as usize, column),
+        ) {
+            (Some(row), Some(column)) => self.get(model, row as i32, column as i32, cell),
+            _ => CalcResult::new_error(Error::NA, cell, "Outside array bounds".into()),
+        }
+    }
+
     /// Materializes the first row of the table (the search vector for HLOOKUP).
     fn first_row(&self, model: &mut Model, cell: CellReferenceIndex) -> Vec<CalcResult> {
         (0..self.columns())
@@ -105,7 +155,7 @@ impl LookupTable {
 }
 
 /// Finds the 0-based index of `lookup_value` within `search_vector`.
-/// When `is_sorted` is true a binary search is used (assuming ascending order)
+/// When `is_sorted` is true a binary search over compatible keys is used
 /// returning the largest value smaller than or equal to the target; otherwise a
 /// linear search for an exact match (supporting wildcards for text) is used.
 /// Returns `None` when the value is not found.
@@ -115,7 +165,7 @@ fn lookup_index(
     is_sorted: bool,
 ) -> Option<usize> {
     if is_sorted {
-        binary_search_on_array(lookup_value, search_vector)
+        lookup_approximate_index(lookup_value, search_vector)
     } else {
         let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
             if let CalcResult::String(s) = lookup_value {
@@ -128,7 +178,9 @@ fn lookup_index(
                 let lookup_value = lookup_value.clone();
                 Box::new(move |x| compare_lookup_values(x, &lookup_value) == 0)
             };
-        search_vector.iter().position(result_matches)
+        search_vector.iter().position(|key| {
+            !matches!(key, CalcResult::EmptyCell | CalcResult::EmptyArg) && result_matches(key)
+        })
     }
 }
 
@@ -145,10 +197,72 @@ fn lookup_approximate_index(target: &CalcResult, keys: &[CalcResult]) -> Option<
             )
         })
         .collect();
-    positions
-        .partition_point(|(_, key)| compare_lookup_values(key, target) <= 0)
+    let ascii_target = match target {
+        CalcResult::String(text)
+            if ascii_word_order::supports(text)
+                && positions.iter().all(|(_, key)| match key {
+                    CalcResult::String(key) => ascii_word_order::supports(key),
+                    _ => false,
+                }) =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    };
+    let position = positions
+        .partition_point(|(_, key)| match (ascii_target, key) {
+            (Some(text), CalcResult::String(key)) => ascii_word_order::compare(key, text).is_le(),
+            _ => compare_lookup_values(key, target) <= 0,
+        })
         .checked_sub(1)
-        .map(|position| positions[position].0)
+        .map(|position| positions[position].0);
+    if ascii_target.is_some() {
+        return position;
+    }
+    let CalcResult::String(text) = target else {
+        return position;
+    };
+
+    // Excel sorts fullwidth text alongside ASCII. Ordinal search can miss an
+    // exact hit in such a sorted table, even though width distinguishes keys.
+    if !width_order_text(text)
+        || position.is_some_and(|index| compare_lookup_values(&keys[index], target) == 0)
+    {
+        return position;
+    }
+    if text.is_ascii()
+        && !positions.iter().any(|(_, key)| {
+            matches!(key, CalcResult::String(key) if !key.is_ascii() && key.chars().any(is_fullwidth_ascii))
+        })
+    {
+        return position;
+    }
+    let exact = positions.iter().rev().find_map(|(index, key)| {
+        let CalcResult::String(key) = key else {
+            return None;
+        };
+        key.chars()
+            .flat_map(char::to_uppercase)
+            .eq(text.chars().flat_map(char::to_uppercase))
+            .then_some(*index)
+    });
+    if exact.is_some()
+        && positions
+            .iter()
+            .all(|(_, key)| matches!(key, CalcResult::String(key) if width_order_text(key)))
+    {
+        return exact;
+    }
+    position
+}
+
+fn width_order_text(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, ' '..='~') || is_fullwidth_ascii(c))
+}
+
+fn is_fullwidth_ascii(c: char) -> bool {
+    matches!(c, '　' | '！'..='～')
 }
 
 fn offset_bounds(origin: i32, offset: f64, extent: f64, limit: i32) -> Option<(i32, i32)> {
@@ -283,10 +397,23 @@ impl<'a> Model<'a> {
 
     // INDEX(array, row_num, [column_num])
     // INDEX(range, row_num, [column_num], [area_num])
-    // At the moment IronCalc does not support references with multiple areas,
-    // so area_num = 1 (or missing).
+
     pub(crate) fn fn_index(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.index(args, cell, false)
+    }
+
+    fn get_reference_position_number(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<f64, CalcResult> {
+        let value = self.evaluate_node_in_context(node, cell);
+        if let CalcResult::String(text) = &value {
+            return self.formatted_scalar_number(text).ok_or_else(|| {
+                CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+            });
+        }
+        self.cast_to_number(value, cell)
     }
 
     pub(crate) fn index(
@@ -298,68 +425,87 @@ impl<'a> Model<'a> {
         if !(2..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        // area_num (4th argument). We only support references with a single area,
-        // so anything other than 1 is out of range.
-        if args.len() == 4 {
-            let area_num = match self.get_number(&args[3], cell) {
-                Ok(f) => f.floor() as i64,
-                Err(s) => return s,
-            };
-            if area_num < 1 {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Argument must be >= 1".to_string(),
-                };
+        let source = self.with_formula_query_array_caller(Some(cell), |model| {
+            model.evaluate_node_with_reference(&args[0], cell)
+        });
+        match &source {
+            CalcResult::Range { left, right } if left.sheet != right.sheet => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "INDEX does not take a 3-D reference".into(),
+                )
             }
-            if area_num != 1 {
-                return CalcResult::Error {
-                    error: Error::REF,
-                    origin: cell,
-                    message: "Area out of range".to_string(),
-                };
+            CalcResult::Range { .. }
+            | CalcResult::ReferenceUnion(_)
+            | CalcResult::Array(_)
+            | CalcResult::Number(_) => {}
+            CalcResult::Error { .. } => return source,
+            _ => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected an array or reference".into(),
+                )
             }
         }
-        // A missing or empty argument evaluates to 0, which means "the whole
-        // row/column". A negative index is an error.
-        let row_num = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        if row_num < 0.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Argument must be >= 0".to_string(),
-            };
-        }
-        let two_arg = args.len() == 2;
-        let col_num = if two_arg {
-            0.0
-        } else {
-            match self.get_number(&args[2], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
-        };
-        if col_num < 0.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Argument must be >= 0".to_string(),
-            };
-        }
-        let row_num = row_num.floor() as usize;
-        let col_num = col_num.floor() as usize;
 
-        let source = self.evaluate_node_with_reference(&args[0], cell);
+        let row_num = match self.get_reference_position_number(&args[1], cell) {
+            Ok(number) => floor_integer_argument(number),
+            Err(error) => return error,
+        };
+        let two_arg = args.len() == 2;
+        let col_num = if let Some(column) = args.get(2) {
+            match self.get_reference_position_number(column, cell) {
+                Ok(number) => floor_integer_argument(number),
+                Err(error) => return error,
+            }
+        } else {
+            0.0
+        };
+        let area_num = if let Some(area) = args.get(3) {
+            match self.get_reference_position_number(area, cell) {
+                Ok(number) => floor_integer_argument(number) as i64,
+                Err(error) => return error,
+            }
+        } else {
+            1
+        };
+        if row_num < 0.0 || col_num < 0.0 {
+            return CalcResult::new_error(Error::VALUE, cell, "Argument must be >= 0".into());
+        }
+        if area_num < 1 {
+            return CalcResult::new_error(Error::VALUE, cell, "Argument must be >= 1".into());
+        }
+        let row_num = row_num as usize;
+        let col_num = col_num as usize;
+        let area_num = area_num as usize;
+
+        let source = match source {
+            CalcResult::ReferenceUnion(areas) => match areas.get(area_num - 1) {
+                Some(area) => CalcResult::Range {
+                    left: area.left,
+                    right: area.right,
+                },
+                None => return CalcResult::new_error(Error::REF, cell, "Area out of range".into()),
+            },
+            error @ CalcResult::Error { .. } => return error,
+            source if area_num == 1 => source,
+            _ => return CalcResult::new_error(Error::REF, cell, "Area out of range".into()),
+        };
         match source {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;
+                let num_cols = (right.column - left.column + 1) as usize;
                 let (row_eff, col_eff) =
                     index_effective_indices(num_rows, row_num, col_num, two_arg);
-                let num_cols = (right.column - left.column + 1) as usize;
-                if row_eff > num_rows || col_eff > num_cols {
+                if row_eff > num_rows
+                    || col_eff > num_cols
+                    || (two_arg
+                        && num_rows > 1
+                        && num_cols > 1
+                        && self.is_legacy_array_formula(cell))
+                {
                     return CalcResult::Error {
                         error: Error::REF,
                         origin: cell,
@@ -430,131 +576,145 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// HLOOKUP(lookup_value, table_array, row_index, [is_sorted])
-    /// We look for `lookup_value` in the first row of table array
-    /// We return the value in row `row_index` of the same column in `table_array`
-    /// `is_sorted` is true by default and assumes that values in first row are ordered
     pub(crate) fn fn_hlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 4 || args.len() < 3 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let lookup_value = self.evaluate_node_in_context(&args[0], cell);
-        if lookup_value.is_error() {
-            return lookup_value;
-        }
-        let row_index = match self.get_number(&args[2], cell) {
-            Ok(v) => v.floor() as i32,
-            Err(s) => return s,
-        };
-        let is_sorted = if args.len() == 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(v) => v,
-                Err(s) => return s,
+        self.table_lookup(args, cell, true)
+    }
+
+    pub(crate) fn fn_vlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.table_lookup(args, cell, false)
+    }
+
+    fn legacy_lookup_scalar_operand(
+        &mut self,
+        argument: &Node,
+        cell: CellReferenceIndex,
+    ) -> (Option<CalcResult>, bool) {
+        let (value, referenced) = self.evaluate_operand_with_reference_origin(argument, cell);
+        let collection = referenced || matches!(value, CalcResult::Array(_));
+        let value = match value {
+            CalcResult::Range { left, right } => {
+                implicit_intersection(&cell, &Range { left, right })
+                    .map(|at| self.evaluate_cell(at))
             }
-        } else {
-            true
+            CalcResult::Array(values) => values
+                .first()
+                .and_then(|row| row.first())
+                .map(|item| array_node_to_calc_result(item, cell)),
+            value => Some(value),
         };
-        let range = self.evaluate_node_in_context(&args[1], cell);
-        let table = match range {
-            CalcResult::Range { left, right } => LookupTable::Range { left, right },
-            CalcResult::Array(array) => LookupTable::Array(array),
-            error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(_) => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
-            _ => {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
+        (value, collection)
+    }
+
+    fn table_lookup_index(
+        &mut self,
+        argument: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<i32>, CalcResult> {
+        let (value, collection) = self.legacy_lookup_scalar_operand(argument, cell);
+        let Some(value) = value else {
+            return Ok(None);
         };
-        // `row_index` is 1-based and must point inside the table
-        if row_index < 1 || row_index > table.rows() {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
-        }
-        // We look for `lookup_value` in the first row of the table
-        let search_vector = table.first_row(self, cell);
-        match lookup_index(&lookup_value, &search_vector, is_sorted) {
-            Some(column) => table.get(self, row_index - 1, column as i32, cell),
-            None => CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Not found".to_string(),
-            },
+        match self.cast_to_localized_argument_number(&value, cell) {
+            // Excel rounds up just below an integer before truncating the index.
+            Ok(value) => Ok(Some((value + 0.000_000_238_42).floor() as i32)),
+            Err(
+                error @ CalcResult::Error {
+                    error: Error::CIRC, ..
+                },
+            ) => Err(error),
+            // A failed collection conversion is reported only after a key matches.
+            Err(_) if collection => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
-    /// VLOOKUP(lookup_value, table_array, row_index, [is_sorted])
-    /// We look for `lookup_value` in the first column of table array
-    /// We return the value in column `column_index` of the same row in `table_array`
-    /// `is_sorted` is true by default and assumes that values in first column are ordered
-    pub(crate) fn fn_vlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 4 || args.len() < 3 {
+    fn legacy_lookup_key(
+        &mut self,
+        argument: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<CalcResult, CalcResult> {
+        let (value, _) = self.legacy_lookup_scalar_operand(argument, cell);
+        match value {
+            Some(error @ CalcResult::Error { .. }) => Err(error),
+            Some(CalcResult::EmptyCell | CalcResult::EmptyArg) => Ok(CalcResult::Number(0.0)),
+            Some(value) => Ok(value),
+            None => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a single lookup value".into(),
+            )),
+        }
+    }
+
+    fn table_lookup(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        horizontal: bool,
+    ) -> CalcResult {
+        if !(3..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let lookup_value = self.evaluate_node_in_context(&args[0], cell);
-        if lookup_value.is_error() {
-            return lookup_value;
-        }
-        let column_index = match self.get_number(&args[2], cell) {
-            Ok(v) => v.floor() as i32,
-            Err(s) => return s,
+        let lookup_value = match self.legacy_lookup_key(&args[0], cell) {
+            Ok(target) => target,
+            Err(error) => return error,
         };
-        let is_sorted = if args.len() == 4 {
-            match self.get_boolean(&args[3], cell) {
-                Ok(v) => v,
-                Err(s) => return s,
+        let table = match self.evaluate_node_with_reference(&args[1], cell) {
+            CalcResult::Range { left, right } => Some(LookupTable::Range { left, right }),
+            CalcResult::Array(array) => Some(LookupTable::Array(array)),
+            error @ CalcResult::Error { .. } => return error,
+            CalcResult::String(text) if self.formatted_scalar_number(&text).is_none() => {
+                return CalcResult::new_error(Error::VALUE, cell, "Range expected".into());
+            }
+            _ => None,
+        };
+        let index = match self.table_lookup_index(&args[2], cell) {
+            Ok(index) => index,
+            Err(error) => return error,
+        };
+        let approximate = if let Some(argument) = args.get(3) {
+            let (value, _) = self.legacy_lookup_scalar_operand(argument, cell);
+            let Some(value) = value else {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected boolean".into());
+            };
+            match self.cast_to_bool(value, cell) {
+                Ok(value) => value,
+                Err(error) => return error,
             }
         } else {
             true
         };
-        let range = self.evaluate_node_in_context(&args[1], cell);
-        let table = match range {
-            CalcResult::Range { left, right } => LookupTable::Range { left, right },
-            CalcResult::Array(array) => LookupTable::Array(array),
-            error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(_) => {
-                return CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
-            _ => {
-                return CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Range expected".to_string(),
-                }
-            }
+
+        let not_found = CalcResult::new_error(Error::NA, cell, "Not found".into());
+        let Some(table) = table else {
+            return not_found;
         };
-        // `column_index` is 1-based and must point inside the table
-        if column_index < 1 || column_index > table.columns() {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
+        let (keys, extent) = if horizontal {
+            (table.first_row(self, cell), table.rows())
+        } else {
+            (table.first_column(self, cell), table.columns())
+        };
+        let Some(position) = lookup_index(&lookup_value, &keys, approximate) else {
+            return not_found;
+        };
+
+        let Some(index) = index else {
+            return CalcResult::new_error(
+                Error::REF,
+                cell,
+                "Invalid index in a reference or array".into(),
+            );
+        };
+        if index < 1 {
+            return CalcResult::new_error(Error::VALUE, cell, "Index must be positive".into());
         }
-        // We look for `lookup_value` in the first column of the table
-        let search_vector = table.first_column(self, cell);
-        match lookup_index(&lookup_value, &search_vector, is_sorted) {
-            Some(row) => table.get(self, row as i32, column_index - 1, cell),
-            None => CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Not found".to_string(),
-            },
+        if index > extent {
+            return CalcResult::new_error(Error::REF, cell, "Index outside the table".into());
+        }
+        if horizontal {
+            table.get(self, index - 1, position as i32, cell)
+        } else {
+            table.get(self, position as i32, index - 1, cell)
         }
     }
 
@@ -576,10 +736,9 @@ impl<'a> Model<'a> {
         if !(2..=3).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let target = match self.evaluate_node_in_context(&args[0], cell) {
-            error @ CalcResult::Error { .. } => return error,
-            CalcResult::EmptyCell | CalcResult::EmptyArg => CalcResult::Number(0.0),
-            target => target,
+        let target = match self.legacy_lookup_key(&args[0], cell) {
+            Ok(target) => target,
+            Err(error) => return error,
         };
         let not_found = CalcResult::new_error(Error::NA, cell, "Not found".into());
         let invalid = CalcResult::new_error(Error::VALUE, cell, "Invalid lookup argument".into());
@@ -596,23 +755,53 @@ impl<'a> Model<'a> {
         } else {
             table.first_column(self, cell)
         };
+        let position = lookup_approximate_index(&target, &keys);
         let result = if let Some(argument) = args.get(2) {
-            let results = match self.evaluate_node_with_reference(argument, cell) {
-                value @ (CalcResult::Range { .. } | CalcResult::Array(_)) => {
-                    match self.as_vector(value, cell) {
-                        Ok(results) => results,
-                        Err(_) => return not_found,
+            match self.evaluate_node_with_reference(argument, cell) {
+                CalcResult::Range { left, right } => {
+                    let Some(index) = position else {
+                        return not_found;
+                    };
+                    // An Excel result reference can extend from its first cell
+                    // beyond the declared range. Its own direction determines
+                    // which cell to read, including horizontal single cells.
+                    let (row, column) = if left.row == right.row {
+                        (left.row, left.column + index as i32)
+                    } else if left.column == right.column {
+                        (left.row + index as i32, left.column)
+                    } else {
+                        return not_found;
+                    };
+                    if row > LAST_ROW || column > LAST_COLUMN {
+                        CalcResult::EmptyCell
+                    } else {
+                        self.evaluate_cell(CellReferenceIndex {
+                            row,
+                            column,
+                            sheet: left.sheet,
+                        })
                     }
                 }
-                value @ CalcResult::Number(_) => vec![value],
+                value @ CalcResult::Array(_) => {
+                    let Ok(results) = self.as_vector(value, cell) else {
+                        return not_found;
+                    };
+                    position
+                        .and_then(|index| results.into_iter().nth(index))
+                        .unwrap_or(not_found)
+                }
+                value @ CalcResult::Number(_) => {
+                    if position == Some(0) {
+                        value
+                    } else {
+                        not_found
+                    }
+                }
                 error @ CalcResult::Error { .. } => return error,
                 _ => return invalid,
-            };
-            lookup_approximate_index(&target, &keys)
-                .and_then(|index| results.into_iter().nth(index))
-                .unwrap_or(not_found)
+            }
         } else {
-            match lookup_approximate_index(&target, &keys) {
+            match position {
                 Some(index) if horizontal => table.get(self, table.rows() - 1, index as i32, cell),
                 Some(index) => table.get(self, index as i32, table.columns() - 1, cell),
                 None => not_found,
@@ -624,73 +813,107 @@ impl<'a> Model<'a> {
         }
     }
 
-    // ROW([reference])
-    // If reference is not present returns the row of the present cell.
-    // Otherwise returns the row number of reference
     pub(crate) fn fn_row(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.reference_coordinates(args, cell, true, false)
+    }
+
+    pub(crate) fn reference_coordinates(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        by_row: bool,
+        intersect: bool,
+    ) -> CalcResult {
         if args.len() > 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        if args.is_empty() {
-            return CalcResult::Number(cell.row as f64);
+        let coordinate = |reference: CellReferenceIndex| {
+            if by_row {
+                reference.row
+            } else {
+                reference.column
+            }
+        };
+        let Some(reference) = args.first() else {
+            return CalcResult::Number(coordinate(cell) as f64);
+        };
+        let (left, right) = match self.evaluate_node_with_reference(reference, cell) {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => (left, right),
+            CalcResult::ReferenceUnion(_) => {
+                return CalcResult::new_error(
+                    Error::REF,
+                    cell,
+                    "Expected a single reference area".into(),
+                )
+            }
+            error @ CalcResult::Error { .. } => return error,
+            _ => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a reference on one worksheet".into(),
+                )
+            }
+        };
+        let left = coordinate(left);
+        let right = coordinate(right);
+        let first = left.min(right);
+        let last = left.max(right);
+        if intersect || first == last {
+            return CalcResult::Number(first as f64);
         }
-        match self.get_reference(&args[0], cell) {
-            Ok(c) => CalcResult::Number(c.left.row as f64),
-            Err(s) => s,
+        let len = (last - first + 1) as usize;
+        let (rows, columns) = if by_row { (len, 1) } else { (1, len) };
+        if let Some((error, message)) = super::check_array_size(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
         }
+        let numbers = (first..=last).map(|number| ArrayNode::Number(number as f64));
+        CalcResult::Array(if by_row {
+            numbers.map(|number| vec![number]).collect()
+        } else {
+            vec![numbers.collect()]
+        })
     }
 
     // ROWS(range)
     // Returns the number of rows in range
     pub(crate) fn fn_rows(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        match self.get_reference(&args[0], cell) {
-            Ok(c) => CalcResult::Number((c.right.row - c.left.row + 1) as f64),
-            Err(s) => self.array_extent(&args[0], cell, s, |rows, _| rows),
-        }
+        self.array_extent(args, cell, |rows, _| rows)
     }
 
-    /// ROWS and COLUMNS of something that is not a reference (Jade): an array
-    /// constant or a dynamic array's result has its own shape, and a single
-    /// value is one row by one column. `not_a_reference` is returned when the
-    /// argument is neither.
     fn array_extent(
         &mut self,
-        node: &Node,
+        args: &[Node],
         cell: CellReferenceIndex,
-        not_a_reference: CalcResult,
         pick: fn(usize, usize) -> usize,
     ) -> CalcResult {
-        match self.evaluate_node_in_context(node, cell) {
+        let [node] = args else {
+            return CalcResult::new_args_number_error(cell);
+        };
+        let value = self.with_formula_query_array_caller(Some(cell), |model| {
+            model.evaluate_node_with_reference(node, cell)
+        });
+        match value {
+            CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                let rows = left.row.abs_diff(right.row) as usize + 1;
+                let columns = left.column.abs_diff(right.column) as usize + 1;
+                CalcResult::Number(pick(rows, columns) as f64)
+            }
             CalcResult::Array(rows) => {
                 let columns = rows.first().map_or(0, |row| row.len());
                 CalcResult::Number(pick(rows.len(), columns) as f64)
             }
-            CalcResult::Number(_) | CalcResult::String(_) | CalcResult::Boolean(_) => {
-                CalcResult::Number(1.0)
+            CalcResult::Number(_) => CalcResult::Number(1.0),
+            CalcResult::ReferenceUnion(_) => {
+                CalcResult::new_error(Error::REF, cell, "Expected a single reference area".into())
             }
             error @ CalcResult::Error { .. } => error,
-            _ => not_a_reference,
+            _ => CalcResult::new_error(Error::VALUE, cell, "Expected an array".into()),
         }
     }
 
-    // COLUMN([reference])
-    // If reference is not present returns the column of the present cell.
-    // Otherwise returns the column number of reference
     pub(crate) fn fn_column(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        if args.is_empty() {
-            return CalcResult::Number(cell.column as f64);
-        }
-
-        match self.get_reference(&args[0], cell) {
-            Ok(range) => CalcResult::Number(range.left.column as f64),
-            Err(s) => s,
-        }
+        self.reference_coordinates(args, cell, false, false)
     }
 
     /// CHOOSE(index_num, value1, [value2], ...)
@@ -700,10 +923,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        // The index argument may be a single number or an array/range. In the array
-        // case we broadcast: each index element selects the matching value argument,
-        // collapsed to a single scalar (the result has the shape of the index array).
-        match self.get_number_or_array(&args[0], cell) {
+        let index = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        // A scalar selects the whole value or reference without evaluating the other choices.
+        match self.as_number_or_array(coerce_choose_index(index), cell) {
             Ok(NumberOrArray::Number(index_num)) => {
                 let index_num = index_num as usize;
                 if index_num < 1 || index_num > (args.len() - 1) {
@@ -712,70 +937,94 @@ impl<'a> Model<'a> {
                 self.evaluate_node_with_reference(&args[index_num], cell)
             }
             Ok(NumberOrArray::Array(index_array)) => {
-                let result = index_array
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|node| self.choose_element(args, node, cell))
-                            .collect()
-                    })
-                    .collect();
-                CalcResult::Array(result)
+                self.choose_array(index_array, &args[1..], cell)
             }
             Err(calc_err) => calc_err,
         }
     }
 
-    /// Selects the CHOOSE value argument for a single index element and collapses
-    /// it to one array cell. A chosen range is reduced by implicit intersection.
-    fn choose_element(
+    fn choose_array(
         &mut self,
-        args: &[Node],
-        index_node: &ArrayNode,
+        index_array: Vec<Vec<ArrayNode>>,
+        choices: &[Node],
         cell: CellReferenceIndex,
-    ) -> ArrayNode {
-        let index_num = match index_node {
-            ArrayNode::Number(n) => *n,
-            ArrayNode::Boolean(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            ArrayNode::Empty => 0.0,
-            ArrayNode::String(s) => match self.cast_number(s) {
-                Some(f) => f,
-                None => return ArrayNode::Error(Error::VALUE),
-            },
-            ArrayNode::Error(e) => return ArrayNode::Error(e.clone()),
-        } as usize;
-
-        if index_num < 1 || index_num > (args.len() - 1) {
-            return ArrayNode::Error(Error::VALUE);
+    ) -> CalcResult {
+        let indices = LookupTable::Array(index_array);
+        let choices: Vec<_> = choices
+            .iter()
+            .map(
+                |choice| match self.evaluate_node_with_reference(choice, cell) {
+                    CalcResult::Range { left, right } if left.sheet == right.sheet => {
+                        LookupTable::Range { left, right }
+                    }
+                    CalcResult::Array(array) => LookupTable::Array(array),
+                    value => LookupTable::Scalar(value),
+                },
+            )
+            .collect();
+        // All choices contribute to the shape, even when no index selects one.
+        let (rows, columns) = std::iter::once(&indices)
+            .chain(&choices)
+            .fold((1, 1), |(rows, columns), table| {
+                (rows.max(table.rows()), columns.max(table.columns()))
+            });
+        let (rows, columns) = (rows as usize, columns as usize);
+        if let Some((error, message)) = super::check_array_size(rows, columns) {
+            return CalcResult::new_error(error, cell, message);
         }
 
-        let value = match self.evaluate_node_with_reference(&args[index_num], cell) {
-            CalcResult::Range { left, right } => {
-                match implicit_intersection(&cell, &Range { left, right }) {
-                    Some(reference) => self.evaluate_cell(reference),
-                    None => CalcResult::new_error(Error::VALUE, cell, "Invalid range".to_string()),
-                }
+        let mut output = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut elements = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let index = indices.get_broadcast(self, row, column, cell);
+                let result = match self.cast_to_number(coerce_choose_index(index), cell) {
+                    Ok(index) => match (index as usize).checked_sub(1).and_then(|i| choices.get(i))
+                    {
+                        Some(choice) => choice.get_broadcast(self, row, column, cell),
+                        None => CalcResult::new_error(Error::VALUE, cell, "Invalid index".into()),
+                    },
+                    Err(error) => error,
+                };
+                elements.push(match result {
+                    CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Number(0.0),
+                    value => calc_result_to_array_node(value),
+                });
             }
-            other => other,
-        };
-        calc_result_to_array_node(value)
+            output.push(elements);
+        }
+        CalcResult::Array(output)
     }
 
     // COLUMNS(range)
     // Returns the number of columns in range
     pub(crate) fn fn_columns(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 1 {
-            return CalcResult::new_args_number_error(cell);
-        }
-        match self.get_reference(&args[0], cell) {
-            Ok(c) => CalcResult::Number((c.right.column - c.left.column + 1) as f64),
-            Err(s) => self.array_extent(&args[0], cell, s, |_, columns| columns),
+        self.array_extent(args, cell, |_, columns| columns)
+    }
+
+    fn indirect_argument(&mut self, node: &Node, cell: CellReferenceIndex) -> CalcResult {
+        match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Range { left, right } => {
+                // Legacy array formulas use the first cell; regular formulas intersect the range.
+                let at = if left.sheet == right.sheet && self.is_legacy_array_formula(cell) {
+                    Some(left)
+                } else {
+                    implicit_intersection(&cell, &Range { left, right })
+                };
+                match at {
+                    Some(at) => self.evaluate_cell(at),
+                    None => CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "No single-cell intersection".into(),
+                    ),
+                }
+            }
+            CalcResult::Array(values) => match values.first().and_then(|row| row.first()) {
+                Some(value) => array_node_to_calc_result(value, cell),
+                None => CalcResult::new_error(Error::VALUE, cell, "Empty INDIRECT argument".into()),
+            },
+            value => value,
         }
     }
 
@@ -784,28 +1033,26 @@ impl<'a> Model<'a> {
         if args.len() > 2 || args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-        let mut text = match self.get_string(&args[0], cell) {
+        let reference_text = self.indirect_argument(&args[0], cell);
+        let mut text = match self.cast_to_string(reference_text, cell) {
             Ok(text) => text,
             Err(error) => return error,
         };
         let use_a1 = match args.get(1) {
             None => true,
-            Some(mode) => match self.get_boolean(mode, cell) {
-                Ok(value) => value,
-                Err(error) => return error,
-            },
+            Some(mode) => {
+                let mode = self.indirect_argument(mode, cell);
+                match self.cast_to_bool(mode, cell) {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                }
+            }
         };
-        if text.starts_with(char::is_whitespace) {
+        if !indirect::normalize_reference_padding(&mut text) {
             return CalcResult::new_error(Error::REF, cell, "Invalid reference".into());
         }
 
         let (left, right) = if use_a1 {
-            if let Some(separator) = text.rfind('!') {
-                let start = separator + 1;
-                let reference = &text[start..];
-                let spaces = reference.len() - reference.trim_start_matches(' ').len();
-                text.drain(start..start + spaces);
-            }
             match ParsedReference::parse_reference_formula(
                 Some(cell.sheet),
                 &text,
@@ -861,17 +1108,17 @@ impl<'a> Model<'a> {
             Ok(c) => c,
             Err(s) => return s,
         };
-        let rows = match self.get_number(&args[1], cell) {
+        let rows = match self.get_reference_position_number(&args[1], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let columns = match self.get_number(&args[2], cell) {
+        let columns = match self.get_reference_position_number(&args[2], cell) {
             Ok(value) => value,
             Err(error) => return error,
         };
         let mut extent = |index: usize, default: i32| match args.get(index) {
             None | Some(Node::EmptyArgKind) => Ok(f64::from(default)),
-            Some(arg) => self.get_number(arg, cell),
+            Some(arg) => self.get_reference_position_number(arg, cell),
         };
         let height = match extent(3, reference.right.row - reference.left.row + 1) {
             Ok(value) => value,
@@ -909,17 +1156,7 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        if let CalcResult::Range { left, right } = self.evaluate_node_with_reference(&args[0], cell)
-        {
-            if left.sheet != right.sheet {
-                return CalcResult::Error {
-                    error: Error::ERROR,
-                    origin: cell,
-                    message: "3D ranges not supported".to_string(),
-                };
-            }
-            // A multi-cell reference uses its top-left cell, rather than
-            // implicit intersection with the caller's row or column.
+        self.map_formula_query(&args[0], cell, |model, left| {
             if crate::host::cell_look(left.sheet, left.row, left.column)
                 .flatten()
                 .is_some_and(|look| look.formula_hidden)
@@ -931,17 +1168,18 @@ impl<'a> Model<'a> {
                 );
             }
             let (formula_row, formula_column) =
-                self.formula_information_reference(left.sheet, left.row, left.column);
-            let formula = self
+                model.formula_information_reference(left.sheet, left.row, left.column);
+            let formula = model
                 .source_formulas
                 .get(&(left.sheet, formula_row, formula_column))
                 .cloned()
                 .or_else(|| {
-                    self.get_english_cell_formula(left.sheet, formula_row, formula_column)
+                    model
+                        .get_english_cell_formula(left.sheet, formula_row, formula_column)
                         .ok()
                         .flatten()
                         .map(|formula| {
-                            if self
+                            if model
                                 .workbook
                                 .worksheet(left.sheet)
                                 .ok()
@@ -974,12 +1212,6 @@ impl<'a> Model<'a> {
                     message: "Reference does not have a formula".to_string(),
                 }
             }
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Argument must be a reference".to_string(),
-            }
-        }
+        })
     }
 }

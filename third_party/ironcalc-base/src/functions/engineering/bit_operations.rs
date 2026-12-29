@@ -44,7 +44,7 @@ impl<'a> Model<'a> {
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 2];
             for (number, value) in numbers.iter_mut().zip(values) {
-                *number = match model.cast_to_conversion_number(value, cell) {
+                *number = match model.cast_to_localized_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };

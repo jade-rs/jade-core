@@ -37,6 +37,10 @@ pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: u
 /// them are one stretch. Deleted one run at a time, a field with no text
 /// between two runs (PAGE) sat at the edge of each piece and stayed out.
 pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+
     let mut position = 0;
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut joins = false;
@@ -806,6 +810,47 @@ pub(crate) fn insert_after_inline_objects(
     run.revision = None;
     runs.push(run);
     runs.extend(tail);
+    normalize_break_runs(runs);
+    true
+}
+
+/// Types `insert` at the start of a paragraph in front of the inline picture
+/// or text box that opens it. The text after the object shares the caret's
+/// model offset, and a plain edit would type into that. The new run is
+/// formatted like that text. Returns whether an object opens the paragraph.
+pub(crate) fn insert_before_leading_inline_object(
+    runs: &mut Vec<Run>,
+    equations_are_objects: bool,
+    insert: &str,
+    zero_width: &ZeroWidthRuns,
+) -> bool {
+    if insert.is_empty() {
+        return false;
+    }
+    let is_object = |run: &Run| {
+        crate::word_document::WordDocument::is_inline_object_run(run)
+            || (equations_are_objects
+                && crate::word_document::WordDocument::is_inline_math_run(run))
+    };
+    let Some(object) = runs.iter().position(|run| {
+        is_object(run)
+            || !run.text.is_empty()
+            || run.field.is_some()
+            || run_holds_object(run)
+            || zero_width.keeps(run)
+    }) else {
+        return false;
+    };
+    if !is_object(&runs[object]) || !runs[object].text.is_empty() {
+        return false;
+    }
+    let template = runs
+        .iter()
+        .find(|run| !run.text.is_empty() && !run_holds_object(run))
+        .cloned();
+    let mut run = create_run_from_template(template.as_ref(), insert);
+    run.revision = None;
+    runs.insert(object, run);
     normalize_break_runs(runs);
     true
 }

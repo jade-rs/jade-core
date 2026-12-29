@@ -513,7 +513,10 @@ impl<'a> Model<'a> {
             error @ CalcResult::Error { .. } => {
                 return Err(error);
             }
-            CalcResult::Range { .. } | CalcResult::EmptyCell | CalcResult::EmptyArg => {
+            CalcResult::Range { .. }
+            | CalcResult::ReferenceUnion(_)
+            | CalcResult::EmptyCell
+            | CalcResult::EmptyArg => {
                 return Err(CalcResult::new_error(
                     Error::VALUE,
                     cell,
@@ -554,6 +557,7 @@ impl<'a> Model<'a> {
                 }
                 CalcResult::Error { .. }
                 | CalcResult::Range { .. }
+                | CalcResult::ReferenceUnion(_)
                 | CalcResult::EmptyCell
                 | CalcResult::EmptyArg
                 | CalcResult::Array(_)
@@ -730,9 +734,10 @@ impl<'a> Model<'a> {
             CalcResult::Error { error, .. } => {
                 return matches!(db_val, CalcResult::Error { error: value, .. } if value == error);
             }
-            CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                return false
-            }
+            CalcResult::Range { .. }
+            | CalcResult::ReferenceUnion(_)
+            | CalcResult::Array(_)
+            | CalcResult::Lambda(_) => return false,
         };
 
         let (op, criteria) = ["<>", ">=", "<=", ">", "<", "="]

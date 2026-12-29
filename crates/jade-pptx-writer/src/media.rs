@@ -86,7 +86,7 @@ pub fn insert_media(bytes: &[u8], slide: usize, media: &MediaInsert<'_>) -> Resu
 
 /// The media shapes' playback options on slide `slide`.
 pub fn media_playback(bytes: &[u8], slide: usize) -> Result<Vec<MediaPlayback>> {
-    let (_, _, slide_xml) = slide_xml(bytes, slide)?;
+    let slide_xml = crate::read_slide_xml(bytes, slide)?;
     Ok(jade_pptx_reader::parse_media_playback(&slide_xml))
 }
 

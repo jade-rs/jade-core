@@ -37,7 +37,12 @@ pub const PAGE_GAP_PX: f64 = 16.0;
 pub type BoxedRenderHost<P = Canvas2dPainter<CanvasRenderingContext2d>> =
     Box<dyn CanvasRenderHost<Painter = P>>;
 
+/// See [`CanvasRenderHost::substitute_line_box_measurer`].
+pub type SubstituteLineBoxMeasurer = Rc<dyn Fn(&str, &str) -> Option<(f64, f64)>>;
+
 pub type ArabicClusterMeasurer = Rc<dyn Fn(&str, &str) -> Option<Vec<(usize, f64)>>>;
+/// Width of a text in a font descriptor.
+pub type TextWidthMeasurer = Rc<dyn Fn(&str, &str) -> Option<f64>>;
 
 /// Normalized source and destination rectangles for a cropped image.
 ///
@@ -258,6 +263,18 @@ pub trait CanvasRenderHost {
         None
     }
 
+    /// Word's line box for a grapheme the face asked for has no glyph for
+    /// (`LineWrapContext::measure_substitute_line_box`), when the host knows
+    /// which face draws it.
+    fn substitute_line_box_measurer(&self) -> Option<SubstituteLineBoxMeasurer> {
+        None
+    }
+
+    /// The host's own text measurement, when it does not ask its painter.
+    fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
+        None
+    }
+
     /// Draws an image from a data URI, if the host can.
     ///
     /// Returns `false` when it cannot, and the renderer falls back to the
@@ -402,6 +419,11 @@ pub trait CanvasRenderHost {
         false
     }
 
+    /// Sets rejected-band repaint mode and returns its previous value.
+    fn set_band_retry_painting(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
     /// Records that the given 0-based page was (re)painted in the current render
     /// pass, so its backing now holds valid pixels. Paired with the backing being
     /// invalidated on shrink/inflate. Default no-op.
@@ -411,6 +433,15 @@ pub trait CanvasRenderHost {
     /// for the current layout, so `page_has_rendered_pixels` reports `false`
     /// until a render repaints it. Default no-op.
     fn forget_page_pixels(&mut self, _page_index: usize) {}
+
+    /// Observe the raster under the installed band clip before any paint.
+    fn begin_page_raster_band(&mut self) {}
+
+    /// Take the final observation after restoring the band's outer clip.
+    fn end_page_raster_band(&mut self) {}
+
+    /// Commit the captured dirty rows on success or discard them.
+    fn finish_page_raster_band(&mut self, _valid: bool) {}
 
     /// Diagnostic counters exposed through `debugRendererStats`:
     /// `(context_rebuilds, context_rebuild_skips, canvas_inflates,

@@ -39,6 +39,7 @@ fn public_value(result: CalcResult) -> AnchoredValue {
         CalcResult::EmptyCell | CalcResult::EmptyArg => AnchoredValue::Empty,
         CalcResult::Error { error, .. } => AnchoredValue::Error(error.to_string()),
         CalcResult::Range { left, right } => AnchoredValue::Range { left, right },
+        CalcResult::ReferenceUnion(_) => AnchoredValue::Error("#VALUE!".into()),
         CalcResult::Lambda(_) => AnchoredValue::Error("#CALC!".into()),
         CalcResult::Array(rows) => AnchoredValue::Array(
             rows.into_iter()

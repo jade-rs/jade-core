@@ -174,6 +174,7 @@ impl<'a> Model<'a> {
             CalcResult::String(s) => Ok(vec![vec![ArrayNode::String(s)]]),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![vec![ArrayNode::Number(0.0)]]),
             err @ CalcResult::Error { .. } => Err(err),
+            CalcResult::ReferenceUnion(_) => Err(CalcResult::reference_union_value_error(cell)),
             CalcResult::Lambda(_) => Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
@@ -1069,7 +1070,7 @@ impl<'a> Model<'a> {
         // name: a function's.
         let bare = match function {
             Node::NamedVariableKind { name, id: None } => Some(name),
-            Node::DefinedNameKind((name, _, _)) => Some(name),
+            Node::DefinedNameKind((name, _, _), None) => Some(name),
             _ => None,
         };
         if let Some(name) = bare {

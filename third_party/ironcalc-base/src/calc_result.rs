@@ -22,6 +22,7 @@ pub(crate) enum CalcResult {
         left: CellReferenceIndex,
         right: CellReferenceIndex,
     },
+    ReferenceUnion(Vec<Range>),
     EmptyCell,
     EmptyArg,
     Array(Vec<Vec<ArrayNode>>),
@@ -50,6 +51,23 @@ impl CalcResult {
             message: "Wrong number of arguments".to_string(),
         }
     }
+    pub(crate) fn reference_union_value_error(cell: CellReferenceIndex) -> Self {
+        Self::new_error(
+            Error::VALUE,
+            cell,
+            "A union is not a rectangular value".into(),
+        )
+    }
+
+    pub(crate) fn into_reference_areas(self) -> Result<impl Iterator<Item = Range>, Self> {
+        let (single, union) = match self {
+            Self::Range { left, right } => (Some(Range { left, right }), Vec::new()),
+            Self::ReferenceUnion(areas) => (None, areas),
+            other => return Err(other),
+        };
+        Ok(single.into_iter().chain(union))
+    }
+
     pub fn is_error(&self) -> bool {
         matches!(self, CalcResult::Error { .. })
     }

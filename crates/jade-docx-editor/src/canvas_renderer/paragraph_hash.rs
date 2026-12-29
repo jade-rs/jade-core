@@ -1,5 +1,6 @@
 //! Allocation-free view of the legacy paragraph-property hash inputs.
-use jade_docx_reader::document::ParagraphProperties;
+use jade_docx_reader::document::{ParagraphProperties, Shading};
+use std::hash::{Hash, Hasher};
 
 // Keep the field order and conversions identical to ParagraphHashableProps.
 // String and str feed the same bytes to Hash; borrowing avoids three temporary
@@ -48,6 +49,19 @@ impl<'a> From<&'a ParagraphProperties> for BorrowedParagraphHashableProps<'a> {
             numbering_id: numbering.and_then(|n| n.id.as_deref()),
             numbering_level: numbering.and_then(|n| n.level).map(|v| v as i32),
         }
+    }
+}
+
+// Match the derived hash for Option<Shading> while hashing borrowed fields.
+#[inline]
+pub(super) fn hash_shading(shading: Option<&Shading>, hasher: &mut impl Hasher) {
+    shading.map(|_| ()).hash(hasher);
+    if let Some(shading) = shading {
+        shading.val.as_deref().hash(hasher);
+        shading.color.as_deref().hash(hasher);
+        shading.fill.as_deref().hash(hasher);
+        shading.theme_color.as_deref().hash(hasher);
+        shading.theme_fill.as_deref().hash(hasher);
     }
 }
 

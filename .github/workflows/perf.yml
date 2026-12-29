@@ -157,7 +157,7 @@ jobs:
       # `keystroke`, whose outputs are copied from the gated run rather than
       # measured twice. Its own directories keep it out of the gate's
       # exact-set check.
-      - name: Profile band redraw typing
+      - name: Profile band redraw typing, Enter and its undo
         run: |
           head/scripts/perf/run-callgrind.sh head/target/perf-ci/jade-docx-perf \
             perf/band/head $FIXTURES
@@ -172,7 +172,7 @@ jobs:
           cat perf/band/summary.md >> perf/summary.md
           cat perf/band/summary.md >> "$GITHUB_STEP_SUMMARY"
         env:
-          PERF_SCENARIOS: keystroke-band
+          PERF_SCENARIOS: keystroke-band enter enter-undo
           BASE_SHA: ${{ steps.comparison.outputs.base_sha || github.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 

@@ -14,6 +14,8 @@ use crate::{
 
 use crate::functions::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
+use super::ascii_word_order;
+
 #[derive(PartialEq)]
 pub(in crate::functions) enum SearchMode {
     FirstToLast = 1,
@@ -79,6 +81,7 @@ pub(in crate::functions) struct MatchVector {
 struct LegacyMatchVector {
     vector: MatchVector,
     typed_positions: Option<[Vec<usize>; 3]>,
+    ascii_words: Option<bool>,
 }
 
 impl LegacyMatchVector {
@@ -86,6 +89,7 @@ impl LegacyMatchVector {
         Self {
             vector,
             typed_positions: None,
+            ascii_words: None,
         }
     }
 
@@ -103,7 +107,26 @@ impl LegacyMatchVector {
             }
             positions
         })[kind];
-        let compare = |position: usize| compare_lookup_values(&keys[position].1 .0, lookup_value);
+        let ascii_target = match lookup_value {
+            CalcResult::String(text)
+                if ascii_word_order::supports(text)
+                    && *self.ascii_words.get_or_insert_with(|| {
+                        positions
+                            .iter()
+                            .all(|&position| match &keys[position].1 .0 {
+                                CalcResult::String(key) => ascii_word_order::supports(key),
+                                _ => false,
+                            })
+                    }) =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        let compare = |position: usize| match (ascii_target, &keys[position].1 .0) {
+            (Some(text), CalcResult::String(key)) => ascii_word_order::compare(key, text) as i32,
+            (_, key) => compare_lookup_values(key, lookup_value),
+        };
         let boundary = positions.partition_point(|&position| {
             if descending {
                 compare(position) > 0
@@ -297,6 +320,7 @@ impl<'a> Model<'a> {
         }
         let mut operands = vec![args[0].clone()];
         operands.extend_from_slice(&args[2..]);
+        let mut lookup_array = None;
         let mut search_vector = None;
         self.map_scalar_arguments_with_references(&operands, cell, true, |model, values, _| {
             let zero = CalcResult::Number(0.0);
@@ -305,15 +329,27 @@ impl<'a> Model<'a> {
                 error if error.is_error() => return error.clone(),
                 value => value,
             };
+            let vector = lookup_array
+                .get_or_insert_with(|| model.evaluate_node_with_reference(&args[1], cell));
+            match vector {
+                error @ CalcResult::Error { .. } => return error.clone(),
+                CalcResult::Range { left, right } if left.sheet != right.sheet => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "MATCH does not accept a 3-D lookup array".into(),
+                    );
+                }
+                _ => {}
+            }
             let match_type = match values.get(1) {
                 None => 1.0,
-                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                Some(value) => match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 },
             };
             let array = match search_vector.get_or_insert_with(|| {
-                let vector = model.evaluate_node_with_reference(&args[1], cell);
                 model
                     .lookup_vector(vector, VectorDialect::Match, cell)
                     .map(LegacyMatchVector::new)
@@ -383,7 +419,7 @@ impl<'a> Model<'a> {
             // The table is shared by every broadcast lookup and mode.
             let array = match lookup_array.get_or_insert_with(|| {
                 let vector = model.evaluate_node_in_context(&args[1], cell);
-                model.lookup_vector(vector, VectorDialect::Xmatch, cell)
+                model.lookup_vector(&vector, VectorDialect::Xmatch, cell)
             }) {
                 Ok(array) => array,
                 Err(error) => return error.clone(),
@@ -447,7 +483,7 @@ impl<'a> Model<'a> {
 
     fn lookup_vector(
         &mut self,
-        result: CalcResult,
+        result: &CalcResult,
         dialect: VectorDialect,
         cell: CellReferenceIndex,
     ) -> Result<MatchVector, CalcResult> {
@@ -469,7 +505,7 @@ impl<'a> Model<'a> {
                     return Err(invalid_shape());
                 }
 
-                return self.lookup_match_range(left, right, cell);
+                return self.lookup_match_range(*left, *right, cell);
             }
             CalcResult::Array(rows) => {
                 let columns = rows.first().map_or(0, Vec::len);
@@ -490,9 +526,9 @@ impl<'a> Model<'a> {
             | CalcResult::EmptyCell)
                 if matches!(dialect, VectorDialect::Xmatch) =>
             {
-                vec![value]
+                vec![value.clone()]
             }
-            error @ CalcResult::Error { .. } => return Err(error),
+            error @ CalcResult::Error { .. } => return Err(error.clone()),
             _ => return Err(invalid_shape()),
         };
         Ok(MatchVector::from_values(values.into_iter()))

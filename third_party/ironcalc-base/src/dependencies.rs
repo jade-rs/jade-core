@@ -116,8 +116,17 @@ impl Model<'_> {
         self.read_trace.take().map(|t| t.result).unwrap_or_default()
     }
     pub(crate) fn trace_range_result(&mut self, cell: CellReferenceIndex, result: &CalcResult) {
-        if let (Some(trace), CalcResult::Range { left, right }) = (&mut self.read_trace, result) {
-            trace.record(cell, *left, *right);
+        let Some(trace) = &mut self.read_trace else {
+            return;
+        };
+        match result {
+            CalcResult::Range { left, right } => trace.record(cell, *left, *right),
+            CalcResult::ReferenceUnion(areas) => {
+                for area in areas {
+                    trace.record(cell, area.left, area.right);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -146,6 +155,33 @@ mod tests {
         assert!(trace.cells[&at(1, 2)].contains(&ReadArea::between(at(2, 1), at(100, 1)).unwrap()));
         assert!(trace.cells[&at(1, 3)].contains(&ReadArea::between(at(1, 2), at(1, 2)).unwrap()));
     }
+    #[test]
+    fn reference_union_keeps_operand_order_and_reads_every_area() {
+        let mut model = Model::new_empty("trace", "en", "UTC", "en").unwrap();
+        for (row, value) in [(2, 2.0), (3, 4.0), (4, 8.0)] {
+            model.update_cell_with_number(0, row, 5, value).unwrap();
+        }
+        let formula = "=SUM((E2:E3,E3:E4))";
+        model
+            .update_cell_with_formula(0, 1, 2, formula.into())
+            .unwrap();
+        model.trace_value_reads(1000);
+        model.evaluate();
+
+        assert_eq!(
+            model.get_cell_formula(0, 1, 2).unwrap().as_deref(),
+            Some(formula)
+        );
+        assert_eq!(
+            model.get_cell_value_by_index(0, 1, 2).unwrap(),
+            crate::cell::CellValue::Number(18.0)
+        );
+        let dependencies = model.take_value_reads();
+        let read_areas = &dependencies.cells[&at(1, 2)];
+        assert!(read_areas.contains(&ReadArea::between(at(2, 5), at(3, 5)).unwrap()));
+        assert!(read_areas.contains(&ReadArea::between(at(3, 5), at(4, 5)).unwrap()));
+    }
+
     #[test]
     fn tracing_is_optional_model_owned_and_bounded_without_changing_values() {
         let mut m = Model::new_empty("trace", "en", "UTC", "en").unwrap();

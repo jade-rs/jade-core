@@ -253,6 +253,43 @@ fn literal_source_ink_survives_effect_scaling_and_feature_shaping_paths() {
 }
 
 #[test]
+fn windows_paints_a_no_break_hyphen_element_as_the_font_hyphen() {
+    let draw = |text: &str, literal_soft_hyphen| {
+        let painter = RecordingPainter::new();
+        execute_cached_text_run_with_font_state(
+            &painter,
+            &CommandText::from(text),
+            10.0,
+            20.0,
+            &TextStyle {
+                literal_soft_hyphen,
+                ..Default::default()
+            },
+            &[Rc::from("12pt Courier New")],
+            &[GlyphRunStep {
+                text_start: 0,
+                text_end: text.len() as u32,
+                font_index: 0,
+                x_offset: 0.0,
+            }],
+            &mut FontStateTracker::new(),
+        )
+        .unwrap();
+        painter
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::FillText(text, ..) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let _restore = platform(WordLayoutPlatform::Windows);
+    assert_eq!(draw("\u{2011}", true), ["-"]);
+    assert_eq!(draw("\u{2011}", false), ["\u{2011}"]);
+}
+
+#[test]
 fn literal_source_annotation_does_not_change_mac_painting() {
     let _restore = platform(WordLayoutPlatform::Mac);
     let style = TextStyle {

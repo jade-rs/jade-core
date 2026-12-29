@@ -49,14 +49,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         self.map_scalar_arguments(args, cell, |model, values| {
-            let x = match model.cast_to_number_no_bools(values[0].clone(), cell) {
-                Ok(number) => number,
-                Err(error) => return error,
-            };
-            let order = match model.cast_to_number_no_bools(values[1].clone(), cell) {
-                Ok(number) => number,
-                Err(error) => return error,
-            };
+            let mut numbers = [0.0; 2];
+            for (number, value) in numbers.iter_mut().zip(values) {
+                if matches!(value, CalcResult::Boolean(_)) {
+                    return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
+                }
+                *number = match model.cast_to_formatted_argument_number(value, cell) {
+                    Ok(number) => number,
+                    Err(error) => return error,
+                };
+            }
+            let [x, order] = numbers;
             let truncated_order = order.trunc() as i32;
             if !x.is_finite()
                 || !order.is_finite()
@@ -114,7 +117,7 @@ impl<'a> Model<'a> {
                 if matches!(value, CalcResult::Boolean(_)) {
                     return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
                 }
-                *number = match model.cast_to_number(value.clone(), cell) {
+                *number = match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
@@ -133,11 +136,7 @@ impl<'a> Model<'a> {
             } else {
                 erf(numbers[0])
             };
-            if result.is_finite() {
-                CalcResult::Number(result)
-            } else {
-                CalcResult::new_error(Error::NUM, cell, "Invalid error-function result".into())
-            }
+            CalcResult::from_number(result, cell)
         })
     }
 }

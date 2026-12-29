@@ -36,10 +36,10 @@ fn sorted(set: &'static str, cell: &'static std::sync::OnceLock<Vec<char>>) -> &
     })
 }
 
-/// Letters, digits and ideographs are in none of the sets: the common case,
+/// Spaces, letters, digits and ideographs are in none of the sets: the common case,
 /// answered before any lookup.
 fn never_listed(c: char) -> bool {
-    c.is_ascii_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+    c == ' ' || c.is_ascii_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
 
 /// Whether `c` may not start a line at the 標準 (`strict == false`) or
@@ -62,7 +62,9 @@ pub fn forbids_line_start(c: char, strict: bool) -> bool {
 /// Whether `c` may not end a line.
 pub fn forbids_line_end(c: char) -> bool {
     static SET: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    !never_listed(c) && sorted(NO_LINE_END, &SET).binary_search(&c).is_ok()
+    // Nor are kana listed here.
+    let common = never_listed(c) || ('\u{3041}'..='\u{30FA}').contains(&c);
+    !common && sorted(NO_LINE_END, &SET).binary_search(&c).is_ok()
 }
 
 /// JIS X 4051's inseparable characters (分離禁止文字, cl-08): dashes,
@@ -74,6 +76,18 @@ pub fn is_inseparable(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_answers_agree_with_the_sets() {
+        for c in '\0'..=char::MAX {
+            assert_eq!(forbids_line_end(c), NO_LINE_END.contains(c), "{c:?}");
+            assert_eq!(
+                forbids_line_start(c, true),
+                STRICT_NO_LINE_START.contains(c),
+                "{c:?}"
+            );
+        }
+    }
 
     #[test]
     fn strict_is_standard_plus_the_small_kana() {

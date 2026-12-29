@@ -10,7 +10,7 @@
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
-    functions::Function,
+    functions::{lookup_and_reference::array_node_to_calc_result, Function},
     model::Model,
 };
 
@@ -57,9 +57,9 @@ fn contains_nested_aggregate(node: &Node) -> bool {
             kind: Function::Subtotal | Function::Aggregate,
             ..
         } => true,
-        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
-            args.iter().any(contains_nested_aggregate)
-        }
+        Node::ReferenceUnion(args)
+        | Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. } => args.iter().any(contains_nested_aggregate),
         Node::LambdaCallKind { lambda, args } => {
             contains_nested_aggregate(lambda) || args.iter().any(contains_nested_aggregate)
         }
@@ -130,36 +130,45 @@ impl<'a> Model<'a> {
     ) -> Result<Gathered, CalcResult> {
         let mut gathered = Gathered::default();
         for arg in args {
-            match self.evaluate_node_with_reference(arg, cell) {
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            "Ranges are in different sheets".to_string(),
-                        ));
-                    }
-                    for row in left.row..=right.row {
-                        if skip.hidden
-                            && self.is_row_hidden(left.sheet, row).map_err(|message| {
-                                CalcResult::new_error(Error::ERROR, cell, message)
-                            })?
-                        {
-                            continue;
+            let value = match self
+                .evaluate_node_with_reference(arg, cell)
+                .into_reference_areas()
+            {
+                Ok(areas) => {
+                    for crate::calc_result::Range { left, right } in areas {
+                        if left.sheet != right.sheet {
+                            return Err(CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Ranges are in different sheets".to_string(),
+                            ));
                         }
-                        for column in left.column..=right.column {
-                            if skip.nested && self.cell_is_aggregate(left.sheet, row, column) {
+                        for row in left.row..=right.row {
+                            if skip.hidden
+                                && self.is_row_hidden(left.sheet, row).map_err(|message| {
+                                    CalcResult::new_error(Error::ERROR, cell, message)
+                                })?
+                            {
                                 continue;
                             }
-                            let value = self.evaluate_cell(CellReferenceIndex {
-                                sheet: left.sheet,
-                                row,
-                                column,
-                            });
-                            Self::aggregate_take(value, function, skip, &mut gathered)?;
+                            for column in left.column..=right.column {
+                                if skip.nested && self.cell_is_aggregate(left.sheet, row, column) {
+                                    continue;
+                                }
+                                let value = self.evaluate_cell(CellReferenceIndex {
+                                    sheet: left.sheet,
+                                    row,
+                                    column,
+                                });
+                                Self::aggregate_take(value, function, skip, &mut gathered)?;
+                            }
                         }
                     }
+                    continue;
                 }
+                Err(value) => value,
+            };
+            match value {
                 error @ CalcResult::Error { .. } if function <= 13 => return Err(error),
                 _ if function <= 13 => {
                     return Err(CalcResult::new_error(
@@ -205,11 +214,11 @@ impl<'a> Model<'a> {
         if args.len() < 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let function = match self.get_number(&args[0], cell) {
+        let function = match self.get_formatted_argument_number(&args[0], cell) {
             Ok(value) => value.trunc() as i32,
             Err(error) => return error,
         };
-        let Some(skip) = (match self.get_number(&args[1], cell) {
+        let Some(skip) = (match self.get_formatted_argument_number(&args[1], cell) {
             Ok(value) if value < 0.0 => None,
             Ok(value) => Skip::of(value.trunc() as i32),
             Err(error) => return error,
@@ -225,7 +234,27 @@ impl<'a> Model<'a> {
             if args.len() != 4 {
                 return CalcResult::new_args_number_error(cell);
             }
-            let k = match self.get_number(&args[3], cell) {
+            let invalid_rank = || {
+                CalcResult::new_error(Error::VALUE, cell, "Invalid AGGREGATE rank operand".into())
+            };
+            let rank = match self.evaluate_node_with_reference(&args[3], cell) {
+                CalcResult::Range { left, right } if left == right => {
+                    let value = self.evaluate_cell(left);
+                    if value.is_error() {
+                        return invalid_rank();
+                    }
+                    value
+                }
+                CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => return invalid_rank(),
+                CalcResult::Array(rows) => {
+                    let Some(value) = rows.first().and_then(|row| row.first()) else {
+                        return invalid_rank();
+                    };
+                    array_node_to_calc_result(value, cell)
+                }
+                value => value,
+            };
+            let k = match self.cast_to_formatted_argument_number(&rank, cell) {
                 Ok(k) => k,
                 Err(error) => return error,
             };

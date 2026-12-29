@@ -18,6 +18,7 @@ type BatchCall = (String, Vec<f64>, Vec<u16>, usize);
 pub(crate) struct BatchPainter {
     pub(crate) inner: RecordingPainter,
     pub(crate) mode: Cell<BatchMode>,
+    minimum: usize,
     pub(crate) calls: RefCell<Vec<BatchCall>>,
 }
 
@@ -26,6 +27,7 @@ impl BatchPainter {
         Self {
             inner: RecordingPainter::new(),
             mode: Cell::new(BatchMode::Accept),
+            minimum: 0,
             calls: RefCell::new(Vec::new()),
         }
     }
@@ -265,6 +267,10 @@ impl Painter for BatchPainter {
         self.inner.use_fill_style_for_stroke()
     }
 
+    fn min_glyph_run_batch_len(&self) -> usize {
+        self.minimum
+    }
+
     fn try_fill_glyph_run_batch(
         &self,
         text: &str,
@@ -486,6 +492,65 @@ proptest! {
             }
             prop_assert_eq!(drawn_glyphs(&painter.inner), expected.clone(), "step {}", step);
         }
+    }
+}
+
+#[test]
+fn short_batch_fallback_preserves_glyphs_and_honors_the_painters_minimum() {
+    use jade_painter::capture::RoutedPainter;
+
+    let text = "A税BC";
+    let fonts = [
+        Rc::<str>::from("12pt Calibri"),
+        Rc::from("11pt 'Noto Sans JP'"),
+    ];
+
+    for multi_font in [false, true] {
+        let glyphs: Vec<_> = text
+            .char_indices()
+            .enumerate()
+            .map(|(index, (start, ch))| GlyphRunStep {
+                text_start: start as u32,
+                text_end: (start + ch.len_utf8()) as u32,
+                font_index: u16::from(multi_font && index % 2 != 0),
+                x_offset: index as f64 * 7.5,
+            })
+            .collect();
+
+        let draw = |painter: &RoutedPainter<BatchPainter>, glyphs: &[GlyphRunStep]| {
+            draw_text_run_glyphs(
+                painter,
+                text,
+                10.0,
+                20.0,
+                &TextStyle::default(),
+                &fonts,
+                glyphs,
+                &mut FontStateTracker::new(),
+            )
+            .unwrap();
+        };
+        let unrestricted = RoutedPainter::direct(BatchPainter::new());
+        let mut restricted = BatchPainter::new();
+        restricted.minimum = 4;
+        let restricted = RoutedPainter::direct(restricted);
+
+        draw(&unrestricted, &glyphs[..2]);
+        draw(&restricted, &glyphs[..2]);
+        assert_eq!(unrestricted.inner().calls.borrow().len(), 1);
+        assert!(restricted.inner().calls.borrow().is_empty());
+        assert_eq!(
+            drawn_glyphs(&restricted.inner().inner),
+            drawn_glyphs(&unrestricted.inner().inner)
+        );
+
+        draw(&unrestricted, &glyphs);
+        draw(&restricted, &glyphs);
+        assert_eq!(restricted.inner().calls.borrow().len(), 1);
+        assert_eq!(
+            drawn_glyphs(&restricted.inner().inner),
+            drawn_glyphs(&unrestricted.inner().inner)
+        );
     }
 }
 

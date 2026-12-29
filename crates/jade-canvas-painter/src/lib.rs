@@ -408,6 +408,12 @@ impl<C: Borrow<CanvasRenderingContext2d>, I: CanvasImages> Painter for Canvas2dP
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    fn min_glyph_run_batch_len(&self) -> usize {
+        text_batch::MIN_GLYPH_RUN_BATCH_LEN
+    }
+
     fn try_fill_glyph_run_batch(
         &self,
         text: &str,
@@ -425,23 +431,6 @@ impl<C: Borrow<CanvasRenderingContext2d>, I: CanvasImages> Painter for Canvas2dP
         fonts: &[Rc<str>],
         y: f64,
     ) -> Result<bool, Self::Error> {
-        if fonts
-            .iter()
-            .any(|font| jade_painter::font_features::has_features(font))
-        {
-            let plain: Vec<Rc<str>> = fonts
-                .iter()
-                .map(|font| Rc::from(jade_painter::font_features::strip(font).as_ref()))
-                .collect();
-            return fill_bmp_glyph_run_batch(
-                self.ctx(),
-                text,
-                x_positions,
-                font_indexes,
-                &plain,
-                y,
-            );
-        }
         fill_bmp_glyph_run_batch(self.ctx(), text, x_positions, font_indexes, fonts, y)
     }
 }

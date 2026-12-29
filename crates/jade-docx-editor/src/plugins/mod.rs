@@ -77,6 +77,7 @@ pub struct DecorationCache {
     /// [`clear`](Self::clear).
     paragraph_indexes_by_text: HashMap<String, Vec<usize>>,
     registry_version: u64,
+    paint_version: u64,
 }
 
 struct CachedDecorations {
@@ -93,6 +94,10 @@ impl DecorationCache {
         self.registry_version
     }
 
+    pub(crate) fn paint_version(&self) -> u64 {
+        self.paint_version
+    }
+
     /// Invalidates every cached entry by bumping the version counter. The
     /// old entries are left in the map (they will be overwritten on next
     /// `put` for the same key, or evicted on explicit `clear`). Done this
@@ -100,6 +105,7 @@ impl DecorationCache {
     /// plugins are tweaked and most paragraph texts are still the same.
     pub fn bump_version(&mut self) {
         self.registry_version = self.registry_version.wrapping_add(1);
+        self.paint_version = self.paint_version.wrapping_add(1);
     }
 
     pub fn get(&self, text: &str) -> Option<&[DecoratedRange]> {
@@ -127,10 +133,14 @@ impl DecorationCache {
         };
         self.entries
             .insert(text, CachedDecorations { version, ranges });
+        if is_change {
+            self.paint_version = self.paint_version.wrapping_add(1);
+        }
         is_change
     }
 
     pub fn clear(&mut self) {
+        self.paint_version = self.paint_version.wrapping_add(1);
         self.entries.clear();
         self.paragraph_indexes_by_text.clear();
     }

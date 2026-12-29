@@ -46,6 +46,7 @@ pub mod model;
 pub mod object_protection;
 pub mod phonetic;
 pub mod pivot;
+mod plain_grid;
 pub mod process_content;
 pub mod protected_ranges;
 pub mod rich_text;
@@ -81,6 +82,7 @@ pub use model::{
     TableColumn, TableStyleDefinition, TableStyleElement, VerticalAlignment, Workbook, EMU_PER_PX,
 };
 pub use sheet::{translate_formula, transpose_formula};
+pub use styles::read_changed_styles;
 pub use workbook_part::{SheetEntry, WorkbookPart};
 
 /// The relationship type of the package's main part, whose last segment is all

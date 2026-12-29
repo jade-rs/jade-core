@@ -1,5 +1,5 @@
 use super::{
-    stringify::{stringify_reference, three_d_qualifier, DisplaceData},
+    stringify::{stringify_defined_name, stringify_reference, three_d_qualifier, DisplaceData},
     ArrayNode, Node, Reference,
 };
 use crate::{
@@ -396,6 +396,18 @@ fn to_string_moved(
                 to_string_moved(range, &unmoved, locale, language)
             )
         }
+        ReferenceUnion(areas) => format!(
+            "({})",
+            areas
+                .iter()
+                .map(|area| to_string_moved(area, move_context, locale, language))
+                .collect::<Vec<_>>()
+                .join(if locale.numbers.symbols.decimal == "." {
+                    ","
+                } else {
+                    ";"
+                })
+        ),
         OpRangeKind { left, right } => format!(
             "{}:{}",
             to_string_moved(left, move_context, locale, language),
@@ -512,7 +524,7 @@ fn to_string_moved(
             // Enclose the whole matrix in braces
             format!("{{{matrix_string}}}")
         }
-        DefinedNameKind((name, ..)) => name.to_string(),
+        DefinedNameKind((name, ..), qualifier) => stringify_defined_name(name, qualifier.as_ref()),
         TableNameKind(name) => name.to_string(),
         NamedVariableKind { name, id: _ } => name.to_string(),
         CompareKind { kind, left, right } => format!(
@@ -522,6 +534,10 @@ fn to_string_moved(
             to_string_moved(right, move_context, locale, language),
         ),
         UnaryKind { kind, right } => match kind {
+            OpUnary::Plus => format!(
+                "+({})",
+                to_string_moved(right, move_context, locale, language)
+            ),
             OpUnary::Minus => format!(
                 "-{}",
                 to_string_moved(right, move_context, locale, language)

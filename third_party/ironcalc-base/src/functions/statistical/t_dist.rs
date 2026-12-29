@@ -3,6 +3,7 @@ use statrs::function::beta::inv_beta_reg;
 use statrs::function::gamma::{gamma_lr, gamma_ur};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::beta::invert_beta_tail;
 use crate::functions::statistical::fisher::beta_tail;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
@@ -41,6 +42,26 @@ pub(super) fn student_large_df_density(x: f64, df: f64) -> Option<f64> {
     let leading = ((square - 2.0) * square - 1.0) / 4.0;
     let next = ((((3.0 * square - 28.0) * square + 30.0) * square + 12.0) * square + 3.0) / 96.0;
     Some(density * (1.0 + (leading + next / df) / df))
+}
+
+/// Student density near the normal limit, for degrees of freedom at least 10^10.
+fn student_extreme_df_density(x: f64, df: f64) -> f64 {
+    let square = x * x;
+    if !square.is_finite() {
+        return f64::NAN;
+    }
+    // At this scale the density past |x| = 40 is too small to represent.
+    if square >= 1600.0 {
+        return 0.0;
+    }
+
+    // Expand the log-density relative to the normal density through 1/df².
+    // Keeping the correction separate avoids cancellation in the log-gamma
+    // ratio and preserves the contribution of x even at enormous df.
+    let leading = ((square - 2.0) * square - 1.0) / 4.0;
+    let next = square * square * (0.25 - square / 6.0);
+    let normal_density = (-0.5 * square).exp() / std::f64::consts::TAU.sqrt();
+    normal_density * ((leading + next / df) / df).exp()
 }
 
 /// Probability outside [-x, x] for x >= 0.
@@ -91,12 +112,38 @@ fn student_two_tail_quantile(probability: f64, df: f64) -> f64 {
     }
 
     if probability <= 0.5 {
-        let ratio = inv_beta_reg(df / 2.0, 0.5, probability);
+        let shape = df / 2.0;
+        // The inverse beta approximation squares the probability before
+        // taking its logarithm. Solve the tail directly when that underflows.
+        let ratio = if probability * probability < f64::MIN_POSITIVE {
+            invert_beta_tail(probability, 1.0, |x| beta_tail(shape, 0.5, x))
+        } else {
+            inv_beta_reg(shape, 0.5, probability)
+        };
         (df * (1.0 - ratio) / ratio).sqrt()
     } else {
         let ratio = inv_beta_reg(0.5, df / 2.0, 1.0 - probability);
         (df * ratio / (1.0 - ratio)).sqrt()
     }
+}
+
+fn student_inverse_result(
+    probability: f64,
+    checked_probability: f64,
+    df: f64,
+    sign: f64,
+    cell: CellReferenceIndex,
+) -> CalcResult {
+    if checked_probability < f64::MIN_POSITIVE {
+        let error = if df == 1.0 { Error::DIV } else { Error::NUM };
+        return CalcResult::new_error(error, cell, "Student t tail probability underflows".into());
+    }
+
+    let result = sign * student_two_tail_quantile(probability, df);
+    if !result.is_finite() {
+        return CalcResult::new_error(Error::NUM, cell, "Invalid Student t quantile".into());
+    }
+    CalcResult::Number(result)
 }
 
 fn mean(xs: &[f64]) -> f64 {
@@ -143,12 +190,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number(&args[1], cell) {
+        let df = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -158,11 +205,18 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
+        if df == 0.0 && !cumulative {
+            return CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "T.DIST density has zero degrees of freedom".into(),
+            );
+        }
+        if !df.is_finite() || df < 1.0 || (cumulative && df > MAX_T_DEGREES_OF_FREEDOM) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: "deg_freedom must be in [1, 10^10] in T.DIST".to_string(),
+                message: "Invalid degrees of freedom in T.DIST".to_string(),
             };
         }
 
@@ -184,6 +238,8 @@ impl<'a> Model<'a> {
             } else {
                 1.0 - tail
             }
+        } else if df >= MAX_T_DEGREES_OF_FREEDOM {
+            student_extreme_df_density(x, df)
         } else {
             student_large_df_density(x, df).unwrap_or_else(|| dist.pdf(x))
         };
@@ -205,12 +261,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number(&args[1], cell) {
+        let df = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -250,12 +306,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number(&args[1], cell) {
+        let df = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -288,17 +344,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number(&args[1], cell) {
+        let df = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
-        if p <= 0.0 || !(0.0..1.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
+        if !(0.0..1.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -306,21 +362,16 @@ impl<'a> Model<'a> {
             };
         }
 
-        let x = if p < 0.5 {
-            -student_two_tail_quantile(2.0 * p, df)
+        let probability = 2.0 * p.min(1.0 - p);
+        // For one degree of freedom, Excel inverts the Cauchy tail using
+        // the scaled angle and checks that angle for underflow.
+        let checked_probability = if df == 1.0 {
+            probability * std::f64::consts::FRAC_PI_2
         } else {
-            student_two_tail_quantile(2.0 * (1.0 - p), df)
+            probability
         };
-
-        if !x.is_finite() {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Invalid result for T.INV".to_string(),
-            };
-        }
-
-        CalcResult::Number(x)
+        let sign = if p < 0.5 { -1.0 } else { 1.0 };
+        student_inverse_result(probability, checked_probability, df, sign, cell)
     }
 
     // T.INV.2T(probability, deg_freedom)
@@ -329,18 +380,17 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df = match self.get_number(&args[1], cell) {
+        let df = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
-        if p <= 0.0 || !(0.0..=1.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df)
-        {
+        if !(0.0..2.0).contains(&p) || !(1.0..=MAX_T_DEGREES_OF_FREEDOM).contains(&df) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -348,17 +398,9 @@ impl<'a> Model<'a> {
             };
         }
 
-        let x = student_two_tail_quantile(p, df);
-
-        if !x.is_finite() {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Invalid result for T.INV.2T".to_string(),
-            };
-        }
-
-        CalcResult::Number(x)
+        // The two-tailed worksheet function checks the probability in one tail.
+        let (probability, sign) = if p > 1.0 { (2.0 - p, -1.0) } else { (p, 1.0) };
+        student_inverse_result(probability, probability * 0.5, df, sign, cell)
     }
 
     // T.TEST(array1, array2, tails, type)
@@ -415,7 +457,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let tails = match self.get_number(&args[2], cell) {
+        let tails = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => {
                 let tf = f.trunc();
                 if tf == 1.0 {
@@ -432,7 +474,7 @@ impl<'a> Model<'a> {
             }
             Err(e) => return e,
         };
-        let test_type = match self.get_number(&args[3], cell) {
+        let test_type = match self.get_localized_argument_number(&args[3], cell) {
             Ok(f) => {
                 let tf = f.trunc();
                 match tf {
@@ -648,14 +690,14 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
         if x < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "TDIST: x must be >= 0".to_string());
         }
-        let tails = match self.get_number(&args[2], cell) {
+        let tails = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.trunc() as i64,
             Err(e) => return e,
         };

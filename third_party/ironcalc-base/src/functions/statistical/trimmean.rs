@@ -15,7 +15,7 @@ impl<'a> Model<'a> {
         if data.is_error() {
             return data;
         }
-        let percent = match self.get_number(&args[1], cell) {
+        let percent = match self.get_formatted_argument_number(&args[1], cell) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -25,11 +25,17 @@ impl<'a> Model<'a> {
             CalcResult::Array(array) => self.values_from_array(array).map_err(|error| {
                 CalcResult::new_error(error, cell, "Invalid TRIMMEAN data".to_string())
             }),
+            CalcResult::String(text) => self
+                .formatted_scalar_number(&text)
+                .map(|number| vec![Some(number)])
+                .ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Invalid TRIMMEAN data".into())
+                }),
             scalar => self
                 .cast_to_number(scalar, cell)
                 .map(|value| vec![Some(value)]),
         };
-        let mut values: Vec<_> = match values {
+        let values: Vec<_> = match values {
             Ok(values) => values.into_iter().flatten().collect(),
             Err(error) => return error,
         };
@@ -50,19 +56,26 @@ impl<'a> Model<'a> {
         // Number of values to remove from each end (floored)
         let trim = (n as f64 * percent / 2.0).floor() as usize;
 
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        let trimmed = &values[trim..n - trim];
-
-        if trimmed.is_empty() {
-            return CalcResult::new_error(
-                Error::NUM,
-                cell,
-                "TRIMMEAN: all values trimmed".to_string(),
-            );
+        if trim == 0 {
+            return CalcResult::Number(values.into_iter().sum::<f64>() / n as f64);
         }
 
-        let mean = trimmed.iter().sum::<f64>() / trimmed.len() as f64;
-        CalcResult::Number(mean)
+        let mut ranked = values.clone();
+        ranked.sort_unstable_by(f64::total_cmp);
+        let end = n - trim;
+        let lower = ranked[trim];
+        let upper = ranked[end - 1];
+        let duplicate_lows = trim - ranked.partition_point(|&value| value < lower);
+        let duplicate_highs = ranked.partition_point(|&value| value <= upper) - end;
+
+        // Excel sums the inclusive interval in input order, then removes excess
+        // boundary ties one value at a time, starting at the lower boundary.
+        let sum = values
+            .into_iter()
+            .filter(|value| (lower..=upper).contains(value))
+            .chain(std::iter::repeat_n(-lower, duplicate_lows))
+            .chain(std::iter::repeat_n(-upper, duplicate_highs))
+            .sum::<f64>();
+        CalcResult::Number(sum / (end - trim) as f64)
     }
 }

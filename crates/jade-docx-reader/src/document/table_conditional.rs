@@ -81,6 +81,41 @@ impl TableStyleCondition {
     }
 }
 
+/// Character formatting of a table style beyond its fonts, sizes, weight,
+/// slant and colour: `w:caps`, `w:smallCaps`, `w:strike` and `w:spacing`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TableStyleTextFormat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_caps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    /// In points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_spacing: Option<f32>,
+}
+
+impl TableStyleTextFormat {
+    pub fn is_empty(&self) -> bool {
+        self.caps.is_none()
+            && self.small_caps.is_none()
+            && self.strike.is_none()
+            && self.char_spacing.is_none()
+    }
+
+    /// `self` over `below`, property by property.
+    pub fn or(self, below: Self) -> Self {
+        Self {
+            caps: self.caps.or(below.caps),
+            small_caps: self.small_caps.or(below.small_caps),
+            strike: self.strike.or(below.strike),
+            char_spacing: self.char_spacing.or(below.char_spacing),
+        }
+    }
+}
+
 /// The display properties one `w:tblStylePr` contributes to a cell.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +131,8 @@ pub struct TableStyleConditionalFormat {
     /// `w:rPr/w:i`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "TableStyleTextFormat::is_empty")]
+    pub text: TableStyleTextFormat,
     /// `w:rPr/w:sz`, in points.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
@@ -157,6 +194,7 @@ impl TableStyleConditionalFormat {
             && self.fill.is_none()
             && self.bold.is_none()
             && self.italic.is_none()
+            && self.text.is_empty()
             && self.font_size.is_none()
             && self.font_size_complex.is_none()
             && self.color.is_none()
@@ -193,6 +231,7 @@ impl TableStyleConditionalFormat {
             fill: child.fill.or(parent.fill),
             bold: child.bold.or(parent.bold),
             italic: child.italic.or(parent.italic),
+            text: child.text.or(parent.text),
             color: child.color.or(parent.color),
             paragraph_alignment: child.paragraph_alignment.or(parent.paragraph_alignment),
             paragraph_spacing: inherit_paragraph_spacing(
@@ -571,6 +610,7 @@ pub struct TableStyleCellFormat {
     pub fill: Option<String>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub text: TableStyleTextFormat,
     pub color: Option<String>,
     pub paragraph_alignment: Option<String>,
     pub paragraph_text_alignment: Option<String>,
@@ -612,6 +652,7 @@ impl TableStyleCellFormat {
             if let Some(italic) = format.italic {
                 resolved.italic = Some(italic);
             }
+            resolved.text = format.text.or(resolved.text);
             resolved.font_size = format.font_size.or(resolved.font_size);
             resolved.font_size_complex = format.font_size_complex.or(resolved.font_size_complex);
             if let Some(color) = &format.color {

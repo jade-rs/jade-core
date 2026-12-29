@@ -142,7 +142,11 @@ fn beta_symmetric_lower(distribution: &Beta, x: f64) -> f64 {
     base * sum
 }
 
-fn invert_beta_tail(probability: f64, limit: f64, cumulative: impl Fn(f64) -> f64) -> f64 {
+pub(super) fn invert_beta_tail(
+    probability: f64,
+    limit: f64,
+    cumulative: impl Fn(f64) -> f64,
+) -> f64 {
     let mut low = 0_u64;
     let mut high = limit.to_bits();
     while high - low > 1 {
@@ -187,6 +191,27 @@ fn skew_beta_quantile(probability: f64, a: f64, b: f64) -> Option<f64> {
     }
 }
 
+fn beta_small_shape_quantile(small: f64, large: f64, negative_log_survival: f64) -> f64 {
+    let lower_limit = 0.5 / large;
+    let probability = -(-negative_log_survival).exp_m1();
+    if probability <= beta_tail(small, large, lower_limit) {
+        return invert_beta_tail(probability, lower_limit, |x| beta_tail(small, large, x));
+    }
+
+    // A small integral shape gives a short survival sum. Invert its logarithm
+    // to avoid cancellation from nearby log-gamma values.
+    let upper_limit = (negative_log_survival + 64.0) / large;
+    invert_beta_tail(negative_log_survival, upper_limit, |x| {
+        let linear = large * x;
+        let rest = if small == 3.0 {
+            0.5 * linear * (linear + x) + linear
+        } else {
+            linear
+        };
+        -large * (-x).ln_1p() - rest.ln_1p()
+    })
+}
+
 fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
     let a = distribution.shape_a();
     let b = distribution.shape_b();
@@ -225,6 +250,10 @@ fn beta_quantile(distribution: &Beta, probability: f64) -> f64 {
         return 1.0 - x;
     }
 
+    if matches!(b, 2.0 | 3.0) && a >= 1024.0 {
+        return 1.0 - beta_small_shape_quantile(b, a, -probability.ln());
+    }
+
     // Keep the search in the stable beta-tail series for small quantiles.
     let limit = 0.01_f64.min(0.5 / b);
     if (2.0..=64.0).contains(&a) && a.fract() == 0.0 && probability <= beta_tail(a, b, limit) {
@@ -243,7 +272,7 @@ impl<'a> Model<'a> {
     ) -> Result<f64, CalcResult> {
         match argument {
             None | Some(Node::EmptyArgKind) => Ok(default),
-            Some(node) => self.get_number(node, cell),
+            Some(node) => self.get_localized_argument_number(node, cell),
         }
     }
 
@@ -254,15 +283,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number(&args[1], cell) {
+        let alpha = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number(&args[2], cell) {
+        let beta_param = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -331,12 +360,19 @@ impl<'a> Model<'a> {
                 "Invalid result for BETA.DIST".to_string(),
             );
         }
-        if x == a || x == b {
+        let width = b - a;
+        if (x == a || x == b) && (cumulative || width.is_finite()) {
             return CalcResult::Number(if cumulative && x == b { 1.0 } else { 0.0 });
+        }
+        if !width.is_finite() {
+            return CalcResult::new_error(
+                Error::DIV,
+                cell,
+                "BETA.DIST interval width exceeds the numeric range".to_string(),
+            );
         }
 
         // Transform to standard Beta(0,1)
-        let width = b - a;
         let t = (x - a) / width;
 
         let dist = match Beta::new(alpha, beta_param) {
@@ -374,15 +410,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number(&args[1], cell) {
+        let alpha = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number(&args[2], cell) {
+        let beta_param = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -404,7 +440,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        if p <= 0.0 || p >= 1.0 {
+        if !(0.0..1.0).contains(&p) || crate::arithmetic::is_zero_for_sign(p) {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -412,11 +448,12 @@ impl<'a> Model<'a> {
             );
         }
 
-        if b <= a {
+        let width = b - a;
+        if b <= a || !width.is_finite() {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
-                "A must be < B in BETA.INV".to_string(),
+                "BETA.INV requires an increasing finite interval".to_string(),
             );
         }
 
@@ -441,7 +478,7 @@ impl<'a> Model<'a> {
         }
 
         // Map back from [0,1] to [A,B]
-        let x = a + t * (b - a);
+        let x = a + t * width;
         CalcResult::Number(x)
     }
 

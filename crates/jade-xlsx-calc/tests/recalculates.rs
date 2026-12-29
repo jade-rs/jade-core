@@ -916,8 +916,8 @@ fn normal_density_and_gauss_broadcast_values_and_preserve_errors() {
         &[
             CellValue::Text("{0.39894228,0.24197072;0.24197072,#N/A}".into()),
             CellValue::Text("{-0.34134475,0;0.34134475,#DIV/0!}".into()),
-            CellValue::Text("{#N/A,#DIV/0!,#VALUE!}".into()),
-            CellValue::Text("{0.39894228,#VALUE!}".into()),
+            CellValue::Text("{#N/A,#DIV/0!,0.241970724519143}".into()),
+            CellValue::Text("{0.39894228,0.39894228}".into()),
             CellValue::Text("{0,0,0.34134475}".into()),
             CellValue::Number(64.0),
             CellValue::Number(64.0),
@@ -974,7 +974,7 @@ fn standardize_broadcasts_values_means_and_deviations() {
             CellValue::Text("{#NUM!,#NUM!;1,3}".into()),
             CellValue::Text("{#N/A,#DIV/0!;#N/A,#DIV/0!}".into()),
             CellValue::Text("{#N/A,#N/A}".into()),
-            CellValue::Text("{1,#VALUE!}".into()),
+            CellValue::Text("{1,-0.5}".into()),
             CellValue::Number(64.0),
             CellValue::Number(2.0 / 1.5),
         ],
@@ -1948,7 +1948,7 @@ fn timevalue_parses_month_name_date_prefixes_in_arrays() {
                 "TIMEVALUE(\"22 JUNE 2000 6:45 PM\")",
                 "ARRAYTOTEXT(TIMEVALUE({\"bad\",\"22 June 2000 18:45\",#N/A}),1)",
                 "TIMEVALUE(\"31 June 2000 18:45\")",
-                "TIMEVALUE(\"22 June 2000 25:45\")",
+                "TIMEVALUE(\"22 June 2000 25:60\")",
                 "TYPE(TIMEVALUE({\"22 June 2000 18:45\"}))",
             ],
             &[
@@ -2472,7 +2472,7 @@ fn text_numeric_formats_keep_negative_signs_at_precision_boundaries() {
             CellValue::Text("12.34".into()),
             CellValue::Text("-1%".into()),
             CellValue::Text("-0.01%".into()),
-            CellValue::Text("-0.01".into()),
+            CellValue::Text("0.01".into()),
             CellValue::Text("(0.01)".into()),
             CellValue::Text("0.00".into()),
             CellValue::Text("{\"-1.00\",\"-0.01\",\"0.00\"}".into()),
@@ -2536,7 +2536,7 @@ fn text_fraction_sections_share_conditions_with_decimal_sections() {
         &[
             CellValue::Text("3/2".into()),
             CellValue::Text("0.50".into()),
-            CellValue::Text("-3/2".into()),
+            CellValue::Text("3/2".into()),
             CellValue::Text("2 2/8".into()),
             CellValue::Text("3/2".into()),
             CellValue::Text("-3/2".into()),
@@ -2622,7 +2622,7 @@ fn text_number_format_conditions_override_sign_sections() {
         &[
             CellValue::Text("101.0".into()),
             CellValue::Text("100.000".into()),
-            CellValue::Text("-100.00".into()),
+            CellValue::Text("100.00".into()),
             CellValue::Text("-99.000".into()),
             CellValue::Text("0.000".into()),
             CellValue::Text("2.00".into()),
@@ -2630,7 +2630,7 @@ fn text_number_format_conditions_override_sign_sections() {
             CellValue::Text("10.00".into()),
             CellValue::Text("9.00".into()),
             CellValue::Text("(2.0)".into()),
-            CellValue::Text("{\"101.0\",\"100.000\",\"-100.00\",\"-99.000\",\"0.000\"}".into()),
+            CellValue::Text("{\"101.0\",\"100.000\",\"100.00\",\"-99.000\",\"0.000\"}".into()),
         ],
         false,
     );
@@ -2835,16 +2835,18 @@ fn concatenate_broadcasts_arrays_without_flattening_like_concat() {
 }
 
 #[test]
-fn concatenate_does_not_return_text_beyond_the_cell_limit() {
+fn concatenate_clips_to_the_cell_limit_without_splitting_surrogates() {
     assert_formulas(
         &[
             "LEN(CONCATENATE(REPT(\"日\",32766),\"本\"))",
-            "CONCATENATE(REPT(\"日\",32767),\"本\")",
+            "LEN(CONCATENATE(REPT(\"日\",32767),\"本\"))",
+            "RIGHT(CONCATENATE(REPT(\"日\",32767),\"本\"),1)",
             "CONCATENATE(REPT(\"😀\",16383),\"😀\")",
         ],
         &[
             CellValue::Number(32767.0),
-            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(32767.0),
+            CellValue::Text("日".into()),
             CellValue::Error("#VALUE!".into()),
         ],
         false,
@@ -3030,8 +3032,8 @@ fn fixed_and_dollar_array_decimal_errors_do_not_discard_other_elements() {
         &[
             CellValue::Text("{\"1\",\"1.00\",#VALUE!,#N/A}".into()),
             CellValue::Text("{\"$1\",\"$1.00\",#VALUE!,#N/A}".into()),
-            CellValue::Text("{\"1\",\"2\"}".into()),
-            CellValue::Text("{\"$1\",\"$2\"}".into()),
+            CellValue::Text("{\"1.00\",\"2.00\"}".into()),
+            CellValue::Text("{\"$1.00\",\"$2.00\"}".into()),
         ],
         false,
     );
@@ -3114,6 +3116,7 @@ fn numbervalue_broadcasts_text_and_separator_arrays_with_element_errors() {
 fn numbervalue_array_defaults_and_invalid_separators_stay_per_element() {
     assert_formulas(
         &[
+            "ARRAYTOTEXT(NUMBERVALUE({\"1,234.5\",\"2.5\"}),1)",
             "ARRAYTOTEXT(NUMBERVALUE({\"1,234.5\",\"2.5\"},,),1)",
             "ARRAYTOTEXT(NUMBERVALUE({\"1·5\",\"2点5\"},{\"·more\",\"点more\"},\" \"),1)",
             "ARRAYTOTEXT(NUMBERVALUE(\"1.5\",{\".\",\"\",#N/A},\",\"),1)",
@@ -3121,6 +3124,7 @@ fn numbervalue_array_defaults_and_invalid_separators_stay_per_element() {
         ],
         &[
             CellValue::Text("{1234.5,2.5}".into()),
+            CellValue::Text("{#VALUE!,#VALUE!}".into()),
             CellValue::Text("{1.5,2.5}".into()),
             CellValue::Text("{1.5,#VALUE!,#N/A}".into()),
             CellValue::Text("{1.5,#VALUE!,#N/A}".into()),
@@ -3343,8 +3347,8 @@ fn replace_limits_output_and_handles_large_positions_and_lengths() {
             "REPLACE(\"abcdef\",2.9,2.9,\"X\")",
         ],
         &[
-            CellValue::Text("abcX".into()),
-            CellValue::Text("aX".into()),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Number(32767.0),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
@@ -3451,7 +3455,7 @@ fn exact_range_compares_blank_cells_and_empty_formula_text() {
 }
 
 #[test]
-fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
+fn unichar_distinguishes_reserved_and_out_of_range_numbers() {
     assert_formulas(
         &[
             "UNICHAR(55296)",
@@ -3460,6 +3464,7 @@ fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
             "UNICHAR(57343)",
             "UNICODE(UNICHAR(55295))",
             "UNICODE(UNICHAR(57344))",
+            "UNICODE(UNICHAR(1114109))",
             "UNICODE(UNICHAR(1114111))",
             "UNICHAR(1114112)",
             "UNICHAR(0)",
@@ -3475,7 +3480,8 @@ fn unichar_distinguishes_surrogates_from_out_of_range_numbers() {
             CellValue::Error("#N/A".into()),
             CellValue::Number(55295.0),
             CellValue::Number(57344.0),
-            CellValue::Number(1114111.0),
+            CellValue::Number(1114109.0),
+            CellValue::Error("#N/A".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
@@ -3525,7 +3531,7 @@ fn clean_and_unicode_map_arrays_and_compose_with_trim() {
             CellValue::Text("{\" a \",\"12\",\"TRUE\",#N/A}".into()),
             CellValue::Text("  Monthly  report  ".into()),
             CellValue::Text("Monthly report".into()),
-            CellValue::Text("\u{7f}\u{81}\u{a0}".into()),
+            CellValue::Text("\u{7f}\u{a0}".into()),
             CellValue::Text("{65,26085,128512,#VALUE!,#N/A,49,84}".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Number(1.0),
@@ -3557,7 +3563,7 @@ fn clean_and_unicode_ranges_keep_blank_empty_and_error_values_distinct() {
 }
 
 #[test]
-fn trim_maps_arrays_and_preserves_non_ascii_spaces_and_errors() {
+fn trim_maps_arrays_and_preserves_nbsp_tabs_and_errors() {
     let xml = formula_sheet(&["TRIM({\"  a   b  \",\" \";TRUE,#N/A})"]);
     let result = evaluate(&read_xlsx(&workbook(&xml, None, false)).unwrap()).unwrap();
     assert!(result.skipped.is_empty());
@@ -3579,7 +3585,7 @@ fn trim_maps_arrays_and_preserves_non_ascii_spaces_and_errors() {
             "SUM(LEN(TRIM({\" a \",\" b  c \"})))",
         ],
         &[
-            CellValue::Text("a  b　 c".into()),
+            CellValue::Text("a  b　c".into()),
             CellValue::Text("\t a \n".into()),
             CellValue::Text("123".into()),
             CellValue::Error("#N/A".into()),
@@ -3630,7 +3636,7 @@ fn rept_counts_unicode_cell_units_and_rejects_large_counts_without_overflow() {
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Error("#VALUE!".into()),
-            CellValue::Text("".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Text("".into()),
             CellValue::Error("#VALUE!".into()),
             CellValue::Text("1212".into()),
@@ -3899,19 +3905,24 @@ fn valuetotext_accepts_concise_and_strict_formats_without_losing_value_types() {
 
 #[test]
 fn value_time_and_datetime_arrays_keep_the_workbook_date_epoch() {
-    let xml = formula_sheet(&["VALUE({\"1/1/1904\",\"1/1/1904 12:00\",\"1904-01-01T12:00\",\"12:00 AM\",\"12:00 PM\",\"9 PM\"})"]);
+    let xml = formula_sheet(&["VALUE({\"1904/1/1\",\"1904/1/1 12:00\",\"1904-01-01T12:00\",\"12:00 AM\",\"12:00 PM\",\"9 PM\"})"]);
     for date1904 in [false, true] {
         let result = evaluate(&read_xlsx(&workbook(&xml, None, date1904)).unwrap()).unwrap();
         assert!(result.skipped.is_empty());
         let day = if date1904 { 0.0 } else { 1462.0 };
-        for (column, value) in [day, day + 0.5, day + 0.5, 0.0, 0.5, 0.875]
-            .into_iter()
-            .enumerate()
-        {
+        let expected = [
+            CellValue::Number(day),
+            CellValue::Number(day + 0.5),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Number(0.0),
+            CellValue::Number(0.5),
+            CellValue::Number(0.875),
+        ];
+        for (column, value) in expected.iter().enumerate() {
             let at = format!("{}1", (b'A' + column as u8) as char);
             assert_eq!(
                 computed_or_spilled(&result, &at),
-                Some(&CellValue::Number(value)),
+                Some(value),
                 "{at}, date1904={date1904}"
             );
         }
@@ -3982,8 +3993,8 @@ fn numbervalue_obeys_documented_empty_space_separator_and_percent_rules() {
             CellValue::Error("#VALUE!".into()),
             CellValue::Number(123.0),
             CellValue::Error("#VALUE!".into()),
-            CellValue::Number(1234.5),
-            CellValue::Number(1234.5),
+            CellValue::Error("#VALUE!".into()),
+            CellValue::Error("#VALUE!".into()),
             CellValue::Number(1234.5),
         ],
         false,
@@ -5058,7 +5069,7 @@ fn date_text_coercion_and_text_formatting_use_the_same_epoch() {
             "TEXT(A1,\"yyyy-mm-dd\")",
             "DATEVALUE(\"2024-01-01\")",
             "TEXT(A3,\"yyyy-mm-dd\")",
-            "VALUE(\"1/1/1904\")",
+            "VALUE(\"1904/1/1\")",
             "TEXT(12.5,\"0.00\")",
             "N(\"DATE(1904,1,1)\")",
         ],

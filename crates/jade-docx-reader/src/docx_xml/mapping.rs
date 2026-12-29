@@ -923,8 +923,6 @@ mod tests {
     use super::*;
     use crate::document::Body;
     use crate::parser::DocumentParser;
-    use std::borrow::Cow;
-    use std::iter::Peekable;
 
     #[test]
     fn complex_result_fragments_share_only_their_own_field_identity() {

@@ -5,7 +5,7 @@
 //! an edit cheap. That sequence is not obvious and is easy to get wrong in ways
 //! that still produce a picture, so it lives here rather than in each caller.
 
-use crate::{FontEnvironment, LoadedFont, SkiaRenderHost};
+use crate::{FontEnvironment, LoadedFont, RasterBuffer, RasterUpdate, SkiaRenderHost};
 use futures::executor::block_on;
 pub use jade_docx_editor::canvas_renderer::CaretAffinity;
 use jade_docx_editor::canvas_renderer::{
@@ -3325,6 +3325,18 @@ impl NativeDocument {
             .read_bgra_premultiplied()
     }
 
+    /// Refresh a retained complete BGRA page and report which rows were copied.
+    pub fn refresh_page_pixels(
+        &self,
+        page_index: usize,
+        buffer: &mut RasterBuffer,
+    ) -> Option<RasterUpdate> {
+        self.pages
+            .borrow()
+            .get(page_index)?
+            .refresh_bgra_premultiplied(buffer)
+    }
+
     pub fn insert_text(
         &mut self,
         paragraph: usize,
@@ -3890,8 +3902,13 @@ impl NativeDocument {
         // Their executor footprint requires a full render, just like history
         // replay; a seek from the caret can retain stale earlier table pixels.
         if self.executor.history_revision() != recorded
-            && self.executor.next_undo_render_footprint()
-                == Some(HistoryRenderFootprint::Structural)
+            && matches!(
+                self.executor.next_undo_render_footprint(),
+                Some(
+                    HistoryRenderFootprint::Structural
+                        | HistoryRenderFootprint::FromParagraph { .. }
+                )
+            )
         {
             return self.repaint_all();
         }

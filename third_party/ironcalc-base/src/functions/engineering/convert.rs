@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::{
     calc_result::CalcResult,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
+    functions::japanese::{era_text_serial, to_halfwidth},
     model::Model,
 };
 
@@ -308,10 +309,22 @@ impl<'a> Model<'a> {
             }
         }
 
-        self.map_scalar_arguments(args, cell, |model, values| {
-            let value = match model.cast_to_number(values[0].clone(), cell) {
-                Ok(f) => f,
-                Err(s) => return s,
+        self.map_scalar_arguments_with_references(args, cell, true, |model, values, _| {
+            let number = match &values[0] {
+                CalcResult::String(text) => {
+                    let text = to_halfwidth(text);
+                    model
+                        .text_position_number(&text)
+                        .or_else(|| era_text_serial(&text, model.locale))
+                        .ok_or_else(|| {
+                            CalcResult::new_error(Error::VALUE, cell, "Expecting number".into())
+                        })
+                }
+                value => model.cast_to_formatted_argument_number_no_bools(value, cell),
+            };
+            let value = match number {
+                Ok(value) => value,
+                Err(error) => return error,
             };
             let from_unit = match model.cast_to_string(values[1].clone(), cell) {
                 Ok(s) => s,

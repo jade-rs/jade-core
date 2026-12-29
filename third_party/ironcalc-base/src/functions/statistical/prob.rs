@@ -91,10 +91,10 @@ impl<'a> Model<'a> {
             let weights = model.evaluate_node_in_context(&args[1], cell);
             let weights = ProbabilityInput::new(weights, model, cell)?;
 
-            let lower = model.get_number(&args[2], cell)?;
+            let lower = model.get_formatted_argument_number(&args[2], cell)?;
             let upper = match args.get(3) {
                 None | Some(Node::EmptyArgKind) => lower,
-                Some(arg) => model.get_number(arg, cell)?,
+                Some(arg) => model.get_formatted_argument_number(arg, cell)?,
             };
             if samples.len() != weights.len() {
                 return Err(CalcResult::new_error(
