@@ -63,8 +63,9 @@ fn underline_and_strike_are_painted_in_the_text_color_even_after_a_dashed_border
         .iter_mut()
         .find(|cell| cell.reference == CellRef::new(0, 0))
         .unwrap();
-    cell.font.underline = true;
-    cell.font.strike = true;
+    let font = std::sync::Arc::make_mut(&mut cell.font);
+    font.underline = true;
+    font.strike = true;
     let rect = cell.rect;
     let painter = RecordingPainter::default();
     render_viewport(&painter, &layout, rect, &RenderOptions::default()).unwrap();

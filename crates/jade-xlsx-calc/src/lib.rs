@@ -854,6 +854,12 @@ fn project_with_epoch<'a>(
         let engine_sheet = index as u32;
         for row in &sheet.rows {
             let engine_row = row.index as i32 + 1;
+            // What an array formula spills is not put in the model, and a row
+            // of nothing else must not be there either.
+            if sheet.array_formulas.is_empty() {
+                let valued = row.cells.iter().filter(|cell| !cell.value.is_empty());
+                let _ = model.reserve_row(engine_sheet, engine_row, valued.count());
+            }
             for cell in &row.cells {
                 let engine_column = cell.reference.column as i32 + 1;
                 // An array formula's output, stored beside its anchor: the
@@ -922,7 +928,7 @@ fn project_with_epoch<'a>(
                     });
                 }
                 let value = held.unwrap_or(&cell.value);
-                set_literal(&mut model, engine_sheet, engine_row, engine_column, value);
+                put_literal(&mut model, engine_sheet, engine_row, engine_column, value);
                 if let Some(formula) = &cell.formula {
                     model.set_source_formula(
                         engine_sheet,
@@ -1115,6 +1121,11 @@ fn seed_formula_value(
 
 fn set_literal(model: &mut Model<'_>, sheet: u32, row: i32, column: i32, value: &CellValue) {
     model.set_source_formula(sheet, row, column, None);
+    put_literal(model, sheet, row, column, value);
+}
+
+/// [`set_literal`] in a cell that has held no formula.
+fn put_literal(model: &mut Model<'_>, sheet: u32, row: i32, column: i32, value: &CellValue) {
     // Projection failures here are deliberate no-ops: an unset cell reads as
     // empty, the conservative meaning for a value the engine cannot hold.
     let _ = match value {

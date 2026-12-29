@@ -297,16 +297,25 @@ pub fn set_calculation_options(
 /// Keep incomplete evaluations visible to the next spreadsheet opening the file.
 pub fn mark_for_recalculation(original: &[u8]) -> Result<Vec<u8>> {
     let mut package = OpcPackage::open_preserving(original)?;
-    let part = workbook_part_name(&package)?;
+    if !mark_package_for_recalculation(&mut package)? {
+        return Ok(original.to_vec());
+    }
+    Ok(package.write()?)
+}
+
+/// [`mark_for_recalculation`] in a package yet to be written. `false` when it
+/// asks for that already.
+fn mark_package_for_recalculation(package: &mut OpcPackage) -> Result<bool> {
+    let part = workbook_part_name(package)?;
     let xml = package
         .part_str(&part)?
         .ok_or_else(|| WriteError::MissingPart(part.clone()))?;
     let updated = request_full_recalculation(&xml);
-    if updated == xml {
-        return Ok(original.to_vec());
+    let changed = updated != xml;
+    if changed {
+        package.replace(&part, updated.into_bytes());
     }
-    package.replace(&part, updated.into_bytes());
-    Ok(package.write()?)
+    Ok(changed)
 }
 
 /// What to put in a cell.

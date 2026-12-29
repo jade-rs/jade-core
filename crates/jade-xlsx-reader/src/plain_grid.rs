@@ -38,6 +38,7 @@ pub(crate) struct Offsets {
 pub(crate) enum Take {
     Text,
     Offsets,
+    Nothing,
 }
 
 const OPEN: &str = "<sheetData>";
@@ -71,6 +72,14 @@ pub(crate) fn split(xml: &str, take: Take) -> Option<PlainGrid> {
         range: start..end,
         offsets: scan.offsets,
     })
+}
+
+/// The sheet with its rows taken out, still to be interpreted, and the rows;
+/// `None` when they cannot be told apart by their tags alone.
+pub(crate) fn apart(xml: &str) -> Option<(String, &str)> {
+    let rows = bounds(xml)?;
+    let (head, tail) = (&xml[..rows.start], &xml[rows.end..]);
+    (!head.contains("ProcessContent")).then(|| ([head, tail].concat(), &xml[rows]))
 }
 
 /// Where the content of a sheet's only `<sheetData>` is, or what is between
@@ -158,7 +167,7 @@ pub struct GridSpans {
     pub range: std::ops::Range<usize>,
 }
 
-struct Scan<'a> {
+pub(crate) struct Scan<'a> {
     text: &'a str,
     at: usize,
     rows: String,
@@ -170,14 +179,31 @@ struct Scan<'a> {
     offsets: Offsets,
 }
 
-struct Tag<'a> {
+pub(crate) struct Tag<'a> {
     start: usize,
-    name: &'a str,
-    empty: bool,
-    reference: Option<&'a str>,
+    pub(crate) name: &'a str,
+    pub(crate) empty: bool,
+    pub(crate) reference: Option<&'a str>,
 }
 
 impl<'a> Scan<'a> {
+    /// Over the text of a grid, for what its elements say alone.
+    pub(crate) fn over(text: &'a str) -> Self {
+        Self {
+            text,
+            at: 0,
+            take: Take::Nothing,
+            base: 0,
+            rows: String::new(),
+            copied: 0,
+            offsets: Offsets::default(),
+        }
+    }
+
+    pub(crate) fn at_end(&self) -> bool {
+        self.at == self.text.len()
+    }
+
     /// `None` for anything but rows in order, of cells in order, each holding
     /// plain values.
     fn rows(&mut self) -> Option<()> {
@@ -274,13 +300,26 @@ impl<'a> Scan<'a> {
         self.close(end, noted).then_some(())
     }
 
+    /// The text [`Self::leaf`] goes over.
+    pub(crate) fn leaf_text(&mut self, end: &str) -> Option<&'a str> {
+        let from = self.at;
+        // Values are a few characters: stepping through them beats setting
+        // up a search.
+        let length = self.text.as_bytes()[from..]
+            .iter()
+            .position(|byte| *byte == b'<')?;
+        self.at += length;
+        self.close(end, false)
+            .then(|| &self.text[from..from + length])
+    }
+
     fn note(&mut self, tag: &Tag<'_>) {
         if self.take == Take::Offsets {
             self.offsets.starts.push(tag.start);
         }
     }
 
-    fn close(&mut self, end: &str, noted: bool) -> bool {
+    pub(crate) fn close(&mut self, end: &str, noted: bool) -> bool {
         let found = self.text.as_bytes()[self.at..].starts_with(end.as_bytes());
         if found {
             if noted && self.take == Take::Offsets {
@@ -292,7 +331,7 @@ impl<'a> Scan<'a> {
     }
 
     /// White space between elements, which no element here keeps.
-    fn skip_space(&mut self) {
+    pub(crate) fn skip_space(&mut self) {
         let from = self.at;
         let bytes = self.text.as_bytes();
         while matches!(bytes.get(self.at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
@@ -313,6 +352,14 @@ impl<'a> Scan<'a> {
     /// An opening tag whose attributes can be copied as they are. Attributes
     /// of other namespaces are left out, as interpreting the tag would.
     fn open(&mut self) -> Option<Tag<'a>> {
+        self.open_with(|_, _| {})
+    }
+
+    /// [`Self::open`], giving `attribute` each attribute that is not left out.
+    pub(crate) fn open_with(
+        &mut self,
+        mut attribute: impl FnMut(&'a str, &'a str),
+    ) -> Option<Tag<'a>> {
         let text = self.text;
         let bytes = text.as_bytes();
         if bytes.get(self.at) != Some(&b'<') {
@@ -379,8 +426,11 @@ impl<'a> Scan<'a> {
             if key == "r" {
                 tag.reference = Some(&text[value_from..at]);
             }
+            let value = &text[value_from..at];
             at += 1;
-            if key.contains(':') && key != "xml:space" {
+            if !key.contains(':') {
+                attribute(key, value);
+            } else if key != "xml:space" {
                 self.leave_out(space, at);
             }
         }

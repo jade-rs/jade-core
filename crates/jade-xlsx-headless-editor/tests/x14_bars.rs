@@ -11,12 +11,8 @@ fn bar(book: &HeadlessWorkbook, name: &str) -> jade_xlsx_layout::PlacedDataBar {
         &book.workbook().styles,
         &LayoutOptions::default(),
     );
-    layout
-        .cell(CellRef::parse(name).unwrap())
-        .unwrap()
-        .data_bar
-        .clone()
-        .unwrap()
+    let cell = layout.cell(CellRef::parse(name).unwrap()).unwrap();
+    (**cell.data_bar.as_ref().unwrap()).clone()
 }
 fn export(book: &HeadlessWorkbook, name: &str) {
     if let Ok(dir) = std::env::var("XLSX_SCHEMA_EXPORT_DIR") {

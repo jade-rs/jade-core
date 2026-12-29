@@ -52,21 +52,10 @@ impl Worksheet {
             return Err("Incorrect row or column".to_string());
         }
 
-        match self.sheet_data.get_mut(&row) {
-            Some(column_data) => match column_data.get(&column) {
-                Some(_cell) => {
-                    column_data.insert(column, new_cell);
-                }
-                None => {
-                    column_data.insert(column, new_cell);
-                }
-            },
-            None => {
-                let mut column_data = crate::types::SheetRow::default();
-                column_data.insert(column, new_cell);
-                self.sheet_data.insert(row, column_data);
-            }
-        }
+        self.sheet_data
+            .entry(row)
+            .or_default()
+            .insert(column, new_cell);
         Ok(())
     }
 

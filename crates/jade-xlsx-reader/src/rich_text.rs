@@ -158,15 +158,13 @@ pub fn sheet_runs(
 
 /// Whether an `<r>` element, under any prefix, could be in `xml`.
 fn has_run(xml: &str) -> bool {
-    let named_r = |opening: &str| {
-        xml.match_indices(opening).any(|(at, _)| {
-            matches!(
-                xml.as_bytes().get(at + opening.len()),
-                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
-            )
-        })
-    };
-    named_r("<r") || named_r(":r")
+    // One pass over a sheet that is nearly all `<row`, `<c` and `<v`.
+    let bytes = xml.as_bytes();
+    bytes.windows(3).any(|at| {
+        at[1] == b'r'
+            && matches!(at[0], b'<' | b':')
+            && matches!(at[2], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    })
 }
 
 /// Reads `<r>` runs from the events inside an `<si>` or `<is>`.

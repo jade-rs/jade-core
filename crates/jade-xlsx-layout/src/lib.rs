@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub use cell_index::CellIndex;
@@ -153,15 +154,17 @@ pub struct PlacedCell {
     /// Lines prepared for drawing, including wrapping and width-dependent
     /// numeric representation. `text` retains the complete formatted value.
     pub lines: Vec<String>,
-    pub font: ResolvedFont,
+    /// Shared, as the fill and the border are, by the cells of one format: a
+    /// large sheet has a cell for every few hundred bytes one takes.
+    pub font: Arc<ResolvedFont>,
     pub text_color: Option<Color>,
-    pub fill: Option<ResolvedFill>,
+    pub fill: Option<Arc<ResolvedFill>>,
     #[serde(default)]
-    pub data_bar: Option<PlacedDataBar>,
+    pub data_bar: Option<Box<PlacedDataBar>>,
     /// An icon-set icon drawn at the cell's left edge.
     #[serde(default)]
-    pub icon: Option<PlacedIcon>,
-    pub border: Border,
+    pub icon: Option<Box<PlacedIcon>>,
+    pub border: Arc<Border>,
     /// Alignment with `General` already resolved against the value's type.
     pub alignment: Alignment,
     /// Horizontal inset resolved from the alignment indent, in px. Renderers
@@ -509,13 +512,13 @@ impl SheetLayout {
                     merge: None,
                     text: String::new(),
                     lines: vec![String::new()],
-                    font,
+                    font: font.into(),
                     text_color: style
                         .text_color
                         .or_else(|| axis_style.and_then(|style| style.text_color))
                         .or_else(|| table.as_ref().and_then(|t| t.text_color)),
-                    fill,
-                    border,
+                    fill: fill.map(Arc::new),
+                    border: border.into(),
                     alignment: axis_style.map(|style| style.alignment).unwrap_or_default(),
                     data_bar: None,
                     icon: None,
@@ -1153,6 +1156,7 @@ fn layout_sheet_on_axes(
         Vec::with_capacity(sheet.rows.iter().map(|row| row.cells.len()).sum::<usize>());
     let mut auto_heights = vec![0.0f32; row_count as usize];
     let merges = MergeRows::new(&sheet.merges);
+    let mut formats = SharedFormats::new(styles, &options.default_font);
     for row in &sheet.rows {
         let mut blockers: Vec<(u32, u32)> = row
             .cells
@@ -1196,15 +1200,11 @@ fn layout_sheet_on_axes(
             if merge.is_some_and(|range| range.start != cell.reference) {
                 continue;
             }
-            let format = styles.cell_format(sheet.effective_style_index_in_row(
-                cell.reference,
-                cell.style_index,
-                Some(row),
-            ));
-            let mut font = resolve_font(
-                format.and_then(|format| styles.font(format)),
-                &options.default_font,
-            );
+            let style_index =
+                sheet.effective_style_index_in_row(cell.reference, cell.style_index, Some(row));
+            let format = styles.cell_format(style_index);
+            let shared = formats.of(style_index);
+            let mut font = Arc::clone(&shared.font);
             let table_style = styled_tables
                 .iter()
                 .find_map(|table| table.style_at(cell.reference))
@@ -1215,6 +1215,7 @@ fn layout_sheet_on_axes(
                 });
             if format.is_none_or(|f| f.apply_font != Some(true)) {
                 if let Some(table) = &table_style {
+                    let font = Arc::make_mut(&mut font);
                     font.bold |= table.bold;
                     font.italic |= table.italic;
                     font.underline |= table.underline;
@@ -1225,7 +1226,10 @@ fn layout_sheet_on_axes(
                 conditional.for_cell_with_visual(cell.reference, &cell.value);
             let data_bar = visuals.bar;
             let icon = visuals.icon;
-            conditional_format::apply_font(&conditional_style, &mut font);
+            let restyled = conditional_style != Default::default();
+            if restyled {
+                conditional_format::apply_font(&conditional_style, Arc::make_mut(&mut font));
+            }
             let number_format_code = conditional_style
                 .number_format_code
                 .as_deref()
@@ -1340,6 +1344,7 @@ fn layout_sheet_on_axes(
                 let measured = options.measure.measure(shown, &font);
                 if measured > available {
                     let scale = (available / measured).clamp(0.0, 1.0) as f32;
+                    let font = Arc::make_mut(&mut font);
                     font.size_points = (font.size_points * scale).max(1.0);
                 }
             }
@@ -1446,17 +1451,24 @@ fn layout_sheet_on_axes(
                     .text_color
                     .or_else(|| formatted.color.map(format_color_to_color))
                     .or_else(|| cell_text_color(styles, format, table_style.as_ref())),
-                fill: conditional_format::conditional_fill(&conditional_style).unwrap_or_else(
-                    || {
-                        format
-                            .and_then(|format| styles.fill(format))
-                            .and_then(resolve_fill)
-                            .or_else(|| table_style.as_ref().and_then(|table| table.fill.clone()))
-                    },
-                ),
+                fill: match conditional_format::conditional_fill(&conditional_style) {
+                    Some(fill) => fill.map(Arc::new),
+                    None => shared.fill.clone().or_else(|| {
+                        let table = table_style.as_ref()?;
+                        table.fill.clone().map(Arc::new)
+                    }),
+                },
                 border: {
-                    let mut border = cell_border(styles, format, table_style.as_ref());
-                    conditional_format::apply_border(&conditional_style, &mut border);
+                    let mut border = match &table_style {
+                        Some(table) => Arc::new(cell_border(styles, format, Some(table))),
+                        None => Arc::clone(&shared.border),
+                    };
+                    if restyled {
+                        conditional_format::apply_border(
+                            &conditional_style,
+                            Arc::make_mut(&mut border),
+                        );
+                    }
                     border
                 },
                 alignment,
@@ -1508,21 +1520,23 @@ fn layout_sheet_on_axes(
                     }
                 }
                 conditional_format::apply_font(&conditional_style, &mut font);
-                font
+                font.into()
             },
             text_color: conditional_style
                 .text_color
                 .or_else(|| cell_text_color(styles, format, table_style.as_ref())),
-            fill: conditional_format::conditional_fill(&conditional_style).unwrap_or_else(|| {
-                format
-                    .and_then(|format| styles.fill(format))
-                    .and_then(resolve_fill)
-                    .or_else(|| table_style.as_ref().and_then(|table| table.fill.clone()))
-            }),
+            fill: conditional_format::conditional_fill(&conditional_style)
+                .unwrap_or_else(|| {
+                    format
+                        .and_then(|format| styles.fill(format))
+                        .and_then(resolve_fill)
+                        .or_else(|| table_style.as_ref().and_then(|table| table.fill.clone()))
+                })
+                .map(Arc::new),
             border: {
                 let mut border = cell_border(styles, format, table_style.as_ref());
                 conditional_format::apply_border(&conditional_style, &mut border);
-                border
+                border.into()
             },
             alignment,
             text_inset_px: 0.0,
@@ -1602,7 +1616,7 @@ fn layout_sheet_on_axes(
             merge: cell.merge,
             text: cell.text,
             lines: cell.lines,
-            font: cell.font.clone(),
+            font: Arc::clone(&cell.font),
             text_color: cell.text_color,
             fill: cell.fill,
             border: cell.border,
@@ -1618,7 +1632,7 @@ fn layout_sheet_on_axes(
                     right - origin
                 };
                 let width = (rect.width * bar.fraction).round().min(capacity).max(0.0);
-                PlacedDataBar {
+                Box::new(PlacedDataBar {
                     rect: Rect {
                         x: if bar.reverse { origin - width } else { origin },
                         y: rect.y + inset,
@@ -1639,7 +1653,7 @@ fn layout_sheet_on_axes(
                         },
                         color,
                     }),
-                }
+                })
             }),
             icon: cell.icon.map(|icon| {
                 let size = icon_size_px(&cell.font, rect.height - 2.0);
@@ -1650,7 +1664,7 @@ fn layout_sheet_on_axes(
                     }
                     VerticalAlignment::Bottom => rect.y + rect.height - size - 2.0,
                 };
-                PlacedIcon {
+                Box::new(PlacedIcon {
                     icon_set: icon.icon_set,
                     index: icon.index,
                     rect: Rect {
@@ -1660,7 +1674,7 @@ fn layout_sheet_on_axes(
                         height: size,
                     },
                     show_value: icon.show_value,
-                }
+                })
             }),
             alignment: cell.alignment,
             text_inset_px: cell.text_inset_px,
@@ -1823,6 +1837,132 @@ fn rows_only(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
         ignored_errors: sheet.ignored_errors.clone(),
         protection: sheet.protection,
         outline: sheet.outline.clone(),
+    }
+}
+
+/// Brings `layout`, of sheet `index` of `old`, up to date with `new` by laying
+/// out only the rows that differ — what pasting into a part of a sheet, or
+/// taking that back, leaves to do. `false`, leaving `layout` alone, when
+/// something else differs too, or so many rows that laying the sheet out in
+/// full is as quick; the caller then does.
+pub fn relayout_changes(
+    layout: &mut SheetLayout,
+    old: &jade_xlsx_reader::Workbook,
+    new: &jade_xlsx_reader::Workbook,
+    index: usize,
+    options: &LayoutOptions,
+) -> bool {
+    let (Some(was), Some(is)) = (old.sheets.get(index), new.sheets.get(index)) else {
+        return false;
+    };
+    // The grid's extent is what is used, once that is past the least shown.
+    let same_extent = |old: u32, new: u32, least: u32| old.max(least) == new.max(least);
+    if !same_extent(
+        was.used_row_count(),
+        is.used_row_count(),
+        options.min_row_count,
+    ) || !same_extent(
+        was.used_column_count(),
+        is.used_column_count(),
+        options.min_column_count,
+    ) || old.date_system != new.date_system
+        || old.defined_names != new.defined_names
+        || old.pivots != new.pivots
+        || !styles_keep_their_meaning(&old.styles, &new.styles)
+        || was.comments != is.comments
+        || was.sparkline_groups != is.sparkline_groups
+    {
+        return false;
+    }
+    let Some(mut rows) = differing_rows(was, is, (is.rows.len() / 2).max(16)) else {
+        return false;
+    };
+    differing_keys(&was.rich_text, &is.rich_text, &mut rows);
+    differing_keys(&was.phonetic_readings, &is.phonetic_readings, &mut rows);
+    let none = std::collections::BTreeSet::new();
+    rows_only(was, &none) == rows_only(is, &none)
+        && relayout_rows(layout, new, index, options, &rows)
+}
+
+/// Whether every style index both tables have means the same in each: an edit
+/// adds to the tables and leaves what they held, and Undo takes that away.
+fn styles_keep_their_meaning(old: &StyleTable, new: &StyleTable) -> bool {
+    let StyleTable {
+        fonts,
+        fills,
+        borders,
+        cell_formats,
+        style_formats,
+        normal_style_index,
+        differential_styles,
+        number_formats,
+        theme_colors,
+        table_styles,
+        default_pivot_style,
+    } = old;
+    fn agree<T: PartialEq>(old: &[T], new: &[T]) -> bool {
+        old.iter().zip(new).all(|(old, new)| old == new)
+    }
+    agree(fonts, &new.fonts)
+        && agree(fills, &new.fills)
+        && agree(borders, &new.borders)
+        && agree(cell_formats, &new.cell_formats)
+        && new.style_formats == *style_formats
+        && new.normal_style_index == *normal_style_index
+        && new.differential_styles == *differential_styles
+        && number_formats
+            .iter()
+            .all(|(id, code)| new.number_formats.get(id).is_none_or(|new| new == code))
+        && new.theme_colors == *theme_colors
+        && new.table_styles == *table_styles
+        && new.default_pivot_style == *default_pivot_style
+}
+
+/// The rows whose cells differ; `None` when there are more than `most`, or
+/// when one also has another format of its own, which its blank cells show.
+fn differing_rows(
+    old: &Sheet,
+    new: &Sheet,
+    most: usize,
+) -> Option<std::collections::BTreeSet<u32>> {
+    let format = |row: Option<&jade_xlsx_reader::Row>| {
+        row.filter(|row| row.custom_format)
+            .and_then(|row| row.style_index)
+    };
+    let mut rows = std::collections::BTreeSet::new();
+    let (mut old, mut new) = (old.rows.iter().peekable(), new.rows.iter().peekable());
+    loop {
+        let at = match (old.peek(), new.peek()) {
+            (Some(was), Some(is)) => was.index.min(is.index),
+            (Some(row), None) | (None, Some(row)) => row.index,
+            (None, None) => return Some(rows),
+        };
+        let was = old.next_if(|row| row.index == at);
+        let is = new.next_if(|row| row.index == at);
+        if was != is {
+            rows.insert(at);
+            if rows.len() > most || format(was) != format(is) {
+                return None;
+            }
+        }
+    }
+}
+
+/// Adds the rows of the cells that map to something else in `new`.
+fn differing_keys<T: PartialEq>(
+    old: &BTreeMap<CellRef, T>,
+    new: &BTreeMap<CellRef, T>,
+    rows: &mut std::collections::BTreeSet<u32>,
+) {
+    if old == new {
+        return;
+    }
+    for (one, other) in [(old, new), (new, old)] {
+        rows.extend(
+            one.iter()
+                .filter(|(at, value)| other.get(at) != Some(value))
+                .map(|(at, _)| at.row),
+        );
     }
 }
 
@@ -2218,6 +2358,52 @@ fn overlay_table_border(border: &mut Border, table: &table_style::TableCellStyle
     }
 }
 
+/// What each cell format draws a cell in, worked out once for all its cells.
+struct SharedFormats<'a> {
+    styles: &'a StyleTable,
+    default_font: &'a ResolvedFont,
+    /// By style index; the last is for cells no format is found for.
+    found: Vec<Option<SharedFormat>>,
+}
+
+struct SharedFormat {
+    font: Arc<ResolvedFont>,
+    fill: Option<Arc<ResolvedFill>>,
+    border: Arc<Border>,
+}
+
+impl<'a> SharedFormats<'a> {
+    fn new(styles: &'a StyleTable, default_font: &'a ResolvedFont) -> Self {
+        Self {
+            styles,
+            default_font,
+            found: std::iter::repeat_with(|| None)
+                .take(styles.cell_formats.len() + 1)
+                .collect(),
+        }
+    }
+
+    fn of(&mut self, index: Option<u32>) -> &SharedFormat {
+        let formats = self.found.len() - 1;
+        let at = index.map_or(formats, |index| (index as usize).min(formats));
+        self.found[at].get_or_insert_with(|| {
+            let styles = self.styles;
+            let format = styles.cell_format(index);
+            SharedFormat {
+                font: Arc::new(resolve_font(
+                    format.and_then(|format| styles.font(format)),
+                    self.default_font,
+                )),
+                fill: format
+                    .and_then(|format| styles.fill(format))
+                    .and_then(resolve_fill)
+                    .map(Arc::new),
+                border: Arc::new(cell_border(styles, format, None)),
+            }
+        })
+    }
+}
+
 /// A cell after its style and text are resolved, but before the row axis
 /// exists to place it on.
 struct PreparedCell {
@@ -2226,10 +2412,10 @@ struct PreparedCell {
     text: String,
     lines: Vec<String>,
     runs: Vec<PlacedRun>,
-    font: ResolvedFont,
+    font: Arc<ResolvedFont>,
     text_color: Option<Color>,
-    fill: Option<ResolvedFill>,
-    border: Border,
+    fill: Option<Arc<ResolvedFill>>,
+    border: Arc<Border>,
     alignment: Alignment,
     text_inset_px: f64,
     data_bar: Option<visual_format::ResolvedDataBar>,

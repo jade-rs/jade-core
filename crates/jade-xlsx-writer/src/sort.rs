@@ -429,7 +429,8 @@ pub fn permute(
             .ok_or_else(|| WriteError::MissingPart(part.clone()))?;
         package.replace(&part, relocate_vml(&xml, range, &moved_to)?.into_bytes());
     }
-    crate::mark_for_recalculation(&package.write()?)
+    crate::mark_package_for_recalculation(&mut package)?;
+    Ok(package.write()?)
 }
 /// Each cell of `range` a permutation fills, as `(from, to)`.
 fn moves(
