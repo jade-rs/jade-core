@@ -1,7 +1,10 @@
 //! Permute a rectangular row range while preserving the original cell XML.
 use crate::{
     auto_filter::{children, head_attribute},
-    patch::{apply, attribute, detach_edited_shared_formulas, escape, namespace_prefix, Splice},
+    patch::{
+        apply, attribute, detach_edited_shared_formulas, escape, namespace_prefix, push_head,
+        Splice,
+    },
     shift::{range_text, reference_text},
     CellEdit, NewValue, Result, WriteError,
 };
@@ -464,9 +467,10 @@ fn permuted_in_place(
     if xml.contains("outlineLevel") {
         return Ok(None);
     }
-    let Some(spans) = jade_xlsx_reader::cell_content::plain_cells(xml)? else {
+    let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
         return Ok(None);
     };
+    let spans = grid.cells;
     let mut rows = Vec::<(u32, std::ops::Range<usize>)>::new();
     for (index, span) in spans.iter().enumerate() {
         match rows.last_mut() {
@@ -496,7 +500,23 @@ fn permuted_in_place(
             .and_then(|cell| cell.formula.as_ref())
             .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
         let raw = &xml[spans[source].start..spans[source].end];
-        placed.push((target, relocate_cell(raw, to, style, formula.as_deref())?));
+        let moved = match tag_end(raw).filter(|_| formula.is_none() && !raw.contains("<f")) {
+            Some(head) => {
+                let mut moved = String::with_capacity(raw.len() + 8);
+                push_head(
+                    &mut moved,
+                    &raw[..head],
+                    &mut [
+                        (" r=\"", &reference_text(to)),
+                        (" s=\"", &style.to_string()),
+                    ],
+                );
+                moved.push_str(&raw[head..]);
+                moved
+            }
+            None => relocate_cell(raw, to, style, formula.as_deref())?,
+        };
+        placed.push((target, moved));
     }
     placed.sort_unstable_by_key(|(target, _)| *target);
     let mut written = String::with_capacity(xml.len() + xml.len() / 16);

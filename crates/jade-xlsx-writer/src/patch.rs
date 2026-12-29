@@ -102,7 +102,7 @@ fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>
     {
         return Ok(None);
     }
-    let Some(spans) = jade_xlsx_reader::cell_content::plain_cells(xml)? else {
+    let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
         return Ok(None);
     };
     let key = |at: CellRef| (at.row, at.column);
@@ -113,7 +113,7 @@ fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>
         .collect();
     let mut patched = String::with_capacity(xml.len() + xml.len() / 16);
     let mut copied = 0;
-    let mut spans = spans.iter();
+    let mut spans = grid.cells.iter();
     for (at, style) in styles {
         let Some(cell) = spans
             .find(|span| key(span.at) >= at)
@@ -126,15 +126,36 @@ fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>
         };
         let head = &xml[cell.start..cell.start + length];
         patched.push_str(&xml[copied..cell.start]);
-        patched.push_str(&crate::auto_filter::head_attribute(
-            head,
-            "s",
-            &style.to_string(),
-        )?);
+        push_head(&mut patched, head, &mut [(" s=\"", &style.to_string())]);
         copied = cell.start + head.len();
     }
     patched.push_str(&xml[copied..]);
     Ok(Some(patched))
+}
+
+/// Adds `head`, an opening tag from a grid that needs no interpretation, with
+/// attributes set: each given as the text up to its value (` r="`), which in
+/// such a tag stands nowhere else, and a value that needs no escaping. An
+/// attribute the tag lacks goes at its end.
+pub(crate) fn push_head(out: &mut String, head: &str, updates: &mut [(&str, &str)]) {
+    let close = head.len() - if head.ends_with("/>") { 2 } else { 1 };
+    let place = |key: &str| head.find(key).map_or(close, |at| at + key.len());
+    updates.sort_by_key(|(key, _)| place(key));
+    let mut copied = 0;
+    for (key, value) in updates {
+        let at = place(key);
+        out.push_str(&head[copied..at]);
+        copied = at;
+        if at == close {
+            out.push_str(key);
+            out.push_str(value);
+            out.push('"');
+        } else {
+            out.push_str(value);
+            copied += head[at..].find('"').unwrap_or(0);
+        }
+    }
+    out.push_str(&head[copied..]);
 }
 
 /// [`patch_sheet_known`] once the edits are known to be writable.

@@ -99,6 +99,13 @@ pub struct WithoutRows {
 }
 
 impl WithoutRows {
+    /// The sheet with other rows, after work that left the place where they
+    /// stood in `text`.
+    pub fn with_rows(text: &str, rows: &str) -> Option<String> {
+        let at = text.find(EMPTY)? + OPEN.len();
+        Some([&text[..at], rows, &text[at..]].concat())
+    }
+
     /// `None` when the rows cannot be told from the rest by their tags alone.
     pub fn of(xml: &str) -> Option<Self> {
         let rows = bounds(xml)?;
@@ -132,13 +139,23 @@ impl WithoutRows {
     }
 }
 
-/// One cell of a [`crate::cell_content::plain_cells`] grid: its place, and
+/// One cell of a [`crate::cell_content::plain_spans`] grid: its place, and
 /// where its text is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CellSpan {
     pub at: CellRef,
     pub start: usize,
     pub end: usize,
+}
+
+/// The rows and cells of a [`crate::cell_content::plain_spans`] grid, each in
+/// document order.
+pub struct GridSpans {
+    /// Where each row starts, and its index.
+    pub rows: Vec<(usize, u32)>,
+    pub cells: Vec<CellSpan>,
+    /// Where the rows are, together.
+    pub range: std::ops::Range<usize>,
 }
 
 struct Scan<'a> {
@@ -447,7 +464,10 @@ mod tests {
         assert_eq!(without.opening(head), xml.find(OPEN).unwrap() + OPEN.len());
         assert_eq!(without.closing(head), xml.find(CLOSE).unwrap());
         assert_eq!(without.closing(without.text.len()), xml.len());
-        let cells = crate::cell_content::plain_cells(&xml).unwrap().unwrap();
+        let cells = crate::cell_content::plain_spans(&xml)
+            .unwrap()
+            .unwrap()
+            .cells;
         assert_eq!(
             &xml[cells[0].start..cells[0].end],
             "<c r=\"A1\"><v>1</v></c>"
