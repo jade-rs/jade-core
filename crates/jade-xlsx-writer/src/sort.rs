@@ -280,29 +280,48 @@ fn check_formula_regions(xml: &str, range: CellRange) -> Result<()> {
     }
     Ok(())
 }
-
-/// `order[destination - range.start.row]` contains the original source row.
-/// Row sizes and row defaults stay at their worksheet positions; cell formats
-/// become explicit where necessary so inherited source formatting moves too.
-pub fn permute_rows(
+/// Sorts `range`: its lines along `axis` are put in the given order, and what
+/// `state` says is saved as the way to sort them again — nothing, dropping
+/// what was saved, when `None`. `table` names the table whose rows they are.
+///
+/// `order[destination - first]` is the source line, `first` being where
+/// `range` starts along `axis`. Row sizes and row defaults stay at their
+/// worksheet positions; cell formats become explicit where necessary so
+/// inherited source formatting moves too.
+pub fn sort(
     original: &[u8],
     sheet: &Sheet,
+    table: Option<&str>,
     range: CellRange,
+    axis: Axis,
     order: &[u32],
+    state: Option<&SortState>,
 ) -> Result<Vec<u8>> {
-    permute(original, sheet, range, Axis::Rows, order)
+    let mut package = OpcPackage::open(original)?;
+    permute(&mut package, original, sheet, range, axis, order)?;
+    match state {
+        Some(state) => write_sort_state(&mut package, sheet, table, range, state)?,
+        None => clear_sort_state(&mut package, sheet, table, range)?,
+    }
+    Ok(package.write()?)
 }
 
-/// [`permute_rows`] along either axis: with [`Axis::Columns`],
-/// `order[destination - range.start.column]` is the source column, as a
-/// left-to-right sort moves them.
-pub fn permute(
+/// How a sort by value is saved, for the file to sort the same way again.
+pub struct SortState {
+    /// Each key's column, whether it descends, and the custom list it follows,
+    /// its entries joined by commas.
+    pub keys: Vec<(u32, bool, Option<String>)>,
+    pub case_sensitive: bool,
+}
+
+fn permute(
+    package: &mut OpcPackage,
     original: &[u8],
     sheet: &Sheet,
     range: CellRange,
     axis: Axis,
     order: &[u32],
-) -> Result<Vec<u8>> {
+) -> Result<()> {
     let lines = match axis {
         Axis::Rows => range.start.row..=range.end.row,
         Axis::Columns => range.start.column..=range.end.column,
@@ -351,10 +370,9 @@ pub fn permute(
     }) {
         return Err(error("sorting anchored drawings is not supported yet"));
     }
-    let mut package = OpcPackage::open(original)?;
     let (styles_part, styles) = crate::styles_part(original)?;
     if package.part(&styles_part).is_none() {
-        crate::styles::install_styles_relationship(&mut package, &styles_part)?;
+        crate::styles::install_styles_relationship(package, &styles_part)?;
         package.replace(&styles_part, styles.into_bytes());
     }
     let xml = package
@@ -429,8 +447,8 @@ pub fn permute(
             .ok_or_else(|| WriteError::MissingPart(part.clone()))?;
         package.replace(&part, relocate_vml(&xml, range, &moved_to)?.into_bytes());
     }
-    crate::mark_package_for_recalculation(&mut package)?;
-    Ok(package.write()?)
+    crate::mark_package_for_recalculation(package)?;
+    Ok(())
 }
 /// Each cell of `range` a permutation fills, as `(from, to)`.
 fn moves(
@@ -479,18 +497,25 @@ fn permuted_in_place(
             _ => rows.push((span.at.row, index..index + 1)),
         }
     }
-    let find = |at: CellRef| {
-        let row = rows.binary_search_by_key(&at.row, |(row, _)| *row).ok()?;
-        let cells = rows[row].1.clone();
+    // The cells of the row last asked for are kept: a move of rows asks for a
+    // whole row at a time.
+    let find = |kept: &mut Option<(u32, std::ops::Range<usize>)>, at: CellRef| {
+        if kept.as_ref().is_none_or(|(row, _)| *row != at.row) {
+            let row = rows.binary_search_by_key(&at.row, |(row, _)| *row).ok()?;
+            *kept = Some(rows[row].clone());
+        }
+        let cells = kept.as_ref()?.1.clone();
         spans[cells.clone()]
             .binary_search_by_key(&at.column, |span| span.at.column)
             .ok()
             .map(|index| cells.start + index)
     };
+    let (mut from_row, mut to_row) = (None, None);
     let mut placed = Vec::with_capacity(spans.len());
     for (from, to) in moves(range, axis, order) {
         // A cell on one side only is made, or leaves a format behind.
-        let (Some(source), Some(target)) = (find(from), find(to)) else {
+        let (Some(source), Some(target)) = (find(&mut from_row, from), find(&mut to_row, to))
+        else {
             return Ok(None);
         };
         placed.push((target, source, from, to));
@@ -533,7 +558,7 @@ fn permuted_in_place(
         push_head(
             &mut written,
             &raw[..head],
-            &mut [(" r=\"", &reference), (" s=\"", &style_text)],
+            [(" r=\"", &reference), (" s=\"", &style_text)],
         );
         written.push_str(&raw[head..formula_range.start]);
         if let Some(formula) = &formula {
@@ -949,13 +974,12 @@ fn saved_sorts(xml: &str) -> Result<Vec<SavedSort>> {
 }
 /// Discard saved value-sort instructions for an unsupported sort kind.
 /// Keep unrelated auto-filter ranges and foreign-namespace metadata intact.
-pub fn clear_sort_state(
-    original: &[u8],
+fn clear_sort_state(
+    package: &mut OpcPackage,
     sheet: &Sheet,
     table: Option<&str>,
     range: CellRange,
-) -> Result<Vec<u8>> {
-    let mut package = OpcPackage::open(original)?;
+) -> Result<()> {
     let part = match table {
         Some(name) => sheet
             .tables
@@ -979,18 +1003,21 @@ pub fn clear_sort_state(
         })
         .collect();
     package.replace(part, apply(&xml, splices).into_bytes());
-    package.write().map_err(Into::into)
+    Ok(())
 }
 
 /// Record standard value-sort keys without serializing unrelated metadata.
-pub fn write_sort_state(
-    original: &[u8],
+fn write_sort_state(
+    package: &mut OpcPackage,
     sheet: &Sheet,
     table: Option<&str>,
     range: CellRange,
-    keys: &[(u32, bool, Option<String>)],
-    case_sensitive: bool,
-) -> Result<Vec<u8>> {
+    state: &SortState,
+) -> Result<()> {
+    let SortState {
+        keys,
+        case_sensitive,
+    } = state;
     if range.start.row > range.end.row
         || range.start.column > range.end.column
         || keys.is_empty()
@@ -1001,7 +1028,6 @@ pub fn write_sort_state(
     {
         return Err(error("invalid sort state"));
     }
-    let mut package = OpcPackage::open(original)?;
     let table = table
         .map(|name| {
             sheet
@@ -1058,7 +1084,7 @@ pub fn write_sort_state(
             &head_attribute(
                 &head_attribute(&old.xml[node.start..node.head], "ref", &range_text(range))?,
                 "caseSensitive",
-                &u8::from(case_sensitive).to_string(),
+                &u8::from(*case_sensitive).to_string(),
             )?,
             "columnSort",
             "0",
@@ -1103,7 +1129,7 @@ pub fn write_sort_state(
         format!(
             "<{prefix}sortState ref=\"{}\" caseSensitive=\"{}\">{conditions}</{prefix}sortState>",
             range_text(range),
-            u8::from(case_sensitive)
+            u8::from(*case_sensitive)
         )
     };
     let insertion = chosen.map(|sort| sort.start).unwrap_or_else(|| {
@@ -1166,7 +1192,7 @@ pub fn write_sort_state(
         });
     }
     package.replace(part, apply(&xml, splices).into_bytes());
-    package.write().map_err(Into::into)
+    Ok(())
 }
 
 #[cfg(test)]

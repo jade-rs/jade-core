@@ -249,7 +249,7 @@ fn shift_plain_rows(
                 push_head(
                     &mut out,
                     &xml[start..head_end],
-                    &mut [(" r=\"", &(mapped + 1).to_string())],
+                    [(" r=\"", &(mapped + 1).to_string())],
                 );
                 copied = head_end;
             }
@@ -283,7 +283,7 @@ fn shift_plain_rows(
                 push_head(
                     &mut out,
                     &xml[cell.start..cell_head],
-                    &mut [(" r=\"", &reference)],
+                    [(" r=\"", &reference)],
                 );
                 copied = cell_head;
             }
@@ -311,7 +311,7 @@ fn shift_plain_rows(
                     return Ok(None);
                 };
                 out.push_str(&xml[copied..formula]);
-                push_head(&mut out, head, &mut [(" ref=\"", &range_text(moved))]);
+                push_head(&mut out, head, [(" ref=\"", &range_text(moved))]);
                 copied = formula_head;
             }
             if head.ends_with("/>") {
