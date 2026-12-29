@@ -1,6 +1,7 @@
 //! `xl/worksheets/sheetN.xml` — the grid itself: column widths, rows, cells and
 //! merged ranges.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use quick_xml::events::{BytesStart, Event};
@@ -163,10 +164,9 @@ pub(crate) fn parse_sheet_noting_order(
     let mut in_column_breaks = false;
     // A custom view keeps page settings of its own; the sheet's are outside.
     let mut in_custom_views = false;
-    let mut buf = Vec::new();
 
     loop {
-        let event = reader.read_event_into(&mut buf)?;
+        let event = reader.read_event()?;
         match event {
             Event::Start(ref element) | Event::Empty(ref element) => {
                 let empty = matches!(event, Event::Empty(_));
@@ -322,7 +322,9 @@ pub(crate) fn parse_sheet_noting_order(
                         }
                     }
                     b"c" => {
-                        array_kind = match attribute_value(element, b"cm")? {
+                        let [cm, r, t, vm, s] =
+                            attribute_values(element, [b"cm", b"r", b"t", b"vm", b"s"])?;
+                        array_kind = match cm {
                             None => ArrayFormulaKind::Legacy,
                             Some(index) => match index
                                 .trim_matches([' ', '\t', '\r', '\n'])
@@ -336,7 +338,7 @@ pub(crate) fn parse_sheet_noting_order(
                                 None => ArrayFormulaKind::Unknown,
                             },
                         };
-                        let reference = match attribute_value(element, b"r")? {
+                        let reference = match r {
                             Some(value) => CellRef::parse(&value)?,
                             // A cell may omit `r`, in which case it sits in the
                             // next column of the current row.
@@ -350,12 +352,11 @@ pub(crate) fn parse_sheet_noting_order(
                                 CellRef::new(column, row_index)
                             }
                         };
-                        cell_type = attribute_value(element, b"t")?
+                        cell_type = t
                             .map(|value| CellType::parse(&value))
                             .unwrap_or(CellType::Number);
                         rich_error = if cell_type == CellType::Error && !rich_errors.is_empty() {
-                            attribute_value(element, b"vm")?
-                                .and_then(|value| value.trim().parse::<usize>().ok())
+                            vm.and_then(|value| value.trim().parse::<usize>().ok())
                                 .and_then(|index| rich_errors.get(&index).copied())
                         } else {
                             None
@@ -367,8 +368,7 @@ pub(crate) fn parse_sheet_noting_order(
                         let parsed = Cell {
                             reference,
                             value: CellValue::Empty,
-                            style_index: attribute_value(element, b"s")?
-                                .and_then(|value| value.parse().ok()),
+                            style_index: s.and_then(|value| value.parse().ok()),
                             formula: None,
                         };
                         if empty {
@@ -557,7 +557,6 @@ pub(crate) fn parse_sheet_noting_order(
             Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
 
     sheet.rows.sort_by_key(|row| row.index);
@@ -1067,6 +1066,28 @@ fn attribute_value(element: &BytesStart<'_>, key: &[u8]) -> Result<Option<String
         }
     }
     Ok(None)
+}
+
+/// [`attribute_value`] for several keys in one reading of the tag. Every cell
+/// of a sheet is asked for the same few.
+fn attribute_values<'b, const N: usize>(
+    element: &'b BytesStart<'_>,
+    keys: [&[u8]; N],
+) -> Result<[Option<Cow<'b, str>>; N]> {
+    let mut values = [const { None }; N];
+    for attribute in element.attributes() {
+        let attribute = attribute?;
+        let name = local_name(attribute.key.as_ref());
+        if let Some(index) = keys.iter().position(|key| *key == name) {
+            if values[index].is_none() {
+                values[index] = Some(match attribute.value {
+                    Cow::Borrowed(raw) if !raw.contains(&b'&') => String::from_utf8_lossy(raw),
+                    _ => Cow::Owned(attribute.unescape_value()?.into_owned()),
+                });
+            }
+        }
+    }
+    Ok(values)
 }
 
 /// The text an entity reference stands for.

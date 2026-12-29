@@ -1,5 +1,5 @@
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -35,7 +35,7 @@ impl Eq for ArchiveSnapshot {}
 /// A session-local weak interning pool. Dropping snapshots releases their data.
 #[derive(Default)]
 pub struct SnapshotStore {
-    chunks: HashMap<[u8; 32], Vec<Weak<Vec<u8>>>>,
+    chunks: HashMap<u64, Vec<Weak<Vec<u8>>>>,
 }
 impl SnapshotStore {
     pub fn capture(&mut self, bytes: &[u8]) -> ArchiveSnapshot {
@@ -65,10 +65,9 @@ impl SnapshotStore {
         }
     }
     fn intern(&mut self, bytes: &[u8]) -> Arc<Vec<u8>> {
-        let key: [u8; 32] = Sha256::digest(bytes).into();
-        let candidates = self.chunks.entry(key).or_default();
+        let candidates = self.chunks.entry(likeness(bytes)).or_default();
         for candidate in candidates.iter().filter_map(Weak::upgrade) {
-            // Equality checks keep interning correct even under hash collisions.
+            // The key only narrows the search; this comparison decides.
             if candidate.as_slice() == bytes {
                 return candidate;
             }
@@ -87,6 +86,17 @@ impl SnapshotStore {
             .map(|c| c.len())
             .sum()
     }
+}
+
+/// A cheap key equal bytes share: every edit captures the whole package, so
+/// this does not read a picture through just to find the copy already held.
+fn likeness(bytes: &[u8]) -> u64 {
+    const EDGE: usize = 256;
+    let mut hasher = DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    bytes[..bytes.len().min(EDGE)].hash(&mut hasher);
+    bytes[bytes.len().saturating_sub(EDGE)..].hash(&mut hasher);
+    hasher.finish()
 }
 
 fn payload_ranges(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
@@ -109,4 +119,28 @@ fn payload_ranges(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
         return None;
     }
     Some(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chunks alike at both ends and in length share a key, never a buffer.
+    #[test]
+    fn chunks_differing_in_the_middle_are_kept_apart() {
+        let mut store = SnapshotStore::default();
+        let first = vec![7u8; 4096];
+        let mut second = first.clone();
+        second[2048] = 8;
+        assert_eq!(likeness(&first), likeness(&second));
+        let kept = [
+            store.capture(&first),
+            store.capture(&second),
+            store.capture(&first),
+        ];
+        assert_eq!(kept[0].restore(), first);
+        assert_eq!(kept[1].restore(), second);
+        assert!(kept[0] == kept[2] && kept[0] != kept[1]);
+        assert_eq!(store.retained_bytes(), first.len() + second.len());
+    }
 }
