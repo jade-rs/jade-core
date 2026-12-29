@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub use cell_index::CellIndex;
@@ -153,15 +154,17 @@ pub struct PlacedCell {
     /// Lines prepared for drawing, including wrapping and width-dependent
     /// numeric representation. `text` retains the complete formatted value.
     pub lines: Vec<String>,
-    pub font: ResolvedFont,
+    /// Shared, as the fill and the border are, by the cells of one format: a
+    /// large sheet has a cell for every few hundred bytes one takes.
+    pub font: Arc<ResolvedFont>,
     pub text_color: Option<Color>,
-    pub fill: Option<ResolvedFill>,
+    pub fill: Option<Arc<ResolvedFill>>,
     #[serde(default)]
-    pub data_bar: Option<PlacedDataBar>,
+    pub data_bar: Option<Box<PlacedDataBar>>,
     /// An icon-set icon drawn at the cell's left edge.
     #[serde(default)]
-    pub icon: Option<PlacedIcon>,
-    pub border: Border,
+    pub icon: Option<Box<PlacedIcon>>,
+    pub border: Arc<Border>,
     /// Alignment with `General` already resolved against the value's type.
     pub alignment: Alignment,
     /// Horizontal inset resolved from the alignment indent, in px. Renderers
@@ -509,13 +512,13 @@ impl SheetLayout {
                     merge: None,
                     text: String::new(),
                     lines: vec![String::new()],
-                    font,
+                    font: font.into(),
                     text_color: style
                         .text_color
                         .or_else(|| axis_style.and_then(|style| style.text_color))
                         .or_else(|| table.as_ref().and_then(|t| t.text_color)),
-                    fill,
-                    border,
+                    fill: fill.map(Arc::new),
+                    border: border.into(),
                     alignment: axis_style.map(|style| style.alignment).unwrap_or_default(),
                     data_bar: None,
                     icon: None,
@@ -1153,6 +1156,7 @@ fn layout_sheet_on_axes(
         Vec::with_capacity(sheet.rows.iter().map(|row| row.cells.len()).sum::<usize>());
     let mut auto_heights = vec![0.0f32; row_count as usize];
     let merges = MergeRows::new(&sheet.merges);
+    let mut formats = SharedFormats::new(styles, &options.default_font);
     for row in &sheet.rows {
         let mut blockers: Vec<(u32, u32)> = row
             .cells
@@ -1196,15 +1200,11 @@ fn layout_sheet_on_axes(
             if merge.is_some_and(|range| range.start != cell.reference) {
                 continue;
             }
-            let format = styles.cell_format(sheet.effective_style_index_in_row(
-                cell.reference,
-                cell.style_index,
-                Some(row),
-            ));
-            let mut font = resolve_font(
-                format.and_then(|format| styles.font(format)),
-                &options.default_font,
-            );
+            let style_index =
+                sheet.effective_style_index_in_row(cell.reference, cell.style_index, Some(row));
+            let format = styles.cell_format(style_index);
+            let shared = formats.of(style_index);
+            let mut font = Arc::clone(&shared.font);
             let table_style = styled_tables
                 .iter()
                 .find_map(|table| table.style_at(cell.reference))
@@ -1215,6 +1215,7 @@ fn layout_sheet_on_axes(
                 });
             if format.is_none_or(|f| f.apply_font != Some(true)) {
                 if let Some(table) = &table_style {
+                    let font = Arc::make_mut(&mut font);
                     font.bold |= table.bold;
                     font.italic |= table.italic;
                     font.underline |= table.underline;
@@ -1225,7 +1226,10 @@ fn layout_sheet_on_axes(
                 conditional.for_cell_with_visual(cell.reference, &cell.value);
             let data_bar = visuals.bar;
             let icon = visuals.icon;
-            conditional_format::apply_font(&conditional_style, &mut font);
+            let restyled = conditional_style != Default::default();
+            if restyled {
+                conditional_format::apply_font(&conditional_style, Arc::make_mut(&mut font));
+            }
             let number_format_code = conditional_style
                 .number_format_code
                 .as_deref()
@@ -1340,6 +1344,7 @@ fn layout_sheet_on_axes(
                 let measured = options.measure.measure(shown, &font);
                 if measured > available {
                     let scale = (available / measured).clamp(0.0, 1.0) as f32;
+                    let font = Arc::make_mut(&mut font);
                     font.size_points = (font.size_points * scale).max(1.0);
                 }
             }
@@ -1446,17 +1451,24 @@ fn layout_sheet_on_axes(
                     .text_color
                     .or_else(|| formatted.color.map(format_color_to_color))
                     .or_else(|| cell_text_color(styles, format, table_style.as_ref())),
-                fill: conditional_format::conditional_fill(&conditional_style).unwrap_or_else(
-                    || {
-                        format
-                            .and_then(|format| styles.fill(format))
-                            .and_then(resolve_fill)
-                            .or_else(|| table_style.as_ref().and_then(|table| table.fill.clone()))
-                    },
-                ),
+                fill: match conditional_format::conditional_fill(&conditional_style) {
+                    Some(fill) => fill.map(Arc::new),
+                    None => shared.fill.clone().or_else(|| {
+                        let table = table_style.as_ref()?;
+                        table.fill.clone().map(Arc::new)
+                    }),
+                },
                 border: {
-                    let mut border = cell_border(styles, format, table_style.as_ref());
-                    conditional_format::apply_border(&conditional_style, &mut border);
+                    let mut border = match &table_style {
+                        Some(table) => Arc::new(cell_border(styles, format, Some(table))),
+                        None => Arc::clone(&shared.border),
+                    };
+                    if restyled {
+                        conditional_format::apply_border(
+                            &conditional_style,
+                            Arc::make_mut(&mut border),
+                        );
+                    }
                     border
                 },
                 alignment,
@@ -1508,21 +1520,23 @@ fn layout_sheet_on_axes(
                     }
                 }
                 conditional_format::apply_font(&conditional_style, &mut font);
-                font
+                font.into()
             },
             text_color: conditional_style
                 .text_color
                 .or_else(|| cell_text_color(styles, format, table_style.as_ref())),
-            fill: conditional_format::conditional_fill(&conditional_style).unwrap_or_else(|| {
-                format
-                    .and_then(|format| styles.fill(format))
-                    .and_then(resolve_fill)
-                    .or_else(|| table_style.as_ref().and_then(|table| table.fill.clone()))
-            }),
+            fill: conditional_format::conditional_fill(&conditional_style)
+                .unwrap_or_else(|| {
+                    format
+                        .and_then(|format| styles.fill(format))
+                        .and_then(resolve_fill)
+                        .or_else(|| table_style.as_ref().and_then(|table| table.fill.clone()))
+                })
+                .map(Arc::new),
             border: {
                 let mut border = cell_border(styles, format, table_style.as_ref());
                 conditional_format::apply_border(&conditional_style, &mut border);
-                border
+                border.into()
             },
             alignment,
             text_inset_px: 0.0,
@@ -1602,7 +1616,7 @@ fn layout_sheet_on_axes(
             merge: cell.merge,
             text: cell.text,
             lines: cell.lines,
-            font: cell.font.clone(),
+            font: Arc::clone(&cell.font),
             text_color: cell.text_color,
             fill: cell.fill,
             border: cell.border,
@@ -1618,7 +1632,7 @@ fn layout_sheet_on_axes(
                     right - origin
                 };
                 let width = (rect.width * bar.fraction).round().min(capacity).max(0.0);
-                PlacedDataBar {
+                Box::new(PlacedDataBar {
                     rect: Rect {
                         x: if bar.reverse { origin - width } else { origin },
                         y: rect.y + inset,
@@ -1639,7 +1653,7 @@ fn layout_sheet_on_axes(
                         },
                         color,
                     }),
-                }
+                })
             }),
             icon: cell.icon.map(|icon| {
                 let size = icon_size_px(&cell.font, rect.height - 2.0);
@@ -1650,7 +1664,7 @@ fn layout_sheet_on_axes(
                     }
                     VerticalAlignment::Bottom => rect.y + rect.height - size - 2.0,
                 };
-                PlacedIcon {
+                Box::new(PlacedIcon {
                     icon_set: icon.icon_set,
                     index: icon.index,
                     rect: Rect {
@@ -1660,7 +1674,7 @@ fn layout_sheet_on_axes(
                         height: size,
                     },
                     show_value: icon.show_value,
-                }
+                })
             }),
             alignment: cell.alignment,
             text_inset_px: cell.text_inset_px,
@@ -2344,6 +2358,52 @@ fn overlay_table_border(border: &mut Border, table: &table_style::TableCellStyle
     }
 }
 
+/// What each cell format draws a cell in, worked out once for all its cells.
+struct SharedFormats<'a> {
+    styles: &'a StyleTable,
+    default_font: &'a ResolvedFont,
+    /// By style index; the last is for cells no format is found for.
+    found: Vec<Option<SharedFormat>>,
+}
+
+struct SharedFormat {
+    font: Arc<ResolvedFont>,
+    fill: Option<Arc<ResolvedFill>>,
+    border: Arc<Border>,
+}
+
+impl<'a> SharedFormats<'a> {
+    fn new(styles: &'a StyleTable, default_font: &'a ResolvedFont) -> Self {
+        Self {
+            styles,
+            default_font,
+            found: std::iter::repeat_with(|| None)
+                .take(styles.cell_formats.len() + 1)
+                .collect(),
+        }
+    }
+
+    fn of(&mut self, index: Option<u32>) -> &SharedFormat {
+        let formats = self.found.len() - 1;
+        let at = index.map_or(formats, |index| (index as usize).min(formats));
+        self.found[at].get_or_insert_with(|| {
+            let styles = self.styles;
+            let format = styles.cell_format(index);
+            SharedFormat {
+                font: Arc::new(resolve_font(
+                    format.and_then(|format| styles.font(format)),
+                    self.default_font,
+                )),
+                fill: format
+                    .and_then(|format| styles.fill(format))
+                    .and_then(resolve_fill)
+                    .map(Arc::new),
+                border: Arc::new(cell_border(styles, format, None)),
+            }
+        })
+    }
+}
+
 /// A cell after its style and text are resolved, but before the row axis
 /// exists to place it on.
 struct PreparedCell {
@@ -2352,10 +2412,10 @@ struct PreparedCell {
     text: String,
     lines: Vec<String>,
     runs: Vec<PlacedRun>,
-    font: ResolvedFont,
+    font: Arc<ResolvedFont>,
     text_color: Option<Color>,
-    fill: Option<ResolvedFill>,
-    border: Border,
+    fill: Option<Arc<ResolvedFill>>,
+    border: Arc<Border>,
     alignment: Alignment,
     text_inset_px: f64,
     data_bar: Option<visual_format::ResolvedDataBar>,

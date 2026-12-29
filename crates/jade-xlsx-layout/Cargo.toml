@@ -8,7 +8,7 @@ license = "MIT"
 jade-text-layout = { path = "../jade-text-layout" }
 jade-xlsx-calc = { path = "../jade-xlsx-calc" }
 jade-xlsx-reader = { path = "../jade-xlsx-reader" }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 unicode-segmentation = "1.10"
 
 [dev-dependencies]

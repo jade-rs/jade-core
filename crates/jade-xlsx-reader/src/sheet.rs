@@ -17,7 +17,7 @@ use jade_opc::{local_name, Relationships};
 
 /// What a cell's `t` attribute says its `<v>` holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CellType {
+pub(crate) enum CellType {
     Number,
     SharedString,
     InlineString,
@@ -29,7 +29,7 @@ enum CellType {
 }
 
 impl CellType {
-    fn parse(value: &str) -> Self {
+    pub(crate) fn parse(value: &str) -> Self {
         match value {
             "s" => CellType::SharedString,
             "inlineStr" => CellType::InlineString,
@@ -75,7 +75,17 @@ pub fn parse_sheet_with_relationships(
         None,
         &BTreeMap::new(),
     )
-    .map(|(sheet, _)| sheet)
+    .map(|parsed| parsed.sheet)
+}
+
+/// A worksheet part read.
+pub(crate) struct ParsedSheet {
+    pub(crate) sheet: Sheet,
+    /// Its rows and cells were already in order.
+    pub(crate) in_order: bool,
+    /// The part without its rows, when they hold nothing but plain cells:
+    /// whatever else the sheet says is in this much shorter text.
+    pub(crate) around: Option<String>,
 }
 
 /// [`parse_sheet_with_relationships`], also saying whether the part's rows
@@ -88,8 +98,67 @@ pub(crate) fn parse_sheet_noting_order(
     relationships: &Relationships,
     array_flags: Option<&[Option<bool>]>,
     rich_errors: &BTreeMap<usize, &'static str>,
-) -> Result<(Sheet, bool)> {
-    let (grid, in_order) = crate::cell_content::worksheet_noting_order(xml)?;
+) -> Result<ParsedSheet> {
+    let parse = |xml: &str, rows: Option<&str>| {
+        parse_sheet_rows(
+            name,
+            part_name,
+            xml,
+            rows,
+            shared_strings,
+            relationships,
+            array_flags,
+            rich_errors,
+        )
+    };
+    if let Some((around, rows)) = crate::plain_grid::apart(xml) {
+        if let Ok(Some((sheet, in_order))) = parse(&around, Some(rows)) {
+            debug_assert_eq!(
+                Some((&sheet, in_order)),
+                parse(xml, None)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .map(|(sheet, in_order)| (sheet, *in_order)),
+                "rows read on their own are what reading them with the sheet gives"
+            );
+            return Ok(ParsedSheet {
+                sheet,
+                in_order,
+                around: Some(around),
+            });
+        }
+    }
+    let (sheet, in_order) = parse(xml, None)?.expect("rows read with the rest of the sheet");
+    Ok(ParsedSheet {
+        sheet,
+        in_order,
+        around: None,
+    })
+}
+
+/// The sheet in `xml`, its rows there with the rest, or taken out of it and
+/// given as `rows`: `None` then when they are not plain enough to be read on
+/// their own.
+#[allow(clippy::too_many_arguments)]
+fn parse_sheet_rows(
+    name: &str,
+    part_name: &str,
+    xml: &str,
+    rows: Option<&str>,
+    shared_strings: &[String],
+    relationships: &Relationships,
+    array_flags: Option<&[Option<bool>]>,
+    rich_errors: &BTreeMap<usize, &'static str>,
+) -> Result<Option<(Sheet, bool)>> {
+    let (grid, in_order) = match rows {
+        Some(_) => crate::cell_content::worksheet_interpreted(xml)?,
+        None => crate::cell_content::worksheet_noting_order(xml)?,
+    };
+    // Rows the sheet does not own went with the element holding them.
+    if rows.is_some() && !grid.contains(crate::plain_grid::EMPTY) {
+        return Ok(None);
+    }
     let mut protection_seen = false;
     let mut reader = Reader::from_str(&grid);
     reader.config_mut().trim_text(false);
@@ -304,6 +373,25 @@ pub(crate) fn parse_sheet_noting_order(
                             }
                             sheet.columns.push(span);
                         }
+                    }
+                    b"sheetData" if rows.is_some() => {
+                        let read = crate::plain_rows::read(
+                            rows.unwrap_or_default(),
+                            &crate::plain_rows::Surroundings {
+                                custom_height: sheet.default_row_custom_height,
+                                hidden: sheet.default_rows_hidden,
+                                shared_strings,
+                                rich_errors,
+                            },
+                        );
+                        let Some(read) = read else {
+                            return Ok(None);
+                        };
+                        sheet.rows = read.rows;
+                        sheet.outline.row_levels.extend(read.levels);
+                        sheet.outline.collapsed_rows.extend(read.collapsed);
+                        shared_formula_cells = read.shared_formula_cells;
+                        shared_formula_masters = read.shared_formula_masters;
                     }
                     b"row" => {
                         let parsed = parse_row(element, next_row_index, &sheet)?;
@@ -575,7 +663,7 @@ pub(crate) fn parse_sheet_noting_order(
             cell.formula = Some(translate_formula(formula, *origin, cell.reference));
         }
     }
-    Ok((sheet, in_order))
+    Ok(Some((sheet, in_order)))
 }
 
 fn parse_header_footer(element: &BytesStart<'_>) -> Result<HeaderFooter> {
@@ -925,7 +1013,7 @@ fn shift_axis(axis: u32, delta: i64) -> Option<u32> {
     u32::try_from(i64::from(axis) + delta).ok()
 }
 
-fn resolve_value(
+pub(crate) fn resolve_value(
     cell_type: CellType,
     raw: Option<&str>,
     inline_text: &str,
@@ -1158,7 +1246,7 @@ mod tests {
             let xml = format!(
                 r#"<worksheet><sheetData><row r="1"><c r="A1" {attribute}><f t="array" ref="A1:A2">SEQUENCE(2)</f><v>1</v></c></row></sheetData></worksheet>"#
             );
-            let (sheet, _) = parse_sheet_noting_order(
+            let ParsedSheet { sheet, .. } = parse_sheet_noting_order(
                 "Sheet1",
                 "xl/worksheets/sheet1.xml",
                 &xml,
