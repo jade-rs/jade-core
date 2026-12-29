@@ -33,9 +33,10 @@ pub(crate) fn word_windows_calibri_pair_kerning_px(
 /// The PDF font program always supplies its original width.
 pub(crate) fn windows_leader_units(font_descriptor: &str, leader: &str) -> Option<(f64, bool)> {
     let (_, family) = split_font_descriptor(font_descriptor)?;
-    let (bold, _) = font_descriptor_style(font_descriptor);
+    let (bold, italic) = font_descriptor_style(font_descriptor);
     let family = family.trim_matches(['\'', '"']);
     let units = match (family, leader) {
+        ("Times New Roman", "·") if italic => 512.0,
         ("Arial" | "Century", ".") => 569.0,
         ("Arial" | "Century" | "Times New Roman", "-" | "·") => 682.0,
         ("Arial", "_") => 1139.0,
@@ -5755,16 +5756,11 @@ pub fn apply_word_font_proportional_line_height(
     (single * multiple).max(least_auto_line_pt())
 }
 
-/// `w:lineRule` as it is laid out. Word for Mac 16.118 takes an exact height of
-/// 0 for a minimum of 0: single spacing, off the line grid.
+/// Windows and Mac Word treat an exact height of zero as a minimum of zero.
 #[inline]
 pub fn word_line_rule(spacing: &Spacing) -> Option<&str> {
     match spacing.line_rule.as_deref() {
-        Some("exact" | "exactly")
-            if spacing.line == Some(0.0) && word_layout_platform() == WordLayoutPlatform::Mac =>
-        {
-            Some("atLeast")
-        }
+        Some("exact" | "exactly") if spacing.line == Some(0.0) => Some("atLeast"),
         rule => rule,
     }
 }
@@ -5774,20 +5770,16 @@ pub fn word_line_spacing_is_exact(spacing: Option<&Spacing>) -> bool {
     matches!(spacing.and_then(word_line_rule), Some("exact" | "exactly"))
 }
 
-/// Whether lines take no height: an auto `w:line` of 0 in Word for Mac 16.118,
-/// on a line grid or off it, in compatibility modes 12, 14 and 15.
+/// Both Windows and Mac collapse zero auto line spacing, including
+/// when the implicit line rule is used. An exact or minimum zero is different.
 pub fn word_lines_have_no_height(spacing: Option<&Spacing>) -> bool {
     word_auto_line_multiple(spacing) == Some(0.0)
-        && word_layout_platform() == WordLayoutPlatform::Mac
 }
 
-/// The least height of an auto-spaced line. Word for Mac 16.118 has no floor
-/// (a 240th of a line is 0.05pt tall); a line's height stays positive here.
+/// Maintain a positive internal advance without imposing a one-point
+/// floor. Word prints auto multiples as small as 1/240 of a single line.
 fn least_auto_line_pt() -> f32 {
-    match word_layout_platform() {
-        WordLayoutPlatform::Mac => 0.001,
-        WordLayoutPlatform::Windows => 1.0,
-    }
+    0.001
 }
 
 /// The auto line multiple `spacing` asks for (1.0 when it sets none), or
@@ -6263,8 +6255,7 @@ pub fn resolve_paragraph_snap_to_grid(
             .and_then(|properties| properties.spacing.as_ref())
             .is_some_and(|spacing| {
                 word_line_rule(spacing) == Some("atLeast") && spacing.line == Some(0.0)
-                    || (word_layout_platform() == WordLayoutPlatform::Mac
-                        && word_lines_have_no_height(Some(spacing)))
+                    || word_lines_have_no_height(Some(spacing))
             });
     !leaves_line_grid
         && resolve_effective_snap_to_grid(
@@ -6352,7 +6343,7 @@ pub fn resolve_line_height_points_with_default_multiplier(
                 "exact" | "exactly" => {
                     if let Some(line) = spacing.line {
                         line_height = if word_layout_platform() == WordLayoutPlatform::Windows {
-                            crate::windows_print::point_grid(line.max(1.0))
+                            crate::windows_print::point_grid(line.max(0.001))
                         } else {
                             line.max(1.0)
                         };
@@ -6454,6 +6445,12 @@ mod tests {
                 super::word_windows_measured_tab_leader_advance_px(&descriptor, ".", natural)
                     .unwrap();
             assert_eq!(dots(advance), expected, "{size}");
+        }
+        for (style, expected) in [("", 33), ("bold", 33), ("italic", 25), ("bold italic", 25)] {
+            let descriptor = format!("{style} 12pt 'Times New Roman'");
+            let advance =
+                super::word_windows_tab_leader_advance_px(descriptor.trim(), "·").unwrap();
+            assert_eq!(dots(advance), f64::from(expected), "{style}");
         }
         let hyphen = |descriptor: &str| {
             let natural = 11.0 * 96.0 / 72.0 * 682.0 / 2048.0;
@@ -8143,7 +8140,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_line_spacing_is_special_on_mac_alone() {
+    fn zero_auto_line_spacing_collapses_on_both_platforms() {
         use super::*;
         let previous = word_layout_platform();
         let spacing = |line: f32, rule: &str| Spacing {
@@ -8153,8 +8150,18 @@ mod tests {
         };
         let (auto, exact) = (spacing(0.0, "auto"), spacing(0.0, "exact"));
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert!(!word_lines_have_no_height(Some(&auto)));
-        assert!(word_line_spacing_is_exact(Some(&exact)));
+        assert!(word_lines_have_no_height(Some(&auto)));
+        assert!(word_lines_have_no_height(Some(&Spacing {
+            line: Some(0.0),
+            ..Spacing::default()
+        })));
+        assert!(!word_lines_have_no_height(Some(&exact)));
+        assert!(!word_lines_have_no_height(Some(&spacing(0.0, "atLeast"))));
+        assert!(!word_lines_have_no_height(Some(&spacing(
+            1.0 / 240.0,
+            "auto"
+        ))));
+        assert!(!word_line_spacing_is_exact(Some(&exact)));
         set_word_layout_platform(WordLayoutPlatform::Mac);
         assert!(word_lines_have_no_height(Some(&auto)));
         assert!(!word_lines_have_no_height(Some(&spacing(0.05, "auto"))));

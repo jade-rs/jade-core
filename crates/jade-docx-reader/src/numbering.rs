@@ -29,9 +29,9 @@ pub fn format_number_value(format: &str, value: u32, language: Option<&str>) -> 
     jade_number_format::format_number_value(format, value, language)
 }
 
-/// The list label Word for Mac 16.118 writes for zero where it is not the
-/// format's ordinary decimal fallback.
-fn mac_word_zero_label(format: &str) -> Option<&'static str> {
+/// Word's label for zero when it differs from the format's decimal fallback.
+/// Verified in list paragraphs on Windows 16.0.19127 and Mac 16.118.
+fn word_zero_label(format: &str) -> Option<&'static str> {
     Some(match format {
         "lowerLetter" | "upperLetter" | "lowerRoman" | "upperRoman" | "chicago" => "",
         "japaneseCounting"
@@ -123,20 +123,14 @@ pub struct NumberingLevel {
     pub is_legal: bool,
 }
 
-/// The number a level without `w:start` begins at: 0 on Word for Mac, as
-/// ECMA-376 Part 1 §17.9.25 has it. Word for Windows is not measured and keeps
-/// counting from one.
+/// An omitted `w:start` starts at zero on both Word platforms (§17.9.25).
 pub fn omitted_level_start() -> u32 {
-    let mac = crate::word_platform::word_layout_platform()
-        == crate::word_platform::WordLayoutPlatform::Mac;
-    u32::from(!mac)
+    0
 }
 
 impl NumberingLevel {
-    fn first_value(&self) -> Option<u32> {
-        // `None` lets a counter that has not started begin at one.
-        self.start
-            .or_else(|| Some(omitted_level_start()).filter(|start| *start == 0))
+    fn first_value(&self) -> u32 {
+        self.start.unwrap_or_else(omitted_level_start)
     }
 
     fn valid_restart(&self) -> Option<u32> {
@@ -1168,7 +1162,7 @@ impl NumberingPart {
             }
         }
         self.abstract_level_info(num_id, level)
-            .and_then(NumberingLevel::first_value)
+            .map(NumberingLevel::first_value)
     }
 
     fn abstract_level_info(&self, num_id: &str, level: u32) -> Option<&NumberingLevel> {
@@ -1349,26 +1343,11 @@ impl NumberingPart {
 
         let windows = crate::word_platform::word_layout_platform()
             == crate::word_platform::WordLayoutPlatform::Windows;
-        if value == 0 && !windows {
-            if let Some(zero) = mac_word_zero_label(format) {
+        if value == 0 {
+            if let Some(zero) = word_zero_label(format) {
                 return zero.to_owned();
             }
         }
-        // Decimal formats represent zero directly. Word for Windows is not
-        // measured for the others, which count from one there.
-        let value = if !windows
-            || matches!(
-                format,
-                "decimal"
-                    | "decimalHalfWidth"
-                    | "decimalFullWidth"
-                    | "decimalFullWidth2"
-                    | "decimalZero"
-            ) {
-            value
-        } else {
-            value.max(1)
-        };
         let language = level_info.and_then(|info| info.language.as_deref());
         let worded = matches!(format, "ordinal" | "cardinalText" | "ordinalText");
         // Word for Windows takes the language from the paragraph mark and
@@ -1696,9 +1675,7 @@ impl NumberingCounter {
                 // numbers it, and a label that names it shows the shared list.
                 if level_override.is_none_or(|value| value.start.is_none()) {
                     concrete[index] = Some(shared[index].unwrap_or_else(|| {
-                        abstract_level
-                            .and_then(NumberingLevel::first_value)
-                            .unwrap_or(1)
+                        abstract_level.map(NumberingLevel::first_value).unwrap_or(1)
                     }));
                     shared[index] = concrete[index];
                 }
@@ -1790,7 +1767,7 @@ impl NumberingCounter {
                     match numbering {
                         Some(part) if shared.is_none() => part
                             .abstract_level_info(num_id, level)
-                            .and_then(NumberingLevel::first_value),
+                            .map(NumberingLevel::first_value),
                         _ => start,
                     },
                 ),
@@ -3242,7 +3219,7 @@ mod tests {
         assert_eq!(number("21", 2), "1");
     }
 
-    /// Word for Mac 16.118 numbers such a list 0, 1, 2; a Roman 0 is empty.
+    /// Windows and Mac number such a list 0, 1, 2. A Roman 0 is empty.
     #[test]
     fn a_level_without_a_start_counts_from_zero() {
         use crate::word_platform::{set_word_layout_platform, WordLayoutPlatform};
@@ -3282,7 +3259,7 @@ mod tests {
         };
         assert_eq!(
             [label(0), label(0), label(1), label(1)],
-            ["1.", "2.", "I.", "II."]
+            ["0.", "1.", ".", "I."]
         );
     }
 

@@ -981,16 +981,13 @@ impl DocxXmlDocument {
             ));
         }
 
-        let parent_path = path
-            .parent()
-            .ok_or_else(|| DocxXmlError::InvalidInsertion("invalid path".into()))?;
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
-            .ok_or(DocxXmlError::Malformed("parent not found".into()))?;
-        let parent_id = parent.id;
-        let index = *path
+        let (&index, parent_path) = path
             .as_slice()
-            .last()
+            .split_last()
             .ok_or_else(|| DocxXmlError::InvalidInsertion("empty path".into()))?;
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path)
+            .ok_or_else(|| DocxXmlError::Malformed("parent not found".into()))?;
+        let parent_id = parent.id;
 
         if index >= parent.children.len() {
             return Err(DocxXmlError::InvalidInsertion(
@@ -1012,7 +1009,7 @@ impl DocxXmlDocument {
         }
         // 2) 同じ親の下で、削除位置より後ろにあった兄弟の位置を 1 つ前へ詰める
         //    （子孫は親からの相対位置で持つので触らない）。
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path, index);
         self.record(|| JournalEntry::Removed {
             parent: parent_id,
             index,

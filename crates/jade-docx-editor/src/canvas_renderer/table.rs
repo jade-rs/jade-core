@@ -685,6 +685,14 @@ fn cell_anchor_line_index(lines: &[LineLayout], offset: usize) -> Option<usize> 
         .or_else(|| lines.len().checked_sub(1))
 }
 
+/// Most cell paragraphs have neither additional grid pitch nor a decimal
+/// stop. Keep those coordinates together and share them across page fragments.
+#[derive(Clone, Debug)]
+struct CellPrintPositions {
+    grid_px: f64,
+    decimal_stop: Option<f64>,
+}
+
 /// Paragraph representation within a table cell along with its line layouts.
 #[derive(Clone, Debug, Default)]
 pub(super) struct CellParagraph {
@@ -712,10 +720,8 @@ pub(super) struct CellParagraph {
     aligns_trailing_spaces: bool,
     justify: bool,
     /// Page fragments paint with the same character grid as the original cell.
-    print_grid_px: f64,
     print_grid_rules: jade_docx_layout::windows_print::PrintGridRules,
-    /// A lone decimal stop can place even lines without a tab character.
-    print_decimal_stop: Option<f64>,
+    print_positions: Option<Rc<CellPrintPositions>>,
     // Keep uncommon column geometry out of every cached paragraph.
     vertical_layout: Option<Box<VerticalTextLayout>>,
     /// Byte boundary already painted by an earlier page of this paragraph.
@@ -851,9 +857,8 @@ impl CellParagraph {
             exact_line_spacing: self.exact_line_spacing,
             aligns_trailing_spaces: self.aligns_trailing_spaces,
             justify: self.justify,
-            print_grid_px: self.print_grid_px,
             print_grid_rules: self.print_grid_rules,
-            print_decimal_stop: self.print_decimal_stop,
+            print_positions: self.print_positions.clone(),
             vertical_layout: self.vertical_layout.clone(),
             segment_start,
             keep_lines: self.keep_lines,
@@ -7237,7 +7242,18 @@ where
         // Named so the painter outlives the guard that borrows it, and owning so
         // the borrow is not of `self`.
         let clip_painter = self.host.painter();
+        let printed_clip = self
+            .host
+            .windows_print_page(self.page_width, self.page_height)
+            .map(|page| {
+                let origin = cell.print_origin;
+                page.in_cell(x_start + pad_left, origin.offset_px, origin.offset_units)
+                    .cell_clip(x_start, cell_width)
+            });
         let cell_clip = |left, width| {
+            let (left, width) = printed_clip
+                .filter(|_| left == x_start && width == cell_width)
+                .unwrap_or((left, width));
             if !draw_enabled {
                 None
             } else if spaced_clip.is_some() && clip_height <= 0.0 {
@@ -8762,7 +8778,18 @@ where
         let spaced_clip = cell.windows_spaced_row_clip(y_top, row_height, padding, bottom_band);
         let (clip_top, clip_height) = spaced_clip.unwrap_or((y_top, row_height));
         let clip_painter = self.host.painter();
+        let printed_clip = self
+            .host
+            .windows_print_page(self.page_width, self.page_height)
+            .map(|page| {
+                let origin = cell.print_origin;
+                page.in_cell(x_start + pad_left, origin.offset_px, origin.offset_units)
+                    .cell_clip(x_start, cell_width)
+            });
         let cell_clip = |left, width| {
+            let (left, width) = printed_clip
+                .filter(|_| left == x_start && width == cell_width)
+                .unwrap_or((left, width));
             if spaced_clip.is_some() && clip_height <= 0.0 {
                 Some(ClipGuard::empty(&clip_painter))
             } else {
@@ -10238,6 +10265,10 @@ where
             }
             styles.push(style);
         }
+        let positions = paragraph.print_positions.as_deref();
+        let spacing = paragraph
+            .print_grid_rules
+            .spacing(positions.map_or(0.0, |p| p.grid_px));
         let mut glyphs = Vec::with_capacity(line.glyphs.len());
         let mut previous = None;
         for glyph in &line.glyphs {
@@ -10251,9 +10282,7 @@ where
                 offset_px: glyph.x,
                 descriptor,
                 starts_run: previous != Some((i, descriptor)),
-                spacing: paragraph
-                    .print_grid_rules
-                    .spacing(paragraph.print_grid_px)
+                spacing: spacing
                     .for_run(
                         style.letter_spacing_px,
                         style.snap_to_grid,
@@ -10333,7 +10362,7 @@ where
             // after the first number or the end of the field in logical
             // units. Preserve the edge it chose when rounding to print dots.
             // A line constrained by the cell edge may not reach the stop.
-            let decimal = paragraph.print_decimal_stop.and_then(|stop| {
+            let decimal = positions.and_then(|p| p.decimal_stop).and_then(|stop| {
                 if first != 0 || !matches!(align, TextAlign::Left) || glyphs[0].offset_px <= 0.0 {
                     return None;
                 }
@@ -10350,8 +10379,14 @@ where
             let align = if let Some(align) = decimal {
                 align
             } else if let Some((kind, stop)) = field {
+                // The cell's tab stops move with a centred or right-aligned
+                // line. Its label and leaders already include this shift.
+                let shift = match align {
+                    TextAlign::Center | TextAlign::Right => placement.start_x - left,
+                    _ => 0.0,
+                };
                 PrintAlignment::Tab {
-                    stop,
+                    stop: stop + shift,
                     centered: kind == TabAlignment::Center,
                 }
             } else if line.tabs.is_some() {
@@ -14398,10 +14433,10 @@ fn windows_floating_table_text_exclusion(
     // wrapped drawing, and keeps its words whole there.
     bounds.square_drawing = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-    if let Some(alignment) = (!displaced_by_overlap)
+    let alignment = (!displaced_by_overlap)
         .then(|| windows_floating_cell_text_alignment(table, compatibility_mode))
-        .flatten()
-    {
+        .flatten();
+    if let Some(alignment) = alignment {
         let leading = leading_cell_border_half_px(table, false);
         let mut trailing = trailing_cell_border_half_px(table);
         let centered_default_rule = leading == 0.0
@@ -14449,6 +14484,16 @@ fn windows_floating_table_text_exclusion(
         // In mode 15 a collision shifts the table down and leaves more room
         // on each side of the wrap frame.
         ((1.2, 1.75), (1.35, 1.875))
+    } else if matches!(compatibility_mode, Some(12 | 14))
+        && matches!(
+            alignment,
+            Some(FloatingCellTextAlignment::Leading | FloatingCellTextAlignment::Trailing)
+        )
+        && floating_horizontal_alignment(table).is_some()
+    {
+        // Legacy Word reserves 15 twips beside an unruled table
+        // aligned to the left or right margin.
+        ((0.75, 1.25), (0.75, 1.25))
     } else {
         ((0.85, 1.25), (0.85, 1.25))
     };
@@ -23030,13 +23075,22 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 Some(15..) => Some(false),
                                 _ => None,
                             };
-                        (
-                            cell_paragraph.print_grid_px,
-                            cell_paragraph.print_grid_rules,
-                        ) = jade_docx_layout::windows_print::PrintSpacing::paragraph_grid(
-                            &paragraph_style,
-                        );
-                        cell_paragraph.print_decimal_stop = paragraph_style.cell_decimal_stop_px();
+                        if windows {
+                            let (grid_px, rules) =
+                                jade_docx_layout::windows_print::PrintSpacing::paragraph_grid(
+                                    &paragraph_style,
+                                );
+                            cell_paragraph.print_grid_rules = rules;
+                            // A lone decimal stop can place lines even without a tab.
+                            let decimal_stop = paragraph_style.cell_decimal_stop_px();
+                            if grid_px != 0.0 || decimal_stop.is_some() {
+                                cell_paragraph.print_positions =
+                                    Some(Rc::new(CellPrintPositions {
+                                        grid_px,
+                                        decimal_stop,
+                                    }));
+                            }
+                        }
                         cell_paragraph.align = paragraph_text_align_for_direction(
                             paragraph,
                             cell.text_direction,
@@ -37579,6 +37633,50 @@ mod tests {
             compute_floating_table_y(80.0, 640.0, 800.0, 240.0, 100.0, &table, Some(15), 1),
             Some(80.0)
         );
+    }
+
+    #[test]
+    fn windows_legacy_side_aligned_table_wraps_from_the_default_rule() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut table = Table::default();
+        for (key, value) in [
+            ("table-position", "floating"),
+            ("table-position-horizontal-anchor", "margin"),
+            ("table-position-x-align", "right"),
+            ("table-distance-left", "3pt"),
+        ] {
+            table.style.insert(key.into(), value.into());
+        }
+        let edge = |mode| {
+            let frame = floating_frame(1, points_to_px(451.8), 144.0, 120.0, 80.0, false);
+            windows_floating_table_text_exclusion(&table, frame, Some(mode), false).left * 0.75
+        };
+        let [old, legacy, modern] = [12, 14, 15].map(edge);
+        table
+            .style
+            .insert("table-position-x-align".into(), "left".into());
+        table
+            .style
+            .insert("table-distance-right".into(), "3pt".into());
+        let frame = floating_frame(
+            1,
+            points_to_px(72.0),
+            points_to_px(88.2),
+            120.0,
+            80.0,
+            false,
+        );
+        let right =
+            windows_floating_table_text_exclusion(&table, frame, Some(14), false).right * 0.75;
+        set_word_layout_platform(previous);
+        assert!((right - 163.95).abs() < 1e-4);
+        assert!((old - 448.05).abs() < 1e-4);
+        assert!((legacy - 448.05).abs() < 1e-4);
+        assert!((modern - 447.95).abs() < 1e-4);
     }
 
     #[test]

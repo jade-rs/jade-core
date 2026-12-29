@@ -627,7 +627,7 @@ impl DocumentParser {
                                 comment_markers: Vec::new(),
                             });
                             current_paragraph_props = Some(ParagraphProperties::default());
-                            current_paragraph_para_id = Self::parse_para_id(e.attributes());
+                            current_paragraph_para_id = Self::parse_para_id(e);
                             paragraph_session = Self::default_run_session(e);
                             previous_sessions = None;
                             current_paragraph_run_props = None;
@@ -2359,11 +2359,9 @@ impl DocumentParser {
                         Self::parse_page_background_fill(e, &mut document);
                     }
                     b"w:p" => {
-                        let props = Self::parse_para_id(e.attributes()).map(|para_id| {
-                            ParagraphProperties {
-                                para_id: Some(para_id.into()),
-                                ..ParagraphProperties::default()
-                            }
+                        let props = Self::parse_para_id(e).map(|para_id| ParagraphProperties {
+                            para_id: Some(para_id.into()),
+                            ..ParagraphProperties::default()
                         });
                         Self::push_paragraph(
                             &mut document,
@@ -9434,16 +9432,50 @@ impl DocumentParser {
         Some(format!("#{}", value.to_ascii_uppercase()))
     }
 
-    // Editing session identifiers are eight hexadecimal digits.
+    // The two run stamps and the paragraph default are ST_LongHexNumber.
+    // Parse the eight ASCII nibbles in place, including lower-case hex.
     fn session_id(value: &[u8]) -> u32 {
-        std::str::from_utf8(value)
-            .ok()
-            .and_then(|id| u32::from_str_radix(id, 16).ok())
-            .unwrap_or_default()
+        const HEX: [u8; 256] = {
+            let mut table = [u8::MAX; 256];
+            let mut i = 0;
+            while i < 10 {
+                table[b'0' as usize + i] = i as u8;
+                i += 1;
+            }
+            i = 0;
+            while i < 6 {
+                table[b'a' as usize + i] = i as u8 + 10;
+                table[b'A' as usize + i] = i as u8 + 10;
+                i += 1;
+            }
+            table
+        };
+        let Ok(digits) = <&[u8; 8]>::try_from(value) else {
+            return std::str::from_utf8(value)
+                .ok()
+                .and_then(|id| u32::from_str_radix(id, 16).ok())
+                .unwrap_or_default();
+        };
+        let mut result = 0;
+        for &digit in digits {
+            let n = HEX[usize::from(digit)];
+            if n == u8::MAX {
+                return 0;
+            }
+            result = (result << 4) | u32::from(n);
+        }
+        result
     }
 
-    fn parse_para_id(attributes: Attributes<'_>) -> Option<String> {
-        for attr in attributes.flatten() {
+    fn parse_para_id(element: &BytesStart<'_>) -> Option<String> {
+        // Word emits a fixed-width paragraph identifier first. Other
+        // prefixes, lengths and mixed quotes use the general XML path.
+        if let Some(rest) = element.attributes_raw().strip_prefix(b" w14:paraId=\"") {
+            if rest.get(8) == Some(&b'"') && rest[..8].iter().all(u8::is_ascii_hexdigit) {
+                return String::from_utf8(rest[..8].to_vec()).ok();
+            }
+        }
+        for attr in element.attributes().flatten() {
             let key = attr.key.as_ref();
             let local = key.rsplit(|&b| b == b':').next().unwrap_or(key);
             if local == b"paraId" {
@@ -9461,8 +9493,11 @@ impl DocumentParser {
     /// mixed quoting and noncanonical whitespace to the XML reader.
     fn default_run_session(element: &BytesStart<'_>) -> u32 {
         const KEY: &[u8] = b"w:rsidRDefault";
+        // The searcher precomputes the same needle for every paragraph.
+        static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+            std::sync::LazyLock::new(|| memchr::memmem::Finder::new(KEY));
         let raw = element.attributes_raw();
-        let Some(start) = memchr::memmem::find(raw, KEY) else {
+        let Some(start) = FINDER.find(raw) else {
             return 0;
         };
         let rest = &raw[start + KEY.len()..];
@@ -9470,7 +9505,7 @@ impl DocumentParser {
             && raw[start - 1].is_ascii_whitespace()
             && rest.starts_with(b"=\"")
             && rest.get(10) == Some(&b'"')
-            && !raw[..start].contains(&b'\'')
+            && memchr::memchr(b'\'', &raw[..start]).is_none()
         {
             return Self::session_id(&rest[2..10]);
         }

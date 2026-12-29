@@ -217,6 +217,32 @@ struct RegisteredTypeface {
     document_font: bool,
 }
 
+// Word's Windows PDF export assigns Unicode equivalents to these
+// Wingdings characters. Keep the original glyph IDs, advances and typeface.
+// For the rest of the symbol cmap Word retains the private-use code.
+fn wingdings_pdf_text(text: &str, font: &Font) -> Option<&'static str> {
+    let symbol = match text {
+        "\u{f04a}" => "☺",
+        "\u{f06c}" => "⚫",
+        "\u{f06e}" => "◼",
+        "\u{f071}" => "❑",
+        "\u{f073}" => "⬧",
+        "\u{f074}" => "⧫",
+        "\u{f075}" => "◆",
+        "\u{f076}" => "❖",
+        "\u{f0a7}" => "▪",
+        "\u{f0d8}" => "➢",
+        "\u{f0e0}" => "→",
+        "\u{f0e8}" => "➔",
+        "\u{f0fc}" => "✓",
+        _ => return None,
+    };
+    font.typeface()
+        .family_name()
+        .eq_ignore_ascii_case("Wingdings")
+        .then_some(symbol)
+}
+
 enum PdfInkClip {
     Outside,
     Sliver(Path),
@@ -1168,11 +1194,13 @@ impl SkiaPainter {
         {
             return Some(PdfInkClip::Outside);
         }
-        // The PDF backend may also cull a single glyph whose outline
-        // intersects a fractional clip by less than a device pixel. Emit
-        // that sliver as a clipped outline and retain the character once.
+        // Only take the outline path when the horizontal ink intersection
+        // collapses at device-pixel precision. A fractional intersection can
+        // still span a pixel. Keep those visible glyphs in reading order.
         if let [glyph] = glyphs {
-            if clip.right() - ink.left() < 1.0 || ink.right() - clip.left() < 1.0 {
+            if clip.right().round() <= ink.left().round()
+                || ink.right().round() <= clip.left().round()
+            {
                 return font.get_path(*glyph).map(PdfInkClip::Sliver);
             }
         }
@@ -1239,6 +1267,14 @@ impl SkiaPainter {
                 .alloc_run(font, glyphs.len(), (0.0, 0.0), None)
                 .copy_from_slice(glyphs);
         } else {
+            let text = if vector_pdf
+                && text.as_bytes().first() == Some(&0xef)
+                && self.shared.text_output_dpi.get().is_some()
+            {
+                wingdings_pdf_text(text, paint_font).unwrap_or(text)
+            } else {
+                text
+            };
             let (run, utf8, clusters) =
                 builder.alloc_run_text(paint_font, glyphs.len(), (0.0, 0.0), text.len(), None);
             run.copy_from_slice(glyphs);

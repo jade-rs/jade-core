@@ -1296,14 +1296,12 @@ fn is_empty_section_mark(paragraph: &Paragraph) -> bool {
                     && run.footnote_reference_ids.is_empty()
                     && run.endnote_reference_ids.is_empty()
             }));
-    let mac = jade_docx_layout::line_metrics::word_layout_platform()
-        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+    // An empty section mark neither prints nor consumes a list number.
     no_content
-        && paragraph.properties.as_ref().is_some_and(|props| {
-            // Word for Mac 16.118 neither draws nor counts the number of a
-            // section mark in a list.
-            props.section.is_some() && (mac || props.numbering.is_none())
-        })
+        && paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.section.is_some())
 }
 
 /// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
@@ -5872,8 +5870,8 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
 
 /// Whether nothing gives `paragraph` a height: its lines have none
 /// ([`jade_docx_layout::line_metrics::word_lines_have_no_height`]) and it keeps
-/// no space before or after, no border and no object. Word for Mac 16.118 draws
-/// neither its text nor its list label, however many lines it has.
+/// no space before or after, no border and no object. Windows and Mac Word
+/// draw neither its text nor its list label, however many lines it has.
 fn paragraph_takes_no_height(
     paragraph: &Paragraph,
     drops_space_before: bool,
@@ -16210,7 +16208,14 @@ where
             if (stretch - 1.0).abs() > 1e-3 {
                 context.scale(stretch, 1.0)?;
             }
-            context.fill_text(text, -measured_width / 2.0, font_size * 0.34)
+            // WordArt watermarks are decoration, emitted as outlines in the
+            // Windows print stream. Retain the same baseline and transform.
+            let (x, y) = (-measured_width / 2.0, font_size * 0.34);
+            if context.text_output_dpi().is_some() && context.supports_text_decoration_paths() {
+                context.fill_text_decoration_path(text, x, y)
+            } else {
+                context.fill_text(text, x, y)
+            }
         })();
         context.restore();
         draw_result.map_err(PainterError::into_js_value)
@@ -28142,12 +28147,12 @@ where
         let mut numbering_first_line_offset = 0.0_f64;
         let mut pending_numbering: Option<PendingNumberingRender> = None;
         let mut windows_tall_label = false;
-        let numbers_nothing = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            && is_empty_section_mark(paragraph);
-
         if let Some(props) = &paragraph.properties {
-            if let Some(numbering) = props.numbering.as_ref().filter(|_| !numbers_nothing) {
+            if let Some(numbering) = props
+                .numbering
+                .as_ref()
+                .filter(|_| props.section.is_none() || !is_empty_section_mark(paragraph))
+            {
                 if let (Some(num_id), Some(level)) = (&numbering.id, numbering.level) {
                     if let Some(numbering_part) = numbering_part {
                         let level_info = numbering_part.get_level_info(num_id, level);
@@ -28527,8 +28532,12 @@ where
         }
 
         // The item still counts in its list.
-        let takes_no_height = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        let takes_no_height = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.spacing.as_ref())
+            .and_then(|spacing| spacing.line)
+            .is_some_and(|line| line <= 0.0)
             && paragraph_takes_no_height(
                 paragraph,
                 suppress_spacing_before,
@@ -32986,7 +32995,12 @@ where
     fn paragraph_loses_its_number(paragraph: &Paragraph, options: &Options) -> bool {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
         let platform = word_layout_platform();
-        if platform == WordLayoutPlatform::Mac && is_empty_section_mark(paragraph) {
+        if paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.section.is_some())
+            && is_empty_section_mark(paragraph)
+        {
             return true;
         }
         if options.render_changes && platform == WordLayoutPlatform::Mac {
@@ -39350,7 +39364,15 @@ where
                 }
             }
             let mut aligned_label = None;
-            if line_index == leading_page_breaks {
+            if line_index == leading_page_breaks
+                || pending_numbering.is_some()
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self
+                        .joined_render
+                        .as_ref()
+                        .is_some_and(|joined| joined.repeats_label_at(line_start))
+            {
                 if let Some(numbering) = pending_numbering {
                     // Its number goes along when the paragraph started in a
                     // later column than the one it was measured in.
@@ -40378,7 +40400,12 @@ where
                                 .compatibility_mode
                                 .is_some_and(|mode| mode < 15),
                         }
-                    } else if is_justified_alignment(&paragraph_style.alignment)
+                    // Beside a float, Word expands interior spaces to
+                    // place a hanging Western mark at the text edge, even
+                    // in a right-aligned paragraph. Print those spaces
+                    // with the same rounding as a justified line.
+                    } else if (is_justified_alignment(&paragraph_style.alignment)
+                        || hanging_float_mark > 0.0 && wrapped_line.tab_stops.is_empty())
                         && (wrapped_line.tab_stops.is_empty()
                             || (windows_tab
                                 && !paragraph_style.bidi
@@ -56931,9 +56958,9 @@ where
         } else {
             layout.wrap_text
         };
-        if windows_picture && wrap_text == WrapTextSide::Left {
+        if windows_picture && !legacy_contour && wrap_text == WrapTextSide::Left {
             if let Some(polygon) = &mut polygon {
-                // Word leaves two twips at the selected left contour edge.
+                // Modern Word leaves two twips at the selected left contour edge.
                 polygon.distance_left += points_to_px(0.10);
             }
         }

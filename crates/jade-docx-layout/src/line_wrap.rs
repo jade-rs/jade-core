@@ -8419,14 +8419,18 @@ fn line_available_segment_with_contour_bottom(
             }
         }
         let interval = match wrap_text {
-            WrapTextSide::Left => Some((
-                intervals
+            WrapTextSide::Left => {
+                let mut left = intervals
                     .iter()
                     .map(|(left, _)| *left)
-                    .fold(f64::INFINITY, f64::min)
-                    .max(content_left),
-                content_right,
-            )),
+                    .fold(f64::INFINITY, f64::min);
+                if excl.polygon.is_some() && word_compatibility.is_some_and(|mode| mode < 15) {
+                    // Legacy Word takes the last complete twip before the
+                    // contour intersection, including the wrap distance.
+                    left = (left * 15.0).floor() / 15.0;
+                }
+                Some((left.max(content_left), content_right))
+            }
             WrapTextSide::Right => Some((
                 content_left,
                 intervals
@@ -10181,7 +10185,7 @@ pub enum WidthNote {
     None,
     /// A punctuation mark whose face sets it narrower than an ideograph, or
     /// of a proportional Japanese face: Meiryo UI has full-width brackets.
-    /// Word for Mac 16.118 never compresses one.
+    /// Neither Word platform compresses these punctuation marks.
     ProportionalMark,
     /// A space that `w:balanceSingleByteDoubleByteWidth` has widened.
     WidenedSpace,
@@ -12535,6 +12539,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && !paragraph_style.float_line_segments.is_empty()
         && (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
             || !is_before_word_2013_layout(paragraph_style));
+    let compresses_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
     let compresses_mac_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Mac
         && compresses_punctuation(
@@ -14408,13 +14413,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let candidate_overflow =
                     current_width + candidate_fit_width + remaining_word_width + trailing_overhang
                         - effective_available;
-                let exact_cell_edge = candidate_overflow.abs() <= WRAP_FIT_TOLERANCE_PX
-                    && paragraph_style.tracks_last_full_cell(grapheme)
-                    && (tracked
-                        || current_line_clusters
-                            .first()
-                            .is_some_and(|c| c.is_whitespace));
-                let overfull = if exact_cell_edge {
+                // At a contour, three logical units can decide whether
+                // the last word fits. Keep the comparison on the same
+                // grid as the tracked-cell edge.
+                let exact_edge = candidate_overflow.abs() <= WRAP_FIT_TOLERANCE_PX
+                    && (one_sided_contour
+                        || paragraph_style.tracks_last_full_cell(grapheme)
+                            && (tracked
+                                || current_line_clusters
+                                    .first()
+                                    .is_some_and(|c| c.is_whitespace)));
+                let overfull = if exact_edge {
                     use crate::windows_print::{position_units, units};
                     let edge = position_units(effective_available + paragraph_style.right_indent)
                         - position_units(paragraph_style.right_indent);
@@ -14539,12 +14548,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
-                let proportional_mark = compresses_mac_punctuation
+                // In Windows Word even a full-width bracket in Meiryo UI
+                // keeps its natural advance. It contributes no compression
+                // budget, just like punctuation in MS PGothic.
+                let proportional_mark = (compresses_mac_punctuation
+                    || compresses_windows_punctuation)
                     && script == ScriptCategory::EastAsia
                     && is_compressible_mark(grapheme)
-                    && (crate::line_metrics::is_proportional_japanese_face(font_desc)
-                        || computed.measured_glyph_width + 0.1
-                            < ctx.measure_text("一", font_desc)?);
+                    && (style.is_proportional_japanese_face(font_desc)
+                        || compresses_mac_punctuation
+                            && computed.measured_glyph_width + 0.1
+                                < ctx.measure_text("一", font_desc)?);
                 let squeezes_mac_line = candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && !fits_with_justified_space_shrink
                     && mac_squeeze_enabled(paragraph_style);
@@ -14614,7 +14628,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         &current_line_clusters,
                         WindowsSqueezeMark {
                             text: grapheme,
-                            script,
+                            script: compressed_mark_script(script, proportional_mark),
                             glyph: computed.advance.adjusted_glyph_width,
                             measured_glyph: computed.measured_glyph_width,
                             width: candidate_width,
@@ -16379,7 +16393,12 @@ impl<'a> WindowsSqueezeMark<'a> {
         let layout = cluster.layout.as_ref();
         Self {
             text: cluster.text.as_str(),
-            script: layout.map_or(ScriptCategory::Latin, |layout| layout.script),
+            script: layout.map_or(ScriptCategory::Latin, |layout| {
+                compressed_mark_script(
+                    layout.script,
+                    layout.width_note == WidthNote::ProportionalMark,
+                )
+            }),
             glyph: layout.map_or(0.0, |layout| layout.adjusted_glyph_width),
             measured_glyph: layout.map_or(0.0, |layout| layout.measured_glyph_width),
             width: cluster.width,
@@ -18918,16 +18937,7 @@ fn keep_terminal_word_clear_of_contour(
         .skip_while(|cluster| cluster.is_whitespace)
         .map(|cluster| cluster.width)
         .sum::<f64>();
-    let fits = |index| {
-        width
-            <= style.available_width_for_wrapped_line(base_available, index, terminal)
-                - WRAP_SAFETY_PX
-                + WRAP_FIT_TOLERANCE_PX
-    };
-    if fits(index) {
-        return;
-    }
-    if let Some(next) = (index + 1..style.float_line_segments.len()).find(|&index| fits(index)) {
+    if let Some(next) = next_contour_word_line(style, base_available, index, terminal, width) {
         lines.splice(
             index..index,
             (index..next).map(|_| WrappedLine {
@@ -18942,6 +18952,25 @@ fn keep_terminal_word_clear_of_contour(
             }),
         );
     }
+}
+
+fn next_contour_word_line(
+    style: &ParagraphStyle,
+    base_available: f64,
+    index: usize,
+    terminal: &WrappedLine,
+    width: f64,
+) -> Option<usize> {
+    let fits = |index| {
+        width
+            <= style.available_width_for_wrapped_line(base_available, index, terminal)
+                - WRAP_SAFETY_PX
+                + WRAP_FIT_TOLERANCE_PX
+    };
+    if fits(index) {
+        return None;
+    }
+    (index + 1..style.float_line_segments.len()).find(|&index| fits(index))
 }
 
 fn fitting_ascii_float_word_end(text: &str, start: usize) -> Option<usize> {
@@ -20228,7 +20257,16 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                     && line.clusters.iter().all(|c| {
                         c.kind == InlineClusterKind::Grapheme
                             && (is_latin_word_grapheme(&c.text) || is_ascii_digit_grapheme(&c.text))
-                    });
+                    })
+                    // Leave a final Western word intact if the contour pass
+                    // can move it below the obstruction.
+                    && !(paragraph_style.float_line_segments.get(line_index)
+                        .is_some_and(|segment| segment.windows_one_sided_contour)
+                        && line_index + 1 == lines.len()
+                        && paragraph_style.east_asian_rules.compatibility_mode.unwrap_or(15) >= 15
+                        && lines[line_index - 1].clusters.last().is_some_and(|c| c.is_whitespace)
+                        && line.clusters.iter().all(|c| c.text.is_ascii())
+                        && next_contour_word_line(paragraph_style, base_available, line_index, line, incremental_width).is_some());
                 let follows_word_break = !paragraph_style.bidi
                     && paragraph_style.allows_mid_word_break()
                     && ends_text
@@ -21802,6 +21840,52 @@ mod float_exclusion_tests {
             line_available_segment(80.0, 100.0, 100.0, 500.0, &[float]),
             (100.0, 100.0)
         );
+    }
+
+    #[test]
+    fn legacy_left_contour_uses_whole_twips_for_word_fit() {
+        // Projection of the rotated through-contour at the last text
+        // band. Word 16.0.19127 keeps "ten" with an 11.95 pt distance
+        // but moves it to the next line at 12 pt.
+        let pt = |x: f64| x / 0.75;
+        let lane = |distance: f64, mode| {
+            let x = pt(195.47229);
+            let mut float = excl(0.0, 100.0, x - pt(distance), 400.0);
+            float.wrap_text = WrapTextSide::Left;
+            float.polygon = Some(FloatWrapPolygon {
+                points: vec![
+                    FloatPoint { x, y: 0.0 },
+                    FloatPoint { x: 400.0, y: 0.0 },
+                    FloatPoint { x: 400.0, y: 100.0 },
+                    FloatPoint { x, y: 100.0 },
+                ]
+                .into(),
+                distance_top: 0.0,
+                distance_bottom: 0.0,
+                distance_left: pt(distance),
+                distance_right: 0.0,
+                allow_internal_gaps: true,
+            });
+            line_available_segment_with_contour_bottom(
+                10.0,
+                30.0,
+                30.0,
+                pt(60.0),
+                500.0,
+                &[float],
+                mode,
+            )
+            .1 * 0.75
+        };
+        let text = 123.47607421875;
+        for mode in [Some(12), Some(14)] {
+            assert!((lane(11.95, mode) - 123.5).abs() < 1e-8);
+            assert!(lane(11.95, mode) >= text);
+            assert!(lane(12.0, mode) < text);
+        }
+        for mode in [None, Some(15)] {
+            assert!((lane(11.95, mode) - 123.52229).abs() < 1e-8);
+        }
     }
 
     #[test]
@@ -39870,6 +39954,31 @@ mod tests {
         let infos = collect_line_infos(&lines);
         assert_eq!(infos.first().map(|line| line.text.as_str()), Some("法ABC"));
         assert_eq!(infos.get(1).map(|line| line.text.as_str()), Some("DEF"));
+    }
+
+    #[test]
+    fn windows_terminal_word_waits_for_a_wide_contour_line() {
+        let ctx = TestContext::new(10.0);
+        let text = "abc ivoryTail";
+        let segment = |width| FloatLineSegment {
+            start_x: 0.0,
+            width,
+            skipped_lines_before: 0,
+            exact_clearance_height: 0.0,
+            shares_band_with_previous: false,
+            windows_square_drawing: false,
+            windows_one_sided_contour: width < 100.0,
+        };
+        let style = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            enable_line_break_rules: true,
+            float_line_segments: vec![segment(55.0), segment(55.0), segment(100.0)],
+            ..ParagraphStyle::default()
+        };
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 100.0).unwrap();
+        let lengths: Vec<_> = lines.iter().map(|line| line.clusters.len()).collect();
+        assert_eq!(lengths, [4, 0, 9]);
     }
 
     #[test]

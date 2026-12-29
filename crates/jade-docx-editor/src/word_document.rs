@@ -40577,7 +40577,7 @@ impl WordDocument {
     }
 
     pub fn remove_paragraph_at(&mut self, index: usize) -> bool {
-        let surface = match self.paragraph_surfaces.get(index).cloned() {
+        let surface = match self.paragraph_surfaces.get(index) {
             Some(surface) => surface,
             None => return false,
         };
@@ -40614,14 +40614,14 @@ impl WordDocument {
                         removed_top_level = Some(*body_index);
                     }
                 }
-                let Some(doc) = self.document_mut() else {
+                let Some(doc) = self.document.as_mut().map(Rc::make_mut) else {
                     return false;
                 };
                 let Some(body) = doc.body.as_mut() else {
                     return false;
                 };
                 let previous_body_len = body.elements.len();
-                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, &path);
+                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, path);
                 // An ordinary paragraph shifts the existing ranges. If a
                 // section break or the last block of a section went away,
                 // derive the new sections and their inherited properties.
@@ -40654,13 +40654,13 @@ impl WordDocument {
                 // model alone lost it on screen and saved it, so joining two
                 // paragraphs wrote the second one's text twice.
                 let element_ids = self.text_box_paragraph_element_ids(index);
-                let Some(doc) = self.document_mut() else {
+                let Some(doc) = self.document.as_mut().map(Rc::make_mut) else {
                     return false;
                 };
-                let Some(text_box) = Self::locate_text_box_mut(doc, &host_path, run_index) else {
+                let Some(text_box) = Self::locate_text_box_mut(doc, host_path, *run_index) else {
                     return false;
                 };
-                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, &block_path);
+                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, block_path);
                 if removed.is_some() {
                     Self::refresh_text_box_text(text_box);
                 }
@@ -40678,6 +40678,9 @@ impl WordDocument {
                 note_id,
                 path,
             } => {
+                // Editing the note's XML also mutates the surface index.
+                // Only note removal needs a path that outlives the borrow.
+                let (kind, note_id, path) = (*kind, note_id.clone(), path.clone());
                 let Some((ordinal, count)) = self.document.as_ref().and_then(|doc| {
                     let note = kind.notes(doc).get(&note_id)?;
                     let ordinal = Self::paragraph_ordinal_for_path(&note.body, &path)?;

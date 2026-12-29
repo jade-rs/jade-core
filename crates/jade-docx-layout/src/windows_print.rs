@@ -455,6 +455,14 @@ impl PrintPage {
         self
     }
 
+    /// Project both edges through the cell's printer origin. A narrow
+    /// clip must start on the same dot as the text at a zero inset.
+    pub fn cell_clip(self, left_px: f64, width_px: f64) -> (f64, f64) {
+        let left = self.x.px(self.column_dot(left_px), false);
+        let right = self.x.px(self.column_dot(left_px + width_px), false);
+        (left, (right - left).max(0.0))
+    }
+
     fn column_dot(self, x_px: f64) -> f64 {
         self.column_dots
             + dots(
@@ -1308,6 +1316,22 @@ impl PrintPage {
                 && full
                 && spacing.pair_kerning
                 && (delta + (em_px + grid_px) * 0.5).abs() < 1e-5;
+            // A closing mark and an opening mark at the same boundary
+            // supply two independent half-cell blanks. The cut can exceed
+            // half a cell even when a kern pair already used one side.
+            let facing_blanks = full
+                && fixed
+                && delta < -1e-5
+                && crate::line_wrap::punctuation_blank_after(text)
+                && glyphs
+                    .peek()
+                    .is_some_and(|g| crate::line_wrap::punctuation_blank_before(g.text));
+            // A kerned pair already used one half-cell. Only the remaining
+            // blank participates in the line's compression.
+            let squeezed_pair = facing_blanks
+                && spacing.pair_kerning
+                && glyphs.peek().is_some_and(|g| g.spacing.pair_kerning)
+                && delta < -(em_px + grid_px) * 0.5 - 1e-5;
             // Mixed Japanese text can expand a proportional word space
             // after fixed cells. Carry their pitch correction into the
             // expanded gap, retaining the face's PDF width for the blank.
@@ -1347,6 +1371,7 @@ impl PrintPage {
                         && !spacing.legacy
                         && (text == " " || delta > 0.0))
                 && (delta.abs() <= em_px * 0.505
+                    || facing_blanks && -delta <= em_px + correction + grid_px + tracking_px + 1e-5
                     // A short, manually broken line may spread a full
                     // ideograph by more than half an em. Keep the measured
                     // expansion on a filled line so the printer still
@@ -1367,7 +1392,15 @@ impl PrintPage {
                 return None;
             };
             corrections += correction * DOTS_PER_PX;
-            let kana_kern = if gap == 0.0
+            let pair_kern = if squeezed_pair {
+                -(em_px + grid_px) * 0.5 * DOTS_PER_PX
+            } else {
+                0.0
+            };
+            let gap = gap - pair_kern;
+            let kana_kern = if squeezed_pair {
+                pair_kern
+            } else if gap == 0.0
                 && fixed
                 && (spacing.script_runs || half_cell_pair)
                 && delta < -1e-5
@@ -1502,7 +1535,7 @@ impl PrintPage {
                 blank_sides: if gap < 0.0 && fixed {
                     let next = glyphs.peek().map_or("", |next| next.text);
                     let centered = |s: &str| matches!(s, "・" | "：" | "；");
-                    if centered(text) || centered(next) {
+                    if centered(text) || centered(next) || facing_blanks && !squeezed_pair {
                         let trailing = if centered(text) {
                             1
                         } else {
@@ -1526,6 +1559,7 @@ impl PrintPage {
                     && fixed
                     && crate::line_wrap::punctuation_blank_after(text),
                 shared_blank: mixed_cells
+                    && !squeezed_pair
                     && fixed
                     && spacing.pair_kerning
                     && gap < 0.0

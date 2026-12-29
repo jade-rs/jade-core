@@ -109,6 +109,15 @@ impl JoinedRender {
             .filter(|offset| self.repeats_first_lines && *offset > 0)
     }
 
+    /// In Windows Word each wrapped line up to and including the line
+    /// starting at the last member's boundary shows the joined list label.
+    /// An empty final member has no run to record its offset.
+    pub(super) fn repeats_label_at(&self, line_start: usize) -> bool {
+        self.member_offsets
+            .last()
+            .is_some_and(|last| last.is_none_or(|offset| line_start <= offset))
+    }
+
     /// Called for every run of the joined paragraph as its layout text is
     /// built. Returns whether a hidden paragraph mark precedes this run.
     pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) -> bool {
@@ -541,11 +550,9 @@ where
     }
 
     /// Whether neither the text nor the mark of `paragraph` is shown. Word for
-    /// Mac 16.118 paints no label for such a list item.
+    /// Windows and Mac paints no label for such a list item.
     pub(super) fn paragraph_is_wholly_hidden(&self, paragraph: &Paragraph) -> bool {
         mark_may_be_hidden_text(paragraph)
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && self.mark_run_is_hidden(paragraph)
             && !self.shows_unhidden_text(paragraph)
     }
