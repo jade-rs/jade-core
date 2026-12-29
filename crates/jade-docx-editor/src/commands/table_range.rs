@@ -248,6 +248,14 @@ pub(super) fn delete_range_with_tables(
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
             return;
         }
+        // A table nested in a crossed table, in a cell or a text box, sits in
+        // a row the range keeps: the rows it takes are covered above. Tables
+        // are visited outermost first.
+        if matches!(scope, TableDeletion::Range)
+            && paragraphs.iter().all(|p| row_tables.contains(p))
+        {
+            return;
+        }
         let selected = match scope {
             // An explicit cell rectangle includes all nested tables, even
             // when its last paragraph is empty and the range ends at zero.

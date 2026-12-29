@@ -590,6 +590,37 @@ fn rows_taken_after_a_text_box_in_the_kept_row_leave_the_text_box_alone() {
 }
 
 #[test]
+fn rows_taken_after_a_text_box_in_the_kept_row_leave_a_table_in_the_box_alone() {
+    // "before", a1 b1 c1[box: x1 table, "Boxed"] / a2 b2 c2, "after":
+    // paragraphs 0, 1–3, the box's paragraphs 4–5, 6–8, 9.
+    let boxed = table(&[&["x1"]]) + "<w:p><w:r><w:t>Boxed</w:t></w:r></w:p>";
+    let text_box = text_box().replace(
+        "<w:txbxContent><w:p><w:r><w:t>Boxed</w:t></w:r></w:p>",
+        &format!("<w:txbxContent>{boxed}"),
+    );
+    let body = format!(
+        "<w:p><w:r><w:t>before</w:t></w:r></w:p>{}<w:p><w:r><w:t>after</w:t></w:r></w:p>",
+        table(&[&["a1", "b1", "c1"], &["a2", "b2", "c2"]]).replace(
+            "<w:t>c1</w:t></w:r></w:p>",
+            &format!("<w:t>c1</w:t></w:r>{text_box}</w:p>")
+        )
+    );
+    for tracked in [false, true] {
+        // c1| to af|ter: the second row only.
+        let after = edit_xml(&body, tracked, replace((3, 2), (9, 2), ""));
+        assert_text_box_kept(&after);
+        assert_eq!(after.matches("<w:t>x1</w:t>").count(), 2, "{after}");
+        assert!(!after.contains("<w:delText>x1"), "{after}");
+        if tracked {
+            assert_eq!(deleted_rows(&after), 1, "{after}");
+        } else {
+            assert!(!after.contains("<w:t>a2</w:t>"), "{after}");
+            assert_eq!(after.matches("<w:tbl>").count(), 3, "{after}");
+        }
+    }
+}
+
+#[test]
 fn a_whole_table_after_a_text_box_at_a_row_end_leaves_the_text_box_alone() {
     // "before", a1 c1[box], "mid", b1, "after": paragraphs 0, 1, 2, the box's
     // paragraph 3, 4, 5, 6.
