@@ -456,10 +456,9 @@ impl CellRegistry {
         if prefix_len == 0
             || paragraph_count != self.paragraph_to_cell.len()
             || self.paragraph_to_cell.iter().any(|(paragraph, &id)| {
-                !self
-                    .cells
+                self.cells
                     .get(id)
-                    .is_some_and(|cell| cell.paragraphs.binary_search(paragraph).is_ok())
+                    .is_none_or(|cell| cell.paragraphs.binary_search(paragraph).is_err())
             })
         {
             return false;

@@ -207,6 +207,14 @@ fn manual_calculation_preserves_cached_formula_results_and_absolute_references()
     assert_eq!(book.calculation_status().calculation_mode, "manual");
 }
 #[test]
+fn sorting_adds_no_namespace_declarations_to_the_cells_it_moves() {
+    let mut book = book();
+    let before = part(&book, SHEET).matches("xmlns").count();
+    book.sort_range("Operations", &sort("A1:C4", true, &[(1, true)]))
+        .unwrap();
+    assert_eq!(part(&book, SHEET).matches("xmlns").count(), before);
+}
+#[test]
 fn rich_text_notes_links_and_namespace_aliases_follow_the_record() {
     let mut package = OpcPackage::open(&source()).unwrap();
     let xml = package.part_str(SHEET).unwrap().unwrap();

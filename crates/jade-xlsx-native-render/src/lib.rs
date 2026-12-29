@@ -139,6 +139,7 @@ impl NativeWorkbook {
                 frozen_rows: 0,
                 cell_padding_px: 0.0,
                 outline: Default::default(),
+                cell_index: Default::default(),
             }),
             surface: None,
         };

@@ -11,7 +11,9 @@ use jade_docx_reader::document::{RubyAnnotation, RunProperties};
 /// Space before the first character and between characters when `count`
 /// characters are spread over `slack` extra width by `w:rubyAlign`
 /// (§17.3.3.27). Word applies the same rule to whichever of the base and the
-/// guide is narrower. Unknown or missing alignments centre.
+/// guide is narrower. Unknown or missing alignments centre. `justify` is not
+/// a `w:rubyAlign` but an `EQ \o\ad` overstrike's: Word for Mac 16.118 sets a
+/// single character of one at the left edge.
 pub fn ruby_distribution(align: Option<&str>, count: usize, slack: f64) -> (f64, f64) {
     if count == 0 || !slack.is_finite() || slack <= 0.0 {
         return (0.0, 0.0);
@@ -19,6 +21,7 @@ pub fn ruby_distribution(align: Option<&str>, count: usize, slack: f64) -> (f64,
     match align {
         Some("left") => (0.0, 0.0),
         Some("right") => (slack, 0.0),
+        Some("justify") => (0.0, slack / (count - 1).max(1) as f64),
         Some("distributeletter") if count > 1 => (0.0, slack / (count - 1) as f64),
         Some("distributespace") => {
             let gap = slack / count as f64;
@@ -32,6 +35,14 @@ pub fn ruby_distribution(align: Option<&str>, count: usize, slack: f64) -> (f64,
 /// `w:hpsRaise` (17 → 8pt, 21 → 10pt, 23 → 11pt).
 pub fn ruby_raise_pt(raise_half_points: u32) -> f32 {
     (raise_half_points / 2) as f32
+}
+
+/// Guide baseline raise of an annotation in points. `None` stacks the guide on
+/// the base's font box.
+pub fn ruby_annotation_raise_pt(ruby: &RubyAnnotation) -> Option<f32> {
+    ruby.overstrike
+        .map(|half_points| half_points as f32 / 2.0)
+        .or_else(|| ruby.raise_half_points.map(ruby_raise_pt))
 }
 
 /// Guide font size (`w:rt` run size, else `w:rubyPr/w:hps`); without one,
@@ -107,6 +118,20 @@ pub fn ruby_guide_runs<'a>(
     base_font_size_pt: f32,
     ruby: &'a RubyAnnotation,
 ) -> Vec<(&'a str, RunProperties)> {
+    if ruby.overstrike.is_some() {
+        let mut properties = base.cloned().unwrap_or_default();
+        properties.ruby = None;
+        // The guide hangs from the base's baseline, already raised.
+        properties.text_position = None;
+        properties.font_size = ruby
+            .size_pt
+            .or(properties.font_size)
+            .or(Some(base_font_size_pt));
+        if ruby.fonts.is_some() {
+            properties.fonts = ruby.fonts.clone();
+        }
+        return vec![(&ruby.text, properties)];
+    }
     if ruby.guide_runs.is_empty() {
         return vec![(
             &ruby.text,

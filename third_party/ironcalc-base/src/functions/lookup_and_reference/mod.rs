@@ -15,6 +15,7 @@ use super::japanese::to_halfwidth;
 use super::util::{compare_lookup_values, from_wildcard_to_regex, result_matches_regex};
 
 mod address_areas;
+mod ascii_word_order;
 mod choosecols_chooserows;
 mod drop_take;
 mod expand;
@@ -196,10 +197,72 @@ fn lookup_approximate_index(target: &CalcResult, keys: &[CalcResult]) -> Option<
             )
         })
         .collect();
-    positions
-        .partition_point(|(_, key)| compare_lookup_values(key, target) <= 0)
+    let ascii_target = match target {
+        CalcResult::String(text)
+            if ascii_word_order::supports(text)
+                && positions.iter().all(|(_, key)| match key {
+                    CalcResult::String(key) => ascii_word_order::supports(key),
+                    _ => false,
+                }) =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    };
+    let position = positions
+        .partition_point(|(_, key)| match (ascii_target, key) {
+            (Some(text), CalcResult::String(key)) => ascii_word_order::compare(key, text).is_le(),
+            _ => compare_lookup_values(key, target) <= 0,
+        })
         .checked_sub(1)
-        .map(|position| positions[position].0)
+        .map(|position| positions[position].0);
+    if ascii_target.is_some() {
+        return position;
+    }
+    let CalcResult::String(text) = target else {
+        return position;
+    };
+
+    // Excel sorts fullwidth text alongside ASCII. Ordinal search can miss an
+    // exact hit in such a sorted table, even though width distinguishes keys.
+    if !width_order_text(text)
+        || position.is_some_and(|index| compare_lookup_values(&keys[index], target) == 0)
+    {
+        return position;
+    }
+    if text.is_ascii()
+        && !positions.iter().any(|(_, key)| {
+            matches!(key, CalcResult::String(key) if !key.is_ascii() && key.chars().any(is_fullwidth_ascii))
+        })
+    {
+        return position;
+    }
+    let exact = positions.iter().rev().find_map(|(index, key)| {
+        let CalcResult::String(key) = key else {
+            return None;
+        };
+        key.chars()
+            .flat_map(char::to_uppercase)
+            .eq(text.chars().flat_map(char::to_uppercase))
+            .then_some(*index)
+    });
+    if exact.is_some()
+        && positions
+            .iter()
+            .all(|(_, key)| matches!(key, CalcResult::String(key) if width_order_text(key)))
+    {
+        return exact;
+    }
+    position
+}
+
+fn width_order_text(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, ' '..='~') || is_fullwidth_ascii(c))
+}
+
+fn is_fullwidth_ascii(c: char) -> bool {
+    matches!(c, '　' | '！'..='～')
 }
 
 fn offset_bounds(origin: i32, offset: f64, extent: f64, limit: i32) -> Option<(i32, i32)> {
@@ -827,7 +890,10 @@ impl<'a> Model<'a> {
         let [node] = args else {
             return CalcResult::new_args_number_error(cell);
         };
-        match self.evaluate_node_with_reference(node, cell) {
+        let value = self.with_formula_query_array_caller(Some(cell), |model| {
+            model.evaluate_node_with_reference(node, cell)
+        });
+        match value {
             CalcResult::Range { left, right } if left.sheet == right.sheet => {
                 let rows = left.row.abs_diff(right.row) as usize + 1;
                 let columns = left.column.abs_diff(right.column) as usize + 1;

@@ -55,6 +55,19 @@ fn vertical_advance_uses_font_tables_and_survives_capture_routing() {
 }
 
 #[test]
+fn vertical_origin_comes_from_the_font_and_survives_capture_routing() {
+    let painter = SkiaPainter::new(200, 200).unwrap();
+    painter
+        .register_font_bytes("Vertical Metric Test", 400, &font_with_advance(1.0))
+        .unwrap();
+    let routed = RoutedPainter::new(painter, None);
+    routed.set_font("50px 'Vertical Metric Test'");
+    let origin = |text| routed.measure_upright_vertical_origin(text).unwrap();
+    assert_eq!(origin("あ"), Some(44.0));
+    assert_eq!(origin("ab"), None);
+}
+
+#[test]
 fn fonts_without_vertical_metrics_leave_layout_fallback_available() {
     let mut bytes = font_with_advance(0.75);
     let count = u16::from_be_bytes(bytes[4..6].try_into().unwrap()) as usize;

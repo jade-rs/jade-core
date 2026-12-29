@@ -65,6 +65,8 @@ pub struct TableStyleDisplay {
     pub bold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "super::TableStyleTextFormat::is_empty")]
+    pub text: super::TableStyleTextFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +159,38 @@ impl Table {
         }
     }
 
+    /// The conditional regions `style` applies. Windows Word takes a first or
+    /// last row or column out of the bands only when the style formats it, or
+    /// a corner cell in it: otherwise the row or column is banded like the rest.
+    fn table_style_look(&self, style: &TableStyleDisplay) -> TableLook {
+        use super::TableStyleCondition as Condition;
+        let mut look = self.look;
+        if style.conditional.is_empty()
+            || crate::word_platform::word_layout_platform()
+                != crate::word_platform::WordLayoutPlatform::Windows
+        {
+            return look;
+        }
+        let defined = |conditions: [Condition; 3]| {
+            conditions
+                .iter()
+                .any(|condition| style.conditional.contains_key(condition))
+        };
+        if !defined([Condition::FirstRow, Condition::NwCell, Condition::NeCell]) {
+            look.first_row = Some(false);
+        }
+        if !defined([Condition::LastRow, Condition::SwCell, Condition::SeCell]) {
+            look.last_row = Some(false);
+        }
+        if !defined([Condition::FirstCol, Condition::NwCell, Condition::SwCell]) {
+            look.first_column = Some(false);
+        }
+        if !defined([Condition::LastCol, Condition::NeCell, Condition::SeCell]) {
+            look.last_column = Some(false);
+        }
+        look
+    }
+
     /// The table style's conditional formatting for one cell, layered in
     /// Word's order and gated by `w:tblLook`. Direct cell, row-exception and
     /// table formatting remain the caller's responsibility to apply on top.
@@ -167,8 +201,11 @@ impl Table {
         let Some(style) = self.resolved_style.as_ref() else {
             return TableStyleCellFormat::default();
         };
-        let matches =
-            table_style_condition_matches(&self.look, self.table_style_band_sizes(), position);
+        let matches = table_style_condition_matches(
+            &self.table_style_look(style),
+            self.table_style_band_sizes(),
+            position,
+        );
         let mut format = TableStyleCellFormat::resolve(
             matches.into_iter().filter_map(|matched| {
                 style
@@ -185,6 +222,7 @@ impl Table {
         format.font_size_complex = format.font_size_complex.or(style.font_size_complex);
         format.bold = format.bold.or(style.bold);
         format.italic = format.italic.or(style.italic);
+        format.text = format.text.or(style.text);
         format.color = format.color.or_else(|| style.color.clone());
         format
     }
@@ -513,6 +551,19 @@ pub struct TableRow {
     /// `insertion` field so each revision can be decided independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Box<RevisionMark>>,
+}
+
+impl TableRow {
+    /// `style` key naming the row-level content control (`w:sdt` holding
+    /// `w:tr`) of two or more rows the row belongs to, by its first row.
+    pub const CONTROL_GROUP_STYLE: &'static str = "-jade-row-control-group";
+
+    /// The group [`Self::CONTROL_GROUP_STYLE`] records.
+    pub fn control_group(&self) -> Option<&str> {
+        self.style
+            .get(Self::CONTROL_GROUP_STYLE)
+            .map(String::as_str)
+    }
 }
 
 /// A single table cell. Cells can contain arbitrary block elements, allowing

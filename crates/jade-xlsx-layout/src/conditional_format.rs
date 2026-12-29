@@ -205,6 +205,24 @@ pub fn is_formula_rule(rule: &ConditionalRule) -> bool {
     jade_xlsx_calc::conditional::rule_formula(rule, CellRef::new(0, 0)).is_some()
 }
 
+/// Whether a rule holds at a cell because of that cell's own value alone,
+/// not by a formula or by how the value ranks in the rule's range.
+pub(crate) fn reads_only_its_cell(rule: &ConditionalRule) -> bool {
+    let known = matches!(
+        rule.rule_type.as_str(),
+        "containsBlanks"
+            | "notContainsBlanks"
+            | "containsErrors"
+            | "notContainsErrors"
+            | "containsText"
+            | "notContainsText"
+            | "beginsWith"
+            | "endsWith"
+            | "cellIs"
+    );
+    known && rule.visual.is_none() && !is_formula_rule(rule)
+}
+
 impl<'a> ConditionalStyles<'a> {
     /// Rules a formula decides are left undecided.
     pub fn new(sheet: &'a Sheet, styles: &'a StyleTable) -> Self {

@@ -33,15 +33,20 @@
 pub mod document;
 pub mod system_fonts;
 mod tagging;
+pub mod word_hyphen_records;
 pub use document::{
     CaretAffinity, CaretRect, CharacterFormat, FaceSpec, FontFace, NativeDocument, ObjectHit,
     PdfExportOptions, PdfRenderingMode, SearchHit, TableCell,
 };
 pub use jade_skia_painter::{RasterBuffer, RasterUpdate};
 
-use jade_docx_editor::render_host::{ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping};
+use jade_docx_editor::render_host::{
+    ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping, SubstituteLineBoxMeasurer,
+    TextWidthMeasurer,
+};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
+use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
 use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOptions};
 use jade_painter::{Painter, TextMetrics};
 use jade_skia_painter::{RasterBandCapture, SkiaPainter};
@@ -377,8 +382,6 @@ impl SkiaRenderHost {
     }
 
     fn configure_word_vector_surface(surface: &SkiaPainter) {
-        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-
         match word_layout_platform() {
             WordLayoutPlatform::Windows => {
                 surface.set_text_output_dpi(Some(600.0));
@@ -440,9 +443,23 @@ impl SkiaRenderHost {
     }
 
     /// Register the usable embedded fonts before laying out or drawing a document.
+    /// Call this after registering the installed faces: Word for Mac uses an
+    /// embedded font only for a family it has no face of.
     pub fn register_embedded_fonts(&mut self, document: &WordDocument) -> usize {
+        let installed: Vec<String> = if word_layout_platform() == WordLayoutPlatform::Mac {
+            let faces = self.faces.borrow();
+            faces
+                .iter()
+                .map(|face| face.family.to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut registered = 0;
         for font in document.embedded_fonts() {
+            if installed.contains(&font.family.to_lowercase()) {
+                continue;
+            }
             let weight = if font.style.is_bold() { 700 } else { 400 };
             let result = LoadedFont::from_bytes(font.data.into(), 0).and_then(|loaded| {
                 self.register_loaded_font(
@@ -539,7 +556,13 @@ impl CanvasRenderHost for SkiaRenderHost {
         let index = self.current_page.get().min(pages.len().saturating_sub(1));
         let painter = pages[index].clone();
         #[cfg(target_os = "windows")]
-        let painter = painter.with_positioned_glyph_batch(self.band_retry_painting);
+        let painter = painter.with_positioned_glyph_batch(
+            self.band_retry_painting
+                || self
+                    .raster_band
+                    .as_ref()
+                    .is_some_and(RasterBandCapture::is_active),
+        );
         painter
     }
 
@@ -672,10 +695,25 @@ impl CanvasRenderHost for SkiaRenderHost {
         Ok(width)
     }
 
+    fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
+        use jade_docx_layout::layout_cache::TextMeasurer;
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |text, font| {
+            measurer.measure_text(text, font).ok()
+        }))
+    }
+
     fn arabic_cluster_measurer(&self) -> Option<ArabicClusterMeasurer> {
         let measurer = Rc::clone(&self.measurer);
         Some(Rc::new(move |text, font| {
             measurer.measure_arabic_clusters(text, font)
+        }))
+    }
+
+    fn substitute_line_box_measurer(&self) -> Option<SubstituteLineBoxMeasurer> {
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |grapheme, font| {
+            measurer.substitute_line_box(grapheme, font)
         }))
     }
 

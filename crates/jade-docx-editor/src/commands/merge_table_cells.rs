@@ -54,40 +54,18 @@ impl MergeTableCellsCommand {
         Ok(MergeTableBackup {
             table_order_index,
             table: table.clone(),
-            table_node_id,
             raw_table_element,
         })
     }
 
     fn restore_backup(document: &mut WordDocument, backup: &MergeTableBackup) -> CommandResult<()> {
-        // A later structural table edit rewrites `<w:tbl>` and gives its root
-        // a new node id. Undo that edit first and the merge backup still holds
-        // the older id, so restore into the live root while bringing the
-        // backup's children (and their model ids) back.
-        let live_table_node_id = document
-            .table_by_order(backup.table_order_index)
-            .and_then(|table| table.node_id);
-        {
-            let table = document
-                .table_mut_by_order(backup.table_order_index)
-                .ok_or_else(|| CommandError::Custom("テーブルが存在しません".into()))?;
-            *table = backup.table.clone();
-            table.node_id = live_table_node_id.or(backup.table_node_id);
-        }
-
-        if let (Some(raw), Some(table_id), Some(raw_table)) = (
-            document.raw_document.as_mut(),
-            live_table_node_id.or(backup.table_node_id),
-            backup.raw_table_element.as_ref(),
-        ) {
-            let table_element = raw.element_mut(table_id).ok_or_else(|| {
-                CommandError::Custom("テーブルのXMLを復元できませんでした".into())
-            })?;
-            table_element.attributes = raw_table.attributes.clone();
-            table_element.children = raw_table.children.clone();
-            raw.rebuild_index_for_subtree(table_id);
-        }
-
+        document
+            .restore_table(
+                backup.table_order_index,
+                backup.table.clone(),
+                backup.raw_table_element.as_ref(),
+            )
+            .map_err(CommandError::Custom)?;
         document.rebuild_paragraph_surfaces();
         Ok(())
     }
@@ -467,7 +445,6 @@ impl Command for MergeTableCellsCommand {
 struct MergeTableBackup {
     table_order_index: usize,
     table: Table,
-    table_node_id: Option<XmlNodeId>,
     raw_table_element: Option<XmlElement>,
 }
 

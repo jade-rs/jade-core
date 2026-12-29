@@ -7,10 +7,9 @@ use crate::document::ParagraphProperties;
 use crate::docx_xml::XmlElement;
 use jade_docx_layout::selection::SelectionRange;
 
-/// Sets the base text direction for a paragraph range. Word treats direction
-/// and physical alignment as separate properties; when the direction actually
-/// changes, its ribbon swaps an explicit left/right alignment so the text keeps
-/// following the logical start edge.
+/// Sets the base text direction for a paragraph range. When the direction
+/// actually changes, left- and right-aligned text moves to the leading edge of
+/// the new direction.
 pub struct SetParagraphDirectionCommand {
     start_paragraph: usize,
     end_paragraph: usize,
@@ -40,10 +39,12 @@ impl SetParagraphDirectionCommand {
         }
     }
 
-    fn swapped_alignment(alignment: Option<&str>, bidi: bool) -> Option<String> {
-        alignment.map(|value| match (value, bidi) {
-            ("left", true) => "right".to_string(),
-            ("right", false) => "left".to_string(),
+    /// `w:jc` left and right are logical in a right-to-left paragraph: Word
+    /// draws `left` at the right margin. `left` is thus the leading edge in
+    /// both directions.
+    fn leading_alignment(alignment: Option<&str>) -> Option<String> {
+        alignment.map(|value| match value {
+            "right" => "left".to_string(),
             _ => value.to_string(),
         })
     }
@@ -101,8 +102,7 @@ impl Command for SetParagraphDirectionCommand {
                     .ok_or(CommandError::ParagraphUnavailable)?;
                 let properties = paragraph.properties.get_or_insert_with(Default::default);
                 properties.alignment =
-                    Self::swapped_alignment(properties.alignment.as_deref(), self.bidi)
-                        .map(Into::into);
+                    Self::leading_alignment(properties.alignment.as_deref()).map(Into::into);
                 properties.bidi = Some(self.bidi);
                 properties.alignment.clone()
             };
@@ -243,7 +243,7 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
         #[test]
-        fn direction_histories_preserve_unknown_xml_and_swap_only_physical_edges(
+        fn direction_histories_preserve_unknown_xml_and_align_to_the_leading_edge(
             previous_case in 0_u8..3,
             alignment_case in 0_u8..7,
             target_bidi in any::<bool>(),
@@ -265,7 +265,7 @@ mod tests {
                 previous_bidi
             };
             let expected_alignment = if direction_changed {
-                SetParagraphDirectionCommand::swapped_alignment(alignment, target_bidi)
+                SetParagraphDirectionCommand::leading_alignment(alignment)
             } else {
                 alignment.map(str::to_string)
             };
@@ -309,6 +309,31 @@ mod tests {
                 let redone_xml = document.raw_document.as_ref().expect("raw").to_string().expect("xml");
                 prop_assert_eq!(redone_xml, applied_xml);
             }
+        }
+    }
+
+    /// Word for Mac draws a right-to-left paragraph with `w:jc="left"` at the
+    /// right margin (mac-elsa-synthetic/probe-arabic-paragraph-alignment).
+    #[test]
+    fn left_and_right_aligned_text_moves_to_the_leading_edge() {
+        for (bidi, alignment) in [
+            (false, "left"),
+            (false, "right"),
+            (true, "left"),
+            (true, "right"),
+        ] {
+            let mut document = sample_document(Some(bidi), Some(alignment), 7);
+            let mut executor = CommandExecutor::new();
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut document, &mut selection);
+            executor
+                .execute(
+                    Box::new(SetParagraphDirectionCommand::new(0, 1, !bidi)),
+                    &mut ctx,
+                )
+                .expect("change direction");
+            let properties = document.paragraph(0).unwrap().properties.as_ref().unwrap();
+            assert_eq!(properties.alignment.as_deref(), Some("left"));
         }
     }
 

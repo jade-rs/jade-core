@@ -1438,6 +1438,10 @@ dependencies = [
 [[package]]
 name = "jade-diff-align"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
 
 [[package]]
 name = "jade-diff-support"

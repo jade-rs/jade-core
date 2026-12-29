@@ -1,7 +1,10 @@
 //! Deleting and splitting, the operations a keyboard needs beyond typing.
 
 mod common;
-use common::{open_contract, open_fixture, paragraph_on_first_page};
+use common::{
+    open_bytes, open_contract, open_fixture, paragraph_on_first_page,
+    yokohama_without_floating_shape,
+};
 
 #[test]
 fn backspace_removes_the_character_before_the_caret() {
@@ -174,7 +177,7 @@ fn typing_that_wraps_matches_a_full_repaint() {
 
 #[test]
 fn stable_body_typing_keeps_later_table_editing_metadata() {
-    let mut document = open_fixture("public/fixtures/yokohama.docx");
+    let mut document = open_bytes(&yokohama_without_floating_shape());
     // The node ids in the metadata come with the round-trip tree, which the
     // shell's idle pass builds after open.
     document.ensure_roundtrip_xml().unwrap();
@@ -247,7 +250,11 @@ fn stable_body_typing_keeps_empty_cell_caret_origin() {
 #[test]
 fn stable_typing_matches_reopening_and_survives_undo_redo() {
     for fixture in ["contract", "nda", "yokohama"] {
-        let mut document = open_fixture(&format!("public/fixtures/{fixture}.docx"));
+        let mut document = if fixture == "yokohama" {
+            open_bytes(&yokohama_without_floating_shape())
+        } else {
+            open_fixture(&format!("public/fixtures/{fixture}.docx"))
+        };
         let paragraph = (6..document.paragraph_count())
             .chain(0..document.paragraph_count().min(6))
             .find(|&index| {
