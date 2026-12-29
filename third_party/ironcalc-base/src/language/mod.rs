@@ -560,6 +560,24 @@ mod tests {
         assert!(!languages.is_empty());
         for (code, language) in languages.iter() {
             assert_eq!(code, &language.code);
+            // `value_needs_quoting` looks no further at text without it.
+            let errors = &language.errors;
+            for name in [
+                &errors.r#ref,
+                &errors.name,
+                &errors.value,
+                &errors.div,
+                &errors.na,
+                &errors.num,
+                &errors.error,
+                &errors.nimpl,
+                &errors.spill,
+                &errors.calc,
+                &errors.circ,
+                &errors.null,
+            ] {
+                assert!(name.starts_with('#'), "{code}: {name}");
+            }
         }
     }
 }

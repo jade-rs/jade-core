@@ -139,8 +139,16 @@ fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>
 /// attribute the tag lacks goes at its end.
 pub(crate) fn push_head(out: &mut String, head: &str, updates: &mut [(&str, &str)]) {
     let close = head.len() - if head.ends_with("/>") { 2 } else { 1 };
-    let place = |key: &str| head.find(key).map_or(close, |at| at + key.len());
-    updates.sort_by_key(|(key, _)| place(key));
+    let bytes = head.as_bytes();
+    // Every key starts with the space before its attribute.
+    let place = |key: &str| {
+        (0..close)
+            .find(|&at| bytes[at] == b' ' && bytes[at..].starts_with(key.as_bytes()))
+            .map_or(close, |at| at + key.len())
+    };
+    if updates.len() > 1 {
+        updates.sort_by_cached_key(|(key, _)| place(key));
+    }
     let mut copied = 0;
     for (key, value) in updates {
         let at = place(key);
@@ -152,7 +160,10 @@ pub(crate) fn push_head(out: &mut String, head: &str, updates: &mut [(&str, &str
             out.push('"');
         } else {
             out.push_str(value);
-            copied += head[at..].find('"').unwrap_or(0);
+            copied += bytes[at..]
+                .iter()
+                .position(|byte| *byte == b'"')
+                .unwrap_or(0);
         }
     }
     out.push_str(&head[copied..]);

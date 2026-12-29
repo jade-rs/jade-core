@@ -5,7 +5,7 @@ use crate::{
         apply, attribute, detach_edited_shared_formulas, escape, namespace_prefix, push_head,
         Splice,
     },
-    shift::{range_text, reference_text},
+    shift::{formula_at, push_reference, range_text, reference_text},
     CellEdit, NewValue, Result, WriteError,
 };
 use jade_opc::OpcPackage;
@@ -487,12 +487,22 @@ fn permuted_in_place(
             .ok()
             .map(|index| cells.start + index)
     };
-    let mut placed = Vec::new();
+    let mut placed = Vec::with_capacity(spans.len());
     for (from, to) in moves(range, axis, order) {
         // A cell on one side only is made, or leaves a format behind.
         let (Some(source), Some(target)) = (find(from), find(to)) else {
             return Ok(None);
         };
+        placed.push((target, source, from, to));
+    }
+    placed.sort_unstable_by_key(|(target, ..)| *target);
+    let mut written = String::with_capacity(xml.len() + xml.len() / 16);
+    let mut copied = 0;
+    let (mut reference, mut style_text) = (String::new(), String::new());
+    let mut styled = None;
+    for (target, source, from, to) in placed {
+        written.push_str(&xml[copied..spans[target].start]);
+        copied = spans[target].end;
         let cell = sheet.row(from.row).and_then(|row| row.cell(from.column));
         let style = sheet
             .effective_style_index(from, cell.and_then(|cell| cell.style_index))
@@ -501,31 +511,37 @@ fn permuted_in_place(
             .and_then(|cell| cell.formula.as_ref())
             .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
         let raw = &xml[spans[source].start..spans[source].end];
-        let moved = match tag_end(raw).filter(|_| formula.is_none() && !raw.contains("<f")) {
-            Some(head) => {
-                let mut moved = String::with_capacity(raw.len() + 8);
-                push_head(
-                    &mut moved,
-                    &raw[..head],
-                    &mut [
-                        (" r=\"", &reference_text(to)),
-                        (" s=\"", &style.to_string()),
-                    ],
-                );
-                moved.push_str(&raw[head..]);
-                moved
-            }
-            None => relocate_cell(raw, to, style, formula.as_deref())?,
+        // Where the formula is, when the cell has one: a plain `<f>`, alone.
+        let formula_range = match (formula_at(raw), &formula) {
+            (None, None) => Some(raw.len()..raw.len()),
+            (Some(at), Some(_)) if raw[at..].starts_with("<f>") => raw[at..]
+                .find("</f>")
+                .map(|end| at..at + end + "</f>".len())
+                .filter(|range| formula_at(&raw[range.end..]).is_none()),
+            _ => None,
         };
-        placed.push((target, moved));
-    }
-    placed.sort_unstable_by_key(|(target, _)| *target);
-    let mut written = String::with_capacity(xml.len() + xml.len() / 16);
-    let mut copied = 0;
-    for (target, text) in placed {
-        written.push_str(&xml[copied..spans[target].start]);
-        written.push_str(&text);
-        copied = spans[target].end;
+        let (Some(head), Some(formula_range)) = (tag_end(raw), formula_range) else {
+            written.push_str(&relocate_cell(raw, to, style, formula.as_deref())?);
+            continue;
+        };
+        reference.clear();
+        push_reference(&mut reference, to);
+        if styled != Some(style) {
+            styled = Some(style);
+            style_text = style.to_string();
+        }
+        push_head(
+            &mut written,
+            &raw[..head],
+            &mut [(" r=\"", &reference), (" s=\"", &style_text)],
+        );
+        written.push_str(&raw[head..formula_range.start]);
+        if let Some(formula) = &formula {
+            written.push_str("<f>");
+            written.push_str(&escape(formula));
+            written.push_str("</f>");
+        }
+        written.push_str(&raw[formula_range.end..]);
     }
     written.push_str(&xml[copied..]);
     Ok(Some(written))
@@ -1205,6 +1221,24 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn formulas_are_moved_as_patching_moves_them() {
+        let xml = sheet(concat!(
+            "<row r=\"1\"><c r=\"A1\"><f>B1&amp;\"&lt;\"</f><v>1</v></c><c r=\"B1\"><v>1</v></c></row>",
+            "<row r=\"2\"><c r=\"A2\"><f ca=\"1\">NOW()</f><v>2</v></c><c r=\"B2\"><v>2</v></c></row>",
+            "<row r=\"3\"><c r=\"A3\" s=\"5\"/><c s=\"2\" r=\"B3\"><f>A3*2</f></c></row>",
+        ));
+        let model = read(&xml);
+        for order in [[2, 0, 1], [1, 2, 0], [0, 1, 2]] {
+            assert_eq!(
+                permuted_in_place(&xml, &model, range("A1:B3"), Axis::Rows, &order)
+                    .unwrap()
+                    .expect("an ordinary, filled range"),
+                permuted(&xml, &model, range("A1:B3"), Axis::Rows, &order).unwrap()
+            );
+        }
     }
 
     #[test]
