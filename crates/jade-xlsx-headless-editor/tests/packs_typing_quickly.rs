@@ -65,3 +65,35 @@ fn undone_back_to_the_opened_file_it_saves_the_opened_bytes() {
     assert_eq!(book.bytes(), start.as_slice());
     assert_eq!(book.save_bytes().unwrap(), start);
 }
+
+#[test]
+fn a_save_repacks_what_larger_edits_packed_quickly() {
+    let mut book = HeadlessWorkbook::open_for_editing(&fixture()).unwrap();
+    let sheet = book.workbook().sheets[0].name.clone();
+    let part = book.workbook().sheets[0].part_name.clone();
+    let size_of = |bytes: &[u8]| {
+        let found = sizes(bytes).into_iter().find(|(name, _)| *name == part);
+        found.unwrap().1
+    };
+    let edits: [fn(&mut HeadlessWorkbook, &str); 3] = [
+        |book, sheet| drop(book.insert_rows(sheet, 3, 1).unwrap()),
+        |book, sheet| {
+            let copied = book.copy_snapshot(sheet, "B2:B3", false).unwrap();
+            book.paste_snapshot(&copied, sheet, "B5", false).unwrap();
+        },
+        |book, sheet| {
+            let sizes = std::collections::BTreeMap::from([(2, 90.0)]);
+            book.set_axis_sizes(sheet, jade_xlsx_reader::Axis::Columns, &sizes)
+                .unwrap();
+        },
+    ];
+    for edit in edits {
+        edit(&mut book, &sheet);
+        let saved = book.save_bytes().unwrap();
+        assert!(size_of(&saved) < size_of(book.bytes()));
+        assert_eq!(
+            HeadlessWorkbook::open(&saved).unwrap().workbook(),
+            book.workbook()
+        );
+    }
+}

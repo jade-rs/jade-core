@@ -12,11 +12,12 @@
 //! The formulas are evaluated against the workbook's current values — every
 //! cell projected as the value it shows — so a rule sees what is on screen.
 
-use crate::{set_literal, CalcError, Result};
-use ironcalc_base::Model;
+use crate::{set_literal, Result};
+use ironcalc_base::{AnchoredFormula, Model};
 use jade_xlsx_reader::{
-    conditional_format::ConditionalRule, CellRange, CellRef, DateSystem, Workbook,
+    conditional_format::ConditionalRule, CellRange, CellRef, DateSystem, Sheet, Workbook,
 };
+use std::collections::BTreeSet;
 
 /// Cells a single rule is evaluated at, at most; a rule over whole columns
 /// is clipped to the rows the sheet shows.
@@ -163,11 +164,11 @@ pub fn conditional_formula_matches(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let mut model = project_values(workbook, time_zone)?;
+    let mut model = project_sheets(workbook, time_zone)?;
     let engine_sheet = sheet as u32;
-    let mut results = Vec::new();
+    let mut rules = Vec::new();
     for (format_index, rule_index, anchor, formula) in wanted {
-        let Some(parsed) = model.parse_anchored_formula(
+        if let Some(parsed) = model.parse_anchored_formula(
             &jade_xlsx_reader::collapse_ref_errors(&crate::table_formula(
                 workbook,
                 sheet,
@@ -177,9 +178,22 @@ pub fn conditional_formula_matches(
             engine_sheet,
             anchor.row as i32 + 1,
             anchor.column as i32 + 1,
-        ) else {
-            continue;
-        };
+        ) {
+            rules.push((format_index, rule_index, parsed));
+        }
+    }
+    let read = columns_read(target, &rules);
+    set_values(&mut model, workbook, |sheet, column| match &read {
+        Some(read) => read.contains(&(sheet, column)),
+        None => true,
+    });
+    let mut results = Vec::new();
+    for (format_index, rule_index, parsed) in rules {
+        // `$B2>10` comes out the same all along a row.
+        let along_the_row = parsed.reads().is_some_and(|reads| {
+            let mut columns = reads.columns.iter();
+            columns.all(|read| !read.first_relative && !read.last_relative)
+        });
         let mut budget = MAX_CELLS_PER_RULE;
         let mut evaluated = Vec::new();
         let mut matched = Vec::new();
@@ -207,6 +221,16 @@ pub fn conditional_formula_matches(
                 end: CellRef::new(last_column, last_row),
             });
             for row in range.start.row..=last_row {
+                if along_the_row {
+                    let first = range.start.column as i32 + 1;
+                    if model.anchored_formula_holds(&parsed, engine_sheet, row as i32 + 1, first) {
+                        matched.extend(
+                            (range.start.column..=last_column)
+                                .map(|column| CellRef::new(column, row)),
+                        );
+                    }
+                    continue;
+                }
                 for column in range.start.column..=last_column {
                     if model.anchored_formula_holds(
                         &parsed,
@@ -231,32 +255,85 @@ pub fn conditional_formula_matches(
     Ok(results)
 }
 
+/// The (sheet, column) pairs the rules read, 0-based, wherever in their
+/// ranges they are evaluated; `None` when one may read anything.
+fn columns_read(
+    sheet: &Sheet,
+    rules: &[(usize, usize, AnchoredFormula)],
+) -> Option<BTreeSet<(usize, u32)>> {
+    let mut read = BTreeSet::new();
+    for (format, _, formula) in rules {
+        let reads = formula.reads()?;
+        for range in &sheet.conditional_formats[*format].ranges {
+            let evaluated = (range.start.column as i32 + 1, range.end.column as i32 + 1);
+            for columns in &reads.columns {
+                let at = |column: i32, relative: bool| match relative {
+                    true => (column + evaluated.0, column + evaluated.1),
+                    false => (column, column),
+                };
+                let first = at(columns.first, columns.first_relative);
+                let last = at(columns.last, columns.last_relative);
+                let (from, to) = (first.0.min(last.0), first.1.max(last.1));
+                // Past an edge a reference comes round the other side.
+                if from < 1 || to > 16_384 {
+                    return None;
+                }
+                read.extend((from..=to).map(|column| (columns.sheet as usize, column as u32 - 1)));
+            }
+        }
+    }
+    Some(read)
+}
+
 /// The workbook as the engine holds it with every cell a literal: its
 /// sheets, tables and names, and each cell's current value.
 pub(crate) fn project_values<'a>(workbook: &Workbook, time_zone: &'a str) -> Result<Model<'a>> {
+    let mut model = project_sheets(workbook, time_zone)?;
+    set_values(&mut model, workbook, |_, _| true);
+    Ok(model)
+}
+
+/// [`project_values`] before any cell has its value.
+fn project_sheets<'a>(workbook: &Workbook, time_zone: &'a str) -> Result<Model<'a>> {
+    with_dates_of(workbook, || {
+        crate::project_structure(workbook, time_zone)
+            .or_else(|_| crate::project_structure(workbook, "UTC"))
+    })
+}
+
+/// Gives the cells of the (sheet, column) pairs `wanted` their values.
+fn set_values(model: &mut Model, workbook: &Workbook, wanted: impl Fn(usize, u32) -> bool) {
+    with_dates_of(workbook, || {
+        for (index, sheet) in workbook.sheets.iter().enumerate() {
+            let wanted: Vec<bool> = (0..16_384).map(|column| wanted(index, column)).collect();
+            if !wanted.contains(&true) {
+                continue;
+            }
+            for row in &sheet.rows {
+                for cell in &row.cells {
+                    let column = cell.reference.column;
+                    if wanted.get(column as usize) == Some(&true) {
+                        set_literal(
+                            model,
+                            index as u32,
+                            row.index as i32 + 1,
+                            column as i32 + 1,
+                            &cell.value,
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn with_dates_of<T>(workbook: &Workbook, operation: impl FnOnce() -> T) -> T {
     use ironcalc_base::date_system::{with_date_system, DateSystem as EngineDateSystem};
     let system = match workbook.date_system {
         DateSystem::Nineteen00 => EngineDateSystem::Excel1900,
         DateSystem::Nineteen04 => EngineDateSystem::Excel1904,
     };
-    with_date_system(system, || {
-        let mut model = crate::project_structure(workbook, time_zone)
-            .or_else(|_| crate::project_structure(workbook, "UTC"))?;
-        for (index, sheet) in workbook.sheets.iter().enumerate() {
-            for row in &sheet.rows {
-                for cell in &row.cells {
-                    set_literal(
-                        &mut model,
-                        index as u32,
-                        row.index as i32 + 1,
-                        cell.reference.column as i32 + 1,
-                        &cell.value,
-                    );
-                }
-            }
-        }
-        Ok::<_, CalcError>(model)
-    })
+    with_date_system(system, operation)
 }
 
 fn strip(formula: &str) -> &str {
@@ -292,4 +369,90 @@ fn a1(reference: CellRef) -> String {
         String::from_utf8(letters).unwrap_or_default(),
         reference.row + 1
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jade_xlsx_reader::{Cell, CellValue, Row};
+
+    fn cell(column: u32, row: u32) -> Cell {
+        let number = (column * 7 + row * 5) % 13;
+        Cell {
+            reference: CellRef::new(column, row),
+            value: match number {
+                0 => CellValue::Empty,
+                1 => CellValue::Text(format!("t{row}")),
+                2 => CellValue::Bool(true),
+                _ => CellValue::Number(f64::from(number)),
+            },
+            style_index: None,
+            formula: None,
+        }
+    }
+
+    fn workbook(formula: &str) -> Workbook {
+        let sheet = |name: &str| {
+            let xml = "<worksheet><sheetData/></worksheet>";
+            let mut sheet = jade_xlsx_reader::sheet::parse_sheet(name, name, xml, &[]).unwrap();
+            sheet.rows = (0..12)
+                .map(|index| Row {
+                    index,
+                    height_points: None,
+                    custom_height: false,
+                    custom_format: false,
+                    hidden: false,
+                    style_index: None,
+                    cells: (0..8).map(|column| cell(column, index)).collect(),
+                })
+                .collect();
+            sheet
+        };
+        let mut first = sheet("Sheet1");
+        let rule = jade_xlsx_reader::conditional_format::parse_conditional_formats(&format!(
+            "<worksheet><conditionalFormatting sqref=\"B2:E9\"><cfRule type=\"expression\" priority=\"1\"><formula>{formula}</formula></cfRule></conditionalFormatting></worksheet>"
+        ));
+        first.conditional_formats = rule.unwrap();
+        Workbook {
+            sheets: vec![first, sheet("Other")],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_rule_given_only_the_columns_it_reads_holds_where_it_did() {
+        // (formula, whether what it reads is known)
+        for (formula, known) in [
+            ("$B2&gt;5", true),
+            ("B2=MAX(B$2:B$9)", true),
+            ("AND($A2&lt;&gt;\"\",C2&gt;$D$3)", true),
+            ("COUNTIF($C$2:$C$9,B2)&gt;1", true),
+            ("Other!$F2&gt;Other!C2", true),
+            ("ISNUMBER(SEARCH(\"t\",$G2))", true),
+            ("A2+D1:F1&gt;4", true),
+            ("ROW()=4", true),
+            ("COLUMN()=4", false),
+            ("OFFSET($A2,0,6)&gt;5", false),
+            ("SUM(2:2)&gt;40", true),
+            ("XEZ2=XFC2", false),
+        ] {
+            let workbook = workbook(formula);
+            let found = conditional_formula_matches(&workbook, 0, 26, 100, "UTC").unwrap();
+            let mut model = project_values(&workbook, "UTC").unwrap();
+            let formula = formula.replace("&gt;", ">").replace("&lt;", "<");
+            let parsed = model.parse_anchored_formula(&formula, 0, 2, 2).unwrap();
+            let expected: Vec<CellRef> = (1..9)
+                .flat_map(|row| (1..5).map(move |column| CellRef::new(column, row)))
+                .filter(|at| {
+                    let (row, column) = (at.row as i32 + 1, at.column as i32 + 1);
+                    model.anchored_formula_holds(&parsed, 0, row, column)
+                })
+                .collect();
+            let mut matched = found[0].matched.clone();
+            matched.sort_by_key(|at| (at.row, at.column));
+            assert_eq!(matched, expected, "{formula}");
+            let read = columns_read(&workbook.sheets[0], &[(0, 0, parsed)]);
+            assert_eq!(read.is_some(), known, "{formula}");
+        }
+    }
 }

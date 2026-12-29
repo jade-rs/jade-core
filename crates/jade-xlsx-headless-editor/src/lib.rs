@@ -843,6 +843,15 @@ impl HeadlessWorkbook {
         axis: Axis,
         sizes: &BTreeMap<u32, f32>,
     ) -> Result<()> {
+        self.packing_quickly(|book| book.set_axis_sizes_packed(sheet, axis, sizes))
+    }
+
+    fn set_axis_sizes_packed(
+        &mut self,
+        sheet: &str,
+        axis: Axis,
+        sizes: &BTreeMap<u32, f32>,
+    ) -> Result<()> {
         if sizes.is_empty() {
             return Ok(());
         }
@@ -1431,6 +1440,19 @@ impl HeadlessWorkbook {
         self.automatic_height_base = restored.automatic_height_base;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
         Ok(true)
+    }
+
+    /// Runs an edit with the parts it writes packed at the fastest level: they
+    /// stay in memory, and are written again by the next edit. Exporting
+    /// packs them properly.
+    pub(crate) fn packing_quickly<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let (result, written) = jade_opc::with_fast_compression(|| edit(self));
+        self.fast_entries
+            .extend(jade_opc::entry_fingerprints(&self.source, &written)?);
+        result
     }
 
     /// Records the bytes a write is about to replace. A new write forks
@@ -3082,6 +3104,15 @@ impl HeadlessWorkbook {
         range: &str,
         change: &FormatChange,
     ) -> Result<SetFormatSummary> {
+        self.packing_quickly(|book| book.set_format_packed(sheet, range, change))
+    }
+
+    fn set_format_packed(
+        &mut self,
+        sheet: &str,
+        range: &str,
+        change: &FormatChange,
+    ) -> Result<SetFormatSummary> {
         let index = self.sheet_index(sheet)?;
         self.guard(index, "formatting cells is not allowed", |p| p.format_cells)?;
         let range = parse_format_range(range)?;
@@ -3219,6 +3250,17 @@ impl HeadlessWorkbook {
     }
 
     fn restructure(
+        &mut self,
+        sheet: &str,
+        axis: Axis,
+        at: u32,
+        count: u32,
+        inserted: bool,
+    ) -> Result<StructureSummary> {
+        self.packing_quickly(|book| book.restructure_packed(sheet, axis, at, count, inserted))
+    }
+
+    fn restructure_packed(
         &mut self,
         sheet: &str,
         axis: Axis,
@@ -4294,6 +4336,18 @@ impl HeadlessWorkbook {
         anchor: &str,
         keep_dimensions: bool,
     ) -> Result<CellRange> {
+        self.packing_quickly(|book| {
+            book.paste_snapshot_packed(clipboard, sheet, anchor, keep_dimensions)
+        })
+    }
+
+    fn paste_snapshot_packed(
+        &mut self,
+        clipboard: &ClipboardSnapshot,
+        sheet: &str,
+        anchor: &str,
+        keep_dimensions: bool,
+    ) -> Result<CellRange> {
         if clipboard.origin != self.clipboard_origin {
             return Err(jade_xlsx_writer::WriteError::Clipboard(
                 "the clipboard belongs to another open workbook".into(),
@@ -4333,8 +4387,12 @@ impl HeadlessWorkbook {
             cut: clipboard.cut,
             keep_dimensions,
         };
-        let (written, range) =
-            jade_xlsx_writer::clipboard::paste_snapshot(&self.source, &clipboard.bytes, &request)?;
+        let (written, range) = jade_xlsx_writer::clipboard::paste_snapshot(
+            &self.source,
+            &self.workbook,
+            &clipboard.bytes,
+            &request,
+        )?;
         self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);

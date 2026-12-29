@@ -830,6 +830,14 @@ impl HeadlessWorkbook {
         sheet_name: &str,
         change: &AutoFilterChange,
     ) -> Result<AutoFilterSummary> {
+        self.packing_quickly(|book| book.change_auto_filter_packed(sheet_name, change))
+    }
+
+    fn change_auto_filter_packed(
+        &mut self,
+        sheet_name: &str,
+        change: &AutoFilterChange,
+    ) -> Result<AutoFilterSummary> {
         let index = self.sheet_index(sheet_name)?;
         let canonical_name = self.workbook.sheets[index].name.clone();
         let sheet_name = canonical_name.as_str();
