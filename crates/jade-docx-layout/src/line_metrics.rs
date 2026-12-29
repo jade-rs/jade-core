@@ -365,6 +365,22 @@ pub fn collapsed_spacing_before(before: f64, preceding_after: f64) -> f64 {
     if document_fixed_paragraph_spacing() {
         return before.max(0.0);
     }
+    if preceding_after > 0.0
+        && before > preceding_after
+        && word_layout_platform() == WordLayoutPlatform::Windows
+    {
+        // Word subtracts the overlapping twips first. Subtracting two
+        // already rounded 1/4096 pt lengths instead can shift every
+        // subsequent line whose baseline falls on a half-dot boundary.
+        let as_twips = |px: f64| {
+            let twips = (px * 15.0).round();
+            let grid = crate::windows_print::vertical_advance_px(twips / 15.0);
+            ((px - grid).abs() < 1e-7).then_some(twips)
+        };
+        if let (Some(before), Some(after)) = (as_twips(before), as_twips(preceding_after)) {
+            return crate::windows_print::vertical_advance_px((before - after) / 15.0);
+        }
+    }
     (before - preceding_after.max(0.0)).max(0.0)
 }
 
@@ -1046,7 +1062,16 @@ fn windows_measured_script_face(stack: &str) -> Option<usize> {
         "century" => Some(0),
         "calibri" => Some(1),
         "yu mincho" | "yumincho" | "游明朝" => Some(2),
-        "ms mincho" | "ＭＳ 明朝" | "ＭＳ明朝" | "ms 明朝" => Some(3),
+        // The Windows MS Gothic and MS Mincho sweeps use the same
+        // reduced face size and baseline offsets in every style.
+        "ms mincho"
+        | "ＭＳ 明朝"
+        | "ＭＳ明朝"
+        | "ms 明朝"
+        | "ms gothic"
+        | "ＭＳ ゴシック"
+        | "ＭＳゴシック"
+        | "ms ゴシック" => Some(3),
         "times new roman" => Some(4),
         "courier new" => Some(5),
         _ => None,
@@ -1081,6 +1106,24 @@ fn is_windows_arial_script(latin_ascii_stack: &str) -> bool {
     word_layout_platform() == WordLayoutPlatform::Windows && is_arial_script(latin_ascii_stack)
 }
 
+fn is_windows_cambria_script(stack: &str) -> bool {
+    word_layout_platform() == WordLayoutPlatform::Windows
+        && stack.split(',').next().is_some_and(|family| {
+            family
+                .trim()
+                .trim_matches(['\'', '"'])
+                .eq_ignore_ascii_case("Cambria")
+        })
+}
+
+// Cambria's OS/2 subscript offset (156/2048 em) is clamped to the
+// hinted descent. The half-point moves below agree across all four
+// faces at 6–30 pt for both exact and automatic spacing (Word 16.0.19127).
+const WINDOWS_CAMBRIA_SUBSCRIPT: [u8; 49] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3,
+    3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+];
+
 /// Windows Arial and the four-family 16.0.19127.20936 sweeps retain normal
 /// line pitch for raised/lowered text. All 1,568 script rows have exactly
 /// the same baseline/page as their controls. The Times New Roman and
@@ -1089,6 +1132,7 @@ fn is_windows_arial_script(latin_ascii_stack: &str) -> bool {
 pub fn word_ignores_script_shift_for_line_height(latin_ascii_stack: &str) -> bool {
     word_layout_platform() == WordLayoutPlatform::Mac
         || is_windows_arial_script(latin_ascii_stack)
+        || is_windows_cambria_script(latin_ascii_stack)
         || windows_measured_script_face(latin_ascii_stack).is_some()
 }
 
@@ -1122,6 +1166,13 @@ pub fn word_script_baseline_offset_for_style_pt(
     italic: bool,
 ) -> f32 {
     let half_points = size_pt * 2.0;
+    if is_windows_cambria_script(latin_ascii_stack) {
+        if !superscript && (12.0..=60.0).contains(&half_points) && half_points.fract() == 0.0 {
+            return f32::from(WINDOWS_CAMBRIA_SUBSCRIPT[half_points as usize - 12]) * 0.5;
+        }
+        let units = if superscript { 503.0 } else { 156.0 };
+        return (half_points * units / 2048.0).round() * 0.5;
+    }
     if is_windows_arial_script(latin_ascii_stack)
         && (12.0..=60.0).contains(&half_points)
         && (half_points - half_points.round()).abs() < 1e-4
@@ -1267,8 +1318,8 @@ pub fn word_windows_small_caps_size_pt(size_pt: f32) -> f32 {
 /// families use their measured half points; other Windows faces/sizes retain
 /// the established 0.66 fallback. Mac retains its face-dependent half points.
 pub fn word_shifted_script_size_pt(size_pt: f32, latin_ascii_stack: &str) -> f32 {
-    if is_windows_arial_script(latin_ascii_stack) {
-        // Arial's 1331/2048 OS/2 script size, rounded to a half point, is
+    if is_windows_arial_script(latin_ascii_stack) || is_windows_cambria_script(latin_ascii_stack) {
+        // The 1331/2048 OS/2 script size, rounded to a half point, is
         // shared by both Word platforms; their baseline moves differ.
         return word_mac_shifted_script_size_pt(size_pt, latin_ascii_stack);
     }
@@ -1456,8 +1507,8 @@ pub(crate) fn word_windows_latin_auto_space_metrics(
             | "HGMaruGothicMPRO"
             | "メイリオ"
             | "Meiryo"
-    ) || (is_word_monospace_family(family)
-        && font_descriptor_style(font_descriptor) == (false, false))
+            | "Meiryo UI"
+    ) || (is_word_monospace_family(family) && !font_descriptor_style(font_descriptor).1)
     {
         return Some(WordAutoSpace {
             em_px: f64::from(size_pt) * 96.0 / 72.0,
@@ -3535,12 +3586,9 @@ fn parse_word_ascii_metrics(
             em_px
                 * if bold && platform == WordLayoutPlatform::Mac {
                     0.52
-                } else if bold
-                    && platform == WordLayoutPlatform::Windows
-                    && matches!(family, "MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "ＭＳ明朝")
-                {
-                    // MS Mincho is 256 upem. Windows Word's 6–30pt
-                    // sweep adds one design unit when emboldening Latin.
+                } else if bold && platform == WordLayoutPlatform::Windows {
+                    // The MS Mincho and MS Gothic half-width letters
+                    // both gain the same 1/256 em as a full cell.
                     129.0 / 256.0
                 } else {
                     0.5
@@ -3754,6 +3802,15 @@ pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
     }
 }
 
+/// On Windows the Latin-1 range takes one tracking interval even
+/// when the MS face gives a symbol (e.g. × or ÷) an em-wide glyph.
+/// Both the JIS parallel sign and its double-vertical-line spelling
+/// take two. Greek, Cyrillic and geometric shapes follow the cell.
+pub(crate) fn windows_double_grid_interval(grapheme: &str) -> bool {
+    grapheme.starts_with(|c| c > '\u{ff}')
+        && (grapheme == "‖" || word_monospace_cell_em(grapheme) == Some(1.0))
+}
+
 /// The advance Word gives `grapheme` set in `font_descriptor` when the face is
 /// fixed-pitch and the character's cell is known ([`word_monospace_cell_em`]).
 pub fn word_monospace_advance_px(font_descriptor: &str, grapheme: &str) -> Option<f64> {
@@ -3916,6 +3973,8 @@ pub(crate) fn word_fixed_east_asian_em_px(font_descriptor: &str) -> Option<f64> 
                 | "SimSun"
                 | "宋体"
                 | "Gungsuh"
+                // The Windows substitute for the CJK family is MS Mincho.
+                | "Noto Sans CJK JP"
                 | "Noto Sans JP"
                 | "NotoSansJP"
                 | "Yu Gothic"
@@ -4649,9 +4708,7 @@ fn word_latin_font_vertical_units(
         "Verdana" => Some((2059.0, 430.0)),
         // Both Word 16.118 for Mac and 16.0.19127 for Windows use these
         // hhea metrics. Lato has a 2000-unit em, including paragraph marks.
-        "Lato" => {
-            Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0))
-        }
+        "Lato" => Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0)),
         "Nova Mono" => Some((2215.0, 639.0)),
         "Segoe UI Symbol" if word_layout_platform() == WordLayoutPlatform::Mac => {
             Some((2210.0, 514.0))
@@ -5676,11 +5733,24 @@ pub fn blank_text_sizes_no_line(text: &str, platform: WordLayoutPlatform) -> boo
     }
 }
 
+/// Windows lays out live page counters with the face of the displayed
+/// digits. Their value is only available at pagination time, so such runs
+/// can still have an empty text buffer when computing line heights.
+#[inline]
+pub fn windows_page_counter(run: &Run) -> bool {
+    run.field.as_ref().is_some_and(|field| {
+        field.kind.is_page_counter() && word_layout_platform() == WordLayoutPlatform::Windows
+    })
+}
+
 /// Font slots used by a run, including neutral inline note rules. In East
 /// Asian documents those rules use the East Asian face's line box, even
 /// though they have no text glyphs; ordinary empty runs remain empty.
 #[inline]
 pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
+    if run.text.is_empty() && windows_page_counter(run) {
+        return (true, false);
+    }
     let (mut latin, mut east_asian) = text_font_slots(&run.text);
     if !run.text.is_ascii() && word_layout_platform() == WordLayoutPlatform::Mac {
         let mut buffer = [0_u8; 4];
@@ -5922,10 +5992,10 @@ pub fn doc_grid_has_active_line_grid(doc_grid: Option<&DocGrid>) -> bool {
     match grid.grid_type.as_deref() {
         // Word for Windows lays out the nonstandard "none" like "default".
         Some(kind) => !kind.eq_ignore_ascii_case("default") && kind != "none",
-        // Mac treats an omitted type as saved, inactive grid metadata: the
-        // Noto JP Word PDF uses its 19.761pt face line, not body_height/30.5.
-        // Keep the existing Windows legacy FE-grid behavior until traced there.
-        None => word_layout_platform() == WordLayoutPlatform::Windows && grid.char_space.is_some(),
+        // An omitted type saves grid dimensions without enabling a grid.
+        // Even with charSpace and explicit snapToGrid, Windows Word keeps
+        // the same line box as type="default".
+        None => false,
     }
 }
 
@@ -6031,6 +6101,16 @@ pub fn resolve_effective_snap_to_grid(
     doc_grid: Option<&DocGrid>,
 ) -> bool {
     if let Some(value) = paragraph_snap_to_grid {
+        if value
+            && word_layout_platform() == WordLayoutPlatform::Windows
+            && doc_grid.is_some()
+            && !doc_grid_has_active_line_grid(doc_grid)
+            && !doc_grid_has_active_char_grid(doc_grid)
+        {
+            // Explicit snap opts into an enabled grid. It cannot turn
+            // saved pitches on in an otherwise ungridded section.
+            return false;
+        }
         return value;
     }
     let section_grid_is_active =
@@ -6307,6 +6387,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_subtracts_overlapping_space_in_twips_before_rounding_to_the_grid() {
+        use super::*;
+        use crate::windows_print::vertical_advance_px;
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let grid = |twips: f64| vertical_advance_px(twips / 15.0);
+        assert_ne!(grid(3.0) - grid(1.0), grid(2.0));
+        assert_eq!(collapsed_spacing_before(grid(3.0), grid(1.0)), grid(2.0));
+        assert_eq!(collapsed_spacing_before(grid(1.0), grid(3.0)), 0.0);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(
+            collapsed_spacing_before(grid(3.0), grid(1.0)),
+            grid(3.0) - grid(1.0)
+        );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
     fn windows_control_line_box_preserves_platform_and_regular_face_boundaries() {
         use super::*;
         let previous = word_layout_platform();
@@ -6551,10 +6649,20 @@ mod tests {
                 }
             }
         }
+        // Synthetic bold changes the glyph advance, not the quarter
+        // cell used by automatic Japanese/Latin spacing.
+        for family in ["MS Gothic", "MS Mincho"] {
+            for balance in [false, true] {
+                let descriptor = format!("bold 20pt '{family}'");
+                let metrics = word_windows_latin_auto_space_metrics(&descriptor, balance).unwrap();
+                assert!((metrics.leading_gap_px() - 20.0 / 3.0).abs() < 1e-9);
+                assert!((metrics.trailing_gap_px(false) - 20.0 / 3.0).abs() < 1e-9);
+            }
+        }
         for descriptor in [
             "20pt 'MS PMincho'",
             "20pt 'MS PGothic'",
-            "bold 20pt 'MS Gothic'",
+            "italic 20pt 'MS Gothic'",
         ] {
             assert!(word_windows_latin_auto_space_metrics(descriptor, false).is_none());
         }
@@ -8209,35 +8317,27 @@ mod tests {
     }
 
     #[test]
-    fn mac_missing_doc_grid_type_does_not_activate_saved_grid_settings() {
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        for pitch in [5.0, 18.0, 24.0] {
-            let grid = DocGrid {
-                grid_type: None,
-                line_pitch: Some(pitch),
-                char_space: Some(1.5),
-            };
-            assert!(!doc_grid_has_active_line_grid(Some(&grid)));
-            assert!(!resolve_effective_snap_to_grid(None, false, Some(&grid)));
-            assert!(!resolve_effective_snap_to_grid(None, true, Some(&grid)));
+    fn missing_doc_grid_type_does_not_activate_saved_grid_settings() {
+        let previous = word_layout_platform();
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            for pitch in [5.0, 18.0, 24.0] {
+                let grid = DocGrid {
+                    grid_type: None,
+                    line_pitch: Some(pitch),
+                    char_space: Some(1.5),
+                };
+                assert!(!doc_grid_has_active_line_grid(Some(&grid)));
+                assert!(!resolve_effective_snap_to_grid(None, false, Some(&grid)));
+                assert!(!resolve_effective_snap_to_grid(None, true, Some(&grid)));
+            }
+            assert!(doc_grid_has_active_line_grid(Some(&doc_grid(
+                "lines",
+                Some(24.0),
+                None
+            ))));
         }
-        assert!(doc_grid_has_active_line_grid(Some(&doc_grid(
-            "lines",
-            Some(24.0),
-            None
-        ))));
-        set_word_layout_platform(WordLayoutPlatform::Windows);
-    }
-
-    #[test]
-    fn missing_doc_grid_type_with_line_and_character_pitch_keeps_legacy_fe_grid() {
-        let grid = DocGrid {
-            grid_type: None,
-            line_pitch: Some(5.0),
-            char_space: Some(1.5),
-        };
-        assert!(doc_grid_has_active_line_grid(Some(&grid)));
-        assert!(resolve_effective_snap_to_grid(None, false, Some(&grid)));
+        set_word_layout_platform(previous);
     }
 
     #[test]
@@ -8256,6 +8356,11 @@ mod tests {
     fn default_doc_grid_does_not_enable_snap_by_itself() {
         let grid = doc_grid("default", Some(5.0), Some(1.5));
         assert!(!resolve_effective_snap_to_grid(None, false, Some(&grid)));
+        assert!(!resolve_effective_snap_to_grid(
+            Some(true),
+            true,
+            Some(&grid)
+        ));
     }
 
     #[test]
@@ -8994,12 +9099,14 @@ mod tests {
         for half_points in 12..=60 {
             let pt = f64::from(half_points) / 2.0;
             let em = pt / 0.75;
-            let ms = word_ascii_metrics_for_platform(
-                &format!("bold {pt}pt 'MS Mincho'"),
-                WordLayoutPlatform::Windows,
-            )
-            .unwrap();
-            assert!((ms.advance_px(b'H').unwrap() - em * 129.0 / 256.0).abs() < 1e-9);
+            for family in ["MS Mincho", "MS Gothic"] {
+                let ms = word_ascii_metrics_for_platform(
+                    &format!("bold {pt}pt '{family}'"),
+                    WordLayoutPlatform::Windows,
+                )
+                .unwrap();
+                assert!((ms.advance_px(b'H').unwrap() - em * 129.0 / 256.0).abs() < 1e-9);
+            }
             let regular = word_ascii_metrics_for_platform(
                 &format!("{pt}pt 'Yu Mincho'"),
                 WordLayoutPlatform::Windows,
@@ -9493,6 +9600,7 @@ mod tests {
 
     #[test]
     fn fixed_ascii_metrics_parse_each_repeated_font_once_including_proportional_faces() {
+        set_word_layout_platform(WordLayoutPlatform::Windows);
         word_fixed_ascii_advance_px("0.00pt 'reset before metric work budget'");
         for (descriptor, expected) in [
             ("10.50pt 'MS Mincho', serif", Some(7.0)),
@@ -9504,7 +9612,10 @@ mod tests {
             ),
             ("10.50pt 'MS PMincho', serif", None),
             ("10.50pt 'MS Gothic', serif", Some(7.0)),
-            ("bold 12.00pt 'ＭＳ ゴシック', serif", Some(8.0)),
+            (
+                "bold 12.00pt 'ＭＳ ゴシック', serif",
+                Some(16.0 * 129.0 / 256.0),
+            ),
             ("10.50pt 'MS PGothic', serif", None),
             ("10.50pt 'MS Mincho', serif", Some(7.0)),
         ] {

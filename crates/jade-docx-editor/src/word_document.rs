@@ -3028,7 +3028,9 @@ impl WordDocument {
     /// Edits through the headless API, the command executor and story
     /// replacement build the tree first; [`Self::export_docx`] before it
     /// writes the document as loaded. A document whose first paint depends
-    /// on the tree (a legacy check box, an HTML altChunk) gets it here.
+    /// on the tree (a legacy check box, an HTML altChunk, or a dirty
+    /// Windows table of contents) gets it here. Unlike the editing loader,
+    /// this refreshes unlocked dirty tables of contents for first paint.
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(data_len = data.len())))]
     pub async fn load_for_initial_render(
         data: &[u8],
@@ -3120,6 +3122,7 @@ impl WordDocument {
         document.load_part(&doc_target)?;
         document.document_part = document.parts.get(&doc_target).cloned();
 
+        let mut refresh_contents = false;
         // Parse the document XML if loaded
         if let Some(doc_part) = document.document_part.clone() {
             // Text that names a theme colour takes it from the theme, as Word
@@ -3154,7 +3157,11 @@ impl WordDocument {
                 reading_theme.as_ref(),
                 &reading_settings.color_scheme_mapping,
             );
-            let parser = Self::story_parser(&reading_settings);
+            let windows_first_paint = !parse_roundtrip_xml
+                && jade_docx_reader::word_platform::word_layout_platform()
+                    == jade_docx_reader::word_platform::WordLayoutPlatform::Windows;
+            let parser = Self::story_parser(&reading_settings)
+                .formatting_windows_counters(windows_first_paint);
             // When the raw tree is needed, one tokenization feeds both the
             // layout model and the lossless tree patched on save. Initial
             // rendering can defer building that tree until the first edit.
@@ -3163,8 +3170,17 @@ impl WordDocument {
             // document with them builds the tree now: a legacy check box draws
             // its box from a result only the tree supplies, and an HTML
             // altChunk inserts paragraphs that a later attach would misalign.
-            let parse_roundtrip_xml =
-                parse_roundtrip_xml || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
+            // A dirty TOC can span paragraphs inside a content control. The
+            // field markers, lock and XML insertion point live in the tree.
+            // Full round-trip loads also run inside edits that deliberately
+            // write a dirty field. Refreshing there would overwrite an edit
+            // and invalidate its bookmark, comment and selection offsets.
+            refresh_contents = windows_first_paint
+                && doc_part.content.contains("dirty")
+                && doc_part.content.contains("instrText");
+            let parse_roundtrip_xml = parse_roundtrip_xml
+                || refresh_contents
+                || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
             let mut parsed_doc = if parse_roundtrip_xml {
                 let (parsed_doc, raw_document) =
                     parser.parse_normalized_document_xml_with_raw_tree(&doc_part.content)?;
@@ -3627,6 +3643,9 @@ impl WordDocument {
         }
 
         document.rebuild_paragraph_surfaces();
+        if refresh_contents {
+            document.refresh_dirty_tables_of_contents();
+        }
         document.refresh_revision_counter();
         if options.record_changes_enabled()
             || document.saved_change_tracking_enabled()
@@ -27527,19 +27546,89 @@ impl WordDocument {
             .into_iter()
             .nth(index)
             .ok_or_else(|| "no table of contents found to update".to_string())?;
-        if self.validate_field_block(&block)? {
+        self.update_table_of_contents_block(&block, false)
+    }
+
+    /// Windows Word refreshes a dirty TOC on open, even if the saved
+    /// result already has text. A dirty nested PAGEREF is independent.
+    fn refresh_dirty_tables_of_contents(&mut self) {
+        let blocks = self.tables_of_contents();
+        if blocks.is_empty() || self.document_protection().is_some_and(|p| p.enforced) {
+            return;
+        }
+        // In reverse order an inserted entry cannot move an earlier block.
+        for block in blocks.iter().rev() {
+            let Some(raw) = self.raw_document.as_ref() else {
+                return;
+            };
+            let Some(first) = self
+                .paragraph(block.start)
+                .and_then(|p| p.node_id)
+                .and_then(|id| raw.element(id))
+            else {
+                continue;
+            };
+            let mut begin = None;
+            Self::visit_field_markers(first, &mut |marker| {
+                if let FieldMarker::Begin(id, locked) = marker {
+                    begin.get_or_insert((id, locked));
+                }
+            });
+            let Some((id, false)) = begin else { continue };
+            let dirty = raw.element(id).is_some_and(|element| {
+                element.attributes.iter().any(|attr| {
+                    attr.name == "w:dirty" && matches!(attr.value.as_str(), "1" | "true" | "on")
+                })
+            });
+            if !dirty
+                || self
+                    .edit_refusal(
+                        TextPosition::new(block.start, 0),
+                        TextPosition::new(block.end, self.rendered_paragraph_len(block.end)),
+                        true,
+                    )
+                    .is_some()
+            {
+                continue;
+            }
+            // A regeneration can fail after removing the saved result.
+            // Fall back to it atomically, including bookmarks and node IDs.
+            if let Some(snapshot) = self.snapshot() {
+                if self.update_table_of_contents_block(block, true).is_err() {
+                    self.restore_snapshot(snapshot);
+                }
+            }
+        }
+    }
+
+    fn update_table_of_contents_block(
+        &mut self,
+        block: &FieldBlock,
+        on_open: bool,
+    ) -> Result<usize, String> {
+        if self.validate_field_block(block)? {
             return Err("the table of contents is locked".to_string());
         }
         let options = crate::document::parse_toc_switches(&block.instruction);
-        let leader = self.toc_leader(&block);
+        let leader = self.toc_leader(block);
         Self::validate_toc_input(&options, &leader)?;
-        self.replace_field_block_content(&block, |document, start, location, tab_twips| {
+        self.replace_field_block_content(block, |document, start, location, tab_twips| {
+            // The generated page-number tab is half a point inside the
+            // right margin (9350 twips for a 6.5-inch text column).
+            let tab_twips = if on_open {
+                (tab_twips - 10).max(0)
+            } else {
+                tab_twips
+            };
             document.generate_and_insert_toc_at(
                 start,
                 &options,
                 &leader,
                 Some(location),
-                Some(&block.instruction),
+                Some(TocRefresh {
+                    instruction: &block.instruction,
+                    on_open,
+                }),
                 Some(tab_twips),
             )
         })
@@ -27655,7 +27744,7 @@ impl WordDocument {
         options: &TocOptions,
         leader: &str,
         location: Option<(XmlNodeId, usize)>,
-        original_instruction: Option<&str>,
+        refresh: Option<TocRefresh<'_>>,
         tab_twips: Option<i64>,
     ) -> Result<usize, String> {
         Self::validate_toc_input(options, leader)?;
@@ -27741,8 +27830,8 @@ impl WordDocument {
         }
         // Updating the result does not edit the field's code. Keep switches
         // that TocOptions does not model, including general format switches.
-        if let Some(original) = original_instruction {
-            toc_instruction = original.to_string();
+        if let Some(original) = refresh {
+            toc_instruction = original.instruction.to_string();
         }
         // Word does not fail when a generated table of contents collects no
         // headings — it inserts the field with the placeholder result
@@ -27783,24 +27872,29 @@ impl WordDocument {
 
         let tab_pos_twips =
             tab_twips.unwrap_or_else(|| self.field_tab_position_twips_at(body_insert_index));
-        let tab_pos_pt = tab_pos_twips as f32 / 20.0;
 
-        // Build the model paragraphs and the matching raw <w:p> XML fragment.
-        let entry_count = entries.len();
-        let mut model_paragraphs: Vec<Paragraph> = Vec::with_capacity(entry_count);
+        // Word puts the closing field run on a line of its own when it
+        // refreshes a TOC on open. This line contributes to pagination and
+        // bookmark offsets, but is not itself an entry.
+        let separate_end = refresh.is_some_and(|r| r.on_open);
+        let paragraph_count = entries.len() + usize::from(separate_end);
         let mut xml = String::from(
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
         );
         for (index, entry) in entries.iter().enumerate() {
             let is_first = index == 0;
-            let is_last = index + 1 == entry_count;
+            let is_last = index + 1 == paragraph_count;
             let bookmark = entry.bookmark.as_deref().unwrap_or("_Toc0");
             let hide_page_number =
                 entry.hide_page_number || options.hides_page_number_at_level(entry.level);
             let paragraph_style = if options.caption_label.is_some() {
                 "TableofFigures".to_string()
             } else {
-                format!("TOC{}", entry.level)
+                self.styles_part
+                    .as_ref()
+                    .and_then(|styles| styles.toc_paragraph_style_id(entry.level))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("TOC{}", entry.level))
             };
             // `TOC \\s IDENTIFIER` prefixes the page number with the latest
             // matching SEQ result at the source paragraph. Keep that prefix in
@@ -27816,19 +27910,6 @@ impl WordDocument {
                         format!("{}{}", value, sequence.separator.as_deref().unwrap_or("-"))
                     })
             });
-            model_paragraphs.push(Self::build_toc_entry_paragraph(
-                entry,
-                bookmark,
-                tab_pos_pt,
-                TocEntryModelOptions {
-                    leader,
-                    hide_page_number,
-                    hyperlinks: options.hyperlinks,
-                    page_number_separator: page_number_separator.as_deref(),
-                    sequence_page_prefix: sequence_page_prefix.as_deref(),
-                    paragraph_style: &paragraph_style,
-                },
-            ));
             xml.push_str(&Self::build_toc_entry_xml(
                 entry,
                 bookmark,
@@ -27846,12 +27927,15 @@ impl WordDocument {
                 },
             ));
         }
+        if separate_end {
+            xml.push_str(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
+        }
         xml.push_str("</w:body></w:document>");
         let model_paragraphs = self.read_generated_paragraphs(&xml)?;
 
         // Parse the fragment and lift the generated <w:p> nodes.
         let raw_paragraphs = Self::parse_body_paragraph_nodes(&xml)?;
-        if raw_paragraphs.len() != entry_count || model_paragraphs.len() != entry_count {
+        if raw_paragraphs.len() != paragraph_count || model_paragraphs.len() != paragraph_count {
             return Err("failed to build table-of-contents XML".to_string());
         }
 
@@ -27869,14 +27953,13 @@ impl WordDocument {
                 body.elements
                     .insert(insert_at + offset, BodyElement::from_paragraph(paragraph));
             }
-            // The bookmarks after the contents — the headings' among them —
-            // move down with their paragraphs.
+            // The bookmarks after the contents move down with their paragraphs.
             for bookmark in &mut document.bookmarks {
                 if bookmark.start_paragraph >= insert_at {
-                    bookmark.start_paragraph += entry_count;
+                    bookmark.start_paragraph += paragraph_count;
                 }
                 if bookmark.end_paragraph >= insert_at {
-                    bookmark.end_paragraph += entry_count;
+                    bookmark.end_paragraph += paragraph_count;
                 }
             }
         }
@@ -27890,7 +27973,7 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
-        Ok(entry_count)
+        Ok(entries.len())
     }
 
     /// Inserts a `TOC` field whose only result is the placeholder line
@@ -28030,75 +28113,7 @@ impl WordDocument {
         }
     }
 
-    /// Builds the model paragraph for a single TOC entry: heading text, the
-    /// default tab or `\p` separator, and a `PAGEREF` page-number run. When
-    /// enabled, all three pieces carry the entry hyperlink.
-    fn build_toc_entry_paragraph(
-        entry: &TocEntry,
-        bookmark: &str,
-        tab_pos_pt: f32,
-        options: TocEntryModelOptions,
-    ) -> Paragraph {
-        let hyperlink = options.hyperlinks.then(|| RunHyperlink {
-            anchor: Some(bookmark.to_string()),
-            ..RunHyperlink::default()
-        });
-        let mut text_run = blank_run(&entry.text);
-        text_run.hyperlink = hyperlink.clone();
-        let mut runs = vec![text_run];
-        let mut tabs = Vec::new();
-        if !options.hide_page_number {
-            let mut separator_run = blank_run(options.page_number_separator.unwrap_or("\t"));
-            separator_run.hyperlink = hyperlink.clone();
-            let sequence_run = options.sequence_page_prefix.map(|prefix| {
-                let mut run = blank_run(prefix);
-                run.hyperlink = hyperlink.clone();
-                run
-            });
-            let mut page_run = blank_run("");
-            page_run.field = Some(RunField {
-                word_mac_body_result: None,
-                kind: RunFieldKind::PageRef {
-                    name: bookmark.to_string(),
-                    hyperlink: options.hyperlinks,
-                    relative_position: false,
-                },
-                cached_text: Some("1".to_string()),
-                source_field_id: None,
-                resolved_value: None,
-            });
-            page_run.hyperlink = hyperlink;
-            runs.push(separator_run);
-            if let Some(sequence_run) = sequence_run {
-                runs.push(sequence_run);
-            }
-            runs.push(page_run);
-            // A custom `\p` separator replaces the complete default tab
-            // presentation, including its right alignment and dot leader.
-            if options.page_number_separator.is_none() {
-                tabs.push(TabStop {
-                    kind: Some("right".to_string()),
-                    position: Some(tab_pos_pt),
-                    leader: Some(options.leader.to_string()),
-                });
-            }
-        }
-        Paragraph {
-            runs,
-            properties: Some(ParagraphProperties {
-                style: Some(options.paragraph_style.into()),
-                tabs,
-                ..ParagraphProperties::default()
-            }),
-            node_id: None,
-            comment_ranges: Vec::new(),
-            comment_markers: Vec::new(),
-        }
-    }
-
-    /// Builds the raw `<w:p>` XML for a single TOC entry. The first entry opens
-    /// the `TOC` field (begin/instr/separate) and the last closes it (end), so
-    /// the generated block round-trips as a recognizable TOC field.
+    /// Build the entry's result and its share of the enclosing field.
     fn build_toc_entry_xml(
         entry: &TocEntry,
         bookmark: &str,
@@ -53221,13 +53236,9 @@ fn collect_max_revision_id(element: &XmlElement) -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct TocEntryModelOptions<'a> {
-    leader: &'a str,
-    hide_page_number: bool,
-    hyperlinks: bool,
-    page_number_separator: Option<&'a str>,
-    sequence_page_prefix: Option<&'a str>,
-    paragraph_style: &'a str,
+struct TocRefresh<'a> {
+    instruction: &'a str,
+    on_open: bool,
 }
 
 #[derive(Clone, Copy)]

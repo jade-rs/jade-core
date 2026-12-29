@@ -278,6 +278,34 @@ fn typing_beside_and_after_floating_objects_keeps_every_later_page() {
     }
 }
 
+#[test]
+fn page_float_before_a_paragraph_float_keeps_text_at_the_same_position() {
+    let objects = [
+        Object {
+            anchor: 63,
+            wrap: WrapMode::TopAndBottom,
+            from: "paragraph",
+            offset: 0.0,
+            behind: false,
+        },
+        Object {
+            anchor: 54,
+            wrap: WrapMode::TopAndBottom,
+            from: "page",
+            offset: 212.67209105112295,
+            behind: false,
+        },
+    ];
+    check(
+        &objects,
+        None,
+        &[Edit {
+            paragraph: 64,
+            typed: 1,
+        }],
+    );
+}
+
 fn object() -> impl Strategy<Value = Object> {
     (
         0..PARAGRAPHS,

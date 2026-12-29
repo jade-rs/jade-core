@@ -2,8 +2,12 @@
 //! pixels per em. The hinted advances differ from both classic GDI and
 //! rounded outline widths, particularly in small Latin text.
 use jade_docx_layout::windows_print::DeviceGlyph;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use ttf_parser::{
+    gpos::{PairAdjustment, PositioningSubtable},
+    GlyphId, RawFaceTables, Tag,
+};
 use windows::core::{Interface, BOOL, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::*;
 
@@ -11,7 +15,107 @@ struct Face {
     face: IDWriteFontFace,
     units: f64,
     kerning: Option<IDWriteFontFace1>,
+    positioning: OnceCell<Option<Positioning>>,
     advances: HashMap<(char, Option<char>), Option<DeviceGlyph>>,
+}
+
+// DirectWrite's GetKerningPairAdjustments exposes the legacy 'kern'
+// table. For Latin pairs Word uses the 'kern' feature of GPOS when
+// present. They disagree even on common pairs like Cambria Italic t/h.
+// Obtain the tables from the same face as the device metrics, so glyph
+// indices are valid even with several versions of one font installed.
+struct Positioning {
+    gpos: Vec<u8>,
+    head: Vec<u8>,
+    hhea: Vec<u8>,
+    maxp: Vec<u8>,
+}
+
+impl Positioning {
+    fn read(face: &IDWriteFontFace) -> Option<Self> {
+        fn table(face: &IDWriteFontFace, tag: &[u8; 4]) -> Option<Vec<u8>> {
+            let mut data = std::ptr::null_mut();
+            let mut context = std::ptr::null_mut();
+            let mut size = 0;
+            let mut exists = BOOL::default();
+            // SAFETY: the face keeps the returned buffer of `size` bytes
+            // valid until ReleaseFontTable. Copy it before releasing the
+            // associated context. Missing tables don't return a context.
+            unsafe {
+                face.TryGetFontTable(
+                    u32::from_le_bytes(*tag),
+                    &mut data,
+                    &mut size,
+                    &mut context,
+                    &mut exists,
+                )
+                .ok()?;
+                if !exists.as_bool() {
+                    return None;
+                }
+                let bytes = (!data.is_null() && size as usize <= isize::MAX as usize)
+                    .then(|| std::slice::from_raw_parts(data.cast::<u8>(), size as usize).to_vec());
+                face.ReleaseFontTable(context);
+                bytes
+            }
+        }
+        Some(Self {
+            gpos: table(face, b"GPOS")?,
+            head: table(face, b"head")?,
+            hhea: table(face, b"hhea")?,
+            maxp: table(face, b"maxp")?,
+        })
+    }
+
+    /// A missing pair in an active GPOS feature means zero, while a
+    /// missing feature permits the legacy fallback.
+    fn latin_pair(&self, left: u16, right: u16) -> Option<i32> {
+        let font = ttf_parser::Face::from_raw_tables(RawFaceTables {
+            head: &self.head,
+            hhea: &self.hhea,
+            maxp: &self.maxp,
+            gpos: Some(&self.gpos),
+            ..Default::default()
+        })
+        .ok()?;
+        let pos = font.tables().gpos?;
+        let script = pos
+            .scripts
+            .find(Tag::from_bytes(b"latn"))
+            .or_else(|| pos.scripts.find(Tag::from_bytes(b"DFLT")))?;
+        let feature = script
+            .default_language?
+            .feature_indices
+            .into_iter()
+            .filter_map(|i| pos.features.get(i))
+            .find(|feature| feature.tag == Tag::from_bytes(b"kern"))?;
+        let (left, right) = (GlyphId(left), GlyphId(right));
+        let mut total = 0_i32;
+        for index in feature.lookup_indices {
+            let lookup = pos.lookups.get(index)?;
+            let pair = lookup
+                .subtables
+                .into_iter::<PositioningSubtable>()
+                .find_map(|subtable| match subtable {
+                    PositioningSubtable::Pair(PairAdjustment::Format1 { coverage, sets }) => {
+                        sets.get(coverage.get(left)?)?.get(right)
+                    }
+                    PositioningSubtable::Pair(PairAdjustment::Format2 {
+                        coverage,
+                        classes,
+                        matrix,
+                    }) => {
+                        coverage.get(left)?;
+                        matrix.get((classes.0.get(left), classes.1.get(right)))
+                    }
+                    _ => None,
+                });
+            if let Some((first, _)) = pair {
+                total += i32::from(first.x_advance);
+            }
+        }
+        Some(total)
+    }
 }
 
 impl Face {
@@ -54,6 +158,7 @@ impl Face {
             let units = f64::from(metrics.designUnitsPerEm);
             (units > 0.0).then(|| Self {
                 kerning: face.cast().ok(),
+                positioning: OnceCell::new(),
                 face,
                 units,
                 advances: HashMap::new(),
@@ -94,10 +199,24 @@ impl Face {
                 self.face
                     .GetGlyphIndices(&u32::from(second), 1, &mut ids[1])
                     .ok()?;
-                let mut adjustments = [0; 2];
-                pair.GetKerningPairAdjustments(2, ids.as_ptr(), adjustments.as_mut_ptr())
-                    .ok()?;
-                f64::from(adjustments[0]) / self.units
+                let adjustment = if ch.is_ascii_graphic() && second.is_ascii_graphic() {
+                    self.positioning
+                        .get_or_init(|| Positioning::read(&self.face))
+                        .as_ref()
+                        .and_then(|table| table.latin_pair(id, ids[1]))
+                } else {
+                    None
+                };
+                let kern = match adjustment {
+                    Some(kern) => kern,
+                    None => {
+                        let mut adjustments = [0; 2];
+                        pair.GetKerningPairAdjustments(2, ids.as_ptr(), adjustments.as_mut_ptr())
+                            .ok()?;
+                        adjustments[0]
+                    }
+                };
+                f64::from(kern) / self.units
             } else {
                 0.0
             };

@@ -93,6 +93,9 @@ struct ActiveField {
     instruction: Option<String>,
     // Where each run of the instruction starts in it, and its formatting.
     instruction_formats: Vec<(usize, crate::document::EqArgumentFormat)>,
+    // The run containing the first letter of a page counter's field
+    // code supplies its character format when Word updates the result.
+    counter_format: Option<Box<RunProperties>>,
     // A field opened while its parent is still reading instruction text is an
     // operand, not visible document content. Its cached result is substituted
     // into the parent instruction when this frame closes.
@@ -362,6 +365,7 @@ impl XmlEventSource for RawTreeTeeReader<'_> {
 pub struct DocumentParser {
     text_box_depth: usize,
     marks_field_results: bool,
+    windows_counter_format: bool,
 }
 
 impl DocumentParser {
@@ -389,6 +393,13 @@ impl DocumentParser {
     /// are laid out by it, so it is off by default.
     pub fn marking_field_results(mut self, marks: bool) -> Self {
         self.marks_field_results = marks;
+        self
+    }
+
+    /// Apply the character formatting used at print time to live page
+    /// counters. Keep this off when reading the saved result for editing.
+    pub fn formatting_windows_counters(mut self, enabled: bool) -> Self {
+        self.windows_counter_format = enabled;
         self
     }
 
@@ -590,6 +601,7 @@ impl DocumentParser {
         let mut revision_stack: Vec<RevisionMark> = Vec::new();
         let mut hyperlink_stack: Vec<RunHyperlink> = Vec::new();
         let mut pending_ruby: Option<PendingRuby> = None;
+        let mut header_footer = false;
 
         loop {
             buf.clear();
@@ -597,6 +609,7 @@ impl DocumentParser {
                 Ok(Event::Start(ref e)) => {
                     match e.name().as_ref() {
                         b"w:body" | b"w:hdr" | b"w:ftr" => {
+                            header_footer = e.name().as_ref() != b"w:body";
                             document.body = Some(Body {
                                 elements: Vec::new(),
                             });
@@ -3956,6 +3969,12 @@ impl DocumentParser {
                         {
                             if let Some(buffer) = field.instruction.as_mut() {
                                 let props = current_run_props.as_ref();
+                                if self.windows_counter_format
+                                    && buffer.trim().is_empty()
+                                    && !current_instr_text.trim().is_empty()
+                                {
+                                    field.counter_format = props.cloned().map(Box::new);
+                                }
                                 let half_points = |points: f32| (points * 2.0).round();
                                 field.instruction_formats.push((
                                     buffer.len(),
@@ -4064,6 +4083,15 @@ impl DocumentParser {
                                             .rev()
                                             .find(|field| field.kind.as_ref() == Some(&kind))
                                         {
+                                            if let Some(format) = &field.counter_format {
+                                                if kind.is_page_counter()
+                                                    && (!kind.is_locked()
+                                                        || header_footer
+                                                            && kind.live_in_windows_header_footer())
+                                                {
+                                                    run.properties = Some((**format).clone());
+                                                }
+                                            }
                                             field.has_result_run = true;
                                         }
                                         // A HYPERLINK field carries interaction
@@ -7560,6 +7588,7 @@ impl DocumentParser {
         let parser = DocumentParser {
             text_box_depth: self.text_box_depth + 1,
             marks_field_results: self.marks_field_results,
+            windows_counter_format: self.windows_counter_format,
         };
         let document = parser.parse_document_xml(&xml)?;
 
@@ -10194,6 +10223,7 @@ impl DocumentParser {
                     operand_result: String::new(),
                     saved_instruction: Some(String::new()),
                     instruction_formats: Vec::new(),
+                    counter_format: None,
                     word_mac_body_result: None,
                     paragraph_run_start: None,
                     sequence_result_run: None,
@@ -10219,6 +10249,16 @@ impl DocumentParser {
                     }
                     if let Some(kind) = Self::parse_field_instruction(&instr) {
                         let field = &mut active_fields[pos];
+                        if field.counter_format.is_some()
+                            && crate::field_format::FieldCode::parse(&instr).is_some_and(|code| {
+                                code.format
+                                    .formats
+                                    .iter()
+                                    .any(|switch| switch.eq_ignore_ascii_case("MERGEFORMAT"))
+                            })
+                        {
+                            field.counter_format = None;
+                        }
                         let kind =
                             with_eq_argument_formats(kind, &instr, &field.instruction_formats);
                         field.kind = Some(kind.with_lock(field.locked));
@@ -10326,6 +10366,7 @@ impl DocumentParser {
                         operand_result: String::new(),
                         saved_instruction: None,
                         instruction_formats: Vec::new(),
+                        counter_format: None,
                         word_mac_body_result: None,
                         paragraph_run_start: Some(paragraph_run_start),
                         sequence_result_run: None,

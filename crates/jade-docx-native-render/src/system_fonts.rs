@@ -612,6 +612,16 @@ fn word_families_with_fallbacks(names: PackageFontNames) -> BTreeSet<String> {
         &mut families,
     );
     for name in &named {
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !FontLibrary::system().has(name)
+        {
+            if let Some(face) =
+                jade_docx_layout::font_resolver::windows_implicit_font_substitute(name)
+            {
+                families.insert(face.to_string());
+            }
+        }
         let name: Rc<str> = Rc::from(name.as_str());
         for language in [None, Some("ja-JP")] {
             let properties = RunProperties {

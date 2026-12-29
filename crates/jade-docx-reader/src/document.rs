@@ -3081,6 +3081,19 @@ impl RunFieldKind {
         matches!(self, Self::Locked { .. })
     }
 
+    pub fn is_page_counter(&self) -> bool {
+        matches!(
+            self.base_kind(),
+            Self::PageNumber | Self::NumPages | Self::SectionNumber | Self::SectionPages
+        )
+    }
+
+    /// Word for Windows evaluates PAGE and NUMPAGES on each printed
+    /// header and footer even when the field has a saved, locked result.
+    pub fn live_in_windows_header_footer(&self) -> bool {
+        matches!(self.base_kind(), Self::PageNumber | Self::NumPages)
+    }
+
     /// Original semantic kind, for formatting/inspection rather than refresh.
     pub fn base_kind(&self) -> &Self {
         let mut kind = self;

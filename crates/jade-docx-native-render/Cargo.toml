@@ -27,7 +27,7 @@ jade-docx-reader = { path = "../jade-docx-reader" }
 # The installed fonts a document names: found by any of their names, read
 # only when a document asks for them.
 fontdb = "0.23"
-ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout"] }
 
 [dev-dependencies]
 flate2 = "1"

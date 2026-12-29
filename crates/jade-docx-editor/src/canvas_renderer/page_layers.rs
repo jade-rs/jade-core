@@ -404,10 +404,17 @@ where
             || self.page_layers_supported() && (!behind_text || self.host.layers.body_open.get())
     }
 
-    /// Called once the header is on the page: on a page that may get objects
-    /// behind text, hold the body so they can go under it.
+    /// After drawing the header, defer the body when anything must be
+    /// painted underneath. The Windows print stream emits both page
+    /// stories before the main text, even on pages without floating objects.
     pub(super) fn begin_page_body_layer(&mut self) {
-        if !self.host.layers.holds_body.get()
+        let footer_below_body = self.page_export_mode
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self
+                .active_footer_body()
+                .is_some_and(|body| !body.elements.is_empty());
+        if !(self.host.layers.holds_body.get() || footer_below_body)
             || self.host.layers.body.borrow().is_some()
             || !self.page_layers_available()
         {

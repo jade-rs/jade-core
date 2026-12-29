@@ -110,12 +110,33 @@ impl ContinuousSectionFloats {
     }
 }
 
-/// The floating objects of the next body paragraph, offered to the paragraph
+/// A page-positioned top-and-bottom drawing can intersect a line several
+/// paragraphs before its anchor. A table, an authored page/column change
+/// or another wrapping drawing ends this range. Only the page where
+/// clearing the drawing failed has to defer the anchor.
+pub(super) struct PageDrawingSpan {
+    first: usize,
+    pub(super) anchor: usize,
+    deferred: Rc<Cell<Option<usize>>>,
+}
+
+impl PageDrawingSpan {
+    pub(super) fn offers(&self, index: usize) -> bool {
+        self.first <= index && index < self.anchor
+    }
+
+    pub(super) fn deferred_on(&self, page: usize) -> bool {
+        self.deferred.get() == Some(page)
+    }
+}
+
+/// The floating objects of a later body paragraph, offered to the paragraph
 /// being laid out.
 pub(super) struct FloatLookahead {
     /// Body element index of the paragraph that anchors the objects.
     anchor_element: usize,
     source_element: usize,
+    deferred_page: Option<Rc<Cell<Option<usize>>>>,
     continuous_section: Option<Rc<ContinuousSectionFloats>>,
     /// How far below the end of the current paragraph's space after the
     /// anchor paragraph starts (its collapsed space before), px.
@@ -134,6 +155,14 @@ pub(super) struct FloatLookahead {
 }
 
 impl FloatLookahead {
+    pub(super) fn defer_later_anchor(&self, page: usize) -> bool {
+        if let Some(deferred) = &self.deferred_page {
+            deferred.set(Some(page));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn anchor_element(&self) -> usize {
         self.anchor_element
     }
@@ -731,6 +760,7 @@ where
         Some(FloatLookahead {
             anchor_element: continuous.anchor,
             source_element: index,
+            deferred_page: None,
             continuous_section: Some(Rc::clone(continuous)),
             anchor_gap: 0.0,
             anchor_spacing: after,
@@ -746,14 +776,66 @@ where
         })
     }
 
+    /// Index page anchors in document order once per section. An earlier
+    /// paragraph need only consider the next one in the same flow.
+    pub(super) fn page_drawing_spans(
+        &self,
+        elements: &[BodyElement],
+        start: usize,
+        end: usize,
+    ) -> Vec<PageDrawingSpan> {
+        let mut spans = Vec::new();
+        if self.column_layout.count() != 1
+            || self.pageless_mode
+            || self.document_east_asian_rules.compatibility_mode != Some(15)
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return spans;
+        }
+        let mut first = start;
+        for (index, element) in elements.iter().enumerate().take(end).skip(start) {
+            let Some(p) = element.as_paragraph() else {
+                first = index + 1;
+                continue;
+            };
+            if p.properties.as_ref().is_some_and(|props| {
+                props.frame.is_some()
+                    || props.section.is_some()
+                    || props.page_break_before == Some(true)
+            }) || p.runs.iter().any(|r| {
+                r.text
+                    .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+            }) {
+                first = index + 1;
+                continue;
+            }
+            let mut drawings = visible_floating_layouts(p);
+            if let Some(layout) = drawings.next() {
+                if index > first + 1
+                    && page_relative_top_bottom_drawing(layout)
+                    && drawings.all(page_relative_top_bottom_drawing)
+                {
+                    spans.push(PageDrawingSpan {
+                        first,
+                        anchor: index,
+                        deferred: Rc::new(Cell::new(None)),
+                    });
+                }
+                first = index + 1;
+            }
+        }
+        spans
+    }
+
     /// The objects the body paragraph at `index` must wrap around ahead of
-    /// their anchor, the next paragraph. Cheap rejections first: this runs
-    /// for every body paragraph.
+    /// their anchor.
     pub(super) fn float_lookahead_for(
         &self,
         elements: &[BodyElement],
         index: usize,
         section_end: usize,
+        span: Option<&PageDrawingSpan>,
     ) -> Option<FloatLookahead> {
         if self
             .document_east_asian_rules
@@ -766,7 +848,10 @@ where
         {
             return None;
         }
-        let anchor_element = index + 1;
+        if span.is_some_and(|s| s.deferred_on(self.current_page_number)) {
+            return None;
+        }
+        let anchor_element = span.map_or(index + 1, |s| s.anchor);
         if anchor_element >= section_end {
             return None;
         }
@@ -785,7 +870,7 @@ where
         let picture_wraps = |image: &RunImage| {
             lookahead_layout(&image.layout)
                 || (windows
-                    && image.data_uri.is_some()
+                    && (image.data_uri.is_some() || image.shape_group.is_some())
                     && image.chart.is_none()
                     && page_top_bottom_drawing(&image.layout))
                 || (windows_modern && grouped_line_top_bottom_picture(image, anchor))
@@ -942,6 +1027,9 @@ where
         Some(FloatLookahead {
             anchor_element,
             source_element: index,
+            deferred_page: span
+                .filter(|s| s.anchor > index + 1)
+                .map(|s| Rc::clone(&s.deferred)),
             continuous_section: None,
             anchor_gap,
             anchor_spacing: after + anchor_gap,
@@ -1297,7 +1385,8 @@ where
             lookahead.section_end,
         )
         .unwrap_or(lookahead.anchor_element);
-        let Some(group) = body.elements.get(lookahead.anchor_element..=last) else {
+        let first = lookahead.source_element + 1;
+        let Some(group) = body.elements.get(first..=last) else {
             return Ok(None);
         };
         let saved_y = self.current_y;
@@ -1310,14 +1399,23 @@ where
             lookahead.space_after,
         ));
         let available = bottom - self.current_y;
-        let measured = self.measure_keep_next_group(
+        let measure = if first < lookahead.anchor_element {
+            keep_next::Measure::Anchor {
+                offset: lookahead.anchor_element - first,
+                past: available,
+            }
+        } else {
+            keep_next::Measure::GroupHead
+        };
+        let measured = self.measure_elements_height(
             group,
             options,
             numbering_part,
             counter,
             deleted,
-            lookahead.anchor_element,
+            first,
             section,
+            measure,
         );
         self.current_y = saved_y;
         self.trailing_spacing_after = saved_spacing;
@@ -1837,6 +1935,7 @@ mod tests {
         let mut lookahead = FloatLookahead {
             anchor_element: 1,
             source_element: 0,
+            deferred_page: None,
             continuous_section: None,
             anchor_gap: 0.0,
             anchor_spacing: 0.0,

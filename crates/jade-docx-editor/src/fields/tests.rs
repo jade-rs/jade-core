@@ -265,6 +265,54 @@ fn changing_an_editable_field_to_a_computed_field_updates_the_original_target() 
 }
 
 #[test]
+fn only_windows_first_paint_refreshes_unlocked_dirty_contents() {
+    use jade_docx_reader::word_platform::{
+        set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+    };
+
+    let saved = word_layout_platform();
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        for (attributes, dirty) in [
+            ("", false),
+            (r#" w:dirty="0""#, false),
+            (r#" w:dirty="1" w:fldLock="true""#, false),
+            (r#" w:dirty="true""#, true),
+        ] {
+            let toc = field(r#"TOC \o "1-1" \u"#, "Cached").replace(
+                r#"w:fldCharType="begin""#,
+                &format!(r#"w:fldCharType="begin"{attributes}"#),
+            );
+            let body = format!(
+                "{}{}",
+                paragraph(&toc),
+                paragraph(r#"<w:pPr><w:pStyle w:val="1"/></w:pPr><w:r><w:t>Spring</w:t></w:r>"#),
+            );
+            let bytes = package(&body, &[]);
+            set_word_layout_platform(platform);
+            let edit = load(&bytes);
+            let view = block_on(WordDocument::load_for_initial_render(
+                &bytes,
+                &Options::default(),
+            ));
+            set_word_layout_platform(saved);
+            assert_eq!(saved_text(&edit), "Cached\nSpring");
+            let mut view = view.unwrap();
+            view.ensure_roundtrip_xml().unwrap();
+            let text = saved_text(&view);
+            if dirty && platform == WordLayoutPlatform::Windows {
+                assert_eq!(text.matches("Spring").count(), 2, "{text}");
+                assert!(!text.contains("Cached"));
+                assert_eq!(view.field_blocks()[0].end, 1);
+            } else {
+                assert_eq!(text, "Cached\nSpring");
+            }
+            let reopened = load(&view.export_docx().unwrap());
+            assert_eq!(saved_text(&reopened), text);
+        }
+    }
+}
+
+#[test]
 fn deferred_grouped_fields_keep_raw_bindings_and_code_display_outside_text() {
     let body = paragraph(concat!(
         "<w:r><w:t>A</w:t><w:fldChar w:fldCharType=\"begin\"/>",

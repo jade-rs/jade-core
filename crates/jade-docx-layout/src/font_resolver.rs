@@ -1086,6 +1086,9 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
             && east_candidate.is_some_and(|family| {
                 windows_latin_east_asia_fallback_face(family)
                     || windows_ms_font_alias_for_east_asia(family)
+                    || (family.trim().eq_ignore_ascii_case("Century")
+                        && !language_is("zh")
+                        && !language_is("ko"))
                     || ((family.trim().eq_ignore_ascii_case("Times New Roman")
                         || family.trim().eq_ignore_ascii_case("Arial Unicode MS"))
                         && fonts_ref
@@ -1134,10 +1137,39 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
     }
 }
 
+/// Fallback when neither the host nor the document can supply the requested
+/// family. Word treats a semicolon list as one name. Legacy Latin prefixes
+/// retain their metric-compatible family, even in these lists.
+pub fn windows_implicit_font_substitute(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.starts_with('+')
+        || (crate::line_metrics::word_font_family_is_known(name)
+            && !name.eq_ignore_ascii_case("Liberation Serif"))
+    {
+        return None;
+    }
+    if name.chars().any(|c| matches!(c, '\u{3041}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff01}'..='\u{ff9f}')) {
+        return Some("Yu Gothic");
+    }
+    let first = name.split_once(';').map_or(name, |(first, _)| first);
+    Some(match first.trim().to_ascii_lowercase().as_str() {
+        "times" | "times new roman" | "liberation serif" => "Times New Roman",
+        "arial" | "arialmt" | "arial unicode ms" | "helvetica" | "liberation sans" => "Arial",
+        "courier" | "courier new" => "Courier New",
+        _ => "Cambria",
+    })
+}
+
 /// A missing Japanese family is resolved before measuring the paragraph
 /// mark, the East Asian runs and the Latin runs. A fallback used only for
 /// paint would leave these lines on the wrong number of grid pitches.
 fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String> {
+    if crate::line_metrics::word_font_family_is_known(name)
+        && !name.eq_ignore_ascii_case("Liberation Serif")
+    {
+        return None;
+    }
     let key = normalize_font_identifier(name);
     let declaration = DOCUMENT_FONT_FALLBACK_NAMES.with(|map| {
         map.borrow()
@@ -1145,18 +1177,30 @@ fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String>
             .and_then(|faces| faces.first())
             .cloned()
     });
-    let japanese = declaration.as_deref() == Some("Yu Gothic")
-        || (declaration.is_none() && name.chars().any(|c| ('\u{3041}'..='\u{30ff}').contains(&c)));
-    if !(japanese || (east_asia && declaration.is_some())) {
-        return None;
-    }
-    if crate::line_metrics::word_font_family_is_known(name) {
+    let substitute = declaration
+        .as_deref()
+        .or_else(|| windows_implicit_font_substitute(name))?;
+    // Declared Latin substitutes are ordered by normalize_font_stack_for_script.
+    if !east_asia && substitute != "Yu Gothic" && declaration.is_some() {
         return None;
     }
     HOST_FONT_FAMILIES.with(|registry| {
         let registered = registry.borrow();
         let available = registered.as_ref()?;
-        if available.contains(&key) {
+        // Native renderers register browser generics under synthesized
+        // aliases. An authored DOCX family with that name is still missing.
+        let generic = matches!(key.as_str(), "serif" | "sans-serif" | "monospace");
+        // ArialMT is Arial's PostScript name, not a separate CJK face.
+        if !generic && key != "arialmt" && available.contains(&key) {
+            return None;
+        }
+        let compatible = HOST_FONT_FALLBACKS.with(|fallbacks| {
+            fallbacks.borrow().iter().any(|fallback| {
+                fallback.substitutes.contains(&key)
+                    && available.contains(&normalize_font_identifier(&fallback.family))
+            })
+        });
+        if compatible {
             return None;
         }
         for alternate in document_font_alt_names(name)
@@ -1167,7 +1211,11 @@ fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String>
                 return Some(alternate);
             }
         }
-        let face = if japanese { "Yu Gothic" } else { "MS Mincho" };
+        let face = if east_asia && substitute != "Yu Gothic" {
+            "MS Mincho"
+        } else {
+            substitute
+        };
         available
             .contains(&normalize_font_identifier(face))
             .then(|| face.to_owned())
@@ -1911,8 +1959,15 @@ impl ResolvedRunStyle {
         text: &str,
         known_cell: Option<f64>,
     ) -> (f64, f64) {
-        self.windows_cjk_advances(descriptor)
-            .realize(text, known_cell)
+        let advances = self.windows_cjk_advances(descriptor);
+        // The full-width space in MS Mincho and MS Gothic retains the
+        // same synthetic weight as the surrounding ideographs.
+        if text == "　" && self.monospace_em_px(descriptor).is_some() {
+            if let WindowsCjkAdvances::SyntheticBold(weight) = advances {
+                return (weight, 0.0);
+            }
+        }
+        advances.realize(text, known_cell)
     }
 
     #[inline(always)]

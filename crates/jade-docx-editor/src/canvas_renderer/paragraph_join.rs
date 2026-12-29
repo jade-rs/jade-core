@@ -110,13 +110,16 @@ impl JoinedRender {
     }
 
     /// Called for every run of the joined paragraph as its layout text is
-    /// built.
-    pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) {
+    /// built. Returns whether a hidden paragraph mark precedes this run.
+    pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) -> bool {
+        let mut begins_member = false;
         for (member, &first_run) in self.member_runs.iter().enumerate() {
             if first_run == run_index && self.member_offsets[member].is_none() {
                 self.member_offsets[member] = Some(offset);
+                begins_member = true;
             }
         }
+        begins_member
     }
 }
 

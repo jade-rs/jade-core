@@ -1073,6 +1073,23 @@ impl StylesPart {
         self.paragraph_styles.values()
     }
 
+    /// Word looks up a built-in TOC style by its invariant name. Documents
+    /// can use numeric IDs or contain duplicate display names, so take the
+    /// first matching definition in the package's declaration order.
+    pub fn toc_paragraph_style_id(&self, level: u8) -> Option<&str> {
+        let name = format!("toc {level}");
+        self.paragraph_style_order
+            .iter()
+            .filter_map(|id| self.paragraph_styles.get(id))
+            .find(|style| {
+                style
+                    .name
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+            })
+            .map(|style| style.style_id.as_str())
+    }
+
     /// Every character (run) style definition in the part.
     pub fn character_style_definitions(&self) -> impl Iterator<Item = &StyleDefinition> {
         self.character_styles.values()
