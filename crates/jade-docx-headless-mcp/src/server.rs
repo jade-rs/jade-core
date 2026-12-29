@@ -120,6 +120,7 @@ pub struct Server {
     /// Where `open_docx` may read and `export_docx` may write. See
     /// [`FileAccess`] for why this is narrower than the process's own reach.
     file_access: FileAccess,
+    automatic_review_dates: bool,
 }
 
 impl Default for Server {
@@ -135,10 +136,37 @@ impl Server {
             sessions: HashMap::new(),
             next_id: 0,
             gate: None,
+            automatic_review_dates: false,
             extensions: Vec::new(),
             server_name: SERVER_NAME.to_string(),
             server_title: SERVER_TITLE.to_string(),
             file_access: FileAccess::from_env(),
+        }
+    }
+
+    /// Keep the host clock authoritative even for older clients that send
+    /// guessed timestamps. The stdio host installs the local clock; embedded
+    /// hosts must register their clock on the thread handling the requests.
+    #[must_use]
+    pub fn with_automatic_review_dates(mut self) -> Self {
+        self.automatic_review_dates = true;
+        self
+    }
+
+    fn review_dates(&self, command: &mut HeadlessCommand) {
+        if !self.automatic_review_dates {
+            return;
+        }
+        match command {
+            HeadlessCommand::StartChangeTracking { date, date_utc, .. } => {
+                *date = None;
+                *date_utc = None;
+            }
+            HeadlessCommand::AddComment { date, .. }
+            | HeadlessCommand::AddCommentByText { date, .. }
+            | HeadlessCommand::AddCommentByParaId { date, .. }
+            | HeadlessCommand::ReplyToComment { date, .. } => *date = None,
+            _ => {}
         }
     }
 
@@ -468,8 +496,11 @@ impl Server {
 
     fn tool_apply(&mut self, args: &Value) -> Result<Value, String> {
         let commands_value = args.get("commands").cloned().unwrap_or_else(|| json!([]));
-        let commands: Vec<HeadlessCommand> = serde_json::from_value(commands_value)
+        let mut commands: Vec<HeadlessCommand> = serde_json::from_value(commands_value)
             .map_err(|err| format!("invalid commands: {err}"))?;
+        for command in &mut commands {
+            self.review_dates(command);
+        }
         let applied = commands.len();
         let queries = parse_queries_arg(args)?;
         let include_diff = args
@@ -973,9 +1004,10 @@ impl Server {
             }
             None => return Err("arguments must be an object".to_string()),
         }
-        let parsed: HeadlessCommand = serde_json::from_value(command)
+        let mut parsed: HeadlessCommand = serde_json::from_value(command)
             .map_err(|err| format!("invalid {type_name} arguments: {err}"))?;
 
+        self.review_dates(&mut parsed);
         let session = self.session_mut(args)?;
         let request = HeadlessEditRequest {
             commands: vec![parsed],
@@ -1087,6 +1119,28 @@ impl Server {
     /// injected ones, in registration order.
     fn tool_catalogue(&self) -> Value {
         let mut tools = TOOLS.iter().map(tool_definition).collect::<Vec<_>>();
+        if self.automatic_review_dates {
+            fn omit_dates(schema: &mut Value) {
+                if let Some(properties) =
+                    schema.get_mut("properties").and_then(Value::as_object_mut)
+                {
+                    properties.remove("date");
+                    properties.remove("date_utc");
+                }
+            }
+            for tool in &mut tools {
+                let input = &mut tool["inputSchema"];
+                omit_dates(input);
+                if let Some(variants) = input
+                    .pointer_mut("/properties/commands/items/oneOf")
+                    .and_then(Value::as_array_mut)
+                {
+                    for variant in variants {
+                        omit_dates(variant);
+                    }
+                }
+            }
+        }
         tools.extend(self.extensions.iter().map(extension_definition));
         Value::Array(tools)
     }
@@ -7466,6 +7520,102 @@ mod tests {
             vec![("inserted".to_string(), "NEW ".to_string())],
             "the agent's insert should be a tracked insertion"
         );
+    }
+
+    #[test]
+    fn dated_replies_preserve_existing_comment_metadata_after_reopening() {
+        crate::use_local_revision_clock();
+        let mut server = test_server().with_automatic_review_dates();
+        let mut session = open_session(&mut server, COMMENT_DOCX);
+        let mut bytes = std::fs::read(COMMENT_DOCX).unwrap();
+        let values = |data: &[u8], part: &str, key: &str| {
+            attribute_values(&part_xml(data, &format!("word/{part}.xml")).unwrap(), key)
+        };
+        for _ in 0..3 {
+            let parent = comment_ids(&mut server, &session)[0].clone();
+            try_tool(
+                &mut server,
+                "reply_to_comment",
+                json!({
+                    "session_id": session, "comment_id": parent, "text":"note", "author":"AI"
+                }),
+            )
+            .unwrap();
+            let next = export_bytes(&mut server, &session);
+            for (part, key) in [
+                ("commentsIds", "paraId"),
+                ("commentsIds", "durableId"),
+                ("commentsExtensible", "durableId"),
+                ("commentsExtensible", "dateUtc"),
+            ] {
+                let before = values(&bytes, part, key);
+                let after = values(&next, part, key);
+                assert_eq!(after.len(), before.len() + 1, "{part} {key}");
+                assert!(after.starts_with(&before));
+            }
+            let ids = values(&next, "commentsIds", "durableId");
+            assert_eq!(
+                ids.last(),
+                values(&next, "commentsExtensible", "durableId").last()
+            );
+            assert!(!ids[..ids.len() - 1].contains(ids.last().unwrap()));
+            session = reopen(&mut server, &next);
+            bytes = next;
+        }
+        jade_docx_document_core::revision_clock::set_revision_clock(None);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn automatic_review_dates_survive_export(
+            offset in -48i32..=56,
+            instant in 1704067200i64..1893456000,
+            supplied in proptest::bool::ANY,
+            batch in proptest::bool::ANY,
+        ) {
+            use jade_docx_document_core::revision_clock::{HostTime, set_revision_clock};
+            use chrono::{TimeZone, Timelike};
+            thread_local! {
+                static CLOCK: std::cell::Cell<Option<HostTime>> = const { std::cell::Cell::new(None) };
+            }
+            let zone = chrono::FixedOffset::east_opt(offset * 900).unwrap();
+            let now = zone.timestamp_opt(instant, 0).unwrap();
+            CLOCK.set(Some(crate::host_time(now)));
+            set_revision_clock(Some(|| CLOCK.get().unwrap()));
+            let mut server = test_server().with_automatic_review_dates();
+            let session = open_session(&mut server, HELLO_DOCX);
+            let mut commands = json!([
+                {"type":"add_comment", "start_paragraph":0,"end_paragraph":0,"author":"AI","text":"note"},
+                {"type":"start_change_tracking","author":"AI"},
+                {"type":"insert_text","paragraph":0,"offset":0,"text":"NEW "}
+            ]);
+            if supplied {
+                for command in &mut commands.as_array_mut().unwrap()[..2] {
+                    command["date"] = json!("2099-01-01T22:30:00+09:00");
+                }
+                commands[1]["date_utc"] = json!("2099-01-01T13:30:00Z");
+            }
+            if !batch {
+                for mut command in commands.as_array_mut().unwrap().drain(..2) {
+                    let name = command.as_object_mut().unwrap().remove("type").unwrap();
+                    command["session_id"] = json!(session);
+                    try_tool(&mut server, name.as_str().unwrap(), command).unwrap();
+                }
+            }
+            try_tool(&mut server, "apply_commands", json!({"session_id":session,"commands":commands})).unwrap();
+            let bytes = export_bytes(&mut server, &session);
+            set_revision_clock(None);
+            let timestamp = |dt: chrono::DateTime<chrono::FixedOffset>| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let utc = now.to_utc().fixed_offset();
+            let body = document_xml(&bytes);
+            let comments = part_xml(&bytes,"word/comments.xml").unwrap();
+            prop_assert!(comments.contains(&format!("w:date=\"{}\"", timestamp(now))), "wrong wall clock");
+            let ext = part_xml(&bytes,"word/commentsExtensible.xml").unwrap();
+            prop_assert!(ext.contains(&format!("w16cex:dateUtc=\"{}\"", timestamp(utc))), "wrong comment UTC");
+            prop_assert!(body.contains(&format!("w:date=\"{}\"", timestamp(now.with_second(0).unwrap()))), "wrong revision time");
+            prop_assert!(body.contains(&format!("w16du:dateUtc=\"{}\"",timestamp(utc.with_second(0).unwrap()))), "wrong revision UTC");
+        }
     }
 
     /// Tracking started without a `date` still dates each change, by the
