@@ -4934,6 +4934,129 @@ def print_join_footer_cases():
                                               stories={'footer1': ('footer', footer)})
 
 
+def tab_near_margin_cases():
+    for mode in (12, 14, 15):
+        for kind in ('implicit', 'hanging', 'custom', 'both'):
+            for count in (1, 3, 5):
+                settings = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                            f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                face = 'ＭＳ 明朝'
+                fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                       '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                body = ''
+                for offset in range(-4, 13):
+                    pos = count * 210 + offset
+                    props = ''
+                    if kind != 'implicit':
+                        tabs = f'<w:tab w:val="left" w:pos="{pos}"/>' if kind in ('custom', 'both') else ''
+                        props += f'<w:tabs>{tabs}<w:tab w:val="left" w:pos="1800"/></w:tabs>'
+                    props += '<w:spacing w:line="420" w:lineRule="exact" w:after="0"/>'
+                    if kind != 'custom':
+                        props += f'<w:ind w:left="{pos}" w:hanging="{pos}"/>'
+                    content = run('夏' * count, fmt) + f'<w:r><w:rPr>{fmt}</w:rPr><w:tab/></w:r>' + run('冬空', fmt)
+                    body += para(content, props)
+                yield f'm{mode}-{kind}-{count}', package(body, settings=settings)
+
+
+def hanging_inherited_cases():
+    """Mix character and twip indents inherited through two styles."""
+    page = section('', size='<w:pgSz w:w="11906" w:h="16838"/><w:docGrid w:type="lines" w:linePitch="360"/>',
+                   margins='<w:pgMar w:top="1440" w:right="1701" w:bottom="1620" w:left="1701"/>')
+    fmt = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/>'
+           '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    parent = 'w:leftChars="344" w:left="902" w:hangingChars="100" w:hanging="180"'
+    base = ('<w:style w:type="paragraph" w:styleId="Base"><w:name w:val="Base"/>'
+            f'<w:pPr><w:ind {parent}/></w:pPr><w:rPr>{fmt}</w:rPr></w:style>')
+    body = ''
+    for attr in (
+        'w:left="441" w:hanging="216"',
+        'w:left="674" w:hanging="672"',
+        'w:left="674" w:hanging="0"',
+        'w:left="674" w:hangingChars="0" w:hanging="672"',
+        'w:left="674" w:firstLine="200"',
+        'w:hanging="252"',
+        'w:firstLine="252"',
+        'w:left="674" w:hangingChars="0"',
+        'w:left="674" w:leftChars="0" w:hanging="0"',
+        'w:left="674" w:leftChars="0" w:hanging="672"',
+        'w:left="674" w:leftChars="0"',
+        'w:start="674" w:startChars="0" w:hangingChars="80"',
+        'w:leftChars="200" w:firstLineChars="50"',
+    ):
+        props = ('<w:pStyle w:val="Note"/><w:spacing w:line="360" w:lineRule="exact"/>'
+                 f'<w:ind {attr}/><w:rPr>{fmt}</w:rPr>')
+        body += para(run('春夏', fmt) + '<w:r><w:br/></w:r>' + run('秋冬', fmt), props)
+
+    for mode in (12, 14, 15):
+        settings = ('<w:defaultTabStop w:val="840"/><w:compat><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for source, name in (('first', 'firstLineChars'), ('hang', 'hangingChars'), ('none', 'firstLine')):
+            for value in (0, 100, 180):
+                indent = f'w:leftChars="0" w:left="1797" w:hanging="356" w:{name}="{value}"'
+                styles = base + ('<w:style w:type="paragraph" w:styleId="Note"><w:name w:val="Note"/>'
+                                 f'<w:basedOn w:val="Base"/><w:pPr><w:ind {indent}/></w:pPr>'
+                                 f'<w:rPr>{fmt}</w:rPr></w:style>')
+                yield f'm{mode}-{source}-{value}', package(body, page, settings=settings, styles=styles)
+
+
+def table_title_story_cases():
+    """A table can carry the first section over several page boundaries."""
+    settings = '<w:evenAndOddHeaders/><w:defaultTabStop w:val="720"/>'
+    stories = {}
+
+    def references(which):
+        refs = ''
+        for role in ('header', 'footer'):
+            for variant, suffix in (('first', 'First'), ('even', 'Even'), ('default', 'Odd')):
+                key = f'{role}{which}{variant}'
+                label = which + role[0].upper() + suffix
+                stories[key] = (role, para(run(label)))
+                refs += f'<w:{role}Reference w:type="{variant}" r:id="{key}"/>'
+        return refs
+
+    margins = ('<w:pgMar w:top="900" w:right="900" w:bottom="900" w:left="900" '
+               'w:header="290" w:footer="320"/>')
+    size = '<w:pgSz w:w="7200" w:h="7200"/>'
+    first = section_break(size=size, margins=margins, references=references('A'))
+    following = references('B')
+    for count in (4, 12, 18, 25):
+        table = ('<w:tbl><w:tblPr><w:tblW w:w="4500" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                 '<w:tblGrid><w:gridCol w:w="4500"/></w:tblGrid>')
+        for i in range(count):
+            table += ('<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="600" w:hRule="exact"/></w:trPr>'
+                      '<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>' +
+                      para(run(f'Row {i + 1}')) + '</w:tc></w:tr>')
+        body = (table + '</w:tbl>' + first + para(run('New section')) +
+                para(run('End'), '<w:pageBreakBefore/>'))
+        for restart in (0, 2):
+            num = '<w:pgNumType w:start="2"/>' if restart else ''
+            for title in (0, 1):
+                sect = section(num + f'<w:titlePg w:val="{title}"/>', size=size,
+                               margins=margins, references=following)
+                yield (f'rows-{count}-title-{title}-restart-{restart}',
+                       package(body, sect, settings=settings, stories=stories))
+
+
+def square_print_cases():
+    # Probe the printer's 240 twip paper-size tolerance on each axis.
+    body = ''
+    for i in range(16):
+        props = ('<w:spacing w:line="380" w:lineRule="exact" w:before="0" w:after="0"/>'
+                 f'<w:ind w:left="{i * 333}"/>')
+        body += para(run(f'AB{i}'), props)
+    for dw, dh in (
+        (0, 0), (120, 0), (239, 0), (240, 0), (241, 0), (242, 0), (244, 0),
+        (360, 0), (-240, 0), (0, -240), (0, -239), (0, 239), (0, 240),
+        (0, 241), (0, 242), (150, 150), (240, -240), (0, 310), (-360, 0),
+        (600, 0), (960, 960),
+    ):
+        w, h = 7200 + dw, 7200 + dh
+        page = section('', size=f'<w:pgSz w:w="{w}" w:h="{h}"/>',
+                       margins='<w:pgMar w:left="480" w:right="480" w:top="360" w:bottom="360"/>')
+        yield f'{w}-{h}', package(body, page)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5179,6 +5302,10 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-form-size': ('print-form-size-', square_print_cases),
+    'feature-print-table-section': ('print-table-section-', table_title_story_cases),
+    'feature-print-inherited-indent': ('print-inherited-indent-', hanging_inherited_cases),
+    'feature-print-margin-tab': ('print-margin-tab-', tab_near_margin_cases),
     'feature-print-join-footer': ('print-join-footer-', print_join_footer_cases),
     'feature-print-wave-dash': ('print-wave-dash-', print_wave_dash_cases),
     'feature-print-centered-record': ('print-centered-record-', print_centered_record_cases),
