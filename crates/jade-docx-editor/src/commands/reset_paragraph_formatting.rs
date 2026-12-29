@@ -72,6 +72,7 @@ impl ResetParagraphFormattingCommand {
             text_alignment,
             contextual_spacing,
             drop_cap,
+            drop_cap_frame,
             tabs,
         );
         changed

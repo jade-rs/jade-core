@@ -233,6 +233,21 @@ pub fn reevaluate(
         };
         with_date_system(system, || {
             for (sheet, reference, value) in typed {
+                if value.is_empty() {
+                    // `set_literal` leaves a cell without a value unset, which
+                    // here still holds the value cleared.
+                    let cell = ironcalc_base::expressions::types::Area {
+                        sheet: *sheet as u32,
+                        row: reference.row as i32 + 1,
+                        column: reference.column as i32 + 1,
+                        width: 1,
+                        height: 1,
+                    };
+                    if session.model.range_clear_contents(&cell).is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 set_literal(
                     &mut session.model,
                     *sheet as u32,

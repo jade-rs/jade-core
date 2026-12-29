@@ -19,7 +19,8 @@ use crate::document::{
     FieldInstructionToken,
 };
 use crate::field_datetime::{format_word_date, FieldDateTime};
-use crate::numbering::{format_number_value, to_english_cardinal, to_english_ordinal_text};
+use crate::numbering::{to_english_cardinal, to_english_ordinal_text};
+use jade_number_format::format_number_value;
 
 /// A field operand: the text, and whether it was written in double quotes.
 #[derive(Clone, Debug, PartialEq, Eq)]

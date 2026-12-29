@@ -96,7 +96,7 @@ fn supported(nodes: &[Node], id: u32) -> Result<(Vec<&Node>, bool)> {
     Ok((branches, supported))
 }
 pub fn shape_style(bytes: &[u8], slide: usize, id: u32) -> Result<Option<ShapeStyleInfo>> {
-    let (_, _, xml) = crate::slide_xml(bytes, slide)?;
+    let xml = crate::read_slide_xml(bytes, slide)?;
     let nodes = parse_nodes(&xml)?;
     let (branches, can_edit) = supported(&nodes, id)?;
     let Some(shape) = branches.first() else {
@@ -284,7 +284,7 @@ pub fn validate_shape_style(
     id: u32,
     value: &ShapeStyleEdit,
 ) -> Result<()> {
-    let (_, _, xml) = crate::slide_xml(bytes, slide)?;
+    let xml = crate::read_slide_xml(bytes, slide)?;
     edit(&xml, id, value).map(|_| ())
 }
 pub fn set_shape_style(

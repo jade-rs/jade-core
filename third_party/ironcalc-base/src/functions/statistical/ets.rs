@@ -163,7 +163,7 @@ fn preceding_months_length(serial: f64, months: u32) -> Option<f64> {
     ))
 }
 
-fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
+fn has_clamped_month_anchor(months: &[(i64, u32, u32)]) -> bool {
     let Some(anchor) = months.iter().map(|(_, day, _)| *day).max() else {
         return false;
     };
@@ -172,7 +172,6 @@ fn is_clamped_monthly(months: &[(i64, u32, u32)]) -> bool {
         && months
             .iter()
             .all(|(_, day, last)| *day == anchor.min(*last))
-        && months.windows(2).all(|pair| pair[1].0 - pair[0].0 == 1)
 }
 
 fn has_one_shifted_observation(months: &[(i64, u32, u32)]) -> bool {
@@ -270,7 +269,8 @@ impl Series {
         } else {
             None
         };
-        let clamped = may_be_dense_monthly && months.as_deref().is_some_and(is_clamped_monthly);
+        let clamped =
+            may_be_dense_monthly && months.as_deref().is_some_and(has_clamped_month_anchor);
         // Three consecutive monthly observations can all be 31 days apart.
         let aligned_31 = even && step == 31.0 && months.as_deref().is_some_and(is_aligned_monthly);
         let (positions, steps, step_size) = if even && !clamped && !aligned_31 {
@@ -293,7 +293,8 @@ impl Series {
             let ordinary =
                 clamped || month_ends || months.iter().all(|(_, other, _)| *other == day);
             let shifted = !ordinary && may_be_dense_monthly && has_one_shifted_observation(&months);
-            if !ordinary && !shifted {
+            let gapped_clamped = !ordinary && !shifted && has_clamped_month_anchor(&months);
+            if !ordinary && !shifted && !gapped_clamped {
                 return Err(EtsError::Number);
             }
             let start_month = months[0].0;
@@ -318,6 +319,9 @@ impl Series {
                 return Err(EtsError::Number);
             }
             let one_step_majority = one_step_intervals > (positions.len() - 1) / 2;
+            if gapped_clamped && (!one_step_majority || every != 1) {
+                return Err(EtsError::Number);
+            }
             // A majority of one-step intervals establishes the calendar cadence.
             if one_step_majority && missing > length * 3 / 10 {
                 return Err(EtsError::Number);
@@ -325,7 +329,9 @@ impl Series {
             let calendar_confidence_window =
                 every == 1 || (one_step_majority && (matches!(every, 3 | 6) || every % 12 == 0));
             let dense_monthly = every == 1 && missing == 0;
-            let step_size = if dense_monthly {
+            let wide_bimonthly =
+                every == 2 && missing == 0 && step == 59.0 && differences.contains(&62.0);
+            let step_size = if dense_monthly || wide_bimonthly {
                 // Excel reports the most common day interval, using the shorter one on ties.
                 differences.sort_unstable_by(f64::total_cmp);
                 differences
@@ -337,9 +343,18 @@ impl Series {
                             .then_with(|| second[0].total_cmp(&first[0]))
                     })
                     .map_or(step, |intervals| intervals[0])
+            } else if every >= 2 && missing == 0 {
+                // Excel uses the longest gap only when it accounts for a majority.
+                let longest = differences.iter().copied().fold(step, f64::max);
+                let longest_count = differences.iter().filter(|&&gap| gap == longest).count();
+                if longest_count > differences.len() / 2 {
+                    longest
+                } else {
+                    step
+                }
             } else if one_step_majority
                 && missing > 0
-                && (every > 1 || (30.0..=31.0).contains(&step))
+                && (gapped_clamped || every > 1 || (30.0..=31.0).contains(&step))
             {
                 // With a clear calendar cadence, Excel reports the shortest observed gap
                 // for gapped multi-month schedules and for 30–31-day monthly intervals.
@@ -360,7 +375,7 @@ impl Series {
                         MonthAnchor::ShiftedMonthly {
                             last_day: months[months.len() - 1].1,
                         }
-                    } else if clamped || aligned_31 {
+                    } else if clamped || aligned_31 || gapped_clamped {
                         MonthAnchor::LastObservationDay(months[months.len() - 1].1)
                     } else {
                         MonthAnchor::CalendarDay(if month_ends { 31 } else { day })
@@ -919,23 +934,23 @@ mod tests {
     #[test]
     fn a_gap_is_completed_and_dates_sorted() {
         let series = Series::new(
-            &numbers(&[3.0, 1.0, 7.0]),
-            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
             true,
             Aggregation::Average,
         )
         .unwrap();
-        // Steps of 2 from 1: 1, 3, 5 (missing), 7.
-        assert_eq!(series.values, vec![1.0, 3.0, 5.0, 7.0]);
+        // Steps of 2 from 1: 1, 3, 5 (missing), 7, 9.
+        assert_eq!(series.values, vec![1.0, 3.0, 5.0, 7.0, 9.0]);
         assert_eq!(series.step_size, 2.0);
         let zeros = Series::new(
-            &numbers(&[3.0, 1.0, 7.0]),
-            &numbers(&[3.0, 1.0, 7.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
+            &numbers(&[3.0, 1.0, 7.0, 9.0]),
             false,
             Aggregation::Average,
         )
         .unwrap();
-        assert_eq!(zeros.values, vec![1.0, 3.0, 0.0, 7.0]);
+        assert_eq!(zeros.values, vec![1.0, 3.0, 0.0, 7.0, 9.0]);
     }
 
     #[test]

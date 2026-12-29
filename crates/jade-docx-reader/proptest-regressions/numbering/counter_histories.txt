@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3964fa91a40cdc406a2bb5eaa3e0b234f1133acdfcde3bad86979ee21717eabc # shrinks to config = Config { definitions: [Some([None, None, Some(Level { start: None, restart: None }), None, None, None, None, None, None]), None, None], overrides: [[None, None, None, None, None, None, None, None, None], [None, None, None, None, None, None, None, None, None], [None, None, Some(0), None, None, None, None, None, None], [None, None, None, None, None, None, None, None, None]] }, edits = [Configured { num: 2, level: 2 }, Configured { num: 0, level: 0 }, Seed { num: 0, level: 3, configured: true }, Advance { num: 2, definition: 0, level: 2, start: None, override_start: true, configured: false }]

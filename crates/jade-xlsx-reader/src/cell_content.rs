@@ -1,5 +1,6 @@
 //! The interpreted standard grid/string stream. The original package is never
 //! serialized from this view: preserving writers use the source tag locations.
+use crate::plain_grid::{CellSpan, GridSpans, Take};
 use crate::{data_validations::MC_NAMESPACE, CellRef, Result};
 use quick_xml::{
     events::{BytesEnd, BytesStart, Event},
@@ -10,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct WorksheetSource {
     starts: Vec<usize>,
     ends: Vec<usize>,
@@ -98,6 +100,7 @@ impl WorksheetSource {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum CacheInsertion {
     InBranch(usize),
     AfterFormula(std::ops::Range<usize>),
@@ -105,6 +108,7 @@ pub enum CacheInsertion {
 }
 
 /// A standard cell in one understood representation of a worksheet.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct CellSource {
     pub reference: CellRef,
     pub namespace: String,
@@ -164,6 +168,22 @@ pub(crate) fn worksheet(xml: &str) -> Result<String> {
 /// [`worksheet`], also saying whether the sheet's rows and cells are in
 /// order — what [`WorksheetSource::is_ordered`] would say of the whole sheet.
 pub(crate) fn worksheet_noting_order(xml: &str) -> Result<(String, bool)> {
+    if let Some(plain) = crate::plain_grid::split(xml, Take::Text) {
+        let (around, ordered) = worksheet_interpreted(&plain.around)?;
+        // A grid the sheet does not own was left out with its element.
+        let Some(at) = around.find(crate::plain_grid::EMPTY) else {
+            return Ok((around, ordered));
+        };
+        let at = at + "<sheetData>".len();
+        return Ok((
+            [&around[..at], &plain.rows, &around[at..]].concat(),
+            ordered,
+        ));
+    }
+    worksheet_interpreted(xml)
+}
+/// [`worksheet_noting_order`] with every element interpreted.
+pub(crate) fn worksheet_interpreted(xml: &str) -> Result<(String, bool)> {
     let (grid, source) = project(xml, "worksheet", false, false, None, false, None)?;
     Ok((grid, source.ordered))
 }
@@ -177,12 +197,101 @@ pub(crate) fn shared_strings(xml: &str) -> Result<String> {
 /// formulas. Namespace aliases and supported MCE branches use the same policy
 /// as cell values, rich runs and phonetic readings.
 pub fn worksheet_source(xml: &str) -> Result<WorksheetSource> {
+    if let Some(source) = plain_source(xml, false)? {
+        return Ok(source);
+    }
+    worksheet_source_interpreted(xml)
+}
+fn worksheet_source_interpreted(xml: &str) -> Result<WorksheetSource> {
     Ok(project(xml, "worksheet", true, false, None, false, None)?.1)
 }
 /// Structure offsets in every understood Choice and Fallback, without
 /// allocating cell/cache records. Opaque alternatives and extension payloads
 /// retain their original bytes when a structural writer walks these offsets.
 pub fn compatible_worksheet_source(xml: &str) -> Result<WorksheetSource> {
+    if let Some(source) = plain_source(xml, true)? {
+        return Ok(source);
+    }
+    compatible_source_interpreted(xml)
+}
+/// Where the rows and cells are in a sheet that owns its grid outright and
+/// whose grid needs no interpretation; `None` for any other sheet.
+pub fn plain_spans(xml: &str) -> Result<Option<GridSpans>> {
+    let Some(plain) = crate::plain_grid::split(xml, Take::Offsets) else {
+        return Ok(None);
+    };
+    let source = worksheet_source_interpreted(&plain.around)?;
+    if !source.owns_start(plain.range.start - "<sheetData>".len()) {
+        return Ok(None);
+    }
+    let cells = plain.offsets.cells.iter().zip(&plain.offsets.cell_ends);
+    Ok(Some(GridSpans {
+        cells: cells
+            .map(|(&(start, at), &end)| CellSpan { at, start, end })
+            .collect(),
+        rows: plain.offsets.rows,
+        range: plain.range,
+    }))
+}
+/// The offsets of a sheet whose grid needs no interpretation: those around
+/// the grid as interpreted, those in it as scanned.
+fn plain_source(xml: &str, compatible: bool) -> Result<Option<WorksheetSource>> {
+    let Some(plain) = crate::plain_grid::split(xml, Take::Offsets) else {
+        return Ok(None);
+    };
+    let mut source = if compatible {
+        compatible_source_interpreted(&plain.around)?
+    } else {
+        worksheet_source_interpreted(&plain.around)?
+    };
+    let grid = plain.range;
+    let owned = source.owns_start(grid.start - "<sheetData>".len());
+    let moved = |at: &mut usize| {
+        if *at >= grid.start {
+            *at += grid.len();
+        }
+    };
+    for offsets in [
+        &mut source.starts,
+        &mut source.ends,
+        &mut source.processed_starts,
+        &mut source.processed_ends,
+        &mut source.alternate_starts,
+    ] {
+        offsets.iter_mut().for_each(moved);
+    }
+    source
+        .branch_starts
+        .iter_mut()
+        .for_each(|(at, _)| moved(at));
+    if owned {
+        let insert = |into: &mut Vec<usize>, found: Vec<usize>| {
+            let at = into.partition_point(|at| *at < grid.start);
+            into.splice(at..at, found);
+        };
+        insert(&mut source.starts, plain.offsets.starts);
+        insert(&mut source.ends, plain.offsets.ends);
+        if compatible {
+            source.row_indexes = plain.offsets.rows;
+            source.cell_references = plain.offsets.cells;
+        }
+    }
+    Ok(Some(source))
+}
+/// Whether scanning a sheet and interpreting it find the same offsets.
+#[cfg(test)]
+pub(crate) fn offsets_agree(xml: &str) -> bool {
+    let same = |a: Result<WorksheetSource>, b: Result<WorksheetSource>| match (a, b) {
+        (Ok(a), Ok(b)) => a == b,
+        (a, b) => a.is_err() == b.is_err(),
+    };
+    same(worksheet_source(xml), worksheet_source_interpreted(xml))
+        && same(
+            compatible_worksheet_source(xml),
+            compatible_source_interpreted(xml),
+        )
+}
+fn compatible_source_interpreted(xml: &str) -> Result<WorksheetSource> {
     let references = HashSet::new();
     Ok(project(xml, "worksheet", true, true, Some(&references), false, None)?.1)
 }

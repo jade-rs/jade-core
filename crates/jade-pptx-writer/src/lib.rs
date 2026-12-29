@@ -287,7 +287,7 @@ pub fn text_edit_between(
 }
 
 pub fn shape_text(bytes: &[u8], slide: usize, id: u32) -> Result<TextSnapshot> {
-    let (_, _, xml) = slide_xml(bytes, slide)?;
+    let xml = read_slide_xml(bytes, slide)?;
     xml::text_snapshot(&xml, id)
 }
 pub fn notes_text(bytes: &[u8], slide: usize) -> Result<TextSnapshot> {
@@ -497,7 +497,7 @@ fn shape_operation(
 }
 
 pub fn editable_shapes(bytes: &[u8], slide: usize) -> Result<Vec<ShapeTransformInfo>> {
-    let (_, _, xml) = slide_xml(bytes, slide)?;
+    let xml = read_slide_xml(bytes, slide)?;
     let mut infos = xml::shapes(&xml)?;
     if infos.iter().any(|i| i.transform.is_none()) {
         let deck = jade_pptx_reader::read_deck(bytes)?;
@@ -527,7 +527,7 @@ fn resolve_shape_infos(
 }
 
 fn grouping_bounds(bytes: &[u8], slide: usize, ids: &[u32]) -> Result<jade_pptx_reader::Transform> {
-    let (_, _, xml) = slide_xml(bytes, slide)?;
+    let xml = read_slide_xml(bytes, slide)?;
     xml::grouping::validate_selection(&xml, ids)?;
     let infos = editable_shapes(bytes, slide)?;
     let transforms = ids
@@ -680,7 +680,7 @@ fn diagram_drawing_part(
 
 /// The cells of the table in frame `id` on `slide`, row by row.
 pub fn table_cells(bytes: &[u8], slide: usize, id: u32) -> Result<Vec<Vec<TableCell>>> {
-    let (_, _, xml) = slide_xml(bytes, slide)?;
+    let xml = read_slide_xml(bytes, slide)?;
     xml::tables::cells(&xml, id)
 }
 
@@ -784,6 +784,12 @@ fn slide_xml(bytes: &[u8], index: usize) -> Result<(PreservingOpcPackage<'_>, St
     Ok((package, part_name, xml))
 }
 
+/// The slide's XML for a caller that writes nothing: [`slide_xml`] without
+/// inflating the rest of the package.
+fn read_slide_xml(bytes: &[u8], index: usize) -> Result<String> {
+    jade_pptx_reader::read_slide_xml(bytes, index)?.ok_or(WriteError::NoSlide(index))
+}
+
 /// Part name of slide `index` in presentation order. Reads only
 /// `presentation.xml` and its relationships, not any slide body.
 fn slide_part_name(package: &OpcPackage, index: usize) -> Result<String> {
@@ -795,7 +801,7 @@ fn slide_part_name(package: &OpcPackage, index: usize) -> Result<String> {
 }
 
 pub fn editable_runs(bytes: &[u8], slide: usize) -> Result<Vec<EditableRun>> {
-    let (_, _, xml) = slide_xml(bytes, slide)?;
+    let xml = read_slide_xml(bytes, slide)?;
     Ok(xml::runs(&xml)?.into_iter().map(|run| run.value).collect())
 }
 

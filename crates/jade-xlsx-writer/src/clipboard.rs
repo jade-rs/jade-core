@@ -6,7 +6,7 @@ use crate::{
 use jade_opc::OpcPackage;
 use jade_xlsx_reader::{
     model::{MAX_COLUMN_COUNT, MAX_ROW_COUNT},
-    ArrayFormulaKind, Cell, CellRange, CellRef, CellValue, Sheet,
+    ArrayFormulaKind, Cell, CellRange, CellRef, CellValue, Sheet, Workbook,
 };
 use quick_xml::{events::Event, name::QName, Reader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +31,7 @@ struct Dimension {
 /// by intervening writes so clearing its source cannot discard newer content.
 pub fn paste_snapshot(
     original: &[u8],
+    book: &Workbook,
     snapshot: &[u8],
     request: &PasteRequest<'_>,
 ) -> Result<(Vec<u8>, CellRange)> {
@@ -39,8 +40,15 @@ pub fn paste_snapshot(
             "the cut was invalidated by a workbook edit; cut the cells again".into(),
         ));
     }
-    let source_book = jade_xlsx_reader::read_xlsx(snapshot)?;
-    let target_book = jade_xlsx_reader::read_xlsx(original)?;
+    // Pasted straight after copying, both are the same package.
+    let copied;
+    let source_book = if original == snapshot {
+        book
+    } else {
+        copied = jade_xlsx_reader::read_xlsx(snapshot)?;
+        &copied
+    };
+    let target_book = book;
     let source = source_book
         .sheets
         .iter()
@@ -106,9 +114,9 @@ pub fn paste_snapshot(
         destination,
         (request.cut && source.part_name == target.part_name).then_some(range),
     )?;
-    crate::pivots::guard_values(&target_book, &target.part_name, destination)?;
+    crate::pivots::guard_values(target_book, &target.part_name, destination)?;
     if request.cut {
-        crate::pivots::guard_cut_source(&OpcPackage::open(snapshot)?, &source_book, source, range)?;
+        crate::pivots::guard_cut_source(&OpcPackage::open(snapshot)?, source_book, source, range)?;
     }
     let rows = width == MAX_COLUMN_COUNT;
     let columns = height == MAX_ROW_COUNT;
@@ -574,7 +582,7 @@ pub fn paste_snapshot(
             "paste exceeds the {CLIPBOARD_CELL_LIMIT} metadata/cell limit"
         )));
     }
-    let parts = crate::table::follow_table_headers(original, &target_book, &mut sheets)?;
+    let parts = crate::table::follow_table_headers(original, target_book, &mut sheets)?;
     let headers_changed = !parts.is_empty();
     let mut package = crate::prepare_xlsx_with_parts(
         original,
@@ -633,7 +641,7 @@ pub fn paste_snapshot(
         package.replace(&source.part_name, patch_merges(&xml, &merges)?.into_bytes());
     }
     if request.cut {
-        follow_cut_references(&mut package, &target_book, request)?;
+        follow_cut_references(&mut package, target_book, request)?;
     }
     let workbook_part = crate::workbook_part_name(&package)?;
     crate::shift::drop_calc_chain(&mut package, &workbook_part)?;
@@ -658,8 +666,8 @@ pub fn paste_snapshot(
                 .collect(),
         })
         .collect::<Vec<_>>();
-    written = crate::tables::after_cell_entries(&target_book, &written, &entries)?;
-    written = crate::tables::follow_total_cells(&target_book, &written, &sheets)?;
+    written = crate::tables::after_cell_entries(target_book, &written, &entries)?;
+    written = crate::tables::follow_total_cells(target_book, &written, &sheets)?;
     if !target_book
         .sheets
         .iter()
@@ -1047,6 +1055,13 @@ fn defaults_and_dimensions(
     row_dimensions: &BTreeMap<u32, Dimension>,
     column_dimensions: &BTreeMap<u32, Dimension>,
 ) -> Result<String> {
+    if rows.is_empty()
+        && columns.is_empty()
+        && row_dimensions.is_empty()
+        && column_dimensions.is_empty()
+    {
+        return Ok(xml.into());
+    }
     let cleared: BTreeSet<_> = rows
         .iter()
         .filter(|(_, style)| **style == u32::MAX)
@@ -1252,6 +1267,9 @@ fn rewrite_element(
 }
 
 fn patch_merges(xml: &str, merges: &[CellRange]) -> Result<String> {
+    if merges.is_empty() && !xml.contains("mergeCells") {
+        return Ok(xml.into());
+    }
     let mut reader = Reader::from_str(xml);
     let mut prefix = String::new();
     let mut existing = None;

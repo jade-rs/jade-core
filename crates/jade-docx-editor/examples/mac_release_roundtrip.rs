@@ -11,6 +11,7 @@ use jade_docx_editor::commands::insert_text::InsertTextCommand;
 use jade_docx_editor::commands::{CommandContext, CommandExecutor};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
+use jade_docx_reader::field_runs;
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> Result<(), Box<dyn Error>> {
@@ -48,6 +49,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         let bytes = fs::read(&fixture)?;
         let mut document =
             futures::executor::block_on(WordDocument::load(&bytes, &Default::default()))?;
+        let output_file = output.join(fixture.file_name().ok_or("fixture has no name")?);
+        if let Some((_, xml)) = document
+            .source_xml_parts()
+            .find(|(name, _)| *name == "word/document.xml")
+        {
+            if let std::borrow::Cow::Owned(normalized) = field_runs::normalize(xml)? {
+                fs::write(output_file.with_extension("runs.xml"), normalized)?;
+            }
+        }
         if document.paragraph_count() > 0 {
             let range = SelectionRange::collapsed(TextPosition::new(0, 0));
             let mut selection = Some(range);
@@ -59,10 +69,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         let exported = document.export_docx()?;
         futures::executor::block_on(WordDocument::load(&exported, &Default::default()))?;
-        fs::write(
-            output.join(fixture.file_name().ok_or("fixture has no name")?),
-            exported,
-        )?;
+        fs::write(output_file, exported)?;
         checked += 1;
     }
     println!("exported and reopened {checked} fixtures; edited {edited}");

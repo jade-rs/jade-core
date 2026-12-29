@@ -11,6 +11,9 @@ pub(super) enum Measure {
     GroupHead,
     /// Every element whole, stopping once the height is past `past`.
     Whole { past: f64 },
+    /// As [`Self::Whole`], counting every line of a paragraph that may
+    /// split: the height columns share out when they balance.
+    EveryLine { past: f64 },
 }
 
 #[derive(PartialEq, Eq)]
@@ -36,7 +39,7 @@ pub(super) struct BandPlacement {
 struct BandMeasurement {
     placement: BandPlacement,
     counter: NumberingCounter,
-    deleted: HashMap<String, Vec<u32>>,
+    deleted: RevisionNumberingOffsets,
     height: f64,
 }
 
@@ -48,7 +51,7 @@ impl BandMeasurements {
         &mut self,
         placement: BandPlacement,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         height: f64,
     ) {
         self.0.push_back(BandMeasurement {
@@ -93,7 +96,7 @@ impl BandMeasurements {
         &mut self,
         placement: &BandPlacement,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
     ) -> Option<f64> {
         while self.0.front()?.placement.first < placement.first {
             self.0.pop_front();
@@ -208,6 +211,29 @@ where
             .map_or(paragraph, |(first, _)| *first)
     }
 
+    /// The paragraph a table's kept last row stays with: the next one in the
+    /// same section, unless it starts a page itself.
+    pub(super) fn kept_paragraph_below(&self, table_index: usize) -> Option<BodyElement> {
+        let document = self.last_document.as_ref()?;
+        let index = table_index.checked_add(1)?;
+        let element = document.body.as_ref()?.elements.get(index)?;
+        let paragraph = element.as_paragraph()?;
+        let starts_page = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.page_break_before)
+            .unwrap_or(false)
+            || paragraph.runs.iter().any(|run| {
+                run.text
+                    .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+            });
+        let starts_section = document
+            .sections
+            .iter()
+            .any(|section| section.start == index);
+        (!starts_page && !starts_section).then(|| element.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn measure_keep_next_group(
         &mut self,
@@ -215,7 +241,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
     ) -> Result<f64, JsValue> {
@@ -242,7 +268,7 @@ where
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         counter: &NumberingCounter,
-        deleted: &HashMap<String, Vec<u32>>,
+        deleted: &RevisionNumberingOffsets,
         first_element: usize,
         section: usize,
         measure: Measure,
@@ -262,6 +288,9 @@ where
         measurer.margin_right = self.margin_right;
         measurer.margin_top = self.margin_top;
         measurer.margin_bottom = self.margin_bottom;
+        measurer.header_distance = self.header_distance;
+        measurer.footer_distance = self.footer_distance;
+        measurer.fixed_page_margins = self.active_section_fixed_page_margins();
         measurer.current_page_number = self.current_page_number;
         measurer.page_offset_y = self.page_offset_y;
         measurer.column_layout = self.column_layout.clone();
@@ -277,6 +306,9 @@ where
         measurer
             .bookmark_paragraphs
             .clone_from(&self.bookmark_paragraphs);
+        measurer
+            .bookmark_page_breaks
+            .clone_from(&self.bookmark_page_breaks);
         measurer
             .bookmark_note_targets
             .clone_from(&self.bookmark_note_targets);
@@ -407,12 +439,17 @@ where
         measurer.document_no_tab_hanging_indent = self.document_no_tab_hanging_indent;
         measurer.document_hyphenation = self.document_hyphenation;
         measurer.document_expands_shift_return = self.document_expands_shift_return;
+        measurer.document_numbering_tab_ignores_indent = self.document_numbering_tab_ignores_indent;
         measurer.document_underlines_trailing_spaces = self.document_underlines_trailing_spaces;
         measurer.document_html_auto_spacing = self.document_html_auto_spacing;
         measurer.document_aligns_tables_row_by_row = self.document_aligns_tables_row_by_row;
         measurer.document_override_table_style_font_size =
             self.document_override_table_style_font_size;
         measurer.document_adjust_line_height_in_table = self.document_adjust_line_height_in_table;
+        measurer.document_keeps_contextual_spacing_in_tables =
+            self.document_keeps_contextual_spacing_in_tables;
+        measurer.document_splits_page_break_and_mark = self.document_splits_page_break_and_mark;
+        measurer.mac_space_before_follows_break = self.mac_space_before_follows_break;
         measurer.document_east_asian_rules = self.document_east_asian_rules.clone();
         measurer
             .contextual_suppress_before
@@ -465,11 +502,13 @@ where
                 })
         });
         let past = match measure {
-            Measure::Whole { past } => Some(past),
+            Measure::Whole { past } | Measure::EveryLine { past } => Some(past),
             Measure::GroupHead => None,
         };
+        let every_line = matches!(measure, Measure::EveryLine { .. });
         measurer.keep_next_tail_bottom = None;
         measurer.keep_next_wraps_authored_picture_field = false;
+        measurer.balance_log = every_line.then(Box::default);
         measurer.paragraph_join = None;
         measurer.paragraph_join_last = None;
         let result = (|| {
@@ -486,11 +525,13 @@ where
                 // `keep_next_tail_pending`).
                 measurer.keep_next_tail_pending = element
                     .as_paragraph()
+                    .filter(|_| !every_line)
                     .is_some()
                     .then_some(Some(offset) == tail);
                 measurer.keep_next_table_prefix = group_head
                     && offset + 1 == elements.len()
                     && matches!(element, BodyElement::Table(_));
+                let element_top = measurer.current_y;
                 measurer.render_body_element(
                     element,
                     options,
@@ -500,6 +541,27 @@ where
                     first_element + offset,
                     section,
                 )?;
+                if let Some(log) = measurer.balance_log.as_mut() {
+                    let properties = element
+                        .as_paragraph()
+                        .and_then(|paragraph| paragraph.properties.as_ref());
+                    log.finish_element(
+                        element_top,
+                        measurer.current_y,
+                        column_balance::BalanceParagraph {
+                            widow_control: properties
+                                .and_then(|props| props.widow_control)
+                                .unwrap_or(true),
+                            keep_lines: properties
+                                .and_then(|props| props.keep_lines)
+                                .unwrap_or(false),
+                            keep_next: properties
+                                .and_then(|props| props.keep_next)
+                                .unwrap_or(false),
+                            ..Default::default()
+                        },
+                    );
+                }
                 if measurer.keep_next_tail_bottom.is_some() {
                     break;
                 }
@@ -509,6 +571,7 @@ where
             }
             measurer.keep_next_tail_pending = None;
             measurer.keep_next_table_prefix = false;
+            self.balance_log = measurer.balance_log.take();
             let bottom = measurer
                 .keep_next_tail_bottom
                 .take()

@@ -26,9 +26,11 @@ BREAKDOWN_THRESHOLD_PCT = 0.5
 # listed in its breakdown.
 FUNCTION_MIN_SHARE = 0.001
 TOP_FUNCTIONS = 8
-# `keystroke-band` is reported by a diagnostic step, next to `keystroke`.
+# `keystroke-band`, `enter` and `enter-undo` are reported by a diagnostic step,
+# next to `keystroke`.
 SCENARIO_ORDER = [
-    "load", "layout", "repaint", "keystroke", "keystroke-band", "keystroke-marks", "export",
+    "load", "layout", "repaint", "keystroke", "keystroke-band", "keystroke-marks",
+    "enter", "enter-undo", "export",
 ]
 
 # `path/file.rs:crate::module::function [binary]`, or `???:symbol`.

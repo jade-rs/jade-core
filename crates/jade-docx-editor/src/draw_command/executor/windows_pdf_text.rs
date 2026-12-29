@@ -248,12 +248,13 @@ fn regular_calibri(descriptor: &str) -> Option<(&str, &str)> {
     None
 }
 
-// Runs following an inline picture keep their layout origin in the PDF.
-// Word's printer adjusts individual Arial advances at the realized em.
+// Word places text after inline pictures on the printer grid and adjusts
+// individual Arial advances at the realized em.
 pub(crate) fn inline_picture_print_origins<P: Painter>(
     context: &P,
     text: &str,
     style: &TextStyle,
+    page_x: f64,
     offsets: impl ExactSizeIterator<Item = f64> + Clone,
 ) -> Option<Vec<f64>> {
     let dpi = context.text_output_dpi()?;
@@ -275,7 +276,9 @@ pub(crate) fn inline_picture_print_origins<P: Painter>(
         .flatten();
     context.restore();
     if let Some(widths) = widths {
-        if let Some(origins) = normalized_print_offsets(offsets.clone(), &widths, realized, dpi) {
+        if let Some(origins) =
+            normalized_print_offsets(offsets.clone(), &widths, realized, dpi, Some(page_x))
+        {
             return Some(origins);
         }
     }
@@ -408,7 +411,13 @@ fn normalized_print_origins(
     em: f64,
     dpi: f64,
 ) -> Option<Vec<f64>> {
-    normalized_print_offsets(glyphs.iter().map(|glyph| glyph.x_offset), widths, em, dpi)
+    normalized_print_offsets(
+        glyphs.iter().map(|glyph| glyph.x_offset),
+        widths,
+        em,
+        dpi,
+        None,
+    )
 }
 
 fn normalized_print_offsets(
@@ -416,6 +425,7 @@ fn normalized_print_offsets(
     widths: &[f64],
     em: f64,
     dpi: f64,
+    page_x: Option<f64>,
 ) -> Option<Vec<f64>> {
     if offsets.len() != widths.len()
         || !em.is_finite()
@@ -431,13 +441,16 @@ fn normalized_print_offsets(
         return None;
     }
     let first = offsets.next()?;
-    let phases: Vec<f64> = std::iter::once(0.0)
-        .chain(offsets.map(|x| ((x - first) * dpi / 96.0).round()))
+    // Inline-picture runs inherit the printer grid at their page position.
+    let device_origin = page_x.unwrap_or(-first);
+    let phases: Vec<f64> = std::iter::once(first)
+        .chain(offsets)
+        .map(|x| ((device_origin + x) * dpi / 96.0).round())
         .collect();
     if phases.iter().any(|x| !x.is_finite()) || phases.windows(2).any(|p| p[1] < p[0]) {
         return None;
     }
-    let mut x = first;
+    let mut x = page_x.map_or(first, |page_x| phases[0] * 96.0 / dpi - page_x);
     let mut debt = 0.0;
     let mut origins = Vec::with_capacity(widths.len());
     for (i, width) in widths.iter().enumerate() {

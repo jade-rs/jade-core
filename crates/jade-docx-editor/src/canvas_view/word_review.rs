@@ -220,7 +220,7 @@ impl OffscreenDocumentView {
                     .expect("the command factory runs once");
                 make(selection)
             },
-            true,
+            InlineEditScope::FullDocument,
             anchor,
         )
     }

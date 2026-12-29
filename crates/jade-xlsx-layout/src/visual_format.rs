@@ -36,6 +36,34 @@ pub(crate) struct VisualOutcome {
     pub icon: Option<ResolvedIcon>,
 }
 
+impl std::hash::Hash for VisualOutcome {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Colours are a mix of kinds; what a rule resolves is ARGB.
+        match self.fill {
+            Some(Color::Argb(argb)) => argb.hash(state),
+            other => format!("{other:?}").hash(state),
+        }
+        if let Some(bar) = &self.bar {
+            let ResolvedDataBar {
+                origin,
+                fraction,
+                gradient,
+                reverse,
+                border,
+                axis,
+                color,
+                show_value,
+            } = bar;
+            (origin.to_bits(), fraction.to_bits(), gradient, reverse).hash(state);
+            (border, color, show_value).hash(state);
+            axis.map(|(at, color)| (at.to_bits(), color)).hash(state);
+        }
+        if let Some(icon) = &self.icon {
+            (&icon.icon_set, icon.index, icon.show_value).hash(state);
+        }
+    }
+}
+
 /// How many icons a built-in set has: the digit its name starts with.
 pub fn icon_count(icon_set: &str) -> Option<usize> {
     let count = icon_set.chars().next()?.to_digit(10)? as usize;

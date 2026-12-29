@@ -5,9 +5,9 @@ use std::{borrow::Cow, collections::HashSet, io, ops::Range};
 
 use quick_xml::{
     escape::unescape,
-    events::Event,
+    events::{attributes::Attribute, Event},
     name::{NamespaceResolver, QName, ResolveResult},
-    reader::NsReader,
+    reader::{NsReader, Reader},
 };
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -92,6 +92,116 @@ fn canonical_name(
     )))
 }
 
+type ExpandedName = (Option<String>, Vec<u8>);
+
+/// Checks an attribute that declares no namespace against the ones before it
+/// and returns its rename.
+fn canonical_attribute(
+    xml: &str,
+    resolver: &NamespaceResolver,
+    attribute: &Attribute<'_>,
+    expanded: &mut HashSet<ExpandedName>,
+    declarations: &mut HashSet<&'static str>,
+    include_drawings: bool,
+) -> Result<Option<NameChange>, Error> {
+    let (resolved, local) = resolver.resolve_attribute(attribute.key);
+    let resolved = namespace(resolved)?;
+    if !expanded.insert((
+        resolved.as_deref().map(str::to_owned),
+        local.as_ref().to_vec(),
+    )) {
+        return Err(invalid("Duplicate expanded XML attribute name"));
+    }
+    canonical_name(
+        xml,
+        resolver,
+        attribute.key,
+        local.as_ref(),
+        resolved.as_deref(),
+        declarations,
+        include_drawings,
+    )
+}
+
+/// Whether a tag names, or holds in its attributes, one of the `alias:` markers.
+fn uses_alias(aliases: &[Vec<u8>], name: &[u8], attributes: &[u8]) -> bool {
+    aliases.iter().any(|alias| name.starts_with(alias))
+        || attributes.iter().enumerate().any(|(at, &byte)| {
+            byte == b':'
+                && aliases
+                    .iter()
+                    .any(|alias| attributes[..=at].ends_with(alias))
+        })
+}
+
+/// Collects the renames after the root's start tag when the root holds every
+/// namespace declaration. Bindings are then fixed, so only tags that use a
+/// DrawingML alias can change and the others need no name resolution. Only a
+/// caller that renames drawings finds such aliases.
+fn rename_drawing_aliases(
+    xml: &str,
+    mut reader: Reader<&[u8]>,
+    mut resolver: NamespaceResolver,
+    root_is_empty: bool,
+    aliases: &[Vec<u8>],
+    changes: &mut Vec<NameChange>,
+    declarations: &mut HashSet<&'static str>,
+) -> Result<(), Error> {
+    let mut depth = 1usize;
+    if root_is_empty {
+        depth = 0;
+        resolver.pop();
+    }
+    loop {
+        let event = reader.read_event()?;
+        let (name, attributes) = match &event {
+            Event::Start(element) | Event::Empty(element) => {
+                (element.name(), element.attributes_raw())
+            }
+            Event::End(element) => (element.name(), &[][..]),
+            Event::Eof => return Ok(()),
+            _ => continue,
+        };
+        if uses_alias(aliases, name.as_ref(), attributes) {
+            let (resolved, local) = resolver.resolve_element(name);
+            let resolved = namespace(resolved)?;
+            changes.extend(canonical_name(
+                xml,
+                &resolver,
+                name,
+                local.as_ref(),
+                resolved.as_deref(),
+                declarations,
+                true,
+            )?);
+            if let Event::Start(element) | Event::Empty(element) = &event {
+                let mut expanded = HashSet::new();
+                for attribute in element.attributes() {
+                    changes.extend(canonical_attribute(
+                        xml,
+                        &resolver,
+                        &attribute?,
+                        &mut expanded,
+                        declarations,
+                        true,
+                    )?);
+                }
+            }
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                // The root's bindings end with it.
+                if depth == 0 {
+                    resolver.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 type Error = Box<dyn std::error::Error>;
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -139,8 +249,7 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
     let mut changes = Vec::new();
     let mut declarations = HashSet::new();
     let mut root_name_end = None;
-    let mut drawing_aliases = Vec::<memchr::memmem::Finder<'static>>::new();
-    let mut skip_unaliased_events = false;
+    let mut drawing_aliases = Vec::<Vec<u8>>::new();
     loop {
         let event = match reader.read_event() {
             Ok(event) => event,
@@ -148,21 +257,12 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
             Err(_) if root_name_end.is_none() => return Ok(Cow::Borrowed(xml)),
             Err(error) => return Err(error.into()),
         };
-        let (name, attributes) = match &event {
-            Event::Start(element) | Event::Empty(element) => {
-                (element.name(), element.attributes_raw())
-            }
-            Event::End(element) => (element.name(), &[][..]),
+        let name = match &event {
+            Event::Start(element) | Event::Empty(element) => element.name(),
+            Event::End(element) => element.name(),
             Event::Eof => break,
             _ => continue,
         };
-        if skip_unaliased_events
-            && drawing_aliases.iter().all(|alias| {
-                !name.as_ref().starts_with(alias.needle()) && alias.find(attributes).is_none()
-            })
-        {
-            continue;
-        }
         let resolver = reader.resolver();
         let (resolved, local) = resolver.resolve_element(name);
         if root_name_end.is_none() && matches!(resolved, ResolveResult::Unknown(_)) {
@@ -216,8 +316,7 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
                             {
                                 let mut marker = alias.to_vec();
                                 marker.push(b':');
-                                drawing_aliases
-                                    .push(memchr::memmem::Finder::new(&marker).into_owned());
+                                drawing_aliases.push(marker);
                             } else {
                                 only_explicit_drawing_aliases = false;
                             }
@@ -226,20 +325,11 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
                 }
                 continue;
             }
-            let (resolved, local) = resolver.resolve_attribute(attribute.key);
-            let resolved = namespace(resolved)?;
-            if !expanded.insert((
-                resolved.as_deref().map(str::to_owned),
-                local.as_ref().to_vec(),
-            )) {
-                return Err(invalid("Duplicate expanded XML attribute name"));
-            }
-            changes.extend(canonical_name(
+            changes.extend(canonical_attribute(
                 xml,
                 resolver,
-                attribute.key,
-                local.as_ref(),
-                resolved.as_deref(),
+                &attribute,
+                &mut expanded,
                 &mut declarations,
                 include_drawings,
             )?);
@@ -254,10 +344,22 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
                 if !aliased_namespace {
                     return Ok(Cow::Borrowed(xml));
                 }
-                // With fixed root bindings, only names using a DrawingML alias
-                // can change. Avoid resolving every body run and attribute in
-                // long documents with a handful of drawings.
-                skip_unaliased_events = only_explicit_drawing_aliases;
+                // Long documents often hold a handful of drawings. Do not
+                // resolve every run and attribute to rename those.
+                if only_explicit_drawing_aliases {
+                    let root_is_empty = matches!(event, Event::Empty(_));
+                    let resolver = resolver.clone();
+                    rename_drawing_aliases(
+                        xml,
+                        Reader::clone(&reader),
+                        resolver,
+                        root_is_empty,
+                        &drawing_aliases,
+                        &mut changes,
+                        &mut declarations,
+                    )?;
+                    break;
+                }
             }
             if !canonical_binding {
                 declarations.insert("w");
@@ -355,6 +457,40 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Duplicate expanded"));
+    }
+
+    #[test]
+    fn root_drawing_aliases_are_renamed_only_where_they_are_used() {
+        let drawing = CANONICAL_NAMESPACES[3].1;
+        let shape = CANONICAL_NAMESPACES[4].1;
+        let xml = format!(
+            r#"<w:document xmlns:w='{WORD}' xmlns:ns5='{drawing}' xmlns:ns7='{shape}'><w:p w:x='1'>ns5:text<!-- ns5:x --><w:r ns5:k='ns7:v'><ns7:wsp><ns5:t/></ns7:wsp></w:r></w:p><w:p w:keep='ns5:v' xns5:k=''/></w:document>"#
+        );
+        // `xns5` is unbound, and its tag is resolved because it holds a marker.
+        assert!(normalize(&xml).unwrap_err().to_string().contains("xns5"));
+        let xml = xml.replace(" xns5:k=''", "");
+        let expected = xml
+            .replace("ns5:k=", "a:k=")
+            .replace("<ns7:", "<wps:")
+            .replace("</ns7:", "</wps:")
+            .replace("<ns5:", "<a:")
+            .replace(
+                "<w:document",
+                &format!("<w:document xmlns:a=\"{drawing}\" xmlns:wps=\"{shape}\""),
+            );
+        assert_eq!(normalize(&xml).unwrap(), expected);
+    }
+
+    #[test]
+    fn root_drawing_aliases_end_with_the_root() {
+        let drawing = CANONICAL_NAMESPACES[3].1;
+        for root in ["<w:document DECL></w:document>", "<w:document DECL/>"] {
+            let root = root.replace("DECL", &format!("xmlns:w='{WORD}' xmlns:ns5='{drawing}'"));
+            assert!(normalize(&format!("{root}<ns5:t/>"))
+                .unwrap_err()
+                .to_string()
+                .contains("Unbound"));
+        }
     }
 
     #[test]

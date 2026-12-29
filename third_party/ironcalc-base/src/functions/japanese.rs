@@ -597,10 +597,12 @@ impl<'a> Model<'a> {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        match self.get_string(&args[0], cell) {
-            Ok(text) => CalcResult::Number(byte_length(&text) as f64),
-            Err(error) => error,
-        }
+        self.map_scalar_values(&args[0], cell, |model, value| {
+            match model.cast_to_string(value, cell) {
+                Ok(text) => CalcResult::Number(byte_length(&text) as f64),
+                Err(error) => error,
+            }
+        })
     }
 
     /// LEFTB, RIGHTB, MIDB: a byte range with padding at split boundaries.

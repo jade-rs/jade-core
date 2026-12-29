@@ -154,3 +154,42 @@ fn a_nested_layout_constructs_a_grid_for_pasted_paragraphs() {
     );
     assert_eq!(reopened.paragraph(2).unwrap().runs[0].text, "C");
 }
+
+#[test]
+fn copying_a_crossed_row_keeps_omitted_column_widths() {
+    let source = common::Session::open(
+        concat!(
+            r#"<w:p><w:r><w:t>Outside</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid>"#,
+            r#"<w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/><w:wBefore w:w="1200" w:type="dxa"/><w:wAfter w:w="3200" w:type="dxa"/></w:trPr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"#,
+        ),
+        &[],
+    );
+    let selection = source
+        .document
+        .expanded_table_row_selection(SelectionRange::new(
+            TextPosition::new(0, 1),
+            TextPosition::new(1, 1),
+        ))
+        .unwrap();
+    let [rows] = selection.tables.as_slice() else {
+        panic!("the copy should contain one row fragment");
+    };
+    assert_eq!(rows.rows, 0..1);
+    let fragment = source.document.copy_table_row_grid(rows).unwrap();
+    let expected = &source.document.table_by_order(0).unwrap().rows[0];
+    assert!(expected.width_before.is_some() && expected.width_after.is_some());
+    let verify = |row: &jade_docx_reader::document::TableRow| {
+        assert_eq!(row.grid_before, Some(1));
+        assert_eq!(row.grid_after, Some(1));
+        assert_eq!(row.width_before, expected.width_before);
+        assert_eq!(row.width_after, expected.width_after);
+    };
+    assert_eq!(fragment.column_count(), 3);
+    verify(&fragment.layout().rows[0]);
+    let mut target = common::Session::open(r#"<w:p><w:r><w:t>Inside</w:t></w:r></w:p><w:p/>"#, &[]);
+    target.run(Box::new(fragment.wrap_paragraphs(0)));
+    verify(&target.reopened().table_by_order(0).unwrap().rows[0]);
+}

@@ -33,6 +33,7 @@ use crate::commands::insert_text::InsertTextCommand;
 use crate::commands::insert_toc::{InsertTableOfContentsCommand, UpdateTableOfContentsCommand};
 use crate::commands::merge_table_cells::{MergeTableCellsCommand, TableCellSelection};
 use crate::commands::replace_equation::ReplaceEquationCommand;
+use crate::commands::replace_in_paragraph::ReplaceInParagraphCommand;
 use crate::commands::resize_table_column::{NestedColumnResizeGeometry, ResizeTableColumnCommand};
 use crate::commands::resize_table_row::ResizeTableRowCommand;
 use crate::commands::set_bold::SetBoldCommand;
@@ -340,6 +341,14 @@ fn execute_snapshot_edit(
 /// between two (in either order).
 fn paragraphs_scope(first: usize, last: usize) -> EditScope {
     EditScope::Paragraphs(Some((first.min(last), first.max(last))))
+}
+
+/// The scope of an edit confined to one table: the top-level body element
+/// that is, or holds, it. A table outside the body has none.
+fn table_scope(document: &WordDocument, table_order_index: usize) -> EditScope {
+    document
+        .body_index_holding_table_order(table_order_index)
+        .map_or(EditScope::Document, EditScope::BodyElement)
 }
 
 /// Checks an offset a caller supplied against the paragraph it names.
@@ -2105,6 +2114,7 @@ fn custom_numbering_levels(values: &[HeadlessCustomNumberingLevel]) -> Vec<Numbe
             indent: Some(NumberingIndent {
                 left: Some(value.indent_left as f32 / 20.0),
                 hanging: Some(value.hanging.unwrap_or(360) as f32 / 20.0),
+                first_line: None,
             }),
             paragraph_style: None,
             paragraph_props: None,
@@ -2490,7 +2500,26 @@ fn apply_headless_commands(
         }
     }
 
+    let mut joined = 0;
     for (index, command) in request.commands.iter().enumerate() {
+        if index < joined {
+            continue;
+        }
+        // Outside a group each replacement is an undo step of its own.
+        if !protected && command_executor.is_grouping() {
+            if let Some((command, count)) =
+                ReplaceInParagraphCommand::from_leading(word_doc, &request.commands[index..])
+            {
+                command_executor
+                    .execute(
+                        Box::new(command),
+                        &mut CommandContext::new(word_doc, &mut selection),
+                    )
+                    .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
+                joined = index + count;
+                continue;
+            }
+        }
         if protected {
             validate_protected_edit(word_doc, index, command)?;
         }
@@ -3818,6 +3847,7 @@ fn apply_headless_command(
                     Some(crate::document::RunFieldKind::EqEnclosed {
                         text: read_text,
                         enclosure: read_enclosure,
+                        ..
                     }) if read_text == *text && read_enclosure == *enclosure
                 );
                 if !readable {
@@ -3840,6 +3870,7 @@ fn apply_headless_command(
                             crate::document::RunFieldKind::EqEnclosed {
                                 text: text.clone(),
                                 enclosure: enclosure.clone(),
+                                formats: None,
                             },
                             text.clone(),
                         )),
@@ -4983,13 +5014,14 @@ fn apply_headless_command(
                 width,
             } => {
                 let (table_order_index, width) = (*table_order_index, width.clone());
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_width",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_width(table_order_index, &width),
                 )?;
             }
@@ -4998,13 +5030,14 @@ fn apply_headless_command(
                 mode,
             } => {
                 let (table_order_index, mode) = (*table_order_index, *mode);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_fit",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         let mode = match mode {
                             HeadlessTableFitMode::Contents => "contents",
@@ -5020,13 +5053,14 @@ fn apply_headless_command(
                 wrapping,
             } => {
                 let (table_order_index, wrapping) = (*table_order_index, *wrapping);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_text_wrapping",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_text_wrapping(
                             table_order_index,
@@ -5040,13 +5074,14 @@ fn apply_headless_command(
                 widths,
             } => {
                 let (table_order_index, widths) = (*table_order_index, widths.clone());
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_column_widths",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_column_widths(table_order_index, &widths),
                 )?;
             }
@@ -5055,13 +5090,14 @@ fn apply_headless_command(
                 alignment,
             } => {
                 let (table_order_index, alignment) = (*table_order_index, alignment.clone());
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_alignment",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_alignment(table_order_index, &alignment),
                 )?;
             }
@@ -5073,13 +5109,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, column) = (*table_order_index, *row, *column);
                 let color = color.clone();
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_shading",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_cell_shading(table_order_index, row, column, color.as_deref())
                     },
@@ -5090,13 +5127,14 @@ fn apply_headless_command(
                 preset,
             } => {
                 let (table_order_index, preset) = (*table_order_index, preset.clone());
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "apply_table_style_preset",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.apply_table_style_preset(table_order_index, &preset),
                 )?;
             }
@@ -5105,13 +5143,14 @@ fn apply_headless_command(
                 style_id,
             } => {
                 let (table_order_index, style_id) = (*table_order_index, style_id.clone());
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "apply_table_named_style",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.apply_table_named_style(table_order_index, style_id.as_deref()),
                 )?;
             }
@@ -5133,13 +5172,14 @@ fn apply_headless_command(
                     banded_rows: *banded_rows,
                     banded_columns: *banded_columns,
                 };
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_look",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_look_options(table_order_index, update),
                 )?;
             }
@@ -5162,13 +5202,14 @@ fn apply_headless_command(
                     inside_v: inside_v.as_ref().map(border_edge_spec),
                     ..TableBorderSpec::default()
                 };
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_borders",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_borders(table_order_index, &spec),
                 )?;
             }
@@ -5193,13 +5234,14 @@ fn apply_headless_command(
                     tr2bl: tr2bl.as_ref().map(border_edge_spec),
                     ..TableBorderSpec::default()
                 };
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_borders",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_cell_borders(table_order_index, row, column, &spec),
                 )?;
             }
@@ -5211,13 +5253,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row) = (*table_order_index, *row);
                 let (repeat_header, cant_split) = (*repeat_header, *cant_split);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_row_properties",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_row_properties(
                             table_order_index,
@@ -5234,13 +5277,14 @@ fn apply_headless_command(
                 column,
             } => {
                 let (table_order_index, row, column) = (*table_order_index, *row, *column);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "reset_table_cell_margins",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.reset_table_cell_margins(table_order_index, row, column),
                 )?;
             }
@@ -5252,13 +5296,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, mode, height) =
                     (*table_order_index, *row, mode.clone(), *height);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_row_height_properties",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_row_height_properties(table_order_index, row, &mode, height)
                     },
@@ -5295,13 +5340,14 @@ fn apply_headless_command(
                     right: *right,
                     ..TableCellMargins::default()
                 };
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_margins",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_cell_margins(table_order_index, cell, margins.clone()),
                 )?;
             }
@@ -5313,13 +5359,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, column) = (*table_order_index, *row, *column);
                 let alignment = alignment.clone();
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_vertical_alignment",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_cell_vertical_alignment(
                             table_order_index,
@@ -5338,13 +5385,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, column, fit) =
                     (*table_order_index, *row, *column, *fit);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_fit_text",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_cell_fit_text(table_order_index, row, column, fit),
                 )?;
             }
@@ -5353,13 +5401,14 @@ fn apply_headless_command(
                 right_to_left,
             } => {
                 let (table_order_index, right_to_left) = (*table_order_index, *right_to_left);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_direction",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_direction(table_order_index, right_to_left),
                 )?;
             }
@@ -5370,13 +5419,14 @@ fn apply_headless_command(
             } => {
                 let table_order_index = *table_order_index;
                 let (title, description) = (title.clone(), description.clone());
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_alt_text",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_alt_text(
                             table_order_index,
@@ -5454,13 +5504,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, source_row, target_row, clear_text) =
                     (*table_order_index, *source_row, *target_row, *clear_text);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "clone_table_row",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         clone_table_row(doc, table_order_index, source_row, target_row, clear_text)
                     },
@@ -5473,17 +5524,19 @@ fn apply_headless_command(
                 // Deleting a row takes the comments anchored inside it; the
                 // wrapper keeps comments.xml in step and restores the whole
                 // package on undo.
+                let scope = table_scope(word_doc, *table_order_index);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(PackageSnapshotCommand::wrapping(Box::new(
-                            TableStructureCommand::new(
+                        Box::new(PackageSnapshotCommand::wrapping_in(
+                            scope,
+                            Box::new(TableStructureCommand::new(
                                 *table_order_index,
                                 TableStructureOp::DeleteRow {
                                     row_index: *row_index,
                                 },
-                            ),
-                        ))),
+                            )),
+                        )),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -5580,17 +5633,19 @@ fn apply_headless_command(
                 table_order_index,
                 column_index,
             } => {
+                let scope = table_scope(word_doc, *table_order_index);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(PackageSnapshotCommand::wrapping(Box::new(
-                            TableStructureCommand::new(
+                        Box::new(PackageSnapshotCommand::wrapping_in(
+                            scope,
+                            Box::new(TableStructureCommand::new(
                                 *table_order_index,
                                 TableStructureOp::DeleteColumn {
                                     column_index: *column_index,
                                 },
-                            ),
-                        ))),
+                            )),
+                        )),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -5603,13 +5658,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, column, direction) =
                     (*table_order_index, *row, *column, *direction);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "delete_table_cell",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.delete_table_cell(
                             table_order_index,
@@ -5628,13 +5684,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, column, direction) =
                     (*table_order_index, *row, *column, *direction);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "insert_table_cell",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.insert_table_cell(
                             table_order_index,
@@ -5646,12 +5703,14 @@ fn apply_headless_command(
                 )?;
             }
             HeadlessCommand::DeleteTable { table_order_index } => {
+                let scope = table_scope(word_doc, *table_order_index);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(PackageSnapshotCommand::wrapping(Box::new(
-                            DeleteTableCommand::new(*table_order_index),
-                        ))),
+                        Box::new(PackageSnapshotCommand::wrapping_in(
+                            scope,
+                            Box::new(DeleteTableCommand::new(*table_order_index)),
+                        )),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -5783,13 +5842,14 @@ fn apply_headless_command(
                 spacing,
             } => {
                 let (table_order_index, spacing) = (*table_order_index, *spacing);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_spacing",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_cell_spacing(table_order_index, spacing),
                 )?;
             }
@@ -5801,13 +5861,14 @@ fn apply_headless_command(
             } => {
                 let (table_order_index, row, column) = (*table_order_index, *row, *column);
                 let direction = direction.clone();
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_cell_text_direction",
-                    EditScope::Document,
+                    scope,
                     move |doc| {
                         doc.set_table_cell_text_direction(
                             table_order_index,
@@ -5823,13 +5884,14 @@ fn apply_headless_command(
                 indent,
             } => {
                 let (table_order_index, indent) = (*table_order_index, *indent);
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_indent",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_indent(table_order_index, indent),
                 )?;
             }
@@ -5861,13 +5923,14 @@ fn apply_headless_command(
                     distance_right: *distance_right,
                     allow_overlap: *allow_overlap,
                 };
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "set_table_position",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.set_table_position(table_order_index, &spec),
                 )?;
             }
@@ -5932,13 +5995,14 @@ fn apply_headless_command(
                         descending: key.descending,
                     })
                     .collect();
+                let scope = table_scope(word_doc, table_order_index);
                 execute_snapshot_edit(
                     word_doc,
                     command_executor,
                     &mut selection,
                     index,
                     "sort_table",
-                    EditScope::Document,
+                    scope,
                     move |doc| doc.sort_table(table_order_index, &keys, header_rows),
                 )?;
             }
@@ -6724,19 +6788,8 @@ fn trimmed_replacement<'a>(
     let Some(selected) = text.get(model_start..model_end) else {
         return (start, end, replacement);
     };
-    let prefix = selected
-        .chars()
-        .zip(replacement.chars())
-        .take_while(|(left, right)| left == right)
-        .map(|(character, _)| character.len_utf8())
-        .sum::<usize>();
-    let suffix = selected[prefix..]
-        .chars()
-        .rev()
-        .zip(replacement[prefix..].chars().rev())
-        .take_while(|(left, right)| left == right)
-        .map(|(character, _)| character.len_utf8())
-        .sum::<usize>();
+    let (prefix, suffix) =
+        crate::commands::replace_in_paragraph::common_ends(selected, replacement);
     (
         start + prefix,
         end - suffix,
@@ -10340,6 +10393,7 @@ mod tests {
             vec![crate::document::RunFieldKind::EqEnclosed {
                 text: "1".to_string(),
                 enclosure: "○".to_string(),
+                formats: None,
             }]
         );
     }
@@ -15917,40 +15971,51 @@ mod tests {
         // declares its own indent. Taking the numbering off writes
         // `w:numId w:val="0"`; the load read that as a list and dropped the
         // style's indent, so the paragraph moved left when the file was
-        // reopened.
+        // reopened. Word for Mac drops the style's indent.
         let bytes = std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../public/fixtures/numbering-by-style.docx"),
         )
         .expect("read fixture");
-        let mut word_doc =
-            executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
-        apply_headless_commands_to_document(
-            &mut word_doc,
-            &HeadlessEditRequest {
-                commands: vec![HeadlessCommand::SetNumbering {
-                    start_paragraph: 1,
-                    end_paragraph: 1,
-                    num_id: None,
-                    level: None,
-                }],
-            },
-        )
-        .expect("numbering comes off");
-        let indent = |word_doc: &WordDocument| {
-            word_doc
-                .paragraph(1)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .and_then(|properties| properties.indent.as_ref())
-                .map(|indent| (indent.left, indent.hanging))
-        };
-        assert_eq!(indent(&word_doc), Some((Some(26.25), Some(15.75))));
-        let reloaded = executor::block_on(WordDocument::load(
-            &word_doc.export_docx().expect("export"),
-            &Options::default(),
-        ))
-        .expect("reload");
-        assert_eq!(indent(&reloaded), indent(&word_doc));
+        use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+        for (platform, expected) in [
+            (
+                WordLayoutPlatform::Windows,
+                Some((Some(26.25), Some(15.75))),
+            ),
+            (WordLayoutPlatform::Mac, Some((None, None))),
+        ] {
+            set_word_layout_platform(platform);
+            let mut word_doc =
+                executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
+            apply_headless_commands_to_document(
+                &mut word_doc,
+                &HeadlessEditRequest {
+                    commands: vec![HeadlessCommand::SetNumbering {
+                        start_paragraph: 1,
+                        end_paragraph: 1,
+                        num_id: None,
+                        level: None,
+                    }],
+                },
+            )
+            .expect("numbering comes off");
+            let indent = |word_doc: &WordDocument| {
+                word_doc
+                    .paragraph(1)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.indent.as_ref())
+                    .map(|indent| (indent.left, indent.hanging))
+            };
+            assert_eq!(indent(&word_doc), expected);
+            let reloaded = executor::block_on(WordDocument::load(
+                &word_doc.export_docx().expect("export"),
+                &Options::default(),
+            ))
+            .expect("reload");
+            assert_eq!(indent(&reloaded), indent(&word_doc));
+        }
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
     #[test]

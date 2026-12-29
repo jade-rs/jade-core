@@ -7,6 +7,8 @@
 mod common;
 #[path = "native_document/embedded_fonts.rs"]
 mod embedded_fonts;
+#[path = "native_document/substitute_line_box.rs"]
+mod substitute_line_box;
 
 use jade_docx_native_render::{FaceSpec, NativeDocument};
 use std::path::PathBuf;

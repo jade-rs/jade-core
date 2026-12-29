@@ -1,3 +1,6 @@
+// The reader's setting: the document core shares this file without the layout engine.
+use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
+
 /// Default page geometry used when section settings omit an attribute.
 pub const DEFAULT_PAGE_WIDTH_PT: f32 = 595.0;
 pub const DEFAULT_PAGE_HEIGHT_PT: f32 = 842.0;
@@ -73,6 +76,8 @@ pub fn resolve_page_margins(
 /// halves the long side, the way the sheet folds; two pages to a sheet halve
 /// the sheet along its longer side too, so an upright sheet carries two pages
 /// one above the other.
+/// Word for Mac 16.118 takes `w:pgSz` as the page itself, one half of the
+/// sheet, when it prints two pages to a sheet.
 pub fn folded_page_size(
     width_pt: f32,
     height_pt: f32,
@@ -83,7 +88,10 @@ pub fn folded_page_size(
         let (short, long) = (width_pt.min(height_pt), width_pt.max(height_pt));
         return (long / 2.0, short);
     }
-    if print_two_on_one {
+    if print_two_on_one
+        && jade_docx_reader::word_platform::word_layout_platform()
+            != jade_docx_reader::word_platform::WordLayoutPlatform::Mac
+    {
         return if width_pt > height_pt {
             (width_pt / 2.0, height_pt)
         } else {
@@ -116,6 +124,30 @@ impl SectionBreakType {
             Some("oddPage") => Self::OddPage,
             // ECMA-376 defaults an omitted or unknown section type to nextPage.
             Some("nextPage") | None | Some(_) => Self::NextPage,
+        }
+    }
+
+    /// The break a section's `w:type` makes in `document`.
+    ///
+    /// Word for Windows honors `nextColumn` only in its legacy layouts. A
+    /// document that declares compatibility mode 15 or later starts such a
+    /// section on a new page, whatever columns the page has left; one that
+    /// declares an earlier mode, or none, continues in the next column.
+    pub fn for_document(value: Option<&str>, document: &jade_docx_reader::Document) -> Self {
+        Self::from_word_value(value).in_windows_compatibility_mode(
+            (jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows)
+                .then(|| document.compat.setting("compatibilityMode")?.parse().ok())
+                .flatten(),
+        )
+    }
+
+    /// See [`Self::for_document`]: `mode` is the compatibility mode a
+    /// document laid out as Word for Windows declares.
+    pub fn in_windows_compatibility_mode(self, mode: Option<u32>) -> Self {
+        match self {
+            Self::NextColumn if mode.is_some_and(|mode| mode >= 15) => Self::NextPage,
+            other => other,
         }
     }
 
@@ -154,7 +186,7 @@ pub fn resolve_section_transition(
         | SectionBreakType::NextColumn
         | SectionBreakType::NextPage => SectionTransition::NextPage { page_advances: 1 },
         SectionBreakType::OddPage | SectionBreakType::EvenPage => SectionTransition::NextPage {
-            page_advances: parity_page_advances(section_type, current_page, None),
+            page_advances: parity_page_advances(section_type, current_page, None, false),
         },
     }
 }
@@ -168,14 +200,20 @@ pub fn resolve_section_transition(
 /// numbering needs a blank when the next number lacks the break's parity;
 /// one that restarts needs a blank when its start shares the previous
 /// page's parity. Other break types advance one page.
+///
+/// Word for Windows inserts that blank before a restarting section only in a
+/// document with facing pages (`w:evenAndOddHeaders` or `w:mirrorMargins`):
+/// otherwise the section starts on the very next page, whatever its number.
 pub fn parity_page_advances(
     section_type: SectionBreakType,
     previous_number: usize,
     restart: Option<usize>,
+    facing_pages: bool,
 ) -> usize {
     let blank = match (section_type, restart) {
         (SectionBreakType::OddPage | SectionBreakType::EvenPage, Some(start)) => {
-            previous_number % 2 == start % 2
+            previous_number % 2 == section_start_number(section_type, start) % 2
+                && (facing_pages || word_layout_platform() == WordLayoutPlatform::Mac)
         }
         (SectionBreakType::OddPage, None) => previous_number.saturating_add(1).is_multiple_of(2),
         (SectionBreakType::EvenPage, None) => !previous_number.saturating_add(1).is_multiple_of(2),
@@ -188,9 +226,23 @@ pub fn parity_page_advances(
     }
 }
 
+/// The number the first page of a section restarting at `start` shows. Word
+/// for Windows raises a start of the wrong parity by one: an evenPage section
+/// starting at 7 shows 8.
+pub fn section_start_number(section_type: SectionBreakType, start: usize) -> usize {
+    let raised = word_layout_platform() == WordLayoutPlatform::Windows
+        && match section_type {
+            SectionBreakType::OddPage => start.is_multiple_of(2),
+            SectionBreakType::EvenPage => !start.is_multiple_of(2),
+            _ => false,
+        };
+    start + usize::from(raised)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jade_docx_reader::word_platform::set_word_layout_platform;
 
     #[test]
     fn a_folded_sheet_carries_half_pages() {
@@ -199,25 +251,66 @@ mod tests {
         // A4 upright, two pages to a sheet: two A5 landscape halves.
         assert_eq!(folded_page_size(595.0, 842.0, true, false), (595.0, 421.0));
         assert_eq!(folded_page_size(595.0, 842.0, false, false), (595.0, 842.0));
+        // Word for Mac 16.118 sets `w:pgSz` as one of the two pages.
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(folded_page_size(595.0, 842.0, true, false), (595.0, 842.0));
+        set_word_layout_platform(WordLayoutPlatform::Windows);
     }
 
     #[test]
     fn a_restarting_section_needs_a_blank_when_its_start_shares_the_previous_parity() {
         use SectionBreakType::{EvenPage, OddPage};
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         // Front matter on page 1, then chapter 1 restarting at 1.
-        assert_eq!(parity_page_advances(OddPage, 1, Some(1)), 2);
-        assert_eq!(parity_page_advances(OddPage, 1, Some(2)), 1);
-        assert_eq!(parity_page_advances(EvenPage, 2, Some(2)), 2);
-        assert_eq!(parity_page_advances(EvenPage, 1, Some(2)), 1);
-        // Continuing numbers keep the break's parity.
-        assert_eq!(parity_page_advances(OddPage, 2, None), 1);
-        assert_eq!(parity_page_advances(OddPage, 1, None), 2);
-        assert_eq!(parity_page_advances(EvenPage, 1, None), 1);
-        assert_eq!(parity_page_advances(EvenPage, 2, None), 2);
-        assert_eq!(
-            parity_page_advances(SectionBreakType::NextPage, 1, Some(1)),
-            1
-        );
+        assert_eq!(parity_page_advances(OddPage, 1, Some(1), false), 2);
+        assert_eq!(parity_page_advances(OddPage, 1, Some(2), false), 1);
+        assert_eq!(parity_page_advances(EvenPage, 2, Some(2), false), 2);
+        assert_eq!(parity_page_advances(EvenPage, 1, Some(2), false), 1);
+        assert_eq!(section_start_number(EvenPage, 7), 7);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+            set_word_layout_platform(platform);
+            // Continuing numbers keep the break's parity.
+            assert_eq!(parity_page_advances(OddPage, 2, None, false), 1);
+            assert_eq!(parity_page_advances(OddPage, 1, None, false), 2);
+            assert_eq!(parity_page_advances(EvenPage, 1, None, false), 1);
+            assert_eq!(parity_page_advances(EvenPage, 2, None, false), 2);
+            assert_eq!(
+                parity_page_advances(SectionBreakType::NextPage, 1, Some(1), false),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn windows_raises_a_restart_of_the_wrong_parity_and_needs_facing_pages_for_a_blank() {
+        use SectionBreakType::{EvenPage, NextPage, OddPage};
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for (kind, start, shown) in [
+            (EvenPage, 7, 8),
+            (EvenPage, 8, 8),
+            (OddPage, 7, 7),
+            (OddPage, 8, 9),
+            (NextPage, 7, 7),
+        ] {
+            assert_eq!(section_start_number(kind, start), shown);
+        }
+        // Pages shown before the break, and the pages Word advances with and
+        // without facing pages.
+        for (kind, previous, start, facing) in [
+            (EvenPage, 1, 7, 1),
+            (EvenPage, 2, 7, 2),
+            (EvenPage, 3, 8, 1),
+            (OddPage, 1, 8, 2),
+            (OddPage, 2, 8, 1),
+            (OddPage, 3, 7, 2),
+        ] {
+            assert_eq!(
+                parity_page_advances(kind, previous, Some(start), true),
+                facing
+            );
+            assert_eq!(parity_page_advances(kind, previous, Some(start), false), 1);
+        }
     }
 
     #[test]
@@ -258,6 +351,22 @@ mod tests {
         assert_eq!(
             resolve_section_transition(SectionBreakType::NextColumn, 1, false, false),
             SectionTransition::NextPage { page_advances: 1 }
+        );
+    }
+
+    #[test]
+    fn windows_next_column_starts_a_page_from_compatibility_mode_15() {
+        // Word 16.0.19127.20936: ten lines in column one of two, then a
+        // nextColumn section. Modes 11, 12 and 14 and a document without a
+        // mode continue in column two; mode 15 starts page 2.
+        use SectionBreakType::{Continuous, NextColumn, NextPage};
+        for mode in [None, Some(11), Some(12), Some(14)] {
+            assert_eq!(NextColumn.in_windows_compatibility_mode(mode), NextColumn);
+        }
+        assert_eq!(NextColumn.in_windows_compatibility_mode(Some(15)), NextPage);
+        assert_eq!(
+            Continuous.in_windows_compatibility_mode(Some(15)),
+            Continuous
         );
     }
 

@@ -146,19 +146,44 @@ pub fn entry_fingerprints(package: &[u8], names: &[String]) -> Result<Vec<EntryF
 /// budgets — the rest of the archive is left deflated — or `None` when the
 /// package has no such part.
 pub fn read_part_str(package: &[u8], name: &str) -> Result<Option<String>> {
-    let limits = PackageLoadLimits::default();
-    let mut archive = package_limits::open_checked_archive(package, limits)?;
-    let Some(index) = archive.index_for_name(name) else {
-        return Ok(None);
-    };
-    let entry = archive.by_index(index)?;
-    let mut total = 0;
-    let bytes = package_limits::read_part(entry, limits, &mut total)?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| OpcError::Encoding {
-            part: name.to_string(),
+    PartReader::open(package)?.part_str(name)
+}
+
+/// Reads parts of a package one at a time, inflating nothing else: for a
+/// caller after a few parts of a package it does not go on to edit.
+pub struct PartReader<'a> {
+    archive: zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
+    limits: PackageLoadLimits,
+    total: u64,
+}
+
+impl<'a> PartReader<'a> {
+    pub fn open(package: &'a [u8]) -> Result<Self> {
+        let limits = PackageLoadLimits::default();
+        Ok(Self {
+            archive: package_limits::open_checked_archive(package, limits)?,
+            limits,
+            total: 0,
         })
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.archive.index_for_name(name).is_some()
+    }
+
+    /// The part as text; `None` when the package has no such part.
+    pub fn part_str(&mut self, name: &str) -> Result<Option<String>> {
+        let Some(index) = self.archive.index_for_name(name) else {
+            return Ok(None);
+        };
+        let entry = self.archive.by_index(index)?;
+        let bytes = package_limits::read_part(entry, self.limits, &mut self.total)?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| OpcError::Encoding {
+                part: name.to_string(),
+            })
+    }
 }
 
 /// `package` with the deflated entries `again` picks by fingerprint deflated

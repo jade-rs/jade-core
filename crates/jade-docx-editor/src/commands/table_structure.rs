@@ -1,6 +1,6 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::Table;
-use crate::docx_xml::{XmlElement, XmlNodeId};
+use crate::docx_xml::XmlElement;
 use crate::word_document::WordDocument;
 use jade_docx_layout::selection::SelectionRange;
 
@@ -62,7 +62,6 @@ pub struct TableStructureCommand {
 pub(super) struct TableStructureBackup {
     next_revision_id: u32,
     table: Table,
-    table_node_id: Option<XmlNodeId>,
     raw_table_element: Option<XmlElement>,
 }
 
@@ -83,7 +82,6 @@ impl TableStructureBackup {
         Ok(TableStructureBackup {
             next_revision_id: document.revision_id_counter(),
             table: table.clone(),
-            table_node_id,
             raw_table_element,
         })
     }
@@ -93,38 +91,13 @@ impl TableStructureBackup {
         document: &mut WordDocument,
         table_order_index: usize,
     ) -> CommandResult<()> {
-        // A structural edit rewrites `<w:tbl>` and gives its descendants new
-        // node ids. Restore the saved children into the live root so the model
-        // ids in the backup again match the raw subtree.
-        let current_node_id = document
-            .table_by_order(table_order_index)
-            .and_then(|table| table.node_id);
-        {
-            let table = document
-                .table_mut_by_order(table_order_index)
-                .ok_or_else(|| {
-                    CommandError::Custom("table to restore was not found".to_string())
-                })?;
-            *table = self.table;
-            table.node_id = current_node_id.or(self.table_node_id);
-        }
-
-        let restore_node_id = current_node_id.or(self.table_node_id);
-        let restored_raw = if let (Some(raw), Some(table_id), Some(raw_table)) = (
-            document.raw_document.as_mut(),
-            restore_node_id,
-            self.raw_table_element.as_ref(),
-        ) {
-            let table_element = raw.element_mut(table_id).ok_or_else(|| {
-                CommandError::Custom("table XML could not be restored".to_string())
-            })?;
-            table_element.attributes = raw_table.attributes.clone();
-            table_element.children = raw_table.children.clone();
-            raw.rebuild_index_for_subtree(table_id);
-            true
-        } else {
-            false
-        };
+        let restored_raw = document
+            .restore_table(
+                table_order_index,
+                self.table,
+                self.raw_table_element.as_ref(),
+            )
+            .map_err(CommandError::Custom)?;
         if !restored_raw {
             document
                 .rewrite_table_xml_from_model(table_order_index)

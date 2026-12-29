@@ -46,6 +46,7 @@ struct ReplayGlyphBatchStats {
 struct ControlMarkFont {
     source: Rc<str>,
     size_bits: u32,
+    paragraph_mark: bool,
     keep_style: bool,
     scaled: Rc<str>,
 }
@@ -874,7 +875,11 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    if text.requires_windows_control_paint() {
+    if text.requires_windows_control_paint()
+        || (style.literal_soft_hyphen
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+    {
         return execute_windows_control_text(context, text, x, y, style, fonts, glyphs, font_state);
     }
     execute_text_run_with_font_state(
@@ -910,7 +915,7 @@ fn execute_windows_control_text<P: Painter>(
     // Word paints only the separate line-end dash when that break is used.
     // Passing U+00AD to Skia's glyph batch paints its font glyph as another
     // dash, including on lines where no discretionary break was taken.
-    let has_soft_hyphen = text.has_soft_hyphen();
+    let has_soft_hyphen = text.has_soft_hyphen() || style.literal_soft_hyphen;
     let has_zero_width_controls = text.has_zero_width_controls();
     let has_arabic = text.has_arabic();
     let text: &str = text;
@@ -926,10 +931,9 @@ fn execute_windows_control_text<P: Painter>(
         let mut normalized = String::with_capacity(text.len());
         for (offset, character) in text.char_indices() {
             remap[offset] = normalized.len();
-            normalized.push(if character == '\u{ad}' {
-                '-'
-            } else {
-                character
+            normalized.push(match character {
+                '\u{ad}' | '\u{2011}' => '-',
+                character => character,
             });
             remap[offset + character.len_utf8()] = normalized.len();
         }
@@ -2643,8 +2647,13 @@ fn execute_control_mark_with_font_state<P: Painter>(
     if line_end {
         font_state.ensure_text_baseline_alphabetic(context);
     }
-    let scaled_descriptor = control_mark_descriptor(style, line_end);
-    font_state.set_font_if_changed(context, &scaled_descriptor);
+    let scaled_descriptor =
+        control_mark_descriptor_for(style, line_end, symbol == super::PARAGRAPH_MARK_SYMBOL);
+    // Keep the cached Rc across replays. Line endings never need a width,
+    // so they can also skip hashing the descriptor entirely.
+    if font_state.current_font.as_deref() != Some(scaled_descriptor.as_ref()) {
+        font_state.set_font_rc_if_changed(context, &scaled_descriptor);
+    }
 
     // Line-end commands already have their positions. Their width, when
     // needed for an empty line, was measured while laying out that line.
@@ -2661,8 +2670,23 @@ fn execute_control_mark_with_font_state<P: Painter>(
 const CONTROL_MARK_FONT_SCALE: f64 = 0.75;
 
 pub(crate) fn control_mark_descriptor(style: &TextStyle, keep_style: bool) -> Rc<str> {
+    control_mark_descriptor_for(style, keep_style, false)
+}
+
+/// [`control_mark_descriptor`], where the paragraph mark names faces that
+/// carry it ahead of the run's own.
+fn control_mark_descriptor_for(
+    style: &TextStyle,
+    keep_style: bool,
+    paragraph_mark: bool,
+) -> Rc<str> {
     let size = (f64::from(style.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
-    control_mark_font(&style.font_descriptor_latin_ascii, size, keep_style)
+    control_mark_font(
+        &style.font_descriptor_latin_ascii,
+        size,
+        keep_style,
+        paragraph_mark,
+    )
 }
 
 fn control_mark_baseline(baseline: f64, style: &TextStyle) -> f64 {
@@ -2684,7 +2708,12 @@ pub(crate) fn paint_measured_control_mark<P: Painter>(
     context.fill_text(symbol, x, control_mark_baseline(baseline, style))
 }
 
-fn control_mark_font(source: &Rc<str>, scaled_size: f32, keep_style: bool) -> Rc<str> {
+fn control_mark_font(
+    source: &Rc<str>,
+    scaled_size: f32,
+    keep_style: bool,
+    paragraph_mark: bool,
+) -> Rc<str> {
     // Release the cache borrow before calling any Painter methods, which may
     // themselves replay commands. This cache contains no painter state.
     CONTROL_MARK_FONTS.with_borrow_mut(|cache| {
@@ -2692,7 +2721,8 @@ fn control_mark_font(source: &Rc<str>, scaled_size: f32, keep_style: bool) -> Rc
         if let Some(entry) = &cache.recent {
             if entry.size_bits == size_bits
                 && entry.keep_style == keep_style
-                && Rc::ptr_eq(&entry.source, source)
+                && entry.paragraph_mark == paragraph_mark
+                && (Rc::ptr_eq(&entry.source, source) || entry.source == *source)
             {
                 return Rc::clone(&entry.scaled);
             }
@@ -2700,7 +2730,8 @@ fn control_mark_font(source: &Rc<str>, scaled_size: f32, keep_style: bool) -> Rc
         if let Some(entry) = &cache.previous {
             if entry.size_bits == size_bits
                 && entry.keep_style == keep_style
-                && Rc::ptr_eq(&entry.source, source)
+                && entry.paragraph_mark == paragraph_mark
+                && (Rc::ptr_eq(&entry.source, source) || entry.source == *source)
             {
                 let scaled = Rc::clone(&entry.scaled);
                 std::mem::swap(&mut cache.recent, &mut cache.previous);
@@ -2716,11 +2747,19 @@ fn control_mark_font(source: &Rc<str>, scaled_size: f32, keep_style: bool) -> Rc
             ""
         };
         let family = extract_font_family(source);
-        let scaled: Rc<str> = Rc::from(format!("{prefix}{scaled_size:0.2}pt {family}"));
+        // The paragraph mark names faces that carry it ahead of the run's;
+        // one format keeps a cache miss to a single allocation.
+        let faces = if paragraph_mark {
+            super::PARAGRAPH_MARK_FAMILIES
+        } else {
+            ""
+        };
+        let scaled: Rc<str> = Rc::from(format!("{prefix}{scaled_size:0.2}pt {faces}{family}"));
         cache.previous = cache.recent.replace(ControlMarkFont {
             source: Rc::clone(source),
             size_bits,
             keep_style,
+            paragraph_mark,
             scaled: Rc::clone(&scaled),
         });
         scaled
