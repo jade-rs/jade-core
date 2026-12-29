@@ -5101,6 +5101,342 @@ def bookmark_target_cases():
                 yield f'{where}-{gap}-{rows}', package(body, page, settings=settings)
 
 
+def web_margin_cases():
+    """Check nested div margins and resolve the web settings relationship."""
+
+    def websettings(margin, child, right=0):
+        def div(key, left, children=''):
+            return (
+                f'<w:div w:id="{key}"><w:marLeft w:val="{left}"/><w:marRight w:val="{right}"/>'
+                f'<w:marTop w:val="0"/><w:marBottom w:val="0"/>{children}</w:div>'
+            )
+
+        nested = '<w:divsChild>' + div(2, child) + '</w:divsChild>'
+        return f'<w:webSettings xmlns:w="{W}"><w:divs>{div(1, margin, nested)}{div(3, 0)}</w:divs></w:webSettings>'
+
+    def webexample(margin, child, mode, suffix='', right=0):
+        pr = '<w:spacing w:line="420" w:lineRule="atLeast"/>'
+        indent = {
+            'plain': '',
+            'left': '<w:ind w:left="240"/>',
+            'hang': '<w:ind w:hanging="240"/>',
+            'first': '<w:ind w:firstLine="240"/>',
+            'right': '',
+            'tab': '',
+            'table': '',
+        }[mode]
+        align = '<w:jc w:val="right"/>' if mode == 'right' else ''
+        fmt = (
+            '<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hint="eastAsia"/>'
+            '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>'
+        )
+        body = ''
+        for key in (1, 2, 3, None):
+            div_id = f'<w:divId w:val="{key}"/>' if key else ''
+            text = (
+                ('春夏秋冬山川海空田畑' * 4 + '星南北東西') if mode != 'table' else '春夏秋冬山川'
+            )
+            content = (
+                run(text, fmt)
+                if mode != 'tab'
+                else run('春', fmt) + '<w:r><w:tab/></w:r>' + run('秋冬', fmt)
+            )
+            body += para(content, pr + indent + align + div_id + '<w:rPr>' + fmt + '</w:rPr>')
+        if mode == 'table':
+            body = (
+                '<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                '<w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7200" '
+                'w:type="dxa"/></w:tcPr>' + body + '</w:tc></w:tr></w:tbl><w:p/>'
+            )
+        p = package(body)
+        name = 'webSettings' + suffix
+        p['[Content_Types].xml'] = p['[Content_Types].xml'].replace(
+            '</Types>',
+            f'<Override PartName="/word/{name}.xml" ContentType="{CONTENT}webSettings+xml"/></Types>',
+        )
+        p['word/_rels/document.xml.rels'] = p['word/_rels/document.xml.rels'].replace(
+            '</Relationships>',
+            f'<Relationship Id="rIdWeb" Type="{REL}webSettings" Target="{name}.xml"/></Relationships>',
+        )
+        p[f'word/{name}.xml'] = websettings(margin, child, right)
+        return p
+
+    for a, b, mode in [
+        (240, 480, 'plain'),
+        (240, 480, 'left'),
+        (0, 960, 'hang'),
+        (480, 0, 'hang'),
+        (360, 240, 'first'),
+        (0, 480, 'tab'),
+        (240, 240, 'right'),
+        (0, 480, 'table'),
+        (0, 0, 'plain'),
+    ]:
+        yield f'{mode}-{a}-{b}', webexample(a, b, mode)
+    for mode in ('plain', 'right'):
+        yield f'{mode}-right', webexample(0, 0, mode, right=960)
+    yield 'linked', webexample(480, 480, 'plain', 'Test')
+
+
+def aligned_edge_cases():
+    """Exercise exact-fit, centered and right-aligned CJK lines."""
+
+    for key, f in [('ms', 'ＭＳ 明朝'), ('gothic', 'ＭＳ ゴシック')]:
+        for sz in (19, 20, 21, 22):
+            fmt = (
+                f'<w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:eastAsia="{f}" w:hint="eastAsia"/>'
+                f'<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>'
+            )
+            page = section(
+                size='<w:pgSz w:w="15000" w:h="31000"/>',
+                margins='<w:pgMar w:top="720" w:bottom="720" w:left="1440" w:right="1440"/>',
+            )
+            for n in [20, 40]:
+                body = ''
+                for delta in (-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 20):
+                    for align in ('left', 'center', 'right'):
+                        for more in (0, 5):
+                            text = ('春夏秋冬山川海空田畑' * 5)[: n + more]
+                            pr = (
+                                '<w:widowControl w:val="0"/><w:spacing w:line="300" w:lineRule="exact"/>'
+                                f'<w:ind w:right="{12120 - n * sz * 10 - delta}"/><w:jc w:val="{align}"/><w:rPr>{fmt}</w:rPr>'
+                            )
+                            body += para(run(text, fmt), pr)
+                yield f'{key}-{sz}-{n}', package(body, page)
+
+
+def sheet_orientation_cases():
+    """Vary the logical page, physical sheet and even-page margins independently."""
+
+    for mode, settings in [
+        ('two', '<w:printTwoOnOne/>'),
+        ('off', '<w:printTwoOnOne w:val="0"/>'),
+        ('mirror', '<w:mirrorMargins/>'),
+        ('both', '<w:mirrorMargins/><w:printTwoOnOne/>'),
+        ('book', '<w:bookFoldPrinting/>'),
+    ]:
+        for kind, w, h in [('tall', 11907, 16839), ('wide', 15840, 12240)]:
+            for orientation in ('landscape', 'portrait'):
+                size = f'<w:pgSz w:w="{w}" w:h="{h}" w:orient="{orientation}"/>'
+                margins = '<w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="720" w:header="720" w:footer="720" w:gutter="0"/>'
+                line = '<w:spacing w:line="400" w:lineRule="exact"/>'
+                body = ''
+                for pg in range(4):
+                    new_page = '<w:pageBreakBefore/>' if pg else ''
+                    body += para(f'Left {pg + 1}', new_page + line)
+                    body += para('Center', line + '<w:jc w:val="center"/>')
+                    body += para('Right', line + '<w:jc w:val="right"/>')
+                yield (
+                    f'{mode}-{kind}-{orientation}',
+                    package(body, section(size=size, margins=margins), settings=settings),
+                )
+
+
+def hidden_row_cases():
+    """Keep visible rows and following paragraphs aligned when a table row is hidden."""
+
+    def doc(site, hidden, grid=0, kind='auto', count=1):
+        page = section('<w:docGrid w:type="lines" w:linePitch="360"/>' if grid else '')
+        settings = '<w:defaultTabStop w:val="720"/><w:compat><w:useFELayout/><w:adjustLineHeightInTable/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>'
+
+        def row(text='', hide=False, table_header=False):
+            mark = '<w:hideMark/>' if hide else ''
+            height = (
+                ('<w:trHeight w:val="120" w:hRule="' + kind + '"/>')
+                if not text and kind != 'auto'
+                else ''
+            )
+            cell = para(text) if text else '<w:p/>'
+            if table_header:
+                height += '<w:tblHeader/>'
+            return f'<w:tr><w:trPr>{height}</w:trPr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/>{mark}</w:tcPr>{cell}</w:tc></w:tr>'
+
+        lead = {
+            'start': '',
+            'prior': para('Before'),
+            'empty': '<w:p/>',
+            'inner': '',
+            'end': '',
+            'break': '<w:p><w:r><w:br w:type="page"/></w:r></w:p>',
+            'header': '',
+        }[site]
+        tbl = (
+            '<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+            '<w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid>'
+        )
+        tbl += row('Upper') if site in ('end', 'inner') else ''
+        tbl += row('', hidden, site == 'header') * count
+        if site != 'end':
+            tbl += row('Lower')
+        return package(lead + tbl + '</w:tbl>' + para('After'), page, settings=settings)
+
+    for g in (0, 1):
+        for site in ('start', 'prior', 'empty', 'inner', 'end', 'break', 'header'):
+            for hide in (0, 1):
+                yield f'{site}-{g}-{hide}', doc(site, hide, g)
+    for site in ('start', 'prior', 'inner'):
+        yield f'double-{site}', doc(site, True, count=2)
+        for mode in ('atLeast', 'exact'):
+            yield f'{mode}-{site}', doc(site, True, kind=mode)
+
+
+def blank_table_marker_cases():
+    """Check leading text, the table end marker and the grid pitch together."""
+
+    def doc(
+        h=24,
+        lead='\xa0',
+        mid='\xa0\xa0',
+        hide=True,
+        grid=True,
+        row=True,
+        tab=True,
+        face='ＭＳ Ｐゴシック',
+        c=True,
+    ):
+        def pr(a, e, s):
+            return (
+                f'<w:rFonts w:ascii="{a}" w:hAnsi="{a}" w:eastAsia="{e}" w:cs="{a}"/>'
+                f'<w:kern w:val="0"/><w:sz w:val="{s}"/><w:szCs w:val="{s}"/>'
+            )
+
+        t = 'Times New Roman'
+
+        def p(text='', size=20, leadfont=None, east=face, align='left', extra=''):
+            r = pr(leadfont or t, east, size)
+            return (
+                '<w:p>'
+                + f'<w:pPr><w:widowControl/><w:jc w:val="{align}"/><w:rPr>{r}</w:rPr></w:pPr>'
+                + (run(text, r + extra) if text else '')
+                + '</w:p>'
+            )
+
+        def r1():
+            return [p('', h, face), p('', 20, t, t), p('', 20, t, t)]
+
+        def r2():
+            return [
+                p('ABCDEF'),
+                p(mid),
+                p('Text', align='right', extra='<w:b/><w:u w:val="single"/>'),
+            ]
+
+        def tr(items, first=False):
+            result = '<w:tr><w:trPr><w:jc w:val="center"/></w:trPr>'
+            for i, cell in enumerate(items):
+                width = [2550, 100, 2350][i] if first else 0
+                kind = 'pct' if first else 'auto'
+                valign = 'center' if first and i != 1 else 'bottom'
+                result += (
+                    f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="{kind}"/><w:vAlign w:val="{valign}"/>'
+                    + ('<w:hideMark/>' if hide else '')
+                    + '</w:tcPr>'
+                    + cell
+                    + '</w:tc>'
+                )
+            return result + '</w:tr>'
+
+        body = p(lead, h, face) if lead is not None else ''
+        if tab:
+            body += (
+                '<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:jc w:val="center"/>'
+                '<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>'
+                '<w:tblGrid><w:gridCol w:w="4337"/><w:gridCol w:w="170"/><w:gridCol w:w="3997"/></w:tblGrid>'
+                + (tr(r1(), True) if row else '')
+                + tr(r2(), not row)
+                + '</w:tbl>'
+            )
+        else:
+            body += p('ABCDEF')
+        body += p('Text') + p('Test')
+        sect = section(
+            '<w:docGrid w:type="lines" w:linePitch="360"/>' if grid else '',
+            size='<w:pgSz w:w="11906" w:h="16838"/>',
+            margins='<w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701" w:header="851" w:footer="992" w:gutter="0"/>',
+        )
+        settings = (
+            '<w:defaultTabStop w:val="840"/><w:characterSpacingControl w:val="compressPunctuation"/>'
+            '<w:compat><w:spaceForUL/><w:balanceSingleByteDoubleByteWidth/><w:doNotLeaveBackslashAlone/><w:ulTrailSpace/>'
+            '<w:doNotExpandShiftReturn/>'
+            + ('<w:adjustLineHeightInTable/>' if c else '')
+            + '<w:useFELayout/>'
+            '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+            '<w:compatSetting w:name="enableOpenTypeFeatures" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>'
+        )
+        rs = package(body, sect, settings=settings)
+        st = rs['word/styles.xml']
+        rs['word/styles.xml'] = (
+            st[: st.index('<w:rFonts')]
+            + pr(t, face, 21)
+            + '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>'
+            + st[st.index('</w:rPr>') :]
+        )
+        return rs
+
+    for t in (0, 1):
+        for g in (0, 1):
+            for name, txt in [
+                ('space', ' '),
+                ('none', None),
+                ('empty', ''),
+                ('nbsp', '\xa0'),
+                ('ascii', 'Z'),
+                ('kanji', '山'),
+            ]:
+                yield f'a{t}-g{g}-{name}', doc(lead=txt, grid=g, tab=t)
+    for setting in ('row', 'c', 'hide'):
+        yield setting, doc(**{setting: False})
+    for h in (20, 21, 22, 23, 25, 26, 28, 30):
+        yield f'h{h}', doc(h=h)
+    for name, txt in [('space', ' '), ('empty', ''), ('nbsp', '\xa0'), ('ascii', 'Z')]:
+        yield f'mid-{name}', doc(mid=txt)
+
+
+def japanese_symbol_spacing_cases():
+    """Measure Latin text beside iteration marks, square units and Roman numerals."""
+    codes = list(map(ord, '々〆〇゛゜ゝゞー・ヽヾㇰ㋐㋾㎡㌢Ⅲⅲ、火'))
+
+    def doc(face, mode, balance, auto, symfont):
+        def form(a, e):
+            return (
+                f'<w:rFonts w:ascii="{a}" w:hAnsi="{a}" w:eastAsia="{e}" w:hint="eastAsia"/><w:sz w:val="20"/><w:szCs w:val="20"/>'
+                '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>'
+            )
+
+        r = form(face, face)
+        r2 = form(symfont, symfont)
+        pr = (
+            '<w:widowControl w:val="0"/>'
+            + f'<w:autoSpaceDE w:val="{auto}"/><w:autoSpaceDN w:val="{auto}"/><w:adjustRightInd w:val="0"/>'
+            '<w:snapToGrid w:val="0"/><w:spacing w:line="240" w:lineRule="exact"/><w:jc w:val="left"/>'
+            f'<w:rPr>{r}</w:rPr>'
+        )
+        s = (
+            '<w:defaultTabStop w:val="720"/><w:characterSpacingControl w:val="doNotCompress"/>'
+            f'<w:compat><w:balanceSingleByteDoubleByteWidth w:val="{balance}"/><w:useFELayout/>'
+            f'<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>'
+        )
+        page = section(
+            size='<w:pgSz w:w="11906" w:h="31680"/>',
+            margins='<w:pgMar w:left="720" w:top="720" w:bottom="720" w:right="720"/>',
+        )
+        body = ''
+        for ch in map(chr, codes):
+            for pair in ['人2', '人A', '2火', 'A火']:
+                body += para(run(pair[0] + ch + pair[1], r), pr)
+                body += para(run(pair[0], r) + run(ch, r2) + run(pair[1], r), pr)
+        return package(body, page, settings=s)
+
+    for key, face, symfont in [
+        ('ms', 'ＭＳ 明朝', 'ＭＳ 明朝'),
+        ('ui', 'Meiryo UI', 'Meiryo UI'),
+        ('go', 'ＭＳ ゴシック', 'ＭＳ ゴシック'),
+    ]:
+        for mode, b in [(15, 0), (15, 1), (14, 1)]:
+            for auto in (0, 1):
+                yield f'{key}-{mode}-{b}-{auto}', doc(face, mode, b, auto, symfont)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5346,6 +5682,12 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-japanese-symbol': ('print-japanese-symbol-', japanese_symbol_spacing_cases),
+    'feature-print-table-mark': ('print-table-mark-', blank_table_marker_cases),
+    'feature-print-hidden-row': ('print-hidden-row-', hidden_row_cases),
+    'feature-print-sheet-orientation': ('print-sheet-orientation-', sheet_orientation_cases),
+    'feature-print-aligned-edge': ('print-aligned-edge-', aligned_edge_cases),
+    'feature-print-web-margin': ('print-web-margin-', web_margin_cases),
     'feature-print-break-bookmark': ('print-break-bookmark-', bookmark_target_cases),
     'feature-print-form-size': ('print-form-size-', square_print_cases),
     'feature-print-table-section': ('print-table-section-', table_title_story_cases),
