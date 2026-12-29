@@ -6046,6 +6046,12 @@ struct PhysicalPageOrigin {
     height: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BookmarkBreaks {
+    count: usize,
+    previous_page: Option<usize>,
+}
+
 /// High-level renderer that projects parsed DOCX documents into a 2D canvas.
 ///
 /// The type maintains layout state such as page size, margins, and the current
@@ -6673,7 +6679,7 @@ where
     /// `Document::bookmarks`.
     bookmark_paragraphs: HashMap<String, usize>,
     /// Page breaks before the bookmark in its own paragraph, when any.
-    bookmark_page_breaks: HashMap<String, usize>,
+    bookmark_page_breaks: HashMap<String, BookmarkBreaks>,
     /// A fresh print recording has no paragraph cache for forward references.
     /// Keep its labels separate from the editable runs and their saved results.
     print_bookmark_labels: HashMap<String, String>,
@@ -21457,6 +21463,9 @@ where
             snapshot_authoritative_pagination.then(|| self.mid_page_section_starts.clone());
         let authoritative_parity_filler_pages =
             snapshot_authoritative_pagination.then(|| self.parity_filler_pages.clone());
+        if !self.bookmark_page_breaks.is_empty() {
+            self.remember_break_bookmark_pages();
+        }
         let previous_page_origins = self.page_origins.clone();
         // One buffer across passes: a seek restores the skipped pages from it.
         let mut previous_page_sections = std::mem::take(&mut self.page_sections_before_pass);
@@ -59788,7 +59797,19 @@ where
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
-            self.bookmark_page_breaks = document.bookmark_page_breaks();
+            self.bookmark_page_breaks = document
+                .bookmark_page_breaks()
+                .into_iter()
+                .map(|(name, count)| {
+                    (
+                        name,
+                        BookmarkBreaks {
+                            count,
+                            previous_page: None,
+                        },
+                    )
+                })
+                .collect();
         }
     }
 
@@ -59797,30 +59818,50 @@ where
     /// after the break and its page already includes that advance. A break
     /// which has its own recorded line still counts, as does an interior one.
     fn cached_bookmark_page(&self, name: &str, paragraph: usize) -> Option<usize> {
-        let start = self.cached_paragraph_start_page(paragraph)?;
-        let Some(&breaks) = self.bookmark_page_breaks.get(name) else {
-            return Some(start);
+        let Some(target) = self.bookmark_page_breaks.get(name) else {
+            return self.cached_paragraph_start_page(paragraph);
         };
-        let consumed = self
-            .selection
-            .paragraphs()
-            .get(paragraph)
-            .and_then(|layout| {
-                let first = layout.lines.first()?;
-                let (offset, _) = first.logical_source_range()?;
-                if offset == 0 || self.page_for_y(first.absolute_top) + 1 != start {
-                    return None;
-                }
-                let prefix = layout.text.as_bytes().get(..offset)?;
-                Some(
-                    prefix
-                        .iter()
-                        .take_while(|&&b| b == PAGE_BREAK_CHAR as u8)
-                        .count(),
-                )
+        self.placed_bookmark_page(paragraph, target.count)
+            .or(target.previous_page)
+            .or_else(|| {
+                self.cached_paragraph_start_page(paragraph)?
+                    .checked_add(target.count)
             })
-            .unwrap_or(0);
+    }
+
+    fn placed_bookmark_page(&self, paragraph: usize, breaks: usize) -> Option<usize> {
+        let layout = self.selection.paragraphs().get(paragraph)?;
+        let first = layout.lines.first()?;
+        let start = self.cached_paragraph_start_page(paragraph)?;
+        if self.page_for_y(first.absolute_top) + 1 != start {
+            return None;
+        }
+        let consumed = first
+            .logical_source_range()
+            .and_then(|(offset, _)| layout.text.as_bytes().get(..offset))
+            .map_or(0, |prefix| {
+                prefix
+                    .iter()
+                    .take_while(|&&b| b == PAGE_BREAK_CHAR as u8)
+                    .count()
+            });
         start.checked_add(breaks.saturating_sub(consumed))
+    }
+
+    // A forward PAGEREF can be laid out after the selection registrations
+    // have been cleared, before the target has been visited again. The
+    // paragraph cache only records where the previous paragraph ended.
+    // Retain the page of the first placed line and the effect of any
+    // breaks before the bookmark. Current placements always take priority.
+    fn remember_break_bookmark_pages(&mut self) {
+        let mut targets = std::mem::take(&mut self.bookmark_page_breaks);
+        for (name, target) in &mut targets {
+            target.previous_page = self
+                .bookmark_paragraphs
+                .get(name)
+                .and_then(|&paragraph| self.placed_bookmark_page(paragraph, target.count));
+        }
+        self.bookmark_page_breaks = targets;
     }
 
     /// Capture displayed page labels after pagination. A change of section
@@ -78496,10 +78537,21 @@ mod tests {
             renderer.selection.ensure_paragraph(0);
             renderer.selection.append_paragraph_text(0, &text);
             renderer.selection.record_line(0, line);
-            renderer
-                .bookmark_page_breaks
-                .insert("target".to_string(), count);
-            renderer.cached_bookmark_page("target", 0)
+            renderer.bookmark_page_breaks.insert(
+                "target".to_string(),
+                BookmarkBreaks {
+                    count,
+                    previous_page: None,
+                },
+            );
+            renderer.bookmark_paragraphs.insert("target".to_string(), 0);
+            let page = renderer.cached_bookmark_page("target", 0);
+            renderer.remember_break_bookmark_pages();
+            renderer.selection.begin_render_incremental(None);
+            assert_eq!(renderer.cached_bookmark_page("target", 0), page);
+            renderer.set_bookmark_paragraphs(HashMap::new());
+            assert!(renderer.bookmark_page_breaks.is_empty());
+            page
         };
         assert_eq!(reference(0, 1), Some(2));
         assert_eq!(reference(1, 1), Some(1));

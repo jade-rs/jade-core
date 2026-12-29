@@ -16908,7 +16908,25 @@ fn windows_squeeze_admits(
     } else {
         0.0
     };
-    let shrink = budget.shrink() + word_capacity;
+    // In the alternative kinsoku table an end bracket may give up
+    // only its trailing blank. Word 6 wrapping reserves that blank too.
+    // The mark still paints at its ordinary position once admitted.
+    let alt_bracket = candidate.hangs
+        && budget.whole_hang > 0.0
+        && style.east_asian_rules.alternative_kinsoku
+        && is_before_word_2013_layout(style)
+        && !is_hanging_comma_or_full_stop(candidate.text);
+    let reserve = if alt_bracket {
+        budget.whole_hang
+            + if style.east_asian_rules.wraps_like_word_6 {
+                budget.final_blank
+            } else {
+                0.0
+            }
+    } else {
+        0.0
+    };
+    let shrink = budget.shrink() - reserve + word_capacity;
     let within_capacity =
         if style.tracks_full_width_twice() && (overflow - shrink).abs() <= WRAP_FIT_TOLERANCE_PX {
             crate::windows_print::units(overflow) <= crate::windows_print::units(shrink)
@@ -16937,15 +16955,29 @@ fn windows_squeeze_admits(
             };
             return within_capacity && overflow <= limit + WRAP_FIT_TOLERANCE_PX;
         }
-        // Pre-2013 layout compares the overflow and slack at the last
-        // legal break before hanging the final punctuation. A line
-        // already narrowed by up to half a cell can still end in a
-        // hanging stop. Count its full cell only in the capacity test.
-        let hang = budget.final_blank + budget.whole_hang;
+        // Pre-2013 layout compares the space either side of the base
+        // character at the last legal break. The accompanying opening and
+        // closing marks must fit within the compression budget, but do
+        // not add to the base character's cost. This also applies to two
+        // adjacent opening marks and to a full stop followed by a bracket.
+        let mut bound = if candidate.hangs {
+            budget.final_blank + budget.whole_hang
+        } else {
+            0.0
+        };
+        if break_before_forbidden {
+            for cluster in &clusters[characters..] {
+                if cluster.forbid_line_end && punctuation_blank_before(&cluster.text)
+                    || cluster.forbid_line_start
+                        && cluster.can_hang_line_end
+                        && punctuation_blank_after(&cluster.text)
+                {
+                    bound += cluster.width;
+                }
+            }
+        }
         return within_capacity
-            && (after_space
-                || overflow
-                    <= slack + (if candidate.hangs { hang } else { 0.0 }) + WRAP_FIT_TOLERANCE_PX);
+            && (after_space || overflow <= slack + bound + WRAP_FIT_TOLERANCE_PX);
     }
     // Two half-width digits in a fixed face occupy one cell. Counting
     // them as two full cells makes the preceding break look too cheap.
@@ -41244,6 +41276,41 @@ mod tests {
             style.east_asian_rules.use_east_asian_layout = true;
         });
         assert_eq!(line_texts(&lines)[0], "あああ）。");
+    }
+
+    #[test]
+    fn legacy_windows_weighs_the_base_between_bound_brackets() {
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(14);
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let prefix = "山、川冬春".repeat(3);
+        let text = format!("{prefix}（春北西");
+        assert_eq!(first_line(&text, &style, 155.1), format!("{prefix}（春"));
+        assert_eq!(first_line(&text, &style, 154.9), prefix);
+        style.east_asian_rules.alternative_kinsoku = true;
+        let text = "春夏、秋冬、山）北西";
+        let lines = wrap_text_into_lines(
+            &TestContext::new(10.0),
+            text,
+            &[make_run(text)],
+            0.0,
+            &style,
+            0,
+            150.0,
+        )
+        .expect("wrap");
+        let line = &lines[0].clusters;
+        let fits = |style: &ParagraphStyle| {
+            let mut end = WindowsSqueezeMark::of(&line[7], true);
+            end.hangs = true;
+            windows_squeeze_admits(&line[..7], end, 14.5, -4.5, true, style)
+        };
+        assert!(fits(&style));
+        style.east_asian_rules.wraps_like_word_6 = true;
+        assert!(!fits(&style));
     }
 
     #[test]

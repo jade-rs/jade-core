@@ -11019,6 +11019,17 @@ where
             let applied = self.resolve_applied_run_style_uncached(run_props);
             let mut style = self.cmd_text_style(run_props, &applied);
             style.fill_color = Rc::from(resolved.as_ref());
+            if applied.enable_pair_kerning && applied.letter_spacing_px == 0.0 {
+                if let Some(dpi) = context.text_output_dpi() {
+                    crate::draw_command::executor::windows_pdf_text::prepare_latin_composition(
+                        &mut style,
+                        text,
+                        applied.families.latin_hansi_stack(),
+                        run_props.and_then(|p| p.language.as_deref()),
+                        dpi,
+                    );
+                }
+            }
             (windows_control_text
                 || crate::draw_command::executor::windows_pdf_text::eligible(context, text, &style))
             .then_some(style)
