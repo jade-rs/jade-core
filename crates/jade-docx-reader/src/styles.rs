@@ -4644,14 +4644,14 @@ mod tests {
             &mut indent,
             &Indent {
                 first_line_chars: Some(0),
-                hanging: Some(360),
+                hanging: Some(18.0),
                 ..Indent::default()
             },
         );
         assert_eq!(indent.left_chars, Some(100));
         assert_eq!(indent.hanging_chars, None);
         assert_eq!(indent.first_line_chars, Some(0));
-        assert_eq!(indent.hanging, Some(360));
+        assert_eq!(indent.hanging, Some(18.0));
         merge_indent_override(
             &mut indent,
             &Indent {
@@ -4661,7 +4661,7 @@ mod tests {
         );
         assert_eq!(indent.first_line_chars, None);
         assert_eq!(indent.hanging_chars, Some(80));
-        assert_eq!(indent.hanging, Some(360));
+        assert_eq!(indent.hanging, Some(18.0));
     }
 
     #[test]

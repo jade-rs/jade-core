@@ -2385,7 +2385,10 @@ fn uses_requested_ascii_width(context: &GraphemeAdvanceContext<'_>) -> bool {
                 })))
 }
 
-#[inline]
+// The wrap loop constructs the advance context for this single
+// production call. Let the unspaced path consume its fields in place
+// instead of copying the whole context across the call boundary.
+#[inline(always)]
 fn compute_resolved_grapheme_advance(
     context: GraphemeAdvanceContext<'_>,
     style: &ResolvedRunStyle,
@@ -11716,9 +11719,18 @@ pub fn apply_paragraph_indent_with_char_unit(
         *x += left_px;
         applied_left_indent += left_px;
     }
-    if let Some(first_line_pt) =
-        resolve_indent_first_line_pt(indent, char_unit.first_line_pt, !has_numbering)
-    {
+    // On Windows an inherited nonzero firstLineChars survives a
+    // paragraph's twip hanging indent. A hangingChars value still has
+    // priority, and zero character counts fall back to the twip values.
+    let prefer_first_chars = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && indent.first_line_chars.is_some_and(|chars| chars != 0)
+        && indent.hanging_chars.unwrap_or(0) == 0;
+    if let Some(first_line_pt) = resolve_indent_first_line_pt(
+        indent,
+        char_unit.first_line_pt,
+        !has_numbering && !prefer_first_chars,
+    ) {
         paragraph_style.first_line_indent = points_to_px(first_line_pt as f32);
         if first_line_pt < 0.0 && left_indent_is_character_unit(indent, bidi) {
             // The first line stays at the character indent; the rest hang.
@@ -16829,7 +16841,31 @@ fn windows_squeeze_admits(
     // Pushed out, the candidate would leave the trailing spaces hanging and
     // the line ending at its last character.
     let mut slack = slack + trailing_whitespace_width(clusters);
-    if break_before_forbidden {
+    // The competing line breaks before the word. In particular, when
+    // considering the second digit the alternative is not a line ending
+    // in the first digit. Count expansion gaps only on that shorter line.
+    let word = !break_before_forbidden
+        && trailing_whitespace == 0
+        && !style.windows_character_wrap()
+        && (candidate.text.len() == 1 && candidate.text.as_bytes()[0].is_ascii_alphanumeric()
+            || matches!(candidate.text, "●" | "="));
+    let mut preceding = 0.0;
+    if word {
+        while characters > 0 {
+            let previous = &clusters[characters - 1];
+            let same_word = if matches!(candidate.text, "●" | "=") {
+                previous.text == candidate.text
+            } else {
+                previous.text.len() == 1 && previous.text.as_bytes()[0].is_ascii_alphanumeric()
+            };
+            if !same_word {
+                break;
+            }
+            characters -= 1;
+            preceding += previous.width;
+        }
+        slack += preceding;
+    } else if break_before_forbidden {
         // The earlier line ends at the last break kinsoku permits.
         loop {
             if characters == 0 {
@@ -16853,7 +16889,10 @@ fn windows_squeeze_admits(
         && is_before_word_2013_layout(style)
         && !break_before_forbidden
         && candidate.script == ScriptCategory::EastAsia;
-    if characters == 0 || (slack <= 0.0 && !(after_space && slack >= -WRAP_FIT_TOLERANCE_PX)) {
+    let legacy_word = word && is_before_word_2013_layout(style);
+    if characters == 0
+        || (slack <= 0.0 && !((after_space || legacy_word) && slack >= -WRAP_FIT_TOLERANCE_PX))
+    {
         return false;
     }
     let hanging = style.allows_hanging_punctuation_at(LineBreakKind::Soft);
@@ -16884,6 +16923,20 @@ fn windows_squeeze_admits(
         .compatibility_mode
         .is_some_and(|m| m < 15)
     {
+        // Before Word 2013 the first character can take up to half
+        // an em of the internal punctuation. A longer Latin token
+        // can take the advances before its last letter. Repeated solid
+        // circles retain the half-em allowance of the leading symbol.
+        if legacy_word && budget.inner > 0.0 && budget.east_asian_em > 0.0 {
+            let limit = if candidate.text == "●" {
+                preceding + 0.5 * budget.east_asian_em
+            } else if preceding > 0.0 {
+                preceding
+            } else {
+                0.5 * budget.east_asian_em
+            };
+            return within_capacity && overflow <= limit + WRAP_FIT_TOLERANCE_PX;
+        }
         // Pre-2013 layout compares the overflow and slack at the last
         // legal break before hanging the final punctuation. A line
         // already narrowed by up to half a cell can still end in a
@@ -17515,7 +17568,7 @@ fn windows_latin_connector(text: &str, start: usize, grapheme: &str) -> bool {
     // A sequence of stops or commas can be literal text in a title.
     // Word carries the whole sequence with the word before the spaces,
     // including across a font change. A dash is a break opportunity.
-    if matches!(grapheme, "." | ",")
+    if matches!(grapheme, "." | "," | "●" | "=")
         && (text[..start].ends_with(grapheme)
             || text[start..]
                 .strip_prefix(grapheme)
@@ -22823,6 +22876,31 @@ mod tests {
             Some(10.5),
             "numbered path skips hanging and honors firstLineChars"
         );
+    }
+
+    #[test]
+    fn windows_character_indent_precedes_twip_hanging() {
+        use crate::line_metrics::WordLayoutPlatform;
+        for (first, hanging, expected) in [
+            (100, None, 10.5),
+            (180, None, 18.9),
+            (0, None, -33.6),
+            (100, Some(80), -8.4),
+        ] {
+            let indent = Indent {
+                first_line_chars: Some(first),
+                hanging_chars: hanging,
+                hanging: Some(33.6),
+                ..Indent::default()
+            };
+            let mut style = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let mut x = 0.0;
+            apply_paragraph_indent(&mut x, &mut style, &indent, false);
+            assert_eq!(style.first_line_indent, points_to_px(expected));
+        }
     }
 
     #[test]
@@ -41166,6 +41244,47 @@ mod tests {
             style.east_asian_rules.use_east_asian_layout = true;
         });
         assert_eq!(line_texts(&lines)[0], "あああ）。");
+    }
+
+    #[test]
+    fn windows_weighs_the_break_before_a_number_when_squeezing_punctuation() {
+        let text = format!("{}{}12春", "山、川冬春".repeat(6), "夏".repeat(10));
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(15);
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let lines = wrap_text_into_lines(
+            &TestContext::new(10.0),
+            &text,
+            &[make_run(&text)],
+            0.0,
+            &style,
+            0,
+            500.0,
+        )
+        .expect("wrap");
+        let line = &lines[0].clusters;
+        let fits = |overflow: f64, style: &ParagraphStyle| {
+            windows_squeeze_admits(
+                &line[..41],
+                WindowsSqueezeMark::of(&line[41], false),
+                overflow,
+                line[41].width - overflow,
+                false,
+                style,
+            )
+        };
+        // Both digits have a 10px advance. At 13px of overflow,
+        // keeping just the first digit already exceeds the line width.
+        assert!(fits(13.0, &style));
+        assert!(!fits(19.0, &style));
+        style.east_asian_rules.compatibility_mode = Some(14);
+        assert!(!fits(13.0, &style));
+        assert!(fits(9.0, &style));
+        style.east_asian_rules.word_wrap = Some(false);
+        assert!(!fits(9.0, &style));
     }
 
     #[test]

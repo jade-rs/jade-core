@@ -2019,20 +2019,29 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     };
     let mut suffix_start = glyphs.len();
     let stride = source.bmp_stride;
-    if stride != 0 && text_start == 0 && glyphs.len() * stride == run_text.len() {
-        // Only the string is immutable. Check the font slot and both ends
-        // of every source range even when its UTF-8 stride is known.
-        for (index, (glyph, x_position)) in glyphs.iter().zip(x_positions.iter_mut()).enumerate() {
-            let end = text_end + stride;
-            if glyph.font_index != first_font_index
-                || glyph.text_start as usize != text_end
-                || glyph.text_end as usize != end
-            {
-                suffix_start = index;
-                break;
-            }
-            text_end = end;
+    if stride != 0
+        && fonts.len() == 1
+        && text_start == 0
+        && glyphs.len() * stride == run_text.len()
+        && u32::try_from(run_text.len()).is_ok()
+    {
+        // The text is immutable, but the ranges and font slots can
+        // change. Accumulate all differences while translating the
+        // positions, with no early branch per glyph. On a mismatch
+        // revalidate the full run below, including gaps and reordering.
+        let mut mismatch = 0u32;
+        let mut start = 0u32;
+        for (glyph, x_position) in glyphs.iter().zip(x_positions.iter_mut()) {
+            let end = start + stride as u32;
+            mismatch |=
+                (glyph.text_start ^ start) | (glyph.text_end ^ end) | u32::from(glyph.font_index);
             x_position.write(x + glyph.x_offset);
+            start = end;
+        }
+        if mismatch == 0 {
+            text_end = run_text.len();
+        } else {
+            suffix_start = 0;
         }
     } else {
         for (index, (glyph, x_position)) in glyphs.iter().zip(x_positions.iter_mut()).enumerate() {

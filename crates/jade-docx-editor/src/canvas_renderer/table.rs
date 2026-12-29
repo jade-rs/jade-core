@@ -4357,7 +4357,13 @@ where
                 (self.table_autofit_cache_enabled
                     && layout_config.paragraph_numbering.is_empty()
                     && table_autofit_cache_supported(table))
-                .then_some(self.table_autofit_cache.as_ref()),
+                .then_some(AutofitRequest {
+                    cache: self.table_autofit_cache.as_ref(),
+                    body: self
+                        .last_document
+                        .as_ref()
+                        .map(|document| (document, body_element_index)),
+                }),
                 &|field| self.resolve_run_field(field),
                 Some(&layout_config),
                 rtl_merged_percentage_grid,
@@ -12138,12 +12144,10 @@ where
         self.clear_current_page_for_render(next_page, Some(story_number))?;
         self.draw_content_crop_marks_for_page(next_page);
         self.current_page_number += 1;
-        // Otherwise the next section would take the table's pages for its own.
-        if jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-        {
-            self.record_page_section(self.current_page_number);
-        }
+        // Record every continuation page before choosing its stories. A
+        // later section must not inherit the tail of a multi-page table
+        // and lose its own first-page header or footer.
+        self.record_page_section(self.current_page_number);
         self.current_page_started_this_pass = true;
         self.deferred_cached_draw_page = self.current_page_number;
         self.deferred_cached_draw_commands.clear();
@@ -15812,7 +15816,7 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
     available_width: f64,
     default_padding_x: f64,
     line_height_for: &dyn Fn(&Paragraph) -> f64,
-    cache: Option<&RefCell<TableAutofitCache>>,
+    request: Option<AutofitRequest<'_>>,
     field_value_for: &dyn Fn(&RunField) -> Option<String>,
     config: Option<&LayoutConfig>,
     fit_merged_percentage_grid_to_words: bool,
@@ -15840,9 +15844,15 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
         }
         return Ok((table_width, NaturalParagraphLayoutCache::default()));
     }
-    let cache_signature = cache.and_then(|cache| {
-        cache.borrow_mut().prepare_style_context(config);
-        table_autofit_cache_signature(
+    let cache = request.map(|request| request.cache);
+    let cache_signature = request.and_then(|request| {
+        let source = {
+            let mut cache = request.cache.borrow_mut();
+            cache.prepare_style_context(config);
+            cache.source(table, request.body)?
+        };
+        table_autofit_cache_signature_from_source(
+            source,
             table,
             column_widths,
             available_width,
@@ -16484,9 +16494,37 @@ struct NaturalParagraphLayoutCache {
     fit_resolved_grid_on_glyph_advances: bool,
 }
 
+#[derive(Clone, Copy)]
+struct AutofitRequest<'a> {
+    cache: &'a RefCell<TableAutofitCache>,
+    body: Option<(&'a Rc<Document>, usize)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AutofitSource {
+    hash: u64,
+    bytes: Vec<u8>,
+}
+
+impl AutofitSource {
+    fn encode(table: &Table) -> Option<Rc<Self>> {
+        let mut bytes = Vec::with_capacity(4096);
+        ciborium::ser::into_writer(table, &mut bytes).ok()?;
+        // The document serializer skips the resolved table style.
+        std::io::Write::write_fmt(&mut bytes, format_args!("{:?}", table.resolved_style)).ok()?;
+        let mut hasher = FxHasher::default();
+        bytes.hash(&mut hasher);
+        Some(Rc::new(Self {
+            hash: hasher.finish(),
+            bytes,
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TableAutofitCacheSignature {
     hash: u64,
+    source: Rc<AutofitSource>,
     bytes: Vec<u8>,
 }
 
@@ -16531,6 +16569,10 @@ impl TableAutofitStyleContext {
 
 #[derive(Debug)]
 pub(super) struct TableAutofitCache {
+    // Only the immutable table serialization can be shared across
+    // paints. Re-evaluate geometry, styles and fields on every lookup.
+    document: std::rc::Weak<Document>,
+    sources: FxHashMap<usize, std::rc::Weak<AutofitSource>>,
     entries: FxHashMap<u64, TableAutofitCacheEntry>,
     lru: VecDeque<u64>,
     stats: TableAutofitCacheStats,
@@ -16543,6 +16585,8 @@ impl Default for TableAutofitCache {
             entries: FxHashMap::default(),
             lru: VecDeque::new(),
             style_context: TableAutofitStyleContext::default(),
+            document: std::rc::Weak::new(),
+            sources: FxHashMap::default(),
             stats: TableAutofitCacheStats {
                 capacity: TABLE_AUTOFIT_CACHE_CAPACITY,
                 ..TableAutofitCacheStats::default()
@@ -16552,6 +16596,40 @@ impl Default for TableAutofitCache {
 }
 
 impl TableAutofitCache {
+    pub(super) fn forget_document(&mut self) {
+        self.document = std::rc::Weak::new();
+        self.sources.clear();
+    }
+
+    fn source(
+        &mut self,
+        table: &Table,
+        body: Option<(&Rc<Document>, usize)>,
+    ) -> Option<Rc<AutofitSource>> {
+        let Some((document, index)) = body.filter(|(document, index)| {
+            matches!(document.body.as_ref().and_then(|body| body.elements.get(*index)),
+                Some(BodyElement::Table(source)) if std::ptr::eq(source.as_ref(), table))
+        }) else {
+            return AutofitSource::encode(table);
+        };
+        let identity = Rc::downgrade(document);
+        if !self.document.ptr_eq(&identity) {
+            self.sources.clear();
+            self.document = identity;
+        }
+        if let Some(source) = self.sources.get(&index).and_then(std::rc::Weak::upgrade) {
+            return Some(source);
+        }
+        let source = AutofitSource::encode(table)?;
+        if self.sources.len() >= TABLE_AUTOFIT_CACHE_CAPACITY {
+            self.sources.retain(|_, source| source.strong_count() != 0);
+        }
+        if self.sources.len() < TABLE_AUTOFIT_CACHE_CAPACITY {
+            self.sources.insert(index, Rc::downgrade(&source));
+        }
+        Some(source)
+    }
+
     fn prepare_style_context(&mut self, config: Option<&LayoutConfig>) {
         let context = config.map_or_else(TableAutofitStyleContext::default, |config| {
             TableAutofitStyleContext {
@@ -16569,13 +16647,18 @@ impl TableAutofitCache {
     }
 
     fn get(&mut self, signature: &TableAutofitCacheSignature) -> Option<AutofitContentWidths> {
-        let Some(entry) = self.entries.get(&signature.hash) else {
+        let Some(entry) = self.entries.get_mut(&signature.hash) else {
             self.stats.misses += 1;
             return None;
         };
         if entry.signature != *signature {
             self.stats.misses += 1;
             return None;
+        }
+        // A new document can have the identical table. Keep the
+        // source the current snapshot's weak slot points to.
+        if !Rc::ptr_eq(&entry.signature.source, &signature.source) {
+            entry.signature.source = Rc::clone(&signature.source);
         }
         let widths = entry.widths.clone();
         let saved = entry.paragraph_measure_count;
@@ -16614,6 +16697,7 @@ impl TableAutofitCache {
         self.lru.clear();
         self.stats.size = 0;
         self.style_context = TableAutofitStyleContext::default();
+        self.forget_document();
     }
 
     pub(super) fn stats(&self) -> TableAutofitCacheStats {
@@ -16621,6 +16705,7 @@ impl TableAutofitCache {
     }
 }
 
+#[cfg(test)]
 fn table_autofit_cache_signature(
     table: &Table,
     column_widths: &[f64],
@@ -16629,18 +16714,32 @@ fn table_autofit_cache_signature(
     line_height_for: &dyn Fn(&Paragraph) -> f64,
     field_value_for: &dyn Fn(&RunField) -> Option<String>,
 ) -> Option<TableAutofitCacheSignature> {
-    // A table's key runs to kilobytes: start there rather than growing from
-    // a small serializer buffer on every paint.
-    let mut bytes = Vec::with_capacity(4096);
+    table_autofit_cache_signature_from_source(
+        AutofitSource::encode(table)?,
+        table,
+        column_widths,
+        available_width,
+        default_padding_x,
+        line_height_for,
+        field_value_for,
+    )
+}
+
+fn table_autofit_cache_signature_from_source(
+    source: Rc<AutofitSource>,
+    table: &Table,
+    column_widths: &[f64],
+    available_width: f64,
+    default_padding_x: f64,
+    line_height_for: &dyn Fn(&Paragraph) -> f64,
+    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+) -> Option<TableAutofitCacheSignature> {
+    let mut bytes = Vec::with_capacity(128 + 8 * column_widths.len());
     // Cached gutter metrics are Windows-specific; switching policy must miss.
     bytes.push(u8::from(
         jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows,
     ));
-    ciborium::ser::into_writer(table, &mut bytes).ok()?;
-    // `resolved_style` is intentionally skipped by the document serializer but
-    // affects table and first-row typography, so retain it in the cache key.
-    std::io::Write::write_fmt(&mut bytes, format_args!("{:?}", table.resolved_style)).ok()?;
     bytes.extend_from_slice(&available_width.to_bits().to_le_bytes());
     bytes.extend_from_slice(&default_padding_x.to_bits().to_le_bytes());
     for width in column_widths {
@@ -16685,9 +16784,11 @@ fn table_autofit_cache_signature(
         }
     }
     let mut hasher = FxHasher::default();
+    source.hash.hash(&mut hasher);
     bytes.hash(&mut hasher);
     Some(TableAutofitCacheSignature {
         hash: hasher.finish(),
+        source,
         bytes,
     })
 }
@@ -27926,7 +28027,10 @@ mod tests {
                 240.0,
                 0.0,
                 &|_| 16.0,
-                Some(&cache),
+                Some(AutofitRequest {
+                    cache: &cache,
+                    body: None,
+                }),
                 &|field| renderer.resolve_run_field(field),
                 None,
                 false,
@@ -27973,7 +28077,10 @@ mod tests {
             240.0,
             0.0,
             &|_| 16.0,
-            Some(&RefCell::new(TableAutofitCache::default())),
+            Some(AutofitRequest {
+                cache: &RefCell::new(TableAutofitCache::default()),
+                body: None,
+            }),
             &|_| panic!("ordinary cell must retain the plain text path"),
             None,
             false,
@@ -29433,6 +29540,59 @@ mod tests {
     }
 
     #[test]
+    fn table_signature_reuses_only_the_same_immutable_body_table() {
+        let mut cache = TableAutofitCache::default();
+        let mut document = Rc::new(Document {
+            body: Some(crate::document::Body {
+                elements: vec![BodyElement::from_table(Table::default())],
+            }),
+            ..Default::default()
+        });
+        fn first(document: &Document) -> &Table {
+            let BodyElement::Table(table) = &document.body.as_ref().unwrap().elements[0] else {
+                panic!("expected a table")
+            };
+            table
+        }
+        let a = cache
+            .source(first(&document), Some((&document, 0)))
+            .unwrap();
+        let b = cache
+            .source(first(&document), Some((&document, 0)))
+            .unwrap();
+        assert!(Rc::ptr_eq(&a, &b));
+        let copy = first(&document).clone();
+        let c = cache.source(&copy, Some((&document, 0))).unwrap();
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert_eq!(a, c);
+        let key = |width| {
+            table_autofit_cache_signature_from_source(
+                Rc::clone(&a),
+                first(&document),
+                &[width],
+                240.0,
+                8.0,
+                &|_| 16.0,
+                &|_| None,
+            )
+            .unwrap()
+        };
+        assert_ne!(key(240.0), key(200.0));
+        let BodyElement::Table(table) =
+            &mut Rc::make_mut(&mut document).body.as_mut().unwrap().elements[0]
+        else {
+            panic!("expected a table")
+        };
+        table.rows.push(TableRow::default());
+        let edited = cache
+            .source(first(&document), Some((&document, 0)))
+            .unwrap();
+        assert_ne!(a, edited);
+        cache.forget_document();
+        assert_eq!(Rc::weak_count(&document), 0);
+    }
+
+    #[test]
     fn table_autofit_cache_hits_unchanged_content_and_misses_table_edits() {
         let paragraph_with = |text: &str| Paragraph {
             runs: vec![Run {
@@ -29561,7 +29721,10 @@ mod tests {
             240.0,
             8.0,
             &|_| 16.0,
-            Some(&cache),
+            Some(AutofitRequest {
+                cache: &cache,
+                body: None,
+            }),
             &|_| None,
             None,
             false,
@@ -29579,7 +29742,10 @@ mod tests {
             240.0,
             8.0,
             &|_| 16.0,
-            Some(&cache),
+            Some(AutofitRequest {
+                cache: &cache,
+                body: None,
+            }),
             &|_| None,
             None,
             false,

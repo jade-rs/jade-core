@@ -123,6 +123,7 @@ struct StyleState {
     requested_weight: i32,
     requested_italic: bool,
     font_descriptor: Rc<str>,
+    cambria_regular: bool,
     /// Canvas's shadow, which Word's shadow, emboss and imprint character
     /// effects are drawn with. Transparent means no shadow, as on a canvas.
     shadow_color: Color4f,
@@ -196,6 +197,7 @@ impl Default for StyleState {
             requested_weight: 400,
             requested_italic: false,
             font_descriptor: Rc::from("16px sans-serif"),
+            cambria_regular: false,
             shadow_color: Color4f::new(0.0, 0.0, 0.0, 0.0),
             shadow_blur: 0.0,
             shadow_offset: (0.0, 0.0),
@@ -246,7 +248,12 @@ fn wingdings_pdf_text(text: &str, font: &Font) -> Option<&'static str> {
 // Windows Word exports one Unicode spelling per physical glyph.
 // Keep the map scoped to one PDF, even when two documents use the
 // same typeface. Glyph IDs, advances and the source text stay intact.
-type PdfGlyphs = Rc<RefCell<HashMap<(u32, u16), &'static str>>>;
+#[derive(Default)]
+struct PdfSpellings {
+    alternates: HashMap<(u32, u16), &'static str>,
+    latin: HashMap<(u32, u16), char>,
+}
+type PdfGlyphs = Rc<RefCell<PdfSpellings>>;
 
 enum PdfInkClip {
     Outside,
@@ -1246,7 +1253,16 @@ impl SkiaPainter {
         };
         let map = self.shared.pdf_glyphs.get_or_init(Default::default);
         let key = (font.typeface().unique_id(), glyph);
-        Some(*map.borrow_mut().entry(key).or_insert(source))
+        Some(*map.borrow_mut().alternates.entry(key).or_insert(source))
+    }
+
+    // In the Windows PDF a decomposed accent and its unaccented
+    // counterpart use the same base glyph. Its first Unicode value
+    // follows it across runs, point sizes and pages.
+    fn pdf_latin_spelling(&self, font: &Font, glyph: u16, source: char) -> char {
+        let key = (font.typeface().unique_id(), glyph);
+        let map = self.shared.pdf_glyphs.get_or_init(Default::default);
+        *map.borrow_mut().latin.entry(key).or_insert(source)
     }
 
     fn draw_glyphs(
@@ -1319,6 +1335,20 @@ impl SkiaPainter {
                     wingdings_pdf_text(text, paint_font)
                 }
                 .unwrap_or(text)
+            } else {
+                text
+            };
+            let mut encoded = [0_u8; 4];
+            let text: &str = if vector_pdf
+                && self.shared.text_output_dpi.get().is_some()
+                && text.len() == 1
+                && text.as_bytes()[0].is_ascii_alphabetic()
+                && self.shared.style.borrow().cambria_regular
+                && glyphs.len() == 1
+                && glyphs[0] != 0
+            {
+                self.pdf_latin_spelling(paint_font, glyphs[0], text.as_bytes()[0] as char)
+                    .encode_utf8(&mut encoded)
             } else {
                 text
             };
@@ -1792,10 +1822,43 @@ impl SkiaPainter {
             let at = clusters.partition_point(|(start, _)| *start <= byte);
             (clusters[at.saturating_sub(1)].1 * units) as f32
         };
+        // Only remap a one-scalar cluster that the font has actually
+        // split. Keep all of the shaped glyphs and all GPOS offsets.
+        // The mark has a blank ToUnicode entry in the Word PDF.
+        let composed = (in_points
+            && self.shared.text_output_dpi.get().is_some()
+            && self.shared.style.borrow().cambria_regular
+            && descriptor.starts_with("ot:ccmp,-liga,-clig,-kern ")
+            && infos.len() > text.chars().count()
+            && infos.iter().all(|info| info.glyph_id != 0)
+            && infos
+                .iter()
+                .map(|info| info.cluster as usize)
+                .filter({
+                    let mut last = None;
+                    move |byte| last.replace(*byte) != Some(*byte)
+                })
+                .eq(text.char_indices().map(|(i, _)| i)))
+        .then(|| {
+            let mut spelling = String::new();
+            let mut offsets = Vec::with_capacity(infos.len());
+            let mut previous = None;
+            for info in infos {
+                offsets.push(spelling.len() as u32);
+                if previous.replace(info.cluster) == Some(info.cluster) {
+                    spelling.push(' ');
+                } else {
+                    let c = text[info.cluster as usize..].chars().next().unwrap();
+                    spelling.push(self.pdf_latin_spelling(&font, info.glyph_id as u16, c));
+                }
+            }
+            (spelling, offsets)
+        });
+        let spelling = composed.as_ref().map_or(text, |(s, _)| s.as_str());
         let mut builder = skia_safe::TextBlobBuilder::new();
         let (glyphs, points, utf8, blob_clusters) =
-            builder.alloc_run_text_pos(&font, infos.len(), text.len(), None);
-        utf8.copy_from_slice(text.as_bytes());
+            builder.alloc_run_text_pos(&font, infos.len(), spelling.len(), None);
+        utf8.copy_from_slice(spelling.as_bytes());
         let mut pen = 0.0_f32;
         let mut cluster_pen = 0.0_f32;
         let mut current_cluster = None;
@@ -1805,7 +1868,9 @@ impl SkiaPainter {
                 cluster_pen = pen;
             }
             glyphs[index] = info.glyph_id as u16;
-            blob_clusters[index] = info.cluster;
+            blob_clusters[index] = composed
+                .as_ref()
+                .map_or(info.cluster, |(_, offsets)| offsets[index]);
             points[index] = skia_safe::Point::new(
                 cluster_x(info.cluster as usize)
                     + (pen - cluster_pen)
@@ -2685,6 +2750,11 @@ impl SkiaPainter {
             synthetic_bold: false,
         });
         FontChoice {
+            cambria_regular: !italic
+                && weight == 400
+                && fonts
+                    .get(first.index)
+                    .is_some_and(|face| face.family.eq_ignore_ascii_case("Cambria")),
             first,
             fallbacks: Rc::from(chain.get(1..).unwrap_or(&[]).to_vec()),
             weight,
@@ -2770,6 +2840,7 @@ struct ResolvedFont {
 /// is registered, the faces of the later ones, and the weight and style asked.
 #[derive(Clone)]
 struct FontChoice {
+    cambria_regular: bool,
     first: ResolvedFont,
     fallbacks: Rc<[ResolvedFont]>,
     weight: i32,
@@ -3098,6 +3169,7 @@ impl Painter for SkiaPainter {
         style.requested_weight = choice.weight;
         style.requested_italic = choice.italic;
         style.font_descriptor = descriptor;
+        style.cambria_regular = choice.cambria_regular;
     }
 
     fn set_text_baseline(&self, value: &str) {

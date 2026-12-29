@@ -19701,6 +19701,7 @@ where
         self.keep_next_group_surfaces.clear();
         // Joins stay: the edit that follows maps its paragraph to the first
         // member through them (`set_incremental_dirty_from`).
+        self.table_autofit_cache.borrow_mut().forget_document();
         self.last_document = None;
         self.last_document_comment_anchors = None;
         self.last_document_deleted_runs = None;
@@ -28064,12 +28065,13 @@ where
                 }
             });
         let mut applied_spacing_before = 0.0;
+        let mut requested_before = 0.0;
         let page_before_spacing = self.current_page_number;
         if spacing_ref
             .is_some_and(|spacing| spacing.before.is_some() || spacing.before_lines.is_some())
             && !suppress_spacing_before
         {
-            let requested_before = jade_docx_layout::text_extract::spacing_before_px_on_grid(
+            requested_before = jade_docx_layout::text_extract::spacing_before_px_on_grid(
                 paragraph,
                 line_height_points,
                 self.paragraph_spacing_grid_pitch_pt(paragraph),
@@ -31904,6 +31906,11 @@ where
                     keep_next_enabled && !continuing_in_column,
                     top_leading_share,
                     exact_line_baseline_share,
+                    if continuing_in_column {
+                        0.0
+                    } else {
+                        requested_before
+                    },
                     if continuing_in_column {
                         0.0
                     } else {
@@ -35847,6 +35854,7 @@ where
         keep_next_enabled: bool,
         top_leading_share: f64,
         exact_line_baseline_share: Option<f64>,
+        requested_before: f64,
         spacing_before: f64,
         spacing_after: f64,
         opens_with_page_break: bool,
@@ -39358,7 +39366,19 @@ where
                     page,
                     jade_docx_layout::windows_print::PrintLine {
                         top_px: top,
-                        before_px: if line_index == 0
+                        // At the top of a page the before space may be
+                        // suppressed, or transferred past leading breaks.
+                        // Word still rounds an exact-pitch first line as
+                        // part of the original paragraph box. The page
+                        // cursor has already moved by the visible space.
+                        before_px: if line_index == leading_page_breaks
+                            && exact_line_baseline_share.is_some()
+                            && (leading_page_breaks != 0
+                                || (self.current_page_number, self.column_index) != entry_flow
+                                || spacing_before == 0.0)
+                        {
+                            requested_before
+                        } else if line_index == 0
                             && (self.current_page_number, self.column_index) == entry_flow
                         {
                             spacing_before
@@ -40939,6 +40959,21 @@ where
                         .as_ref()
                         .and_then(|shading| shading.fill.as_deref()),
                 );
+                if style.enable_pair_kerning && style.letter_spacing_px == 0.0 {
+                    if let Some(dpi) = context.text_output_dpi() {
+                        crate::draw_command::executor::windows_pdf_text::prepare_latin_composition(
+                            &mut text_style,
+                            &prepared.segment.text,
+                            style.families.latin_hansi_stack(),
+                            prepared
+                                .segment
+                                .properties
+                                .as_deref()
+                                .and_then(|p| p.language.as_deref()),
+                            dpi,
+                        );
+                    }
+                }
                 if prepared.has_print_origins && context.text_output_dpi().is_some() {
                     // The physical glyph origins already include tracking at
                     // the realized em. Do not rescale the advances again in
@@ -59606,13 +59641,8 @@ where
                 // layout catches up). ECMA-376 §17.16.5.45.
                 self.bookmark_paragraphs
                     .get(name)
-                    .and_then(|&paragraph| self.cached_paragraph_start_page(paragraph))
-                    .map(|page| {
-                        // The paragraph can start on the page its own break
-                        // ends, with the bookmark on the next one.
-                        let breaks = self.bookmark_page_breaks.get(name).copied();
-                        self.page_reference_number(page + breaks.unwrap_or(0))
-                    })
+                    .and_then(|&paragraph| self.cached_bookmark_page(name, paragraph))
+                    .map(|page| self.page_reference_number(page))
                     .or_else(|| self.print_bookmark_labels.get(name).cloned())
                     .or_else(|| field.cached_text.clone())
             }
@@ -59762,6 +59792,37 @@ where
         }
     }
 
+    /// If the leading break did not fit at the foot of a page, the natural
+    /// page advance consumed it. In that case the first recorded line begins
+    /// after the break and its page already includes that advance. A break
+    /// which has its own recorded line still counts, as does an interior one.
+    fn cached_bookmark_page(&self, name: &str, paragraph: usize) -> Option<usize> {
+        let start = self.cached_paragraph_start_page(paragraph)?;
+        let Some(&breaks) = self.bookmark_page_breaks.get(name) else {
+            return Some(start);
+        };
+        let consumed = self
+            .selection
+            .paragraphs()
+            .get(paragraph)
+            .and_then(|layout| {
+                let first = layout.lines.first()?;
+                let (offset, _) = first.logical_source_range()?;
+                if offset == 0 || self.page_for_y(first.absolute_top) + 1 != start {
+                    return None;
+                }
+                let prefix = layout.text.as_bytes().get(..offset)?;
+                Some(
+                    prefix
+                        .iter()
+                        .take_while(|&&b| b == PAGE_BREAK_CHAR as u8)
+                        .count(),
+                )
+            })
+            .unwrap_or(0);
+        start.checked_add(breaks.saturating_sub(consumed))
+    }
+
     /// Capture displayed page labels after pagination. A change of section
     /// can restart the count or change the numeral format, and a bookmark
     /// can follow a page break in its own paragraph.
@@ -59776,9 +59837,8 @@ where
         self.bookmark_paragraphs
             .iter()
             .filter_map(|(name, &paragraph)| {
-                let start = self.cached_paragraph_start_page(paragraph)?;
-                let breaks = self.bookmark_page_breaks.get(name).copied().unwrap_or(0);
-                let label = labels.get(start.checked_sub(1)?.checked_add(breaks)?)?;
+                let page = self.cached_bookmark_page(name, paragraph)?;
+                let label = labels.get(page.checked_sub(1)?)?;
                 Some((name.clone(), label.text.clone()))
             })
             .collect()
@@ -78424,6 +78484,26 @@ mod tests {
             Some("https://example.com/shape")
         );
         assert_eq!(regions[0].target_frame.as_deref(), Some("_top"));
+    }
+
+    #[test]
+    fn page_reference_skips_only_the_break_consumed_at_the_previous_page_foot() {
+        let reference = |first_byte: usize, count: usize| {
+            let mut renderer = test_renderer();
+            let mut line = sample_line();
+            Rc::make_mut(&mut line.fragments)[0].start = first_byte;
+            let text = format!("{PAGE_BREAK_CHAR}{PAGE_BREAK_CHAR}abc");
+            renderer.selection.ensure_paragraph(0);
+            renderer.selection.append_paragraph_text(0, &text);
+            renderer.selection.record_line(0, line);
+            renderer
+                .bookmark_page_breaks
+                .insert("target".to_string(), count);
+            renderer.cached_bookmark_page("target", 0)
+        };
+        assert_eq!(reference(0, 1), Some(2));
+        assert_eq!(reference(1, 1), Some(1));
+        assert_eq!(reference(1, 2), Some(2));
     }
 
     #[test]

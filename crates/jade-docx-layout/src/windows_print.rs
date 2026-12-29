@@ -489,16 +489,29 @@ impl PrintPage {
         // A smaller custom sheet can use the A4 surface. Letter and Legal
         // require both edges to be near the device form. In particular a
         // Letter-width, A4-height document is laid out on the A3 surface.
+        // The 12pt tolerance is tested in document twips, before the
+        // dimensions are rounded to 600dpi. Both 240 and 241 twips can
+        // round to 100 dots but only the former selects the stock form.
+        let sheet = (
+            (self.x.points_per_dot * w * 20.0).round() as i32,
+            (self.y.points_per_dot * h * 20.0).round() as i32,
+        );
         let forms = [
-            (5100.0, 6600.0, 216.0, 279.0), // Letter
-            (5100.0, 8400.0, 216.0, 356.0), // Legal
-            (5102.0, 6543.0, 216.0, 277.0),
-            (5079.0, 8150.0, 215.0, 345.0),
+            ((12240, 15840), (5100.0, 6600.0, 216.0, 279.0)), // Letter
+            ((12240, 20160), (5100.0, 8400.0, 216.0, 356.0)), // Legal
+            ((12246, 15704), (5102.0, 6543.0, 216.0, 277.0)),
+            ((12189, 19559), (5079.0, 8150.0, 215.0, 345.0)),
+            ((7200, 7200), (3000.0, 3000.0, 127.0, 127.0)), // 5 x 5 inches
         ];
         let nearest = forms
             .into_iter()
-            .filter(|(x, y, _, _)| (w - x).abs() <= 100.0 && (h - y).abs() <= 100.0)
-            .min_by_key(|(x, y, _, _)| ((w - x).abs() + (h - y).abs()) as i32);
+            .filter_map(|((x, y), device)| {
+                let dx = sheet.0.abs_diff(x);
+                let dy = sheet.1.abs_diff(y);
+                (dx <= 240 && dy <= 240).then_some((dx + dy, device))
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, device)| device);
         let (dx, dy, mm_x, mm_y) = if let Some(form) = nearest {
             form
         } else if w <= 5061.0 && h <= 7116.0 {
@@ -506,7 +519,7 @@ impl PrintPage {
         } else if (w > 7116.0 || h > 10021.0) && (w > 10021.0 || h > 7116.0) {
             // When neither A3 orientation can contain the page within
             // the driver's form tolerance it uses the default device.
-            forms[0]
+            forms[0].1
         } else if w > 7016.0 && h <= 7017.0 {
             (9921.0, 7016.0, 420.0, 297.0) // landscape A3
         } else {
@@ -771,6 +784,13 @@ impl PrintPage {
         let mut narrowed_space = false;
         let mut ends_with_automatic_hyphen = false;
         let mut fixed_cells = true;
+        let mut proportional_cell = matches!(
+            alignment,
+            PrintAlignment::Justified {
+                fill_cell: true,
+                ..
+            }
+        ) && !first.spacing.legacy;
         let balanced_numbers = first.spacing.balanced && first.spacing.auto_digits;
         let mut has_number = false;
         let mut mixed_cells = matches!(
@@ -918,6 +938,7 @@ impl PrintPage {
                 && full
                 && native.is_some()
                 && crate::line_metrics::is_proportional_japanese_face(glyph.descriptor);
+            proportional_cell &= proportional_cjk && visible && spacing.tracking_px == 0.0;
             let double_grid = full
                 && text.starts_with(|c| c > '\u{ff}')
                 && (!symbol || spacing.east_asian_hint)
@@ -1772,7 +1793,11 @@ impl PrintPage {
                 // A hanging terminal mark has its own half or full cell
                 // outside the measure. Its advance cannot be redistributed.
                 let overhang = start_px + width_px - right;
-                let expanded = if fit_number && overhang >= -0.002 {
+                let expanded = if proportional_cell {
+                    let left = position_units(start_px + first.offset_px - self.column_px);
+                    let limit = position_units(right - self.column_px);
+                    fit_proportional_cell(&mut advances, left, limit)
+                } else if fit_number && overhang >= -0.002 {
                     fit_mixed(&mut advances, right)
                 } else if fixed_cells && (fill_cell || overhang >= -0.002) && overhang < em_px * 0.5
                 {
@@ -2128,6 +2153,33 @@ impl GapShares {
             part
         }
     }
+}
+
+// A table cell supplies the unexpanded advances even for a soft wrap.
+// For a line entirely set in proportional Japanese type the final
+// glyph need not be an em wide. Each character boundary shares the
+// remaining measure, including those between two narrow kana.
+fn fit_proportional_cell(advances: &mut [Advance], left: f64, limit: f64) -> Option<(f64, bool)> {
+    if advances.len() < 2
+        || advances
+            .iter()
+            .any(|a| a.script_gap != 0.0 || a.gap < -1e-5)
+    {
+        return None;
+    }
+    let natural: f64 = advances.iter().map(|a| a.design).sum();
+    let extra = limit - left - (natural / DESIGN_UNIT).round();
+    if extra < 0.0 {
+        return None;
+    }
+    let count = advances.len() - 1;
+    let mut parts = GapShares::new(false);
+    for advance in &mut advances[..count] {
+        let gap = parts.take(extra as usize, count) as f64 * DESIGN_UNIT;
+        advance.design += gap;
+        advance.device += gap.round();
+    }
+    Some((dots(limit) - dots(left), false))
 }
 
 /// Word keeps one quarter of a Japanese em before a Latin word and half
@@ -2944,6 +2996,34 @@ mod tests {
                 .unwrap();
             assert_eq!((x[index] * DOTS_PER_PX).round() as i32 - 600, expected);
         }
+    }
+
+    #[test]
+    fn exact_first_line_uses_the_authored_space_even_when_page_top_hides_it() {
+        let page = PrintPage::new(480.0, 528.0).unwrap();
+        let line = PrintLine {
+            top_px: 48.0,
+            height_px: 16.0 / 0.75,
+            exact: true,
+            ..PrintLine::default()
+        };
+        let dot = |l| (page.baseline(l) * DOTS_PER_PX).round() as i32;
+        assert_eq!(dot(line), 407);
+        assert_eq!(
+            dot(PrintLine {
+                before_px: 12.0,
+                ..line
+            }),
+            406
+        );
+        assert_eq!(
+            dot(PrintLine {
+                before_px: 12.0,
+                top_px: 60.0,
+                ..line
+            }),
+            481
+        );
     }
 
     #[test]
