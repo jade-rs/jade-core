@@ -76,15 +76,26 @@ impl WordSession for DetachedSession<'_> {
         keep_selection: bool,
     ) -> Result<(), String> {
         let kept = self.selection;
+        self.executor.begin_group();
         let after = crate::headless_api::apply_headless_commands_with_executor_to_document(
             self.document,
             &mut self.executor,
             self.selection,
             &HeadlessEditRequest { commands },
-        )
-        .map_err(|error| error.to_string())?;
-        self.selection = if keep_selection { kept } else { after };
-        Ok(())
+        );
+        match after {
+            Ok(after) => {
+                self.executor.end_group();
+                self.selection = if keep_selection { kept } else { after };
+                Ok(())
+            }
+            Err(error) => {
+                self.executor
+                    .abort_group(&mut CommandContext::new(self.document, &mut self.selection));
+                self.selection = kept;
+                Err(error.to_string())
+            }
+        }
     }
 
     fn execute_command(
