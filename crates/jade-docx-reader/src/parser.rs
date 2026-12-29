@@ -1431,7 +1431,8 @@ impl DocumentParser {
                         // above; `w:rubyPr` / `w:rt` are consumed by subtree
                         // walks so the guide text never contaminates the body
                         // text (or selection offsets).
-                        b"w14:glow" | b"w14:textOutline" | b"w14:stylisticSets"
+                        b"w14:glow" | b"w14:textOutline" | b"w14:scene3d"
+                        | b"w14:stylisticSets"
                             if parsing_run_props =>
                         {
                             let name = e.name().as_ref().to_vec();
@@ -3250,7 +3251,7 @@ impl DocumentParser {
                             );
                         }
                     }
-                    b"w14:glow" | b"w14:textOutline" if parsing_run_props => {
+                    b"w14:glow" | b"w14:textOutline" | b"w14:scene3d" if parsing_run_props => {
                         Self::apply_to_active_run_props(
                             parsing_paragraph_run_props,
                             &mut current_paragraph_run_props,
@@ -10101,6 +10102,13 @@ impl DocumentParser {
         color: Option<&str>,
         alpha: Option<f32>,
     ) {
+        if element.name().as_ref() == b"w14:scene3d" {
+            props
+                .text_effects
+                .get_or_insert_with(Default::default)
+                .scene_3d = Some(true);
+            return;
+        }
         let size_attribute: &[u8] = if element.name().as_ref() == b"w14:glow" {
             b"w14:rad"
         } else {

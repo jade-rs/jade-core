@@ -12540,6 +12540,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
             || !is_before_word_2013_layout(paragraph_style));
     let compresses_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
+    let compresses_windows_kana =
+        compresses_windows_punctuation && windows_squeezes_kana(paragraph_style);
     let compresses_mac_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Mac
         && compresses_punctuation(
@@ -14527,7 +14529,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     // Compare that alternative together with punctuation
                     // and spaces below instead of moving the whole word.
                     && !(script == ScriptCategory::EastAsia
-                        && current_line_tab_stops.is_empty()
+                        && can_squeeze_tab_field(&current_line_tab_stops, paragraph_style)
                         && windows_line_squeeze_enabled(paragraph_style)
                         && current_line_clusters.iter().any(is_shrinkable_word_space))
                     && justified_word_space_shrink_capacity(
@@ -14550,11 +14552,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
                 // In Windows Word even a full-width bracket in Meiryo UI
                 // keeps its natural advance. It contributes no compression
-                // budget, just like punctuation in MS PGothic.
+                // budget, just like punctuation in MS PGothic. Word's
+                // optional 1/16 em kana cut also requires a fixed face.
                 let proportional_mark = (compresses_mac_punctuation
                     || compresses_windows_punctuation)
                     && script == ScriptCategory::EastAsia
-                    && is_compressible_mark(grapheme)
+                    && (is_compressible_mark(grapheme)
+                        || compresses_windows_kana && is_compressible_kana(grapheme))
                     && (style.is_proportional_japanese_face(font_desc)
                         || compresses_mac_punctuation
                             && computed.measured_glyph_width + 0.1
@@ -14622,10 +14626,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let fits_with_windows_punctuation_squeeze = overfull
                     && !fits_with_justified_space_shrink
                     && !is_whitespace
-                    && current_line_tab_stops.is_empty()
+                    && can_squeeze_tab_field(&current_line_tab_stops, paragraph_style)
                     && windows_line_squeeze_enabled(paragraph_style)
                     && windows_squeeze_admits(
-                        &current_line_clusters,
+                        &current_line_clusters[squeeze_field_start(
+                            &current_line_clusters,
+                            &current_line_tab_stops,
+                        )..],
                         WindowsSqueezeMark {
                             text: grapheme,
                             script: compressed_mark_script(script, proportional_mark),
@@ -16591,7 +16598,7 @@ impl WindowsSqueezeBudget {
     fn of_line(line: &WrappedLine, style: &ParagraphStyle) -> Self {
         let hanging = style.allows_hanging_punctuation_at(line.break_kind);
         Self::of(
-            line.clusters
+            line.clusters[squeeze_field_start(&line.clusters, &line.tab_stops)..]
                 .iter()
                 .map(|cluster| WindowsSqueezeMark::of(cluster, hanging)),
             style,
@@ -16605,38 +16612,34 @@ fn windows_squeeze_fits(line: &WrappedLine, style: &ParagraphStyle, overflow: f6
     if overflow <= WRAP_FIT_TOLERANCE_PX {
         return true;
     }
-    if !line.tab_stops.is_empty()
-        || line
-            .clusters
+    let clusters = &line.clusters[squeeze_field_start(&line.clusters, &line.tab_stops)..];
+    if !can_squeeze_tab_field(&line.tab_stops, style)
+        || clusters
             .iter()
             .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
     {
         return false;
     }
-    let Some(end) = line
-        .clusters
-        .iter()
-        .rposition(|cluster| !cluster.is_whitespace)
-    else {
+    let Some(end) = clusters.iter().rposition(|cluster| !cluster.is_whitespace) else {
         return false;
     };
-    let candidate = &line.clusters[end];
+    let candidate = &clusters[end];
     if (!windows_punctuation_squeeze_enabled(style)
-        && !line.clusters.iter().any(is_shrinkable_word_space))
+        && !clusters.iter().any(is_shrinkable_word_space))
         || candidate.forbid_line_end
     {
         return overflow
             <= WindowsSqueezeBudget::of_line(line, style).shrink() + WRAP_FIT_TOLERANCE_PX;
     }
     windows_squeeze_admits(
-        &line.clusters[..end],
+        &clusters[..end],
         WindowsSqueezeMark::of(
             candidate,
             style.allows_hanging_punctuation_at(line.break_kind),
         ),
         overflow,
         candidate.width - overflow,
-        candidate.forbid_line_start || end > 0 && line.clusters[end - 1].forbid_line_end,
+        candidate.forbid_line_start || end > 0 && clusters[end - 1].forbid_line_end,
         style,
     )
 }
@@ -16842,7 +16845,15 @@ fn windows_squeeze_admits(
             }
         }
     }
-    if characters == 0 || slack <= 0.0 {
+    // In compatibility modes before Word 2013 a blank immediately
+    // before the candidate leaves a break between words. The narrower
+    // line can use the entire punctuation budget before taking that
+    // break, even when the shorter line would end exactly at the edge.
+    let after_space = trailing_whitespace != 0
+        && is_before_word_2013_layout(style)
+        && !break_before_forbidden
+        && candidate.script == ScriptCategory::EastAsia;
+    if characters == 0 || (slack <= 0.0 && !(after_space && slack >= -WRAP_FIT_TOLERANCE_PX)) {
         return false;
     }
     let hanging = style.allows_hanging_punctuation_at(LineBreakKind::Soft);
@@ -16879,8 +16890,9 @@ fn windows_squeeze_admits(
         // hanging stop. Count its full cell only in the capacity test.
         let hang = budget.final_blank + budget.whole_hang;
         return within_capacity
-            && overflow
-                <= slack + (if candidate.hangs { hang } else { 0.0 }) + WRAP_FIT_TOLERANCE_PX;
+            && (after_space
+                || overflow
+                    <= slack + (if candidate.hangs { hang } else { 0.0 }) + WRAP_FIT_TOLERANCE_PX);
     }
     // Two half-width digits in a fixed face occupy one cell. Counting
     // them as two full cells makes the preceding break look too cheap.
@@ -16997,12 +17009,12 @@ fn compress_windows_punctuation_on_completed_line(
     available: f64,
     natural: f64,
 ) {
+    let start = squeeze_field_start(&line.clusters, &line.tab_stops);
     if !matches!(
         line.break_kind,
         LineBreakKind::Soft | LineBreakKind::ParagraphEnd
-    ) || !line.tab_stops.is_empty()
-        || line
-            .clusters
+    ) || !can_squeeze_tab_field(&line.tab_stops, style)
+        || line.clusters[start..]
             .iter()
             .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
     {
@@ -17042,10 +17054,10 @@ fn compress_windows_punctuation_on_completed_line(
         .clusters
         .iter()
         .rposition(|cluster| !cluster.is_whitespace);
-    let first = line
-        .clusters
+    let first = line.clusters[start..]
         .iter()
-        .position(|cluster| !cluster.is_whitespace);
+        .position(|cluster| !cluster.is_whitespace)
+        .map(|i| i + start);
     let fraction = if budget.inner > f64::EPSILON {
         (inner / budget.inner).min(1.0)
     } else {
@@ -17076,7 +17088,7 @@ fn compress_windows_punctuation_on_completed_line(
     if fraction == 0.0 && !squeezes_kana && terminal == 0.0 {
         return;
     }
-    for index in 0..line.clusters.len() {
+    for index in start..line.clusters.len() {
         let cluster = &line.clusters[index];
         if cluster.is_whitespace {
             continue;
@@ -17727,6 +17739,21 @@ fn mac_word_end(text: &str, start: usize, kinsoku: bool) -> usize {
     end
 }
 
+// A left tab fixes the prefix and lets the remaining text use the
+// same punctuation budget as a line starting at that position. Aligned
+// fields depend on the whole field width and use their own fitting pass.
+fn can_squeeze_tab_field(tabs: &[TabStopSegment], style: &ParagraphStyle) -> bool {
+    tabs.is_empty() || !style.has_aligned_tab_fields() && style.positional_tabs.is_none()
+}
+
+fn squeeze_field_start(clusters: &[InlineCluster], tabs: &[TabStopSegment]) -> usize {
+    if tabs.is_empty() {
+        0
+    } else {
+        after_last_tab(clusters)
+    }
+}
+
 /// Start of the text a line's last tab leaves to be justified.
 fn after_last_tab(clusters: &[InlineCluster]) -> usize {
     clusters
@@ -18081,7 +18108,7 @@ fn contract_windows_spaces(
         .iter()
         .rposition(|c| !c.is_whitespace)
         .map_or(0, |i| i + 1);
-    for index in 0..end {
+    for index in squeeze_field_start(&line.clusters, &line.tab_stops)..end {
         let word_space = spaces > 0.0 && windows_manual_word_space(line, style, index);
         let cluster = &mut line.clusters[index];
         let space = if word_space {
@@ -18317,7 +18344,7 @@ fn compress_justified_word_spaces_to_available_width<
                 >= overflow
                 || capacity > 0.0
                     && squeeze_windows_punctuation
-                    && line.tab_stops.is_empty()
+                    && can_squeeze_tab_field(&line.tab_stops, paragraph_style)
                     && WindowsSqueezeBudget::of_line(line, paragraph_style).shrink()
                         + capacity
                         + WRAP_FIT_TOLERANCE_PX
@@ -18656,14 +18683,9 @@ fn find_next_tab_stop(
     // nearer the cursor comes first (trust-beneficiary-sale-keep-next's
     // 600-twip stop under a 630-twip indent).
     //
-    // Word for Mac 16.118 stops a tab at any stop or hanging indent past it,
-    // be it by a twip.
-    let past = cursor_x
-        + if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-            0.5 / 15.0
-        } else {
-            0.5
-        };
+    // Both printers take a custom stop or hanging indent one twip
+    // beyond the text. Ignore sub-twip measurement noise at the stop.
+    let past = cursor_x + 0.5 / 15.0;
     let hanging_stop = (paragraph_style.use_hanging_indent_tab_stop
         && paragraph_style.first_line_indent < -0.5
         && base_x > past)
@@ -22272,40 +22294,45 @@ mod float_exclusion_tests {
         assert_eq!(offset_with_tabs(&[tab("clear", 120.0)]), 44.0);
     }
 
-    // Word for Mac 16.118, 630 twips of text before a stop 0 to 4 twips on.
+    // Word for Mac 16.118 and Word for Windows 16.0.19127, 630 twips
+    // of text before a stop 0 to 4 twips on.
     #[test]
-    fn mac_tab_stops_at_a_stop_a_twip_away() {
-        let twips = |twips: f64| twips / 15.0;
-        for (past, hanging, stop, expected) in [
-            (0.0, true, false, 929.0),
-            (1.0, true, false, 631.0),
-            (4.0, true, false, 634.0),
-            (0.0, false, true, 929.0),
-            (1.0, false, true, 631.0),
-        ] {
-            let indent = if hanging { 630.0 + past } else { 0.0 };
-            let style = ParagraphStyle {
-                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
-                use_hanging_indent_tab_stop: true,
-                first_line_indent: -twips(indent),
-                tab_origin_offset: -twips(indent),
-                ..Default::default()
-            };
-            let stops: Vec<_> = stop
-                .then_some(630.0 + past)
-                .into_iter()
-                .chain([929.0])
-                .map(|position| ParagraphTabStop {
-                    position_pt: (position / 20.0) as f32,
-                    alignment: TabAlignment::Left,
-                    leader: TabLeader::None,
-                })
-                .collect();
-            let (position, ..) = find_next_tab_stop(&style, twips(indent), twips(630.0), &stops);
-            assert!(
-                (position * 15.0 - expected).abs() < 0.01,
-                "{past}: {position}"
-            );
+    fn tab_stops_at_a_stop_a_twip_away() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        for word_platform in [Windows, Mac] {
+            let twips = |twips: f64| twips / 15.0;
+            for (past, hanging, stop, expected) in [
+                (0.0, true, false, 929.0),
+                (1.0, true, false, 631.0),
+                (4.0, true, false, 634.0),
+                (0.0, false, true, 929.0),
+                (1.0, false, true, 631.0),
+            ] {
+                let indent = if hanging { 630.0 + past } else { 0.0 };
+                let style = ParagraphStyle {
+                    word_platform,
+                    use_hanging_indent_tab_stop: true,
+                    first_line_indent: -twips(indent),
+                    tab_origin_offset: -twips(indent),
+                    ..Default::default()
+                };
+                let stops: Vec<_> = stop
+                    .then_some(630.0 + past)
+                    .into_iter()
+                    .chain([929.0])
+                    .map(|position| ParagraphTabStop {
+                        position_pt: (position / 20.0) as f32,
+                        alignment: TabAlignment::Left,
+                        leader: TabLeader::None,
+                    })
+                    .collect();
+                let (position, ..) =
+                    find_next_tab_stop(&style, twips(indent), twips(630.0), &stops);
+                assert!(
+                    (position * 15.0 - expected).abs() < 0.01,
+                    "{word_platform:?}, {past}: {position}"
+                );
+            }
         }
     }
 
@@ -24571,6 +24598,61 @@ mod tests {
                         "{label}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_only_compresses_punctuation_in_the_last_left_tab_field() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let font = "10.50pt 'MS Gothic', serif";
+        let mut ctx = TestContext::new(14.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let mut paragraph = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            alignment: "both".into(),
+            default_tab_width: 48.0,
+            enable_line_break_rules: true,
+            ..Default::default()
+        };
+        paragraph.east_asian_rules.compatibility_mode = Some(14);
+        paragraph.east_asian_rules.use_east_asian_layout = true;
+        paragraph.east_asian_rules.character_spacing_control = Some("compressPunctuation".into());
+
+        // Windows Word 16.0.19127 keeps all 42 full-width characters
+        // in 8754 twips, taking the excess from the comma after the tab.
+        for prefix in ["", "春、"] {
+            let text = format!("{prefix}\t{}、{}", "夏".repeat(13), "冬".repeat(36));
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    east_asia_language: Some(Rc::from("ja-JP")),
+                    ..RunProperties::default()
+                })),
+                ..make_run(&text)
+            };
+            let lines = wrap_text_into_lines(
+                &ctx,
+                &text,
+                &[run],
+                0.0,
+                &paragraph,
+                0,
+                48.0 + 8754.0 / 15.0,
+            )
+            .unwrap();
+            let first = &lines[0];
+            let field = after_last_tab(&first.clusters);
+            assert_eq!(first.clusters.len() - field, 42);
+            let width: f64 = first.clusters[..field].iter().map(|c| c.width).sum();
+            assert!((width - 48.0).abs() < 0.01);
+            // The measured outline advances differ slightly from the nominal
+            // 14 px cell. The 41 unchanged letters determine the precise cut.
+            let cell = first.clusters[field].width;
+            let mark = first.clusters[field + 13].width;
+            assert!(mark < cell);
+            assert!((mark + 41.0 * cell - 8754.0 / 15.0).abs() < 1e-6);
+            if !prefix.is_empty() {
+                assert_eq!(first.clusters[1].width, first.clusters[0].width);
             }
         }
     }
@@ -41090,14 +41172,13 @@ mod tests {
     fn windows_squeezes_kana_by_a_sixteenth_of_an_em() {
         // 45 characters in a cell 4.5pt too narrow: nine kana take the last
         // one in, eight do not, and without the setting none do.
-        let wrap = |kana: usize, control: &str| {
+        let measured = |kana: usize, control: &str, descriptor: &str| {
             let mut text = vec!["漢"; 57];
             for index in 0..kana {
                 text[index * 2 + 1] = "の";
             }
             let text = text.concat();
             let mut ctx = TestContext::new(14.0);
-            let descriptor = "10.50pt 'MS Mincho', serif";
             ctx.style = ResolvedRunStyle::new(
                 descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, false, None,
             );
@@ -41111,6 +41192,14 @@ mod tests {
             wrap_text_into_lines(&ctx, &text, &[run], 0.0, &style, 0, 624.0).expect("wrap")
         };
         let kana = "compressPunctuationAndJapaneseKana";
+        for font in [
+            "10.50pt 'MS PMincho', serif",
+            "10.50pt 'MS PGothic', sans-serif",
+        ] {
+            let lengths = |control| measured(20, control, font)[0].clusters.len();
+            assert_eq!(lengths(kana), lengths("compressPunctuation"), "{font}");
+        }
+        let wrap = |count, control| measured(count, control, "10.50pt 'MS Mincho', serif");
         assert_eq!(wrap(8, kana)[0].clusters.len(), 44);
         assert_eq!(wrap(20, "compressPunctuation")[0].clusters.len(), 44);
         let lines = wrap(9, kana);

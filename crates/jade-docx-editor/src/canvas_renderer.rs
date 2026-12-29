@@ -643,6 +643,7 @@ mod paragraph_join;
 mod planned_batch_tests;
 #[cfg(test)]
 mod preset_shape_tests;
+mod print_pieces;
 #[cfg(test)]
 mod recording_host;
 mod run_style_key;
@@ -4605,10 +4606,21 @@ fn horizontal_float_wrap_witness(document: &Document) -> Option<usize> {
         .position(body_element_has_horizontal_float_wrap)
 }
 
+/// Only for an immutable, top-level body paragraph. The render fingerprint
+/// includes the current wrapping and painting context. A source containing
+/// fields or note references cannot be cached as its text can depend on the page.
+#[derive(Clone, Copy)]
+struct BodyParagraphHashes {
+    content: ContentHash,
+    context: u64,
+    render: ContentHash,
+}
+
 /// Feature facts from the snapshot immediately before a local text
 /// edit. Contains no document references, so it does not make `Rc::make_mut`
 /// copy or relocate the document.
 pub struct LocalTextEditCache {
+    body_hashes: Vec<Option<BodyParagraphHashes>>,
     /// `CanvasRenderer::header_footer_epoch` at capture. Negative answers
     /// cover header/footer stories too, so they carry only if those are the
     /// same stories at restore.
@@ -6368,7 +6380,7 @@ where
     /// Shared reference to the last rendered document.
     /// Using `Rc` avoids expensive cloning of large documents on every render.
     last_document: Option<Rc<Document>>,
-    opening_print_record: Option<(usize, usize)>,
+    print_pieces: print_pieces::PrintPieces,
     last_options: Option<Options>,
     /// Previous-frame compatibility captured before last_options becomes current.
     /// Only set while a render pass is active.
@@ -7065,6 +7077,9 @@ where
     /// Avoids recomputing FxHash over all run text bytes when the Paragraph
     /// allocation has not changed (pointer-stable via Box).
     paragraph_content_hash_cache: RefCell<FxHashMap<usize, ContentHash>>,
+    // The body slot is stable across a proven single-paragraph edit even
+    // when copy-on-write relocated the paragraph. Never retain its address.
+    body_hashes: RefCell<Vec<Option<BodyParagraphHashes>>>,
     /// Whether incremental layout is enabled.
     incremental_layout_enabled: bool,
     /// 表を描いている間だけ立てる「変更履歴を描くか」。
@@ -13354,7 +13369,7 @@ where
             header_distance: points_to_px(36.0),
             footer_distance: points_to_px(36.0),
             last_document: None,
-            opening_print_record: None,
+            print_pieces: print_pieces::PrintPieces::default(),
             last_options: None,
             render_replay_options_compatible: None,
             last_numbering_part: None,
@@ -13648,6 +13663,7 @@ where
             word_run_faces_cache: RefCell::new(FxHashMap::default()),
             paragraph_layout_cache: RefCell::new(ParagraphLayoutCache::new()),
             paragraph_content_hash_cache: RefCell::new(FxHashMap::default()),
+            body_hashes: RefCell::default(),
             incremental_layout_enabled: true,
             table_render_changes: std::cell::Cell::new(false),
             table_show_formatting_marks: std::cell::Cell::new(false),
@@ -16534,6 +16550,7 @@ where
     /// Must be called when the document structure changes (insert/delete/replace).
     pub fn invalidate_paragraph_content_hash_cache(&self) {
         self.paragraph_content_hash_cache.borrow_mut().clear();
+        self.body_hashes.borrow_mut().clear();
     }
 
     /// Computes a content hash for a paragraph.
@@ -16634,11 +16651,22 @@ where
     /// Unlike `compute_paragraph_content_hash`, this hash includes run-level styling
     /// and renderer/environment parameters that affect drawing output (e.g. column width,
     /// grid spacing, dark mode, and relevant option flags).
+    #[cfg(test)]
     fn compute_paragraph_render_hash(
         &self,
         paragraph: &Paragraph,
         options: &Options,
         content_hash: Option<ContentHash>,
+    ) -> ContentHash {
+        self.paragraph_render_hash_at(paragraph, options, content_hash, None)
+    }
+
+    fn paragraph_render_hash_at(
+        &self,
+        paragraph: &Paragraph,
+        options: &Options,
+        content_hash: Option<ContentHash>,
+        mut cache_index: Option<usize>,
     ) -> ContentHash {
         fn hash_shape_shadow(
             shadow: &ShapeShadow,
@@ -16841,6 +16869,18 @@ where
             0_u8.hash(&mut hasher);
         }
 
+        // Check the drawing options, column geometry and page grid every
+        // time. The remaining inputs belong to the paragraph, except for the
+        // page-dependent cases below which never populate a slot.
+        let context = hasher.finish();
+        if let Some(hit) =
+            cache_index.and_then(|i| self.body_hashes.borrow().get(i).copied().flatten())
+        {
+            if hit.context == context {
+                return hit.render;
+            }
+        }
+
         // Paragraph properties (same subset as incremental layout)
         {
             let props = paragraph
@@ -16993,6 +17033,7 @@ where
 
             // Field resolution affects drawn text
             if let Some(field) = run.field.as_ref() {
+                cache_index = None;
                 let field_tag: u8 = match &field.kind {
                     RunFieldKind::Locked { .. } => 255,
                     RunFieldKind::Formatted { .. } => 254,
@@ -17277,12 +17318,14 @@ where
             // in for paragraphs carrying references so a numbering change
             // invalidates the cached render.
             if !run.footnote_reference_ids.is_empty() {
+                cache_index = None;
                 let numbering = self.note_numbering_for_section(true, self.active_section_index);
                 numbering.format.hash(&mut hasher);
                 numbering.start.hash(&mut hasher);
                 (numbering.restart as u8).hash(&mut hasher);
             }
             if !run.endnote_reference_ids.is_empty() {
+                cache_index = None;
                 let numbering = self.note_numbering_for_section(false, self.active_section_index);
                 numbering.format.hash(&mut hasher);
                 numbering.start.hash(&mut hasher);
@@ -17368,7 +17411,19 @@ where
             }
         }
 
-        ContentHash::new(hasher.finish())
+        let render = ContentHash::new(hasher.finish());
+        if let (Some(index), Some(content)) = (cache_index, content_hash) {
+            let mut hashes = self.body_hashes.borrow_mut();
+            if hashes.len() <= index {
+                hashes.resize(index + 1, None);
+            }
+            hashes[index] = Some(BodyParagraphHashes {
+                content,
+                context,
+                render,
+            });
+        }
+        render
     }
 
     /// Ends a complete layout pass: drops the page-start, page and column seek
@@ -17755,6 +17810,7 @@ where
     /// Clears the paragraph render cache.
     #[allow(dead_code)]
     pub fn clear_paragraph_render_cache(&mut self) {
+        self.body_hashes.get_mut().clear();
         self.keep_next_group_surfaces.clear();
         self.paragraph_join_surfaces.clear();
         self.paragraph_render_cache.borrow_mut().clear();
@@ -19663,6 +19719,7 @@ where
                 .then_some(&self.horizontal_float_wrap_cache)
         });
         LocalTextEditCache {
+            body_hashes: self.body_hashes.take(),
             header_footer_epoch: self.header_footer_epoch,
             auxiliary_story_base: None,
             unanchored_footnote_body_count: self
@@ -19756,7 +19813,7 @@ where
     /// its body element still wraps horizontally in the edited document.
     pub fn restore_local_text_edit_cache(
         &mut self,
-        cache: LocalTextEditCache,
+        mut cache: LocalTextEditCache,
         model: &WordDocument,
         paragraph_index: usize,
     ) {
@@ -19795,7 +19852,16 @@ where
         {
             self.footnote_surface_layout_document = Rc::downgrade(document);
         }
+        // Only this operation proves every other body element remained at
+        // its old index. Structural edits and table stories discard the map.
+        let mut hashes = std::mem::take(&mut cache.body_hashes);
         self.restore_edit_feature_cache(cache, document, &[paragraph]);
+        if let Some(index) = model.top_level_body_index(paragraph_index) {
+            if let Some(slot) = hashes.get_mut(index) {
+                *slot = None;
+            }
+            *self.body_hashes.get_mut() = hashes;
+        }
     }
 
     /// Reuse feature scans when the command proved that only the last one or
@@ -19972,6 +20038,7 @@ where
     /// re-established it. Commands validate before mutating and roll back on
     /// failure, so this is normally the document the renderer last laid out.
     pub fn restore_document_cache(&mut self, document: Rc<Document>) {
+        self.invalidate_paragraph_content_hash_cache();
         self.last_document_comment_anchors = None;
         self.last_document_deleted_runs = None;
         self.last_document = Some(document);
@@ -21460,12 +21527,17 @@ where
             // Old paragraph addresses may be reused by a replacement document.
             // Bitmap/layout refreshes of this same Rc retain their hash memo.
             self.invalidate_paragraph_content_hash_cache();
-            self.opening_print_record = if jade_docx_layout::line_metrics::word_layout_platform()
+            self.print_pieces = if jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             {
-                opening_print_record(document)
+                print_pieces::PrintPieces::new(
+                    document,
+                    self.host
+                        .windows_print_page(self.page_width, self.page_height)
+                        .is_some(),
+                )
             } else {
-                None
+                print_pieces::PrintPieces::default()
             };
         }
         self.last_document = Some(Rc::clone(&document_rc));
@@ -21836,12 +21908,15 @@ where
         self.current_doc_grid = None;
         self.current_doc_grid_char_spacing_px = None;
         self.document_snap_to_grid_default = document.snap_to_grid_default;
-        // Word COM TRACE evidence: `tests/word-oracle/tab/word-trace.json`
-        // places `World` at the document default tab stop from
-        // `<w:defaultTabStop w:val="840"/>` (42pt). Keep this document setting
-        // in the runtime wrap style instead of falling back to Word's 36pt
-        // built-in default for every document.
-        self.document_default_tab_width = document.default_tab_stop.map(points_to_px);
+        // The Japanese Windows Word reference uses 840 twips when
+        // w:defaultTabStop is missing. An explicit stop (including 720)
+        // always wins, independent of the script and point size.
+        self.document_default_tab_width =
+            document.default_tab_stop.map(points_to_px).or_else(|| {
+                (jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+                    .then_some(points_to_px(42.0))
+            });
         self.math_settings = math::settings_from(&document.math_properties);
         let math_family = document
             .math_properties
@@ -26322,15 +26397,11 @@ where
 
         // An edit in an earlier paragraph can change this run without
         // changing the paragraph's own text or properties.
-        let print_run = self
-            .opening_print_record
-            .filter(|&(block, _)| {
-                block == body_element_index
-                    && !self.rendering_header_footer_story
-                    && !self.rendering_page_footnotes
-                    && self.joined_render.is_none()
-            })
-            .map(|(_, index)| index);
+        let print_run = self.print_pieces.run(body_element_index).filter(|_| {
+            !self.rendering_header_footer_story
+                && !self.rendering_page_footnotes
+                && self.joined_render.is_none()
+        });
 
         // Try the cheapest path first: if we're in a replay window (prefix replay or fast replay),
         // attempt unchecked cache replay BEFORE scanning runs to decide cache eligibility.
@@ -26940,13 +27011,29 @@ where
             }
         }
 
+        // Exclude tables, headers, joined paragraphs and synthetic copies.
+        // A seek into a very long document must not cause an unbounded allocation.
+        let body_hash_index = (cache_eligible
+            && self.incremental_layout_enabled
+            && !self.skip_layout_cache_update
+            && body_element_index < WRAP_CACHE_MAX_CAPACITY
+            && self.joined_render.is_none()
+            && matches!(self.last_document.as_ref().and_then(|d| d.body.as_ref()).
+                and_then(|body| body.elements.get(body_element_index)),
+                Some(BodyElement::Paragraph(source)) if std::ptr::eq(source.as_ref(),paragraph)))
+        .then_some(body_element_index);
         let layout_content_hash =
             if self.incremental_layout_enabled && !self.skip_layout_cache_update {
                 // A joined paragraph is cached under its first member's hash,
                 // which `find_first_changed_paragraph` compares.
                 Some(match self.joined_render.as_ref() {
                     Some(joined) => joined.head_hash,
-                    None => self.paragraph_content_hash_cached(paragraph),
+                    None => body_hash_index
+                        .and_then(|i| self.body_hashes.borrow().get(i).copied().flatten())
+                        .map_or_else(
+                            || self.paragraph_content_hash_cached(paragraph),
+                            |entry| entry.content,
+                        ),
                 })
             } else {
                 None
@@ -27234,7 +27321,12 @@ where
 
         // Only compute the expensive render hash when fast replay couldn't be used.
         let cache_render_hash = if cache_eligible {
-            Some(self.compute_paragraph_render_hash(paragraph, options, layout_content_hash))
+            Some(self.paragraph_render_hash_at(
+                paragraph,
+                options,
+                layout_content_hash,
+                body_hash_index,
+            ))
         } else {
             None
         };
@@ -32191,7 +32283,11 @@ where
             let mut final_end_x = line_start_x;
 
             if !numbering_consumed {
-                if let Some(numbering) = pending_numbering.as_ref() {
+                if let Some(numbering) = pending_numbering.as_mut() {
+                    if vertical_column.is_none() {
+                        numbering.number_x +=
+                            line_start_x - (x + paragraph_style.first_line_indent);
+                    }
                     // Empty numbered paragraphs still need cached marker draw commands.
                     // Visible-page bitmap refresh can replay the paragraph cache after Enter,
                     // and dropping the marker here makes the new empty item look blank until
@@ -39393,17 +39489,16 @@ where
                     } else {
                         numbering
                     };
-                    // Word for Mac 16.118 centres the label with its text.
-                    if paragraph_style.word_platform
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                        && matches!(
-                            resolve_physical_paragraph_alignment(
-                                paragraph_style.alignment.as_str(),
-                                paragraph_style.bidi,
-                            ),
-                            PhysicalParagraphAlignment::Center | PhysicalParagraphAlignment::Right
-                        )
-                    {
+                    // A centred or right-aligned paragraph moves its label
+                    // by the same distance as the first line, including the
+                    // space or tab between them.
+                    if matches!(
+                        resolve_physical_paragraph_alignment(
+                            paragraph_style.alignment.as_str(),
+                            paragraph_style.bidi,
+                        ),
+                        PhysicalParagraphAlignment::Center | PhysicalParagraphAlignment::Right
+                    ) {
                         aligned_label = Some(numbering.clone());
                     } else {
                         self.draw_pending_numbering_marker(
@@ -46971,11 +47066,7 @@ where
                     if let Some(marker) = format.marker.as_ref() {
                         let mut pending = marker.clone();
                         pending.paragraph_index = paragraph_index;
-                        if paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                        {
-                            pending.number_x += alignment_shift;
-                        }
+                        pending.number_x += alignment_shift;
                         self.draw_pending_numbering_marker(
                             &pending,
                             baseline,
@@ -61208,14 +61299,17 @@ fn text_effect_style(
             }
         });
     let enclosure = effects.enclosure.clone();
-    (glow.is_some() || outline.is_some() || combine.is_some() || enclosure.is_some()).then(|| {
-        Box::new(crate::draw_command::TextEffectStyle {
-            glow,
-            outline,
-            combine,
-            enclosure,
+    let scene_3d = effects.scene_3d == Some(true);
+    (scene_3d || glow.is_some() || outline.is_some() || combine.is_some() || enclosure.is_some())
+        .then(|| {
+            Box::new(crate::draw_command::TextEffectStyle {
+                scene_3d,
+                glow,
+                outline,
+                combine,
+                enclosure,
+            })
         })
-    })
 }
 
 struct DisplayMathNoteMarker<'a> {
@@ -61333,7 +61427,9 @@ fn windows_print_glyphs<'a>(
         .for_run(
             style.letter_spacing_px,
             style.resolved.snap_to_grid,
-            style.resolved.joins_characters,
+            // A combining voicing mark makes Word itemize this text
+            // by script, even in a fixed-width Japanese face.
+            style.resolved.joins_characters || text.contains(['\u{3099}', '\u{309a}']),
             style.resolved.enable_pair_kerning,
         )
         .with_substituted_ascii(style.resolved.windows_substituted_ascii)
@@ -61513,6 +61609,28 @@ fn position_windows_text(
             glyph.spacing = glyph.spacing.automatic_hyphen();
             Some(glyph)
         });
+        // Left tabs set an absolute position. The preceding fragment's
+        // measured glyph advances can differ from the layout widths by a
+        // fraction of a device dot. Never carry that error across the tab.
+        let physical_start = if !stops.is_empty()
+            && tabbed.is_none()
+            && matches!(
+                align,
+                PrintAlignment::Start | PrintAlignment::Justified { .. }
+            ) {
+            stops
+                .iter()
+                .find(|tab| {
+                    tab.end_offset == group[0].segment.start
+                        && tab.print_stop.is_none()
+                        && tab.closed_for_final_mark == 0.0
+                        && !tab.reanchor_after_picture_field
+                        && tab.end_x > tab.start_x
+                })
+                .map_or(physical_start, |tab| tab.end_x)
+        } else {
+            physical_start
+        };
         let Some((origins, shift)) =
             page.field_origins(physical_start, width, align, glyphs.chain(hyphen))
         else {
@@ -66151,6 +66269,80 @@ mod tests {
         model.font_table_part = Some(jade_docx_reader::FontTablePart::default());
         renderer.sync_word_document(&model);
         assert_eq!(renderer.paragraph_wrap_cache_stats().size, 0);
+    }
+
+    #[test]
+    fn local_text_edit_rehashes_only_the_changed_body_paragraph() {
+        let (mut renderer, _) = recording_renderer();
+        let mut model =
+            WordDocument::from_document(doc_with_paragraph_texts(&["one", "two", "three"]));
+        let options = Options::default();
+        renderer.set_incremental_layout_enabled(true);
+        let document = Rc::clone(model.document.as_ref().unwrap());
+        renderer
+            .render_with_numbering_rc(Rc::clone(&document), &options, None, None, None, None)
+            .unwrap();
+
+        let saved = renderer.local_text_edit_cache();
+        assert!(saved.body_hashes.len() >= 3 && saved.body_hashes[..3].iter().all(Option::is_some));
+        renderer.drop_document_cache();
+        // Hold another reader so the edit also moves every unedited Box.
+        Rc::make_mut(model.document.as_mut().unwrap())
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[1]
+            .as_paragraph_mut()
+            .unwrap()
+            .runs[0]
+            .text
+            .push('!');
+        assert!(!Rc::ptr_eq(&document, model.document.as_ref().unwrap()));
+        renderer.restore_local_text_edit_cache(saved, &model, 1);
+        {
+            let hashes = renderer.body_hashes.borrow();
+            assert!(hashes[0].is_some() && hashes[2].is_some());
+            assert!(hashes[1].is_none());
+        }
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(model.document.as_ref().unwrap()),
+                &options,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        for (index, text) in ["one", "two!", "three"].iter().enumerate() {
+            let p = model.paragraph(index).unwrap();
+            assert_eq!(p.runs[0].text.as_str(), *text);
+            let digest = renderer.compute_paragraph_content_hash(p);
+            let cached = renderer.body_hashes.borrow()[index].unwrap();
+            assert_eq!(cached.content, digest);
+            assert_eq!(
+                renderer.paragraph_render_hash_at(p, &options, Some(digest), Some(index)),
+                renderer.compute_paragraph_render_hash(p, &options, Some(digest))
+            );
+        }
+
+        let first = model.paragraph(0).unwrap();
+        let content = Some(renderer.compute_paragraph_content_hash(first));
+        let plain = renderer.paragraph_render_hash_at(first, &options, content, Some(0));
+        renderer.current_doc_grid_char_spacing_px = Some(5.0);
+        let spaced = renderer.paragraph_render_hash_at(first, &options, content, Some(0));
+        assert_ne!(plain, spaced);
+        assert_eq!(
+            spaced,
+            renderer.compute_paragraph_render_hash(first, &options, content)
+        );
+
+        renderer.invalidate_paragraph_content_hash_cache();
+        let mut note = first.clone();
+        note.runs[0].footnote_reference_ids.push("1".into());
+        let content = Some(renderer.compute_paragraph_content_hash(&note));
+        renderer.paragraph_render_hash_at(&note, &options, content, Some(0));
+        assert!(renderer.body_hashes.borrow().is_empty());
     }
 
     #[test]

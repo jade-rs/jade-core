@@ -22,6 +22,7 @@
 pub mod bidi;
 pub mod capture;
 pub mod font_features;
+pub mod kana;
 pub mod paper;
 pub mod recording;
 
@@ -211,6 +212,15 @@ pub trait Painter {
     /// Draws a text box in local coordinates. Print targets can composite
     /// the story as a single image under an oblique transform.
     fn with_text_box_layer<T>(&self, _bounds: [f64; 4], draw: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        draw()
+    }
+
+    /// Draw the content of a DrawingML text scene. Ordinary screen and
+    /// vector painters retain their normal glyph operations.
+    fn with_text_scene_layer<T>(&self, _bounds: [f64; 4], draw: impl FnOnce() -> T) -> T
     where
         Self: Sized,
     {

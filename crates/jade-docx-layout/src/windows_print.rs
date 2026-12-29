@@ -15,6 +15,17 @@ use unicode_script::{Script, UnicodeScript};
 
 const DOTS_PER_PX: f64 = 600.0 / 96.0;
 
+/// Returns the single printed glyph's spelling for a kana and combining
+/// mark in a face that actually combines that sequence on Windows.
+pub fn composed_kana(text: &str, descriptor: &str) -> Option<&'static str> {
+    if text.len() != 6 {
+        return None;
+    }
+    let (joined, _) = jade_painter::kana::spellings(text)?;
+    let (_, family) = split_font_descriptor(descriptor)?;
+    jade_painter::kana::combines_marks(family.trim_matches(['\'', '"'])).then_some(joined)
+}
+
 // Word stores distances on the same point grid as w:docGrid/@w:charSpace.
 // Convert to that grid *before* accumulating advances. In particular a
 // half-dot at .7 or .9 pt then falls below the tie, unlike .1, .3 or .5.
@@ -748,6 +759,7 @@ impl PrintPage {
         let mut math_symbol = false;
         let mut after_dash = None;
         let mut previous_script = None;
+        let mut after_voicing_mark = false;
         let mut symbol_shaping = false;
         let mut device_face = None;
         let mut fitted_latin = matches!(alignment, PrintAlignment::Justified { .. });
@@ -770,7 +782,11 @@ impl PrintPage {
         let mut space_average = None;
         let mut previous_text = None;
         while let Some(glyph) = glyphs.next() {
-            let text = glyph.text;
+            // A combining voicing mark in a Microsoft Japanese face selects
+            // one glyph, with the same device advance as the NFC spelling.
+            // The painter still receives the original cluster.
+            let composed = composed_kana(glyph.text, glyph.descriptor);
+            let text = composed.unwrap_or(glyph.text);
             // All trailing blanks count toward printer spacing, including
             // fixed-pitch and ideographic spaces that never stretch like
             // a Western word space during justification.
@@ -1604,6 +1620,8 @@ impl PrintPage {
                 // their own metafile records. The text matrix starts fresh
                 // at each boundary without resetting grid drift.
                 starts_run: glyph.starts_run
+                    || composed.is_some()
+                    || after_voicing_mark
                     || (spacing.script_runs && script_change)
                     || wide_space != (text == "　")
                     || latin_symbol != half_symbol
@@ -1626,6 +1644,7 @@ impl PrintPage {
             if text != " " {
                 after_dash = dash;
             }
+            after_voicing_mark = composed.is_some();
             wide_space = text == "　";
             latin_symbol = half_symbol;
             math_symbol = fallback_math;

@@ -1222,16 +1222,28 @@ impl SkiaPainter {
             .get_or_init(|| Rc::clone(first.shared.pdf_glyphs.get_or_init(Default::default)));
     }
 
-    fn pdf_wave_dash(&self, text: &str, glyphs: &[u16], font: &Font) -> Option<&'static str> {
-        let (source, other) = match text {
-            "〜" => ("〜", '～'),
-            "～" => ("～", '〜'),
-            _ => return None,
-        };
+    fn pdf_spelling(&self, text: &str, glyphs: &[u16], font: &Font) -> Option<&'static str> {
         let &[glyph] = glyphs else { return None };
-        if glyph == 0 || font.unichar_to_glyph(other as i32) != glyph {
+        if glyph == 0 {
             return None;
         }
+        let source = match text {
+            "〜" if font.unichar_to_glyph('～' as i32) == glyph => "〜",
+            "～" if font.unichar_to_glyph('〜' as i32) == glyph => "～",
+            _ => {
+                let (joined, split) = jade_painter::kana::spellings(text)?;
+                // Only the one-glyph form can share the first spelling.
+                // Yu faces draw the combining mark independently.
+                if font.unichar_to_glyph(joined.chars().next()? as i32) != glyph {
+                    return None;
+                }
+                if text == joined {
+                    joined
+                } else {
+                    split
+                }
+            }
+        };
         let map = self.shared.pdf_glyphs.get_or_init(Default::default);
         let key = (font.typeface().unique_id(), glyph);
         Some(*map.borrow_mut().entry(key).or_insert(source))
@@ -1301,9 +1313,10 @@ impl SkiaPainter {
                 && matches!(text.as_bytes().first().copied(), Some(0xef | 0xe3))
                 && self.shared.text_output_dpi.get().is_some()
             {
-                match text {
-                    "〜" | "～" => self.pdf_wave_dash(text, glyphs, paint_font),
-                    _ => wingdings_pdf_text(text, paint_font),
+                if text.as_bytes()[0] == 0xe3 || text == "～" {
+                    self.pdf_spelling(text, glyphs, paint_font)
+                } else {
+                    wingdings_pdf_text(text, paint_font)
                 }
                 .unwrap_or(text)
             } else {
@@ -2396,6 +2409,51 @@ impl SkiaPainter {
 
     /// Draws `text` from `x`, each segment in its face, on the first
     /// segment's baseline.
+    fn print_kana_glyph(&self, text: &str) -> Option<(Font, u16)> {
+        let (joined, _) = jade_painter::kana::spellings(text)?;
+        let font = self.font_covering(joined);
+        if !jade_painter::kana::combines_marks(&font.typeface().family_name()) {
+            return None;
+        }
+        let glyph = font.unichar_to_glyph(joined.chars().next()? as i32);
+        (glyph != 0).then_some((font, glyph))
+    }
+
+    // Convert the origin to points before narrowing to SkScalar. A round
+    // trip through CSS pixels loses precision on the PDF's 72/96 scale.
+    fn draw_at_point(
+        &self,
+        text: &str,
+        font: &Font,
+        origin: (f64, f64),
+        paint: &Paint,
+        composed: Option<u16>,
+    ) {
+        let mut point_font = font.clone();
+        point_font.set_size(font.size() * 0.75);
+        let x = (origin.0 * 0.75) as f32;
+        let y = (origin.1 * 0.75) as f32;
+        self.with_canvas(|canvas| {
+            canvas.save();
+            canvas.scale((4.0 / 3.0, 4.0 / 3.0));
+        });
+        if let Some(glyph) = composed {
+            self.draw_glyphs(
+                text,
+                &[glyph],
+                &point_font,
+                (x, y),
+                paint,
+                Some(ClusterGlyph::Variation(glyph)),
+            );
+        } else {
+            self.draw_text(text, &point_font, x, y, paint);
+        }
+        self.with_canvas(|canvas| {
+            canvas.restore();
+        });
+    }
+
     fn draw_segments(&self, text: &str, x: f64, y: f64, paint: &Paint) {
         #[cfg(target_os = "windows")]
         if let Some(ch) = text.chars().next().filter(|ch| {
@@ -2416,7 +2474,16 @@ impl SkiaPainter {
             return;
         }
 
-        let point_origin = self.record_text_in_points(paint)
+        let record_points = self.record_text_in_points(paint);
+        // Windows positions a voiced kana as one grapheme. Record a single
+        // glyph at the original point origin with the complete UTF-8 cluster.
+        if record_points && text.len() == 6 {
+            if let Some((font, glyph)) = self.print_kana_glyph(text) {
+                self.draw_at_point(text, &font, (x, y), paint, Some(glyph));
+                return;
+            }
+        }
+        let point_origin = record_points
             && text
                 .chars()
                 .next()
@@ -2448,26 +2515,7 @@ impl SkiaPainter {
                 self.draw_contextual_text(&font, run, &shaped, (pen, baseline_y), paint, &[]);
                 pen += shaped.advance(&font);
             } else if point_origin {
-                // The PDF page is scaled by 72/96 at playback. Convert the
-                // positioned scalar to points before narrowing to SkScalar.
-                // Scaling a rounded CSS origin can lose a point-coordinate
-                // bit even for text with exactly representable advances.
-                let mut point_font = font.clone();
-                point_font.set_size(font.size() * 0.75);
-                self.with_canvas(|canvas| {
-                    canvas.save();
-                    canvas.scale((4.0 / 3.0, 4.0 / 3.0));
-                });
-                self.draw_text(
-                    run,
-                    &point_font,
-                    (x * 0.75) as f32,
-                    (y * 0.75) as f32,
-                    paint,
-                );
-                self.with_canvas(|canvas| {
-                    canvas.restore();
-                });
+                self.draw_at_point(run, &font, (x, y), paint, None);
             } else {
                 self.draw_text(run, &font, pen, baseline_y, paint);
                 pen += font.measure_str(run, Some(paint)).0;
@@ -2929,8 +2977,20 @@ impl Painter for SkiaPainter {
         // turns is printed as a 200 dpi image. Preserve the original story
         // for layout, editing, and ordinary vector and raster surfaces.
         let angle = self.shared.style.borrow().print_rotation_deg;
+        if (angle - (angle / 90.0).round() * 90.0).abs() < 1e-8 {
+            return draw();
+        }
+        self.with_text_scene_layer([x, y, width, height], draw)
+    }
+
+    fn with_text_scene_layer<T>(
+        &self,
+        [x, y, width, height]: [f64; 4],
+        draw: impl FnOnce() -> T,
+    ) -> T {
+        // Both oblique text boxes and upright DrawingML text scenes
+        // are emitted as 200 dpi images by the Windows print target.
         if self.shared.text_output_dpi.get().is_none()
-            || (angle - (angle / 90.0).round() * 90.0).abs() < 1e-8
             || !matches!(
                 &*self.shared.surface.borrow(),
                 PaintSurface::Recording {
@@ -2954,7 +3014,7 @@ impl Painter for SkiaPainter {
         canvas.clear(Color::TRANSPARENT);
         canvas.scale(((w as f64 / width) as f32, (h as f64 / height) as f32));
         canvas.translate((-(x as f32), -(y as f32)));
-        // An empty rotated shape has no text pixels. Do not emit a
+        // An empty layer has no text pixels. Do not emit a
         // transparent image over the vector outline in that case.
         let before = layer.generation_id();
         let parent = self.shared.surface.replace(PaintSurface::Raster(layer));
@@ -3811,6 +3871,28 @@ impl Painter for SkiaPainter {
 mod print_target_tests {
     use super::*;
     use jade_painter::capture::RoutedPainter;
+
+    #[test]
+    fn upright_text_scenes_use_the_windows_print_layer_only() {
+        for windows in [false, true] {
+            let painter = SkiaPainter::new_recording(100.0, 100.0).unwrap();
+            if windows {
+                painter.set_text_output_dpi(Some(600.0));
+            }
+            let routed = RoutedPainter::direct(painter.clone());
+            routed.with_text_scene_layer([1.0, 1.0, 48.0, 20.0], || {
+                assert_eq!(
+                    matches!(&*painter.shared.surface.borrow(), PaintSurface::Raster(_)),
+                    windows
+                );
+                routed.fill_rect(2.0, 2.0, 25.0, 8.0);
+            });
+            assert!(matches!(
+                &*painter.shared.surface.borrow(),
+                PaintSurface::Recording { .. }
+            ));
+        }
+    }
 
     #[test]
     fn only_oblique_windows_print_stories_are_rasterized() {

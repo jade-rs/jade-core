@@ -338,6 +338,9 @@ pub struct TextStyle {
 /// `w14:glow` and `w14:textOutline` as the painter draws them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextEffectStyle {
+    /// Composite a DrawingML text scene as a single image on Windows print surfaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scene_3d: bool,
     /// The glow's CSS colour (with its opacity) and blur radius in px.
     pub glow: Option<(Rc<str>, f64)>,
     /// The outline's CSS colour and line width in px, stroked over the fill.

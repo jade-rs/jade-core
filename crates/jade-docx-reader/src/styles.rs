@@ -1385,7 +1385,7 @@ impl StylesPart {
                     }
                 }
             }
-            b"w14:glow" | b"w14:textOutline"
+            b"w14:glow" | b"w14:textOutline" | b"w14:scene3d"
                 if state.in_style_run_properties || state.in_doc_default_run_properties =>
             {
                 apply_to_active_run_properties(self, current_style, state, |props| {
@@ -3573,6 +3573,7 @@ pub fn merge_run_properties_override(target: &mut RunProperties, source: &RunPro
             number_form,
             number_spacing,
             contextual_alternates,
+            scene_3d,
             enclosure
         );
         // An effect element replaces the whole effect. Omitted attributes
@@ -3623,21 +3624,12 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end_chars.is_some() {
         target.end_chars = source.end_chars;
     }
-    // Word for Mac 16.118 takes the character units as one property as well: a
-    // style with `w:firstLineChars` drops the `w:hangingChars` it inherits.
-    let one_property = crate::word_platform::word_layout_platform()
-        == crate::word_platform::WordLayoutPlatform::Mac;
-    if source.first_line_chars.is_some() {
+    // Character-based first-line and hanging indents are the two signs
+    // of a single property too. An explicit zero on a derived style
+    // clears the inherited value even if it uses the opposite sign.
+    if source.first_line_chars.is_some() || source.hanging_chars.is_some() {
         target.first_line_chars = source.first_line_chars;
-        if one_property {
-            target.hanging_chars = None;
-        }
-    }
-    if source.hanging_chars.is_some() {
         target.hanging_chars = source.hanging_chars;
-        if one_property {
-            target.first_line_chars = source.first_line_chars;
-        }
     }
 }
 
@@ -4639,6 +4631,37 @@ mod tests {
             .and_then(|style| style.paragraph_properties.as_ref())
             .and_then(|props| props.bidi);
         assert_eq!(bidi, Some(true));
+    }
+
+    #[test]
+    fn derived_styles_clear_the_opposite_character_indent() {
+        let mut indent = Indent {
+            left_chars: Some(100),
+            hanging_chars: Some(100),
+            ..Indent::default()
+        };
+        merge_indent_override(
+            &mut indent,
+            &Indent {
+                first_line_chars: Some(0),
+                hanging: Some(360),
+                ..Indent::default()
+            },
+        );
+        assert_eq!(indent.left_chars, Some(100));
+        assert_eq!(indent.hanging_chars, None);
+        assert_eq!(indent.first_line_chars, Some(0));
+        assert_eq!(indent.hanging, Some(360));
+        merge_indent_override(
+            &mut indent,
+            &Indent {
+                hanging_chars: Some(80),
+                ..Indent::default()
+            },
+        );
+        assert_eq!(indent.first_line_chars, None);
+        assert_eq!(indent.hanging_chars, Some(80));
+        assert_eq!(indent.hanging, Some(360));
     }
 
     #[test]

@@ -638,6 +638,16 @@ impl NumberingPart {
                         crate::parser::normalize_emphasis_mark(value).map(Rc::from);
                 }
             }
+            b"w14:scene3d" if *in_level_run_props => {
+                if let Some(level) = current_level.as_mut() {
+                    crate::parser::DocumentParser::apply_visual_text_effect(
+                        ensure_run_props(level),
+                        e,
+                        None,
+                        None,
+                    );
+                }
+            }
             b"w:shadow" | b"w:outline" | b"w:emboss" | b"w:imprint" if *in_level_run_props => {
                 if let Some(level) = current_level.as_mut() {
                     let enabled = crate::parser::DocumentParser::parse_on_off_attr(e.attributes());
@@ -2679,6 +2689,32 @@ mod tests {
                 assert!(part.get_level_info("1", 1).unwrap().run_props.is_none());
             }
         }
+    }
+
+    #[test]
+    fn numbering_scene_is_distinct_from_extrusion_properties() {
+        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+            <w:abstractNum w:abstractNumId="1">
+                <w:lvl w:ilvl="0"><w:rPr><w14:scene3d>
+                    <w14:camera w14:prst="orthographicFront"/>
+                    <w14:lightRig w14:rig="threePt" w14:dir="t"/>
+                </w14:scene3d></w:rPr></w:lvl>
+                <w:lvl w:ilvl="1"><w:rPr><w14:props3d w14:extrusionH="0"/></w:rPr></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+        </w:numbering>"#;
+        let part = NumberingPart::from_xml(xml).unwrap();
+        let scene = |level| {
+            part.get_level_info("1", level)
+                .unwrap()
+                .run_props
+                .as_ref()
+                .and_then(|props| props.text_effects.as_deref())
+                .and_then(|fx| fx.scene_3d)
+        };
+        assert_eq!(scene(0), Some(true));
+        assert_eq!(scene(1), None);
     }
 
     #[test]

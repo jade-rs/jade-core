@@ -1026,6 +1026,38 @@ fn execute_text_run_with_effects<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
+    if style.effects.as_ref().is_some_and(|fx| fx.scene_3d)
+        && context.text_output_dpi().is_some()
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        // The scene can contain negative bearings or a halo. Allocate a
+        // local surface from the glyph extents, preserving all advance and
+        // caret positions in document coordinates.
+        let em = jade_docx_layout::units::points_to_px(style.font_size_pt);
+        let (left, right) = glyphs.iter().fold((0.0_f64, 0.0_f64), |(l, r), g| {
+            (l.min(g.x_offset), r.max(g.x_offset))
+        });
+        let pad = em * 2.0;
+        let bounds = [x + left - pad, y - pad, right - left + pad * 2.0, pad * 3.0];
+        return context.with_text_scene_layer(bounds, || {
+            paint_text_run_effects(context, run_text, x, y, style, fonts, glyphs, font_state)
+        });
+    }
+    paint_text_run_effects(context, run_text, x, y, style, fonts, glyphs, font_state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_text_run_effects<P: Painter>(
+    context: &P,
+    run_text: RunText<'_>,
+    x: f64,
+    y: f64,
+    style: &TextStyle,
+    fonts: &[Rc<str>],
+    glyphs: &[crate::draw_command::GlyphRunStep],
+    font_state: &mut FontStateTracker,
+) -> Result<(), P::Error> {
     let text = run_text.text;
     if let Some(enclosure) = style
         .effects

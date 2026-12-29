@@ -33,6 +33,7 @@ pub enum PaintOp {
     Scale(f64, f64),
     Rotate(f64),
     TextBoxLayer([f64; 4], Rc<[PaintOp]>),
+    TextSceneLayer([f64; 4], Rc<[PaintOp]>),
     SetFillStyle(Rc<str>),
     SetStrokeStyle(Rc<str>),
     SetLineWidth(f64),
@@ -164,6 +165,11 @@ fn replay_layer<P: Painter>(
             PaintOp::TextBoxLayer(bounds, children) => {
                 painter
                     .with_text_box_layer(*bounds, || replay_layer(children, painter, on_marker))?;
+            }
+            PaintOp::TextSceneLayer(bounds, children) => {
+                painter.with_text_scene_layer(*bounds, || {
+                    replay_layer(children, painter, on_marker)
+                })?;
             }
             PaintOp::SetFillStyle(value) => painter.set_fill_style_str(value),
             PaintOp::SetStrokeStyle(value) => painter.set_stroke_style_str(value),
@@ -321,6 +327,18 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         let mut ops = sink.borrow_mut();
         let children = ops.split_off(start);
         ops.push(PaintOp::TextBoxLayer(bounds, children.into()));
+        result
+    }
+
+    fn with_text_scene_layer<T>(&self, bounds: [f64; 4], draw: impl FnOnce() -> T) -> T {
+        let Some(sink) = &self.sink else {
+            return self.inner.with_text_scene_layer(bounds, draw);
+        };
+        let start = sink.borrow().len();
+        let result = draw();
+        let mut ops = sink.borrow_mut();
+        let children = ops.split_off(start);
+        ops.push(PaintOp::TextSceneLayer(bounds, children.into()));
         result
     }
 

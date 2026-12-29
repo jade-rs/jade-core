@@ -7111,6 +7111,10 @@ impl HyphenationSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTextEffects {
+    /// The run has a DrawingML scene (`w14:scene3d`). Even a front
+    /// view with zero extrusion is composited on Windows print targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_3d: Option<bool>,
     /// `w14:ligatures/@w14:val`: `none`, `standard`, `contextual`, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ligatures: Option<Rc<str>>,

@@ -22,6 +22,7 @@ pub(crate) fn eligible<P: Painter>(context: &P, text: &str, style: &TextStyle) -
         && style.effects.is_none()
         && !text.is_empty()
         && (supported_print_text(text)
+            || (text.contains(['\u{3099}', '\u{309a}']) && voiced_kana_text(text))
             || (latin_join_control_text(text)
                 && regular_arial_print_realization(&style.font_descriptor_latin_ascii, dpi)))
         && ((style.letter_spacing_px != 0.0
@@ -46,6 +47,40 @@ fn supported_print_text(text: &str) -> bool {
                 | 0xff01..=0xff60 | 0xffe0..=0xffe6 | 0x20000..=0x2ffff)
                     && !matches!(value, 0x302a..=0x302f | 0x3099..=0x309a))
         })
+}
+
+// Allow only canonical kana clusters. A leading mark, a second mark or
+// an unrelated base retains the normal shaping path.
+#[cold]
+fn voiced_kana_text(text: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true)
+        .all(|part| supported_print_text(part) || jade_painter::kana::spellings(part).is_some())
+}
+
+#[cold]
+fn voiced_kana_steps(text: &str, glyphs: &[GlyphRunStep], fonts: &[Rc<str>]) -> bool {
+    let mut cursor = 0;
+    let mut combined = false;
+    for glyph in glyphs {
+        let Some(font) = fonts.get(glyph.font_index as usize) else {
+            return false;
+        };
+        let Some(part) = glyph.text(text) else {
+            return false;
+        };
+        if glyph.text_start as usize != cursor || part.is_empty() || !glyph.x_offset.is_finite() {
+            return false;
+        }
+        if part.chars().nth(1).is_some() {
+            if jade_docx_layout::windows_print::composed_kana(part, font).is_none() {
+                return false;
+            }
+            combined = true;
+        }
+        cursor = glyph.text_end as usize;
+    }
+    combined && cursor == text.len()
 }
 
 // Print-only candidate: ASCII letters may carry unpainted join controls.
@@ -305,6 +340,7 @@ pub(super) fn try_draw<P: Painter>(
     if eligible(context, text, style)
         && !fonts.is_empty()
         && (single_scalar_steps(text, glyphs, fonts.len())
+            || (text.contains(['\u{3099}', '\u{309a}']) && voiced_kana_steps(text, glyphs, fonts))
             || (fonts.len() == 1
                 && regular_arial_print_realization(&fonts[0], dpi)
                 && latin_join_control_steps(text, glyphs, fonts.len())))
@@ -498,6 +534,21 @@ mod tests {
         ));
         for (source, physical) in [(0.0, 0.0), (f64::NAN, 32.0), (32.0, f64::NAN)] {
             assert!(!super::print_em_matches_source(source, physical));
+        }
+    }
+
+    #[test]
+    fn voicing_marks_require_a_canonical_pair() {
+        for text in ["か\u{3099}", "ハ\u{309a}山パ", "ガか\u{3099}"] {
+            assert!(super::voiced_kana_text(text));
+        }
+        for text in [
+            "\u{3099}か",
+            "か\u{309a}",
+            "ハ\u{309a}\u{3099}",
+            "漢\u{3099}",
+        ] {
+            assert!(!super::voiced_kana_text(text));
         }
     }
 

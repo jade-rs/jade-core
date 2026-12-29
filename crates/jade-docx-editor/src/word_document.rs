@@ -5850,11 +5850,43 @@ impl WordDocument {
         };
         props.indent = match (direct_indent, fallback) {
             (Some(mut direct), Some(fallback)) => {
-                Self::fill_missing_indent_groups(&mut direct, &fallback);
+                Self::fill_missing_style_indent(&mut direct, &fallback);
                 Some(direct)
             }
             (direct, fallback) => direct.or(fallback),
         };
+    }
+
+    fn fill_missing_style_indent(target: &mut Indent, fallback: &Indent) {
+        // Windows Word cascades the character units separately from
+        // the twip values. A paragraph can repeat w:left and w:hanging
+        // in twips while retaining the style's w:leftChars. An authored
+        // character value, including zero, replaces the inherited unit.
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            if (target.left.is_some() || target.start.is_some())
+                && target.left_chars.is_none()
+                && target.start_chars.is_none()
+            {
+                target.left_chars = fallback.left_chars.filter(|&v| v != 0);
+                target.start_chars = fallback.start_chars.filter(|&v| v != 0);
+            }
+            if (target.hanging.is_some() || target.first_line.is_some())
+                && target.hanging_chars.is_none()
+                && target.first_line_chars.is_none()
+            {
+                target.hanging_chars = fallback.hanging_chars.filter(|&v| v != 0);
+                target.first_line_chars = fallback.first_line_chars.filter(|&v| v != 0);
+            } else if target.hanging_chars == Some(0)
+                && target.hanging.is_none()
+                && target.first_line.is_none()
+            {
+                target.hanging = fallback.hanging;
+                target.first_line = fallback.first_line;
+            }
+        }
+        Self::fill_missing_indent_groups(target, fallback);
     }
 
     fn fill_missing_indent_groups(target: &mut Indent, fallback: &Indent) {
@@ -5947,7 +5979,7 @@ impl WordDocument {
                         &Self::right_indent_only(fallback_indent),
                     );
                 } else {
-                    Self::fill_missing_indent_groups(target_indent, fallback_indent);
+                    Self::fill_missing_style_indent(target_indent, fallback_indent);
                 }
             }
             _ => {}
@@ -43041,7 +43073,7 @@ impl WordDocument {
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
-        let mut original = raw.element(paragraph_id).cloned()?;
+        let original = raw.element(paragraph_id)?;
         let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
             raw,
             &original.children,
@@ -43052,29 +43084,35 @@ impl WordDocument {
         // The tail keeps the original paragraph mark: its section break (see
         // the model split) and its revision.
         Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
-        if let Some(source) = raw.element_mut(paragraph_id) {
-            source.children = head_children;
-        }
-        original.children = tail_children;
-        let tail = original.clone();
+        // The split already owns both sets of children. Copy just the
+        // paragraph tag and attributes for the new element.
+        let tail = XmlElement {
+            id: paragraph_id,
+            name: original.name.clone(),
+            attributes: original.attributes.clone(),
+            children: tail_children,
+        };
+        raw.element_mut(paragraph_id)?.children = head_children;
         let insert_index = path
             .as_slice()
             .last()
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
+        let mut copies = HashMap::new();
         let new_node_id = raw
-            .insert_node(parent_id, insert_index, XmlNode::Element(original))
+            .insert_node_with_ids(
+                parent_id,
+                insert_index,
+                XmlNode::Element(tail),
+                |source, copy| {
+                    copies.insert(source, copy);
+                },
+            )
             .ok()
             .flatten()?;
         if let Some(element) = raw.element_mut(new_node_id) {
             Self::refresh_paragraph_identity(element);
-        }
-        // Insertion gives the copy fresh ids and leaves its shape alone, so
-        // walking both in step pairs every element with its copy.
-        let mut copies = HashMap::new();
-        if let Some(copy) = raw.element(new_node_id) {
-            Self::pair_copied_element_ids(&tail, copy, &mut copies);
         }
         Some((new_node_id, SplitTailCopies { copies }))
     }
@@ -43087,19 +43125,6 @@ impl WordDocument {
                 .iter()
                 .find_map(|child| Self::find_element_node(child, id)),
             _ => None,
-        }
-    }
-
-    fn pair_copied_element_ids(
-        original: &XmlElement,
-        copy: &XmlElement,
-        pairs: &mut HashMap<XmlNodeId, XmlNodeId>,
-    ) {
-        pairs.insert(original.id, copy.id);
-        for (original, copy) in original.children.iter().zip(&copy.children) {
-            if let (XmlNode::Element(original), XmlNode::Element(copy)) = (original, copy) {
-                Self::pair_copied_element_ids(original, copy, pairs);
-            }
         }
     }
 
