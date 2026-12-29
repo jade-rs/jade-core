@@ -18891,8 +18891,8 @@ fn add_row_border_extents(
         .iter()
         .enumerate()
         .filter(|(index, cell)| {
-            !cell.skip_render
-                && !(windows_collapsed
+            !(cell.skip_render
+                || windows_collapsed
                     && grows
                     && row_spans.is_some_and(|spans| spans_merged_owner(spans, *index)))
         })

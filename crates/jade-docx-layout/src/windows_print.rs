@@ -2012,7 +2012,7 @@ fn fit_mixed_cells(
             return None;
         }
         proportional |= a.pdf_width != 1000.0;
-        if !a.word_space && !(terminal && i + 1 == advances.len()) {
+        if !(a.word_space || terminal && i + 1 == advances.len()) {
             if a.shared_blank {
                 shared += 1;
             } else {

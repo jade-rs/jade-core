@@ -13310,6 +13310,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                                 prefix
                             }
                         });
+                        // A negative stop can coincide with the cursor on
+                        // the Windows grid, even after consecutive tabs.
+                        let negative_stop = paragraph_style.word_platform
+                            == crate::line_metrics::WordLayoutPlatform::Windows
+                            && alignment == TabAlignment::Left
+                            && positional.is_none()
+                            && target < frame_base_x + paragraph_style.tab_origin_offset;
                         let start = tab_segment_start_width(
                             target,
                             origin,
@@ -13317,17 +13324,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             visible_width,
                             decimal_anchor,
                             alignment,
-                            // Negative stops on the Windows mode 15 grid
-                            // can coincide with the cursor, even with
-                            // multiple tabs. Keep that zero advance.
-                            (!windows_aligned
-                                && !windows_position_tab
-                                && !mac_aligned
-                                && !(paragraph_style.word_platform
-                                    == crate::line_metrics::WordLayoutPlatform::Windows
-                                    && alignment == TabAlignment::Left
-                                    && positional.is_none()
-                                    && target < frame_base_x + paragraph_style.tab_origin_offset))
+                            (!(windows_aligned
+                                || windows_position_tab
+                                || mac_aligned
+                                || negative_stop))
                                 .then_some(paragraph_style.default_tab_width),
                         );
                         // An in-frame stop can shift left so the complete field
@@ -20275,8 +20275,8 @@ fn enforce_line_start_rules_from(
         if !terminal_punctuation_only
             && paragraph_style.allows_hanging_punctuation_at(prev_line.break_kind)
             && !squeezed_prefix()
-            && !(base_available.is_some()
-                && windows_weighs_digit_stop(
+            && (base_available.is_none()
+                || !windows_weighs_digit_stop(
                     paragraph_style,
                     &prev_line.clusters,
                     &next_line.clusters[0].text,

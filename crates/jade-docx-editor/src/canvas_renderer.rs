@@ -6600,7 +6600,7 @@ where
     bookmark_page_breaks: HashMap<String, usize>,
     /// A fresh print recording has no paragraph cache for forward references.
     /// Keep its labels separate from the editable runs and their saved results.
-    print_bookmark_labels: Option<Box<HashMap<String, String>>>,
+    print_bookmark_labels: HashMap<String, String>,
     bookmark_note_targets: HashMap<String, (bool, String)>,
     /// Host clock snapshot used to resolve `DATE`/`TIME` fields. Injected at
     /// load time (wasm: `js_sys::Date`); `None` falls back to the field's
@@ -13390,7 +13390,7 @@ where
             line_number_section: 0,
             bookmark_paragraphs: HashMap::new(),
             bookmark_page_breaks: HashMap::new(),
-            print_bookmark_labels: None,
+            print_bookmark_labels: HashMap::new(),
             bookmark_note_targets: HashMap::new(),
             current_datetime: None,
             field_code_display: None,
@@ -22509,15 +22509,10 @@ where
                     }
                     let body_element_index = element_start + local_index;
                     if drawing_spans
-                        .peek()
-                        .is_some_and(|s| s.anchor == body_element_index)
+                        .next_if(|s| s.anchor == body_element_index)
+                        .is_some_and(|s| s.deferred_on(self.current_page_number))
                     {
-                        if drawing_spans
-                            .next()
-                            .is_some_and(|s| s.deferred_on(self.current_page_number))
-                        {
-                            self.force_page_break()?;
-                        }
+                        self.force_page_break()?;
                     }
                     if self
                         .active_keep_next_group_end
@@ -59249,7 +59244,7 @@ where
                         let breaks = self.bookmark_page_breaks.get(name).copied();
                         self.page_reference_number(page + breaks.unwrap_or(0))
                     })
-                    .or_else(|| self.print_bookmark_labels.as_ref()?.get(name).cloned())
+                    .or_else(|| self.print_bookmark_labels.get(name).cloned())
                     .or_else(|| field.cached_text.clone())
             }
             RunFieldKind::NoteRef {
@@ -59421,7 +59416,7 @@ where
     }
 
     pub fn set_print_bookmark_labels(&mut self, labels: &HashMap<String, String>) {
-        self.print_bookmark_labels = (!labels.is_empty()).then(|| Box::new(labels.clone()));
+        self.print_bookmark_labels.clone_from(labels);
     }
 
     pub fn set_bookmark_note_targets(&mut self, map: HashMap<String, (bool, String)>) {

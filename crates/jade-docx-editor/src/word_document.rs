@@ -28234,16 +28234,7 @@ impl WordDocument {
                         label_style.as_ref(),
                     )
                 });
-                let resolved = jade_docx_layout::font_resolver::resolve_run_style_for_wrap(
-                    style.as_ref(),
-                    None,
-                );
-                let width = jade_docx_layout::line_metrics::windows_toc_label_width_twips(
-                    &resolved.font_descriptor_latin_ascii,
-                    east_asia,
-                    &label,
-                )
-                .unwrap_or_default();
+                let width = crate::windows_toc_label_width_twips(style.as_ref(), east_asia, &label);
                 let edge = chars.unwrap_or(left) + width + STEP;
                 Some(
                     levels
