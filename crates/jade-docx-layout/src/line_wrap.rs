@@ -16961,6 +16961,19 @@ fn windows_squeeze_admits(
             };
             return within_capacity && overflow <= limit + WRAP_FIT_TOLERANCE_PX;
         }
+        // A break after a Western word competes with squeezing the next
+        // ideograph. Word 2010 allows half the last letter's advance,
+        // including its gap to the ideograph. A gap before the letter
+        // belongs to the preceding pair. Field results can omit both.
+        if !break_before_forbidden && candidate.script == ScriptCategory::EastAsia {
+            if let Some(last) = clusters
+                .last()
+                .filter(|c| c.text.len() == 1 && c.text.as_bytes()[0].is_ascii_alphanumeric())
+            {
+                let interval = last.width - last.auto_space_leading + candidate.auto_before;
+                return within_capacity && overflow <= interval * 0.5 + WRAP_FIT_TOLERANCE_PX;
+            }
+        }
         // Pre-2013 layout compares the space either side of the base
         // character at the last legal break. The accompanying opening and
         // closing marks must fit within the compression budget, but do
@@ -17100,6 +17113,7 @@ fn compress_windows_punctuation_on_completed_line(
     available: f64,
     base_x: f64,
     line_index: usize,
+    measured_overflow: Option<f64>,
 ) {
     let start = squeeze_field_start(&line.clusters, &line.tab_stops);
     if !matches!(
@@ -17129,6 +17143,19 @@ fn compress_windows_punctuation_on_completed_line(
         return;
     }
     let budget = WindowsSqueezeBudget::of_line(line, style);
+    // After a tab Word fits the field at its nominal cell pitch. Printer
+    // advances can add a fraction of a dot to each cell. Do not discard
+    // the entire cut when a mark was just large enough at the fit pitch.
+    let printer_remainder = if start != 0
+        && budget.inner > 0.0
+        && budget.shrink() == budget.inner
+        && measured_overflow.is_some_and(|fit| fit <= budget.inner + WRAP_FIT_TOLERANCE_PX)
+    {
+        (overflow - budget.inner).max(0.0)
+    } else {
+        0.0
+    };
+    let overflow = overflow - printer_remainder;
     let ideographic_cut = overflow.min(budget.ideographic);
     let overflow = (overflow - ideographic_cut - budget.final_kana).max(0.0);
     let blanks = budget.inner + budget.kana;
@@ -17163,7 +17190,7 @@ fn compress_windows_punctuation_on_completed_line(
         .position(|cluster| !cluster.is_whitespace)
         .map(|i| i + start);
     let fraction = if budget.inner > f64::EPSILON {
-        (inner / budget.inner).min(1.0)
+        (inner.min(budget.inner) + printer_remainder) / budget.inner
     } else {
         0.0
     };
@@ -18321,6 +18348,7 @@ fn compress_justified_word_spaces_to_available_width<
                     available,
                     base_x,
                     index,
+                    None,
                 );
             }
             return Ok(());
@@ -18524,6 +18552,7 @@ fn compress_justified_word_spaces_to_available_width<
                 available,
                 base_x,
                 line_index,
+                Some(overflow),
             );
         }
     }
@@ -24748,9 +24777,14 @@ mod tests {
         paragraph.east_asian_rules.use_east_asian_layout = true;
         paragraph.east_asian_rules.character_spacing_control = Some("compressPunctuation".into());
 
-        // Windows Word 16.0.19127 keeps all 42 full-width characters
-        // in 8754 twips, taking the excess from the comma after the tab.
-        for prefix in ["", "春、"] {
+        // Word 16.0.19127 takes the excess from the comma after the tab,
+        // even when the entire 105-twip half cell must be removed.
+        for (prefix, width) in [
+            ("", 8754.0),
+            ("春、", 8754.0),
+            ("", 8715.0),
+            ("春、", 8715.0),
+        ] {
             let text = format!("{prefix}\t{}、{}", "夏".repeat(13), "冬".repeat(36));
             let run = RunStyle {
                 properties: Some(Rc::new(RunProperties {
@@ -24759,16 +24793,9 @@ mod tests {
                 })),
                 ..make_run(&text)
             };
-            let lines = wrap_text_into_lines(
-                &ctx,
-                &text,
-                &[run],
-                0.0,
-                &paragraph,
-                0,
-                48.0 + 8754.0 / 15.0,
-            )
-            .unwrap();
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[run], 0.0, &paragraph, 0, 48.0 + width / 15.0)
+                    .unwrap();
             let first = &lines[0];
             let field = after_last_tab(&first.clusters);
             assert_eq!(first.clusters.len() - field, 42);
@@ -24781,7 +24808,7 @@ mod tests {
             let cell = first.clusters[field].width;
             let mark = first.clusters[field + 13].width;
             assert!(mark < cell);
-            assert!((mark + 41.0 * cell - 8754.0 / 15.0).abs() < 1e-6);
+            assert!((mark + 41.0 * cell - width / 15.0).abs() < 1e-6);
             if !prefix.is_empty() {
                 assert_eq!(first.clusters[1].width, first.clusters[0].width);
             }
@@ -41376,6 +41403,21 @@ mod tests {
         style.east_asian_rules.compatibility_mode = Some(14);
         assert!(!fits(13.0, &style));
         assert!(fits(9.0, &style));
+
+        // The next ideograph is a different break. Its allowance is
+        // half of the preceding 10px digit, even with six commas.
+        let after_digits = |overflow: f64| {
+            windows_squeeze_admits(
+                &line[..42],
+                WindowsSqueezeMark::of(&line[42], false),
+                overflow,
+                line[42].width - overflow,
+                false,
+                &style,
+            )
+        };
+        assert!(after_digits(line[41].width * 0.5));
+        assert!(!after_digits(5.1));
         style.east_asian_rules.word_wrap = Some(false);
         assert!(!fits(9.0, &style));
     }
