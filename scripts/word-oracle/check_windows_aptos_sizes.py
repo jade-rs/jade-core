@@ -94,6 +94,47 @@ def assert_physical_font_sizes(original, painted, label):
             f'{label}: physical Aptos font sizes differ: Word {expected}; native {actual}')
 
 
+def assert_exact_pdf_origins(visible, full, native, live, painted, painted_full, label):
+    """Require ordered, unrounded PDF origins on both sides of serialization."""
+    for plane, expected, actual in (
+            ('logical-visible', visible, live['pdf_layout']),
+            ('logical-unclipped', full, native['pdf_layout']),
+            ('painted-visible', visible, painted),
+            ('painted-unclipped', full, painted_full)):
+        # pdf_origins returns painted characters. The logical recorder
+        # additionally contains the intervening space advances.
+        glyphs = [g for g in actual['glyphs'] if not g[1].isspace()]
+        require(expected['page_count'] == actual['page_count']
+                and len(expected['glyphs']) == len(glyphs),
+                f'{label}/{plane}: PDF page or glyph count')
+        for i, (word, glyph) in enumerate(zip(expected['glyphs'], glyphs)):
+            require(word == glyph, f'{label}/{plane}/{i}: expected {word}, got {glyph}')
+
+
+def assert_emf_device_origins(drawing, model, label):
+    """Compare the integer coordinates recorded on Word's 600 dpi page canvas."""
+    # The EMF maps the entire page to an integer number of device units.
+    # For example, Word maps the 841.9 pt side of A4 to 7016 dots.
+    def pitch(length):
+        return length / int(length * 600 / 72 + 0.5)
+
+    units = {p['page']: (pitch(p['width_pt']), pitch(p['height_pt']))
+             for p in drawing['metafiles']}
+
+    def device(glyph):
+        page, char, x, y = glyph
+        dx, dy = units[page]
+        return page, char, round(x / dx), round(y / dy)
+
+    glyphs = [g for g in model['glyphs'] if not g[1].isspace()]
+    require(drawing['page_count'] == model['page_count']
+            and len(drawing['glyphs']) == len(glyphs),
+            f'{label}: EMF page or glyph count')
+    for i, (word, glyph) in enumerate(zip(drawing['glyphs'], glyphs)):
+        require(device(word) == device(glyph),
+                f'{label}/{i}: expected EMF {device(word)}, got {device(glyph)}')
+
+
 def assert_screen_outputs(drawing,native,screen,label):
     compare(drawing,native,label+'/screen-with-export')
     compare(drawing,screen,label+'/screen-without-export')
@@ -179,9 +220,8 @@ def check(executable,output,root=ROOT):
     cases=verify(root);output.mkdir(parents=True,exist_ok=False)
     for case,source,original,drawing,visible,full in cases:
         target=output/case['name'];target.mkdir();fonts=target/'fonts'
-        extract_fonts(original,fonts);options=['--fonts-directory',str(fonts)]
-        if case['name'] in REQUIRED_CASE_NAMES:
-            options.append('--include-pdf-layout')
+        extract_fonts(original,fonts)
+        options=['--fonts-directory',str(fonts),'--include-pdf-layout']
         actual,screen,painted=target/'native.json',target/'screen.json',target/'native.pdf'
         subprocess.run([str(executable),str(source),str(actual),'windows',str(painted),'--unclipped-tables',*options],check=True)
         subprocess.run([str(executable),str(source),str(screen),'windows',*options],check=True)
@@ -190,19 +230,20 @@ def check(executable,output,root=ROOT):
             require(model['input_sha256']==case['source']['sha256'],'Wrong rendered Aptos-size input')
             require_original_font_programs_registered(fonts,model)
         assert_screen_outputs(drawing,native,without_export,case['name'])
+        for model in (native,without_export):
+            assert_emf_device_origins(drawing,model,case['name'])
         assert_physical_font_sizes(original,painted,case['name'])
         painted_visible,painted_full=pdf_origins(painted),pdf_origins(painted,True)
         assert_pending_pdf_text(visible,painted_visible,case['name']+'/PDF-visible')
         assert_pending_pdf_text(full,painted_full,case['name']+'/PDF-unclipped')
-        if case['name'] in REQUIRED_CASE_NAMES:
-            assert_pdf_outputs(visible,full,without_export['pdf_layout'],native['pdf_layout'],
-                               painted_visible,painted_full,case['name'])
+        assert_pdf_outputs(visible,full,without_export['pdf_layout'],native['pdf_layout'],
+                           painted_visible,painted_full,case['name'])
+        assert_exact_pdf_origins(visible,full,native,without_export,painted_visible,painted_full,case['name'])
         require(actual.with_suffix('.png').read_bytes()==screen.with_suffix('.png').read_bytes(),
                 case['name']+': PDF export changed screen pixels')
         require(painted.read_bytes()!=original.read_bytes(),'Word self-comparison')
         require(not has_visible_vector_ink(painted),case['name']+': native PDF contains extra guide/border paint')
-        status='screen + logical/painted PDF: PASS' if case['name'] in REQUIRED_CASE_NAMES else 'screen: PASS; PDF origins pending'
-        print(case['name'],case['word']['product_version'],status,flush=True)
+        print(case['name'],case['word']['product_version'],'screen and exact PDF origins PASS',flush=True)
     return len(cases)
 
 
@@ -212,5 +253,5 @@ if __name__=='__main__':
     parser.add_argument('--output-directory',type=Path,default=ROOT/'target/windows-Aptos-size-coordinates')
     args=parser.parse_args()
     if args.native_executable:
-        print('Checked',check(args.native_executable.resolve(),args.output_directory.resolve()),'Windows Aptos-size screen cases; 49 full-PDF cases')
+        print('Checked',check(args.native_executable.resolve(),args.output_directory.resolve()),'Windows Aptos-size screen and full-PDF cases')
     else:print('Verified',len(verify()),'versioned original Word Aptos-size cases')

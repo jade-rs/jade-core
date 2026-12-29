@@ -1,4 +1,4 @@
-"""Require all original nominal screen origins and the validated PDF subset."""
+"""Check nominal screen and print origins against the versioned Word capture."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -7,16 +7,17 @@ import sys
 from zipfile import ZipFile
 from check_platform_coordinates import ROOT, checked_file, compare, extract_fonts, pdf_origins, read_json, require, assert_pending_pdf_text
 from check_windows_font_coordinates import require_original_font_programs_registered, has_visible_vector_ink
-from check_windows_aptos_sizes import assert_screen_outputs, assert_outputs
+from check_windows_aptos_sizes import (
+    assert_emf_device_origins, assert_exact_pdf_origins, assert_outputs, assert_screen_outputs,
+)
 from extract_windows_emf import extract
 import generate_windows_aptos_nominal_probes as producer
 import generate_windows_printer_toggle_probes as printer_producer
 
 INDEX = Path('tests/word-oracle/windows/aptos-nominal-observations.json')
 INDEX_SHA256 = 'fb9a1cf4a78f77f6d9d667242db4585c9eb4b3b447c36a448a29da11124874be'
-# Original nominal cases retain eight failing print references; the settings
-# controls retain twelve corresponding failures. All40 screen cases and the
-# other20 logical and actual vector PDF comparisons remain required.
+# The immutable archive marks eight nominal cases and twelve settings
+# controls as pending. Current rendering must reproduce all forty PDFs.
 PENDING_PDF = frozenset(
     f'word-windows-aptos-nominal-{style}-s{size}-{char}48-m{mode}'
     for style, size, chars in [('bolditalic', 15, ['X']), ('regular', 16, ['X', 'one', 'hyphen'])]
@@ -83,14 +84,15 @@ def verify(root=ROOT):
     return cases
 
 
-def render_cases(executable, output, cases, pending_pdf):
+def render_cases(executable, output, cases, pending_pdf, *, exact_origins=False):
     require(sys.platform == 'win32', 'Word coordinate checks require Windows')
     output.mkdir(parents=True, exist_ok=False)
     for case, source, original, drawing, visible, full in cases:
         target = output / case['name']; target.mkdir(); fonts = target / 'fonts'; extract_fonts(original, fonts)
         actual, screen, painted = target / 'native.json', target / 'screen.json', target / 'native.pdf'
         options = ['--fonts-directory', str(fonts)]
-        if case['name'] not in pending_pdf:
+        check_pdf = exact_origins or case['name'] not in pending_pdf
+        if check_pdf:
             options.append('--include-pdf-layout')
         subprocess.run([str(executable), str(source), str(actual), 'windows', str(painted), '--unclipped-tables', *options], check=True)
         subprocess.run([str(executable), str(source), str(screen), 'windows', *options], check=True)
@@ -107,16 +109,19 @@ def render_cases(executable, output, cases, pending_pdf):
         painted_visible, painted_full = pdf_origins(painted), pdf_origins(painted, True)
         assert_pending_pdf_text(visible, painted_visible, case['name'] + '/PDF-visible')
         assert_pending_pdf_text(full, painted_full, case['name'] + '/PDF-unclipped')
-        if case['name'] not in pending_pdf:
+        if check_pdf:
             assert_outputs(drawing, visible, full, native, live,
                            painted_visible, painted_full, case['name'], pdf_layout=True)
-        print(case['name'], 'screen: PASS;' if case['name'] in pending_pdf else 'screen + PDF: PASS;',
-              'PDF pending' if case['name'] in pending_pdf else '', flush=True)
+        if exact_origins:
+            assert_emf_device_origins(drawing, native, case['name'])
+            assert_exact_pdf_origins(visible, full, native, live, painted_visible, painted_full, case['name'])
+        status = 'screen + PDF: PASS' if check_pdf else 'screen: PASS; PDF pending'
+        print(case['name'], status, flush=True)
     return len(cases)
 
 
 def check(executable, output, root=ROOT):
-    return render_cases(executable, output, verify(root), PENDING_PDF)
+    return render_cases(executable, output, verify(root), PENDING_PDF, exact_origins=True)
 
 
 if __name__ == '__main__':
@@ -126,6 +131,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.native_executable:
         print('Checked', check(args.native_executable.resolve(), args.output_directory.resolve()),
-              'nominal/printer screen cases /20 required PDF cases;20 PDF differences retained')
+              'nominal/printer screen and exact PDF cases')
     else:
         print('Verified', len(verify()), 'original nominal controls')

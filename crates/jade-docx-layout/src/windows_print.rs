@@ -964,8 +964,8 @@ impl PrintPage {
             // it in the system collection. A PDF subset may also keep
             // the outlines but omit the original positioning tables.
             // Keep the subset's hinted widths on runs without kerning.
-            // Keep the host's measured pair on screen. For PDF, separate the
-            // nominal glyph width from the adjustment already in that pair.
+            // Separate the nominal glyph width from a pair adjustment
+            // already included in the host measurement.
             let embedded_width = match (device_face, text.as_bytes()) {
                 (Some((_, family, bold, italic)), [ch @ b' '..=b'~'])
                     if !spacing.substituted_ascii
@@ -988,7 +988,11 @@ impl PrintPage {
                         && next.descriptor == glyph.descriptor
                         && next.spacing.pair_kerning
                 });
+            // With a private subset the printer still owns the outline.
+            // Realize the recovered pair on the same 600 dpi grid as the
+            // PDF. Only a substitute lacks the original device metrics.
             if embedded_pair
+                && substituted_family.is_some()
                 && self.x.pdf_scale.is_none()
                 && matches!(
                     alignment,
@@ -2854,10 +2858,9 @@ mod tests {
                 }),
             )
         };
-        assert!(
-            origins(page).is_none(),
-            "keep the layout's screen positions"
-        );
+        let screen = origins(page).unwrap();
+        let device = |i: usize| ((screen[i] - screen[0]) * DOTS_PER_PX).round();
+        assert_eq!([device(1), device(5), device(6)], [69.0, 345.0, 413.0]);
         let pdf = origins(page.for_pdf()).unwrap();
         assert_eq!((pdf[47] * 0.75) as f32, 459.545_04_f32);
     }
