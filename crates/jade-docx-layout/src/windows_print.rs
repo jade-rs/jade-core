@@ -1437,7 +1437,15 @@ impl PrintPage {
                     // and all tracking intervals, including on the last
                     // line of a justified table cell.
                     || full && delta < 0.0
-                        && -delta <= (em_px + correction + grid_px + tracking_px) * 0.5 + 1e-5
+                        && (-delta <= (em_px + correction + grid_px + tracking_px) * 0.5 + 1e-5
+                            // The field can include the difference between the
+                            // printer's average pitch and the nominal pitch
+                            // in the cut at a single punctuation mark.
+                            || correction > 0.0
+                                && matches!(alignment, PrintAlignment::Justified { .. })
+                                && crate::line_wrap::punctuation_blank_after(text)
+                                && -delta <= (em_px + grid_px + tracking_px) * 0.5
+                                    + (width_px / em_px).ceil() * correction + 1e-5)
                     || text == "　" && !spacing.balanced && delta < 0.0)
             {
                 changed += 1;
@@ -1772,6 +1780,14 @@ impl PrintPage {
                     first.spacing.legacy,
                 )
             }
+            PrintAlignment::TerminalStop { right, legacy, .. } if visible_len < advances.len() => {
+                // Word fits the stop at the visible edge. Spaces beyond
+                // the stop still need their caret positions.
+                let width = right - start_px - first.offset_px;
+                let visible = &mut advances[..visible_len];
+                fit_inner_blanks(visible, width, true, legacy)
+                    .or_else(|| fit_terminal_blank(visible, width, legacy))
+            }
             PrintAlignment::TerminalStop { right, legacy, .. } => {
                 let width = right - start_px - first.offset_px;
                 // The final stop can occupy zero, half or one cell.
@@ -1887,8 +1903,17 @@ impl PrintPage {
             let measured = result.get(content).copied().unwrap_or(end);
             Some((content, target - measured))
         } else if let Some((target, hanging)) = fitted_end {
-            let measured = if hanging { *result.last()? } else { end };
-            Some((result.len(), anchor + target - measured))
+            let count = if matches!(alignment, PrintAlignment::TerminalStop { .. }) {
+                visible_len
+            } else {
+                result.len()
+            };
+            let measured = if hanging {
+                *result.get(count.checked_sub(1)?)?
+            } else {
+                result.get(count).copied().unwrap_or(end)
+            };
+            Some((count, anchor + target - measured))
         } else if let PrintAlignment::Left { right } | PrintAlignment::Justified { right, .. } =
             alignment
         {

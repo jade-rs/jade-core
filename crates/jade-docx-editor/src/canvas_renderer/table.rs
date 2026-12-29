@@ -2815,6 +2815,7 @@ impl LayoutConfig {
                     char_unit,
                 );
             }
+            style.right_indent += points_to_px(properties.div_right_margin);
         }
         (left_inset, style)
     }
@@ -2843,6 +2844,8 @@ struct TableLineWrapContext<'a, P: Painter> {
     wrap_cache: Option<Rc<RefCell<ParagraphWrapCache>>>,
     math: Option<TableMathContext>,
     floating_cell_text_frame: Option<(&'a Table, f64)>,
+    /// The paragraph at character position zero keeps its line box in Word.
+    first_document_cell: Option<&'a TableCell>,
 }
 
 impl<'a, P: Painter> TableLineWrapContext<'a, P> {
@@ -2875,6 +2878,7 @@ impl<'a, P: Painter> TableLineWrapContext<'a, P> {
             wrap_cache: None,
             math: None,
             floating_cell_text_frame: None,
+            first_document_cell: None,
         };
         result.style = Rc::new(result.attach_font_ids((*result.style).clone()));
         result
@@ -3845,6 +3849,10 @@ where
                 windows_floating_cell_text_offset(table, compatibility_mode, alignment)
                     - floating_paint_shift,
             ));
+        }
+        if !mac && body_element_index == 0 {
+            table_wrap_context.first_document_cell =
+                table.rows.first().and_then(|row| row.cells.first());
         }
         table_wrap_context.arabic_cluster_measurer = self.host.arabic_cluster_measurer();
         table_wrap_context.substitute_line_box_measurer = self.host.substitute_line_box_measurer();
@@ -18309,7 +18317,18 @@ fn resolve_row_height_with_spans(
     cells: &[PreparedCell],
     row_spans: &[usize],
 ) -> f64 {
-    let mut row_height = if content_height > 0.0 {
+    // Word lets the declared minimum alone size an otherwise empty
+    // row whose end markers are all suppressed. Merge continuations
+    // without an owner here still need the normal line fallback.
+    let mut row_height = if content_height > 0.0
+        || (row.height_rule == Some(TableRowHeightRule::AtLeast)
+            && row.height.is_some()
+            && cells
+                .iter()
+                .any(|cell| !cell.skip_render && cell.hidden_end_marker_paragraph_count > 0)
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+    {
         content_height
     } else {
         fallback_height
@@ -18370,7 +18389,9 @@ fn resolve_row_height_with_spans(
         // band still needs enough extent for its insets and horizontal borders.
         return visible_cells
             .map(|cell| {
-                cell.height + (cell.border_top.width_px + cell.border_bottom.width_px) / 2.0
+                // A hidden rule keeps a nominal width for editing, but
+                // only the visible rule contributes to print layout.
+                cell.height + (cell.top_border_extent() + cell.bottom_border_extent()) / 2.0
             })
             .fold(0.0_f64, f64::max);
     }
@@ -22686,7 +22707,10 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
         // marker. `w:hideMark` removes only that marker from row-height
         // measurement; actual text, drawings, fields, and nested blocks still
         // participate as usual.
-        let contains_only_hidden_end_marker = cell_contains_only_hidden_end_marker(cell);
+        let contains_only_hidden_end_marker = cell_contains_only_hidden_end_marker(cell)
+            && !wrap_context
+                .first_document_cell
+                .is_some_and(|first| std::ptr::eq(first, cell));
         let terminal_marker = terminal_cell_marker_after_nested_table(cell);
         let hidden_end_marker_paragraph_count = if contains_only_hidden_end_marker {
             logical_paragraph_count
@@ -39615,6 +39639,18 @@ mod tests {
         assert!((resolve_row_height(30.0, 20.0, &row, &cells) - 30.0).abs() < 0.01);
         assert!((resolve_row_height(0.0, 20.0, &row, &cells) - 20.0).abs() < 0.01);
         assert!((resolve_row_height(0.0, 4.0, &row, &cells) - MIN_ROW_HEIGHT_PX).abs() < 0.01);
+    }
+
+    #[test]
+    fn empty_auto_row_does_not_charge_a_hidden_border() {
+        let row = TableRow::default();
+        let mut cell = zero_padding_cell();
+        cell.hidden_end_marker_paragraph_count = 1;
+        cell.height = 0.0;
+        cell.border_top = CellBorderSpec::hidden();
+        cell.border_bottom = CellBorderSpec::hidden();
+
+        assert_eq!(resolve_row_height(0.0, 20.0, &row, &[cell]), 0.0);
     }
 
     #[test]

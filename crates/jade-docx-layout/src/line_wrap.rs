@@ -3562,10 +3562,12 @@ fn is_latin_letter_for_auto_spacing(grapheme: &str, script: ScriptCategory) -> b
     if script != ScriptCategory::Latin {
         return false;
     }
+    // Both Windows Word 16 and Word for Mac 16.118 exclude Roman numerals,
+    // which Unicode classifies as alphabetic.
     grapheme
         .chars()
         .next()
-        .is_some_and(|ch| ch.is_alphabetic() && !ch.is_ascii_digit())
+        .is_some_and(|ch| ch.is_alphabetic() && !matches!(ch, '\u{2160}'..='\u{217f}'))
 }
 
 /// Returns the implicit gap between Latin and East-Asian characters as
@@ -3601,12 +3603,7 @@ pub fn implicit_latin_east_asian_gap_width(
     if paragraph_style.doc_grid_char_pitch_px.is_some() {
         return (0.0, 0.0);
     }
-    // Word for Mac 16.118 sets the Roman numeral characters without auto space,
-    // whichever face draws them.
-    if !is_latin_letter_for_auto_spacing(grapheme, script)
-        || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-            && grapheme.starts_with(|ch| matches!(ch, '\u{2160}'..='\u{217f}'))
-    {
+    if !is_latin_letter_for_auto_spacing(grapheme, script) {
         return (0.0, 0.0);
     }
 
@@ -4144,7 +4141,7 @@ pub fn mac_justification_text(text: &str, width_px: f64, em_px: f64) -> &str {
         && width_px >= em_px - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX;
     if !symbol {
         text
-    } else if text.chars().next().and_then(mac_symbol_auto_space) == Some(true) {
+    } else if text.chars().next().and_then(symbol_auto_space) == Some(true) {
         // `㎡` takes auto space, which widens like that of an ideograph.
         "字"
     } else {
@@ -4657,7 +4654,7 @@ fn is_auto_space_east_asian_text(grapheme: &str) -> bool {
     if grapheme.as_bytes().first().is_none_or(u8::is_ascii) {
         return false;
     }
-    if let Some(takes_auto_space) = grapheme.chars().next().and_then(mac_symbol_auto_space) {
+    if let Some(takes_auto_space) = grapheme.chars().next().and_then(symbol_auto_space) {
         return takes_auto_space;
     }
     is_non_whitespace_east_asian_grapheme(grapheme)
@@ -4667,11 +4664,11 @@ fn is_auto_space_east_asian_text(grapheme: &str) -> bool {
         })
 }
 
-/// Word for Mac 16.118 sets auto space beside the squared words and units
+/// Word sets auto space beside the squared words and units
 /// (`㎡`), but none beside `々〆〇`, the kana iteration, voicing and long vowel
 /// marks, the small Ainu kana or the circled katakana.
-fn mac_symbol_auto_space(ch: char) -> Option<bool> {
-    let takes_auto_space = match ch {
+fn symbol_auto_space(ch: char) -> Option<bool> {
+    Some(match ch {
         '\u{3300}'..='\u{33FF}' => true,
         '\u{3005}'..='\u{3007}'
         | '\u{309B}'..='\u{309E}'
@@ -4679,9 +4676,7 @@ fn mac_symbol_auto_space(ch: char) -> Option<bool> {
         | '\u{31F0}'..='\u{31FF}'
         | '\u{32D0}'..='\u{32FE}' => false,
         _ => return None,
-    };
-    (crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac)
-        .then_some(takes_auto_space)
+    })
 }
 
 fn is_full_width_kana(grapheme: &str) -> bool {
@@ -6776,14 +6771,14 @@ impl WrappedLine {
             == crate::line_metrics::WordLayoutPlatform::Mac;
         let has = |object: bool| {
             self.clusters.iter().any(|cluster| {
-                !(cluster.sizes_no_line(mac) || cluster.kind == InlineClusterKind::Tab)
+                !(cluster.sizes_no_line() || cluster.kind == InlineClusterKind::Tab)
                     && cluster.inline_object.is_some() == object
             })
         };
         let visible_text = has(false);
         let object = !visible_text && has(true);
         let skips = |cluster: &InlineCluster| {
-            cluster.sizes_no_line(mac)
+            cluster.sizes_no_line()
                 && (visible_text || object && (!mac || cluster.text == "\u{3000}"))
         };
         let mut extent: Option<(f64, f64)> = None;
@@ -10162,22 +10157,14 @@ pub struct InlineCluster {
 impl InlineCluster {
     /// Whether the cluster is a blank that leaves a line with other text its
     /// height ([`crate::line_metrics::blank_text_sizes_no_line`]).
-    #[inline(always)]
-    fn sizes_no_line(&self, mac: bool) -> bool {
-        if mac {
-            self.sizes_no_mac_line()
+    #[inline]
+    fn sizes_no_line(&self) -> bool {
+        if self.is_whitespace {
+            self.inline_object.is_none()
+                && (self.text.len() == 1 || crate::line_metrics::blank_line_text(&self.text))
         } else {
-            self.is_whitespace
+            self.text == "\u{200b}" && self.inline_object.is_none()
         }
-    }
-
-    fn sizes_no_mac_line(&self) -> bool {
-        (self.is_whitespace || self.text == "\u{200b}")
-            && self.inline_object.is_none()
-            && crate::line_metrics::blank_text_sizes_no_line(
-                &self.text,
-                crate::line_metrics::WordLayoutPlatform::Mac,
-            )
     }
 }
 
@@ -10324,15 +10311,10 @@ fn font_descriptor_at_size(descriptor: &str, size_pt: f32) -> Option<String> {
 /// ideographic spaces followed by 7pt Century digits 8.42pt tall, like the
 /// digits alone.
 pub fn wrapped_line_max_font_ascent(line: &WrappedLine) -> Option<f64> {
-    let mac =
-        crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac;
-    let visible = line
-        .clusters
-        .iter()
-        .any(|cluster| !cluster.sizes_no_line(mac));
+    let visible = line.clusters.iter().any(|cluster| !cluster.sizes_no_line());
     line.clusters
         .iter()
-        .filter(|cluster| !visible || !cluster.sizes_no_line(mac))
+        .filter(|cluster| !visible || !cluster.sizes_no_line())
         .filter(|cluster| cluster.inline_object.is_none())
         .filter_map(|cluster| cluster.layout.as_ref()?.font_ascent)
         .reduce(f64::max)
@@ -16636,10 +16618,10 @@ fn windows_squeeze_fits(line: &WrappedLine, style: &ParagraphStyle, overflow: f6
         return false;
     };
     let candidate = &clusters[end];
-    if (!windows_punctuation_squeeze_enabled(style)
-        && !clusters.iter().any(is_shrinkable_word_space))
-        || candidate.forbid_line_end
-    {
+    // Kinsoku can move a character to this line after the wrap loop
+    // chose its end. Recompare both breaks even with doNotCompress:
+    // the gaps around numbers can still contract in Word 2013 layout.
+    if candidate.forbid_line_end {
         return overflow
             <= WindowsSqueezeBudget::of_line(line, style).shrink() + WRAP_FIT_TOLERANCE_PX;
     }
@@ -31419,33 +31401,51 @@ mod tests {
     }
 
     #[test]
-    fn mac_auto_space_stands_beside_squared_units_and_not_beside_kana_marks() {
-        use crate::line_metrics::{
-            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
-        };
-        let previous = word_layout_platform();
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        let gap = |prev, grapheme, script| {
-            implicit_numeric_east_asian_gap_width(
-                &mac_punctuation_test_style(),
-                ImplicitNumericGapContext {
-                    grapheme,
-                    script,
-                    glyph_width: 7.0,
-                    prev_prev_grapheme: None,
-                    prev_grapheme: Some(prev),
-                    prev_glyph_width: Some(7.0),
-                    font_descriptor: None,
-                    prev_auto_space: None,
-                },
-            )
-        };
-        let after =
-            ["カ", "㎡", "ー", "々", "゛"].map(|c| gap(c, "4", ScriptCategory::Latin) > 0.0);
-        let before = ["カ", "㎡", "ー", "々", "゛"].map(|c| gap("4", c, classify_script(c)) > 0.0);
-        set_word_layout_platform(previous);
-        assert_eq!(after, [true, true, false, false, false]);
-        assert_eq!(before, after);
+    fn word_auto_space_distinguishes_units_kana_marks_and_roman_numerals() {
+        use crate::line_metrics::WordLayoutPlatform;
+        for word_platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            let style = ParagraphStyle {
+                word_platform,
+                ..mac_punctuation_test_style()
+            };
+            let gap = |prev, grapheme, script| {
+                implicit_numeric_east_asian_gap_width(
+                    &style,
+                    ImplicitNumericGapContext {
+                        grapheme,
+                        script,
+                        glyph_width: 7.0,
+                        prev_prev_grapheme: None,
+                        prev_grapheme: Some(prev),
+                        prev_glyph_width: Some(7.0),
+                        font_descriptor: None,
+                        prev_auto_space: None,
+                    },
+                )
+            };
+            let after =
+                ["カ", "㎡", "ー", "々", "゛"].map(|c| gap(c, "4", ScriptCategory::Latin) > 0.0);
+            let before =
+                ["カ", "㎡", "ー", "々", "゛"].map(|c| gap("4", c, classify_script(c)) > 0.0);
+
+            assert_eq!(after, [true, true, false, false, false]);
+            assert_eq!(before, after);
+
+            for numeral in ["Ⅰ", "Ⅷ", "ⅰ", "ⅲ", "ⅿ"] {
+                assert_eq!(
+                    implicit_latin_east_asian_gap_width(
+                        &style,
+                        numeral,
+                        ScriptCategory::Latin,
+                        7.0,
+                        Some("山"),
+                        Some("川"),
+                        None
+                    ),
+                    (0.0, 0.0)
+                );
+            }
+        }
     }
 
     /// Word for Mac 16.118, 10pt Meiryo UI in a justified line: the auto spaces

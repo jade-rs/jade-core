@@ -63,7 +63,11 @@ fn plain_windows_style(text: &str, style: &TextStyle) -> bool {
         && !style.emboss
         && !style.imprint
         && style.effects.is_none()
-        && plain_captured_latin(&style.font_descriptor_latin_ascii)
+        // A run of just break opportunities has no ink in Word,
+        // including in a Japanese face. Keep the narrower shaping
+        // restrictions on joiners and on runs with actual letters.
+        && (text.chars().all(|ch| ch == '\u{200b}')
+            || plain_captured_latin(&style.font_descriptor_latin_ascii))
         && nonjoining_features(&style.font_descriptor_latin_ascii)
 }
 
@@ -199,6 +203,18 @@ mod tests {
             }
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut japanese = style.clone();
+        japanese.font_descriptor_latin_ascii = std::rc::Rc::from("10.5pt 'ＭＳ 明朝'");
+        assert!(super::is_unpositioned_nonprinting_run(
+            "\u{200b}", &japanese
+        ));
+        assert!(!super::is_unpositioned_nonprinting_run(
+            "\u{200c}", &japanese
+        ));
+        assert!(!super::is_unpositioned_nonprinting_run(
+            "春\u{200b}",
+            &japanese
+        ));
         for kind in [
             "outline",
             "shadow",

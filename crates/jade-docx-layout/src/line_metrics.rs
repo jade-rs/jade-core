@@ -5838,20 +5838,32 @@ pub fn text_uses_east_asian_font(text: &str) -> bool {
     })
 }
 
-/// Whether `text` is nothing but blanks that do not size a line beside other
-/// text. Word for Mac 16.118 leaves out only the space, the tab, the em, en,
-/// quarter-em and ideographic spaces and the zero-width space: a 20pt no-break,
-/// thin or hair space beside 10pt Times New Roman makes a 23pt line.
+/// Spaces that use their own font's line box beside visible text.
+/// No-break, thin and hair spaces do, even at the end of a line.
 #[inline]
-pub fn blank_text_sizes_no_line(text: &str, platform: WordLayoutPlatform) -> bool {
-    match platform {
-        WordLayoutPlatform::Windows => text.chars().all(char::is_whitespace),
-        WordLayoutPlatform::Mac => text.chars().all(|ch| match ch {
-            '\u{2002}' | '\u{2003}' | '\u{2005}' | '\u{200b}' | '\u{3000}' => true,
-            '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' => false,
-            ch => ch.is_whitespace(),
-        }),
-    }
+fn space_sizes_line(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{a0}' | '\u{1680}' | '\u{2000}' | '\u{2001}' | '\u{2004}' | '\u{2006}'
+            ..='\u{200a}' | '\u{202f}' | '\u{205f}'
+    )
+}
+
+/// Blanks which contribute no height when the line also has visible text.
+#[inline]
+pub fn blank_text_sizes_no_line(text: &str, _platform: WordLayoutPlatform) -> bool {
+    blank_line_text(text)
+}
+
+#[inline]
+pub(crate) fn blank_line_text(text: &str) -> bool {
+    text.chars().all(|ch| {
+        if ch.is_ascii() {
+            matches!(ch, ' ' | '\t'..='\r')
+        } else {
+            ch == '\u{200b}' || ch.is_whitespace() && !space_sizes_line(ch)
+        }
+    })
 }
 
 /// Windows lays out live page counters with the face of the displayed
@@ -5872,18 +5884,9 @@ pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
     if run.text.is_empty() && windows_page_counter(run) {
         return (true, false);
     }
-    let (mut latin, mut east_asian) = text_font_slots(&run.text);
-    if !run.text.is_ascii() && word_layout_platform() == WordLayoutPlatform::Mac {
-        let mut buffer = [0_u8; 4];
-        for ch in run.text.chars().filter(|ch| ch.is_whitespace()) {
-            let text = ch.encode_utf8(&mut buffer);
-            if !blank_text_sizes_no_line(text, WordLayoutPlatform::Mac) {
-                let script = crate::line_wrap::classify_script(text);
-                east_asian |= script == crate::line_wrap::ScriptCategory::EastAsia;
-                latin |= script != crate::line_wrap::ScriptCategory::EastAsia;
-            }
-        }
-    }
+    let slots = cached_font_slots(&run.text);
+    let latin = slots.latin || slots.spacing;
+    let east_asian = slots.east_asian;
     if run.note_separator.is_none() {
         return (latin, east_asian);
     }
@@ -5897,21 +5900,35 @@ pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
 /// `(Latin, East Asian)`: a visible character outside or inside the East Asian
 /// slot ([`text_uses_east_asian_font`]). Stops once both are found.
 pub fn text_font_slots(text: &str) -> (bool, bool) {
+    let slots = cached_font_slots(text);
+    (slots.latin, slots.east_asian)
+}
+
+// Keep the font used for height separate from visible glyphs. Spaces
+// with a line box use the Latin slot, including its high ANSI face.
+#[derive(Clone, Copy)]
+struct FontSlots {
+    latin: bool,
+    east_asian: bool,
+    spacing: bool,
+}
+
+fn cached_font_slots(text: &str) -> FontSlots {
     // Repaints and tracked-change passes revisit the same run text. Cache the
     // pure classification by content, so edits cannot reuse stale slot flags.
     // Short strings are cheaper to classify directly; bound retained text.
     if !(16..=1024).contains(&text.len()) {
-        return text_font_slots_uncached(text);
+        return classify_font_slots(text);
     }
     thread_local! {
-        static SLOTS: std::cell::RefCell<rustc_hash::FxHashMap<String, (bool, bool)>> = Default::default();
+        static SLOTS: std::cell::RefCell<rustc_hash::FxHashMap<String, FontSlots>> = Default::default();
     }
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
         if let Some(value) = slots.get(text) {
             return *value;
         }
-        let value = text_font_slots_uncached(text);
+        let value = classify_font_slots(text);
         if slots.len() >= 256 {
             slots.clear();
         }
@@ -5920,7 +5937,14 @@ pub fn text_font_slots(text: &str) -> (bool, bool) {
     })
 }
 
+#[cfg(test)]
 fn text_font_slots_uncached(text: &str) -> (bool, bool) {
+    let slots = classify_font_slots(text);
+    (slots.latin, slots.east_asian)
+}
+
+fn classify_font_slots(text: &str) -> FontSlots {
+    let mut spacing = false;
     let mut buffer = [0_u8; 4];
     let (mut latin, mut east_asian) = (false, false);
     for ch in text.chars() {
@@ -5932,6 +5956,7 @@ fn text_font_slots_uncached(text: &str) -> (bool, bool) {
             }
             ch => {
                 if ch.is_whitespace() || ch.is_control() {
+                    spacing |= space_sizes_line(ch);
                     continue;
                 }
                 if crate::line_wrap::classify_script(ch.encode_utf8(&mut buffer))
@@ -5947,7 +5972,11 @@ fn text_font_slots_uncached(text: &str) -> (bool, bool) {
             break;
         }
     }
-    (latin, east_asian)
+    FontSlots {
+        latin,
+        east_asian,
+        spacing,
+    }
 }
 
 /// Splits a CSS font shorthand into its point size and first family.
@@ -7226,6 +7255,24 @@ mod tests {
                 split_font_descriptor(descriptor),
                 split_font_descriptor_uncached(descriptor)
             );
+        }
+    }
+
+    #[test]
+    fn word_sizes_the_line_with_nonbreaking_thin_and_hair_spaces() {
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            for text in [
+                " ", "\t", "\u{2002}", "\u{2003}", "\u{2005}", "\u{200b}", "\u{3000}",
+            ] {
+                assert!(blank_text_sizes_no_line(text, platform), "{text:?}");
+            }
+            for text in [
+                "\u{a0}", "\u{2007}", "\u{2009}", "\u{200a}", "\u{202f}", "\u{205f}",
+            ] {
+                assert!(!blank_text_sizes_no_line(text, platform), "{text:?}");
+                assert_eq!(text_font_slots(text), (false, false));
+                assert!(cached_font_slots(text).spacing);
+            }
         }
     }
 

@@ -1389,6 +1389,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                 report_x_offsets = offsets;
             }
         }
+        paragraph_style.right_indent += points_to_px(props.div_right_margin);
         if props.numbering.is_some()
             && layout_context.oracle_advances_px_by_paragraph.is_some()
             && document

@@ -5624,6 +5624,10 @@ pub struct ParagraphProperties {
     /// adds to. Set when the document is loaded.
     #[serde(skip)]
     pub div_left_margin: f32,
+    /// Right margin of the enclosing divisions in points. Like the left
+    /// margin this is resolved from web settings, never a paragraph edit.
+    #[serde(skip)]
+    pub div_right_margin: f32,
     /// Whether the paragraph's formatting carries a tracked change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_format_change: bool,

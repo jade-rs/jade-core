@@ -3590,12 +3590,12 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
-            if jade_docx_reader::word_platform::word_layout_platform()
-                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
-            {
-                let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
-                if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
-                    let margins = jade_docx_reader::web_settings::div_left_margins(web_settings);
+            if let (Some(web_settings), Some(body)) = (
+                document.loaded_related_part(RelationshipTypes::WebSettings),
+                parsed_doc.body.as_mut(),
+            ) {
+                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
+                if !margins.is_empty() {
                     Self::apply_web_div_margins(&mut body.elements, &margins);
                 }
             }
@@ -3775,15 +3775,23 @@ impl WordDocument {
             })
     }
 
-    /// Word for Mac 16.118 moves a paragraph with a `w:divId` right by its
-    /// `div`'s left margin, on top of the paragraph's own indent.
-    fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
+    /// Word on Windows and Mac adds the enclosing HTML divisions'
+    /// margins to the paragraph's own indents in print layout.
+    fn apply_web_div_margins(
+        elements: &mut [BodyElement],
+        margins: &HashMap<String, jade_docx_reader::web_settings::DivMargins>,
+    ) {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
                     if let Some(props) = paragraph.properties.as_mut() {
-                        if let Some(left) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
-                            props.div_left_margin = *left;
+                        if let Some(div) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
+                            props.div_left_margin = div.left;
+                            if jade_docx_reader::word_platform::word_layout_platform()
+                                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+                            {
+                                props.div_right_margin = div.right;
+                            }
                         }
                     }
                 }

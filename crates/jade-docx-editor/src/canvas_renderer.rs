@@ -781,13 +781,7 @@ fn text_sizes_no_line(
     text: &str,
     platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
 ) -> bool {
-    use jade_docx_layout::line_metrics::WordLayoutPlatform;
-    match platform {
-        // Reads text no further than its first visible character. On Mac a
-        // zero-width space, which is no white space, is blank as well.
-        WordLayoutPlatform::Windows => !text_has_visible_char(text),
-        platform => jade_docx_layout::line_metrics::blank_text_sizes_no_line(text, platform),
-    }
+    jade_docx_layout::line_metrics::blank_text_sizes_no_line(text, platform)
 }
 
 /// Whether `text` has a character that is not white space. Most text is
@@ -25609,27 +25603,35 @@ where
     }
 
     /// The left and right margins of an odd page, and whether even pages swap
-    /// them. Word for Mac prints two landscape-oriented pages to a sheet side
-    /// by side as facing pages, the first of which is the left one.
+    /// them. Word starts a landscape two-up sheet on its left page.
+    /// On Windows this also applies to book folds. In portrait the
+    /// pages stack vertically and keep their horizontal margins.
     fn facing_page_margins(
         settings: Option<&PageSettings>,
         document: &Document,
         left: f32,
         right: f32,
     ) -> (f32, f32, bool) {
-        let side_by_side = document.print_two_on_one
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            && settings.and_then(|s| s.orientation.as_deref()) == Some("landscape");
-        if side_by_side {
-            (right, left, true)
-        } else {
-            (
-                left,
-                right,
-                document.mirror_margins || document.book_fold_printing,
-            )
+        if document.print_two_on_one || document.book_fold_printing {
+            let landscape = settings.and_then(|s| s.orientation.as_deref()) == Some("landscape");
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                return if landscape {
+                    (right, left, true)
+                } else {
+                    (left, right, false)
+                };
+            }
+            if document.print_two_on_one && landscape {
+                return (right, left, true);
+            }
         }
+        (
+            left,
+            right,
+            document.mirror_margins || document.book_fold_printing,
+        )
     }
 
     fn resolve_section_columns<'a>(
@@ -27874,6 +27876,7 @@ where
                         .insert(paragraph_index, offsets);
                 }
             }
+            paragraph_style.right_indent += points_to_px(props.div_right_margin);
         }
         // アウトライン: the paragraph sits at its level's indent from the
         // margin, its own first-line indent gone.
@@ -40510,7 +40513,8 @@ where
                         && paragraph_style.allows_hanging_punctuation_at(break_kind)
                         && wrapped_line
                             .clusters
-                            .last()
+                            .iter()
+                            .rfind(|c| !c.is_whitespace)
                             .is_some_and(|c| c.can_hang_line_end)
                         && jade_docx_layout::line_wrap::compresses_punctuation(
                             paragraph_style
