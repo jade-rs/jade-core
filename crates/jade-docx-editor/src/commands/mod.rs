@@ -65,6 +65,7 @@ pub mod range_notes;
 pub(crate) mod raw_xml_undo;
 pub mod replace_equation;
 pub mod replace_image;
+pub(crate) mod replace_in_paragraph;
 pub mod reset_paragraph_formatting;
 pub mod resize_table_column;
 pub mod resize_table_row;
@@ -477,6 +478,11 @@ impl CommandExecutor {
         if self.group.is_none() {
             self.group = Some(Vec::new());
         }
+    }
+
+    /// Whether the commands applied now are recorded as one history entry.
+    pub(crate) fn is_grouping(&self) -> bool {
+        self.group.is_some()
     }
 
     /// Closes the group opened by [`CommandExecutor::begin_group`] and records

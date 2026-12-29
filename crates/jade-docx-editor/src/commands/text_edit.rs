@@ -1206,6 +1206,10 @@ pub(crate) struct FieldChars {
 }
 
 impl ZeroWidthRuns {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.field_chars.is_empty() && self.field_code.is_empty() && self.opaque_drawings.is_empty()
+    }
+
     pub(crate) fn insert(&mut self, run_id: XmlNodeId, field_chars: FieldChars) {
         self.field_chars.insert(run_id, field_chars);
     }

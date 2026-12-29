@@ -1393,7 +1393,7 @@ impl Command for InsertTextCommand {
 }
 
 /// Returns the length when rendered and model offsets coincide in a body paragraph.
-fn plain_body_text_len(
+pub(super) fn plain_body_text_len(
     document: &crate::word_document::WordDocument,
     paragraph_index: usize,
 ) -> Option<usize> {
