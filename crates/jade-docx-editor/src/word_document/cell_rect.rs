@@ -138,6 +138,29 @@ impl WordDocument {
         to <= offset
     }
 
+    // Expanding a partial row must not discard a visible insertion or
+    // move outside the requested range. Fall back to text deletion there.
+    fn has_visible_revision(&self, paragraph: usize, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        let Some(paragraph) = self.paragraph(paragraph) else {
+            return false;
+        };
+        let mut offset = 0;
+        paragraph.runs.iter().any(|run| {
+            let start = offset;
+            offset += run.text.len();
+            start < to
+                && offset > from
+                && offset > start
+                && run
+                    .revision
+                    .as_ref()
+                    .is_some_and(|mark| !mark.is_deletion())
+        })
+    }
+
     /// Rows reached by a selection with one endpoint outside the table. An
     /// endpoint on the outer edge of a row does not select that row.
     pub(crate) fn rows_in_crossing_range(
@@ -150,11 +173,17 @@ impl WordDocument {
         let end_row = rows.iter().position(|row| row.contains(&end.paragraph));
         match (start_row, end_row) {
             (None, Some(row)) => {
+                if self.has_visible_revision(end.paragraph, end.offset, usize::MAX) {
+                    return None;
+                }
                 let at_row_start = rows[row].first() == Some(&end.paragraph)
                     && self.has_only_deleted_text(end.paragraph, 0, end.offset);
                 Some(0..row + usize::from(!at_row_start))
             }
             (Some(row), None) => {
+                if self.has_visible_revision(start.paragraph, 0, start.offset) {
+                    return None;
+                }
                 let last = rows[row]
                     .iter()
                     .rev()
