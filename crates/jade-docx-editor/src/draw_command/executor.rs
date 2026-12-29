@@ -2649,7 +2649,11 @@ fn execute_control_mark_with_font_state<P: Painter>(
     }
     let scaled_descriptor =
         control_mark_descriptor_for(style, line_end, symbol == super::PARAGRAPH_MARK_SYMBOL);
-    font_state.set_font_if_changed(context, &scaled_descriptor);
+    // Keep the cached Rc across replays. Line endings never need a width,
+    // so they can also skip hashing the descriptor entirely.
+    if font_state.current_font.as_deref() != Some(scaled_descriptor.as_ref()) {
+        font_state.set_font_rc_if_changed(context, &scaled_descriptor);
+    }
 
     // Line-end commands already have their positions. Their width, when
     // needed for an empty line, was measured while laying out that line.
@@ -2718,7 +2722,7 @@ fn control_mark_font(
             if entry.size_bits == size_bits
                 && entry.keep_style == keep_style
                 && entry.paragraph_mark == paragraph_mark
-                && Rc::ptr_eq(&entry.source, source)
+                && (Rc::ptr_eq(&entry.source, source) || entry.source == *source)
             {
                 return Rc::clone(&entry.scaled);
             }
@@ -2727,7 +2731,7 @@ fn control_mark_font(
             if entry.size_bits == size_bits
                 && entry.keep_style == keep_style
                 && entry.paragraph_mark == paragraph_mark
-                && Rc::ptr_eq(&entry.source, source)
+                && (Rc::ptr_eq(&entry.source, source) || entry.source == *source)
             {
                 let scaled = Rc::clone(&entry.scaled);
                 std::mem::swap(&mut cache.recent, &mut cache.previous);
