@@ -5057,6 +5057,50 @@ def square_print_cases():
         yield f'{w}-{h}', package(body, page)
 
 
+def bookmark_target_cases():
+    """Resolve a forward and a backward PAGEREF across the same manual break."""
+    br = '<w:br w:type="page"/>'
+    field = ('<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+             '<w:r><w:instrText xml:space="preserve"> PAGEREF B1 \\h </w:instrText></w:r>'
+             '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' + run('0') +
+             '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+    settings = ('<w:defaultTabStop w:val="720"/><w:compat><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    page = section('<w:pgNumType w:fmt="decimal" w:start="5"/>',
+                   size='<w:pgSz w:w="7200" w:h="7920"/>',
+                   margins='<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>')
+    line = '<w:spacing w:before="0" w:after="0" w:line="320" w:lineRule="exact"/>'
+    start = f'<w:r>{br}</w:r>'
+    for where, prefix in (
+        ('start', start),
+        ('middle', f'<w:r><w:t>A</w:t>{br}</w:r>'),
+        ('split', run('A') + start),
+        ('own', ''),
+        ('double', start * 2),
+        ('inner', start + run('A') + start),
+        ('before', ''),
+        ('last', start),
+    ):
+        text = ('<w:r><w:lastRenderedPageBreak/><w:t>Target</w:t></w:r>'
+                if where == 'last' else run('Target'))
+        target = '<w:bookmarkStart w:id="1" w:name="B1"/>' + text + '<w:bookmarkEnd w:id="1"/>'
+        for gap in (0, 180, 460):
+            head = line.replace('before="0"', f'before="{gap}"', 1)
+            if where == 'before':
+                head = '<w:pageBreakBefore/>' + head
+            # The last two row counts put the start of the next paragraph
+            # close to the bottom margin, before applying its space above.
+            for rows in (5, 17, 18):
+                body = para(run('To ') + field + run(' end'), line)
+                body += ''.join(para(run(f'Line {n}'), line) for n in range(rows))
+                if where == 'own':
+                    body += para(start, line)
+                body += para(prefix + target, head)
+                body += para(run('Back ') + field + run(' end'), line)
+                yield f'{where}-{gap}-{rows}', package(body, page, settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5302,6 +5346,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-break-bookmark': ('print-break-bookmark-', bookmark_target_cases),
     'feature-print-form-size': ('print-form-size-', square_print_cases),
     'feature-print-table-section': ('print-table-section-', table_title_story_cases),
     'feature-print-inherited-indent': ('print-inherited-indent-', hanging_inherited_cases),
