@@ -2,7 +2,8 @@ use crate::document::*;
 use crate::docx_xml::XmlNodeId;
 use crate::draw_command::executor::{execute_commands_with_font_state, FontStateTracker};
 use crate::draw_command::{
-    DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle, TextStyle as CmdTextStyle,
+    paragraph_mark_font_descriptor, DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle,
+    TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
 };
 use crate::number_format::{format_note_marker, format_number};
 use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingLevel, NumberingPart};
@@ -31564,8 +31565,7 @@ where
                 // the paragraph's line height, which a small paragraph mark
                 // or tight spacing makes shorter than that font: note it.
                 self.band_note_control_marks.set(true);
-                let mark_width =
-                    self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                let mark_width = self.measure_text_cached(symbol, style.mark_font(symbol))?;
                 self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
                     cache_commands.push(DrawCommand::ControlMark {
@@ -38871,7 +38871,7 @@ where
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
                         let context = self.host.painter();
                         let mark_width =
-                            self.measure_text_cached(symbol, style.control_mark_descriptor())?;
+                            self.measure_text_cached(symbol, style.mark_font(symbol))?;
                         self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                         if let Some(buf) = commands_out.as_deref_mut() {
                             buf.push(DrawCommand::ControlMark {
@@ -49596,6 +49596,7 @@ where
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
+            paragraph_mark_font: OnceCell::new(),
             font_hint,
             resolved,
         }
@@ -52583,7 +52584,7 @@ where
         context.save();
         context.set_fill_style_str(CONTROL_MARK_COLOR);
         context.set_text_baseline("alphabetic");
-        context.set_font(style.control_mark_descriptor());
+        context.set_font(style.mark_font(symbol));
         let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
         let baseline_lift = points_to_px(reduction_points);
         let text_y = baseline_y + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
@@ -59750,6 +59751,8 @@ struct AppliedRunStyle {
     /// Font inputs are fixed when this cached style is constructed. Resolve the
     /// mark descriptor only if it is drawn; clones share the resulting string.
     control_mark_font: OnceCell<Rc<str>>,
+    /// Cached separately because only paragraph marks need fallback faces.
+    paragraph_mark_font: OnceCell<Rc<str>>,
     font_hint: Option<FontHint>,
     /// Pre-computed `ResolvedRunStyle` to avoid re-creating it per segment.
     resolved: Rc<ResolvedRunStyle>,
@@ -59784,6 +59787,18 @@ impl AppliedRunStyle {
             let size = (f64::from(self.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
             Rc::from(self.descriptor_with_size(ScriptCategory::Latin, size))
         })
+    }
+
+    fn mark_font(&self, symbol: &str) -> &str {
+        if symbol == PARAGRAPH_MARK_SYMBOL {
+            self.paragraph_mark_font.get_or_init(|| {
+                Rc::from(paragraph_mark_font_descriptor(
+                    self.control_mark_descriptor(),
+                ))
+            })
+        } else {
+            self.control_mark_descriptor()
+        }
     }
 }
 
@@ -60552,7 +60567,7 @@ fn formatting_mark_symbol(kind: LineBreakKind) -> Option<&'static str> {
     match kind {
         LineBreakKind::Hard(_) => Some("\u{2193}"),
         LineBreakKind::Page | LineBreakKind::Column => Some("\u{21D3}"),
-        LineBreakKind::ParagraphEnd => Some("\u{21B5}"),
+        LineBreakKind::ParagraphEnd => Some(PARAGRAPH_MARK_SYMBOL),
         LineBreakKind::Soft => None,
     }
 }
@@ -76283,6 +76298,7 @@ mod tests {
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
+            paragraph_mark_font: OnceCell::new(),
             font_hint: None,
             resolved,
         }
