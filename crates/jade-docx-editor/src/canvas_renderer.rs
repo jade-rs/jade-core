@@ -21489,8 +21489,11 @@ where
                     page_origins,
                 }
             });
-        self.selection
-            .begin_render_incremental(incremental_dirty_from);
+        let defer_selection_reset = self.render_full_repaint && band_retry_seek.is_some();
+        if !defer_selection_reset {
+            self.selection
+                .begin_render_incremental(incremental_dirty_from);
+        }
         self.paragraph_render_cache
             .borrow_mut()
             .begin_pass(incremental_dirty_from, options.any_formatting_marks());
@@ -21912,6 +21915,15 @@ where
         // Filtered before `walks_from_start`: a seek rejected here walks
         // from the top.
         let seek_snapshot = seek_snapshot.filter(|seek| owners_cover(seek));
+        if defer_selection_reset {
+            // A band retry repaints visible canvases. A confirmed window seek
+            // skips the unchanged prefix, whose selection geometry is still valid.
+            let retained_prefix = seek_snapshot
+                .as_ref()
+                .filter(|seek| window_seek_active && !seek.spanning)
+                .map(|seek| seek.paragraph_index);
+            self.selection.begin_render_incremental(retained_prefix);
+        }
         // Neither skipped nor replayed from cache: every table and header
         // this pass reaches records itself again.
         let walks_from_start = seek_snapshot.is_none() && self.prefix_replay_until.is_none();
@@ -62406,6 +62418,9 @@ mod tests {
         );
         if previous_page_visible {
             assert_eq!(renderer.seek_pass_record.borrow().from, 1);
+            let skipped = &renderer.selection.paragraphs()[0];
+            assert_eq!(skipped.text, "Page zero");
+            assert!(!skipped.lines.is_empty());
             let repainted_lines = clipped_lines(&pages[1]);
             assert!(
                 repainted_lines
