@@ -685,7 +685,7 @@ struct PreparedGlyphFont {
 impl PreparedGlyphFont {
     fn new(font: GlyphFontDescriptor) -> Self {
         Self {
-            value: JsValue::from_str(font.plain_font()),
+            value: JsValue::from_str(&super::with_system_fallback(font.plain_font())),
             font,
         }
     }
