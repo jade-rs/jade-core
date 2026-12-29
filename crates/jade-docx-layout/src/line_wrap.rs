@@ -2445,7 +2445,7 @@ fn compute_resolved_grapheme_advance(
     } else {
         None
     };
-    if let Some(advance) = unspaced_windows_advance(&context, requested_ascii_width) {
+    if let Some(advance) = unspaced_windows_advance(&context, requested_ascii_width, style) {
         return advance;
     }
     compute_grapheme_advance_with_ascii_width(context, requested_ascii_width, Some(style))
@@ -2458,6 +2458,7 @@ fn compute_resolved_grapheme_advance(
 fn unspaced_windows_advance(
     context: &GraphemeAdvanceContext<'_>,
     requested_ascii_width: Option<f64>,
+    style: &ResolvedRunStyle,
 ) -> Option<GraphemeAdvance> {
     let paragraph = context.paragraph_style?;
     if paragraph.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
@@ -2472,17 +2473,27 @@ fn unspaced_windows_advance(
     }
     match context.script {
         ScriptCategory::EastAsia => {
-            if paragraph.east_asian_advance_scale > 1.0
-                || context.grapheme == "…"
+            if context.grapheme == "…"
                 || is_ascii_digit_grapheme(context.grapheme)
                 || (context.is_line_start && paragraph.applies_top_line_punctuation_half_width())
-                || (paragraph.enable_line_break_rules
+            {
+                return None;
+            }
+            // As in the full path, both the FE scale and mid-line
+            // compression leave measured Windows faces at their natural
+            // width. Test the cached face once for both adjustments.
+            if (paragraph.east_asian_advance_scale > 1.0
+                || paragraph.enable_line_break_rules
                     && compresses_punctuation(
                         paragraph
                             .east_asian_rules
                             .character_spacing_control
                             .as_deref(),
                     ))
+                && !context.font_descriptor.is_some_and(|descriptor| {
+                    style.fixed_cjk_em_px(descriptor).is_some()
+                        || style.is_proportional_japanese_face(descriptor)
+                })
             {
                 return None;
             }
@@ -5871,11 +5882,15 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         .or(space_width)
         .or(requested_ascii_measure),
     );
-    if let (Some(paragraph), Some(offset)) = (
-        paragraph_style.filter(|paragraph| !paragraph.unspaced_field_results.is_empty()),
-        text_offset,
-    ) {
-        omit_field_result_auto_space(&mut advance, paragraph, offset, grapheme.len());
+    if let (Some(paragraph), Some(offset)) = (paragraph_style, text_offset) {
+        if !paragraph.unspaced_field_results.is_empty()
+            && (advance.implicit_latin_gap != 0.0
+                || advance.implicit_numeric_gap != 0.0
+                || advance.implicit_latin_trailing_gap != 0.0
+                || advance.trailing_auto_space.is_some())
+        {
+            omit_field_result_auto_space(&mut advance, paragraph, offset, grapheme.len());
+        }
     }
     if advance.implicit_latin_gap + advance.implicit_numeric_gap > 0.0 {
         adjust_mac_leading_auto_space(
@@ -38078,6 +38093,16 @@ mod tests {
     #[test]
     fn unspaced_windows_advances_match_full_layout_and_exclude_boundaries() {
         use crate::line_metrics::WordLayoutPlatform;
+        let style = ResolvedRunStyle::new(
+            "12pt Arial",
+            "12pt Arial",
+            "12pt 'MS Mincho'",
+            "12pt Arial",
+            0.0,
+            1.0,
+            false,
+            None,
+        );
         let mut paragraph = ParagraphStyle {
             enable_line_break_rules: true,
             word_platform: WordLayoutPlatform::Windows,
@@ -38085,6 +38110,8 @@ mod tests {
         };
         for (grapheme, prev, next, plain) in [
             ("本", "日", "語", true),
+            ("。", "文", "次", true),
+            ("、", "文", "次", true),
             ("ア", "あ", "1", true),
             ("e", "T", "x", true),
             ("本", "1", "語", false),
@@ -38093,7 +38120,10 @@ mod tests {
             ("…", "文", "字", false),
             ("1", "2", "文", false),
         ] {
-            for grid in [None, Some(2.0)] {
+            for (grid, compress) in [(None, false), (None, true), (Some(2.0), false)] {
+                paragraph.east_asian_advance_scale = if compress { 1.02 } else { 1.0 };
+                paragraph.east_asian_rules.character_spacing_control =
+                    compress.then(|| "compressPunctuationAndJapaneseKana".into());
                 paragraph.doc_grid_char_space_px = grid;
                 let script = classify_script(grapheme);
                 let ascii = (script == ScriptCategory::Latin).then_some(7.5);
@@ -38113,11 +38143,11 @@ mod tests {
                     next_grapheme: Some(next),
                     prev_glyph_width: Some(16.0),
                     snap_cell_width: None,
-                    font_descriptor: Some("12pt 'MS Mincho'"),
+                    font_descriptor: Some(&style.font_descriptor_east_asia),
                     prev_auto_space: None,
                     run_letter_spacing: 0.0,
                 };
-                let fast = unspaced_windows_advance(&context, ascii);
+                let fast = unspaced_windows_advance(&context, ascii, &style);
                 assert_eq!(
                     fast.is_some(),
                     plain && grid.is_none(),
@@ -38126,7 +38156,7 @@ mod tests {
                 if let Some(fast) = fast {
                     assert_eq!(
                         fast,
-                        compute_grapheme_advance_for_grid::<true>(context, ascii, None)
+                        compute_grapheme_advance_for_grid::<true>(context, ascii, Some(&style))
                     );
                 }
             }

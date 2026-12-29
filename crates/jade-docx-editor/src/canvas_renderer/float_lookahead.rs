@@ -406,6 +406,10 @@ pub(super) fn supports_line_pin(layout: &RunImageLayout) -> bool {
     matches!(layout.wrap, WrapMode::Square | WrapMode::None) || line_top_bottom_drawing(layout)
 }
 
+pub(super) fn has_page_relative_drawing(paragraph: &Paragraph) -> bool {
+    visible_floating_layouts(paragraph).any(page_relative_top_bottom_drawing)
+}
+
 fn visible_floating_layouts(paragraph: &Paragraph) -> impl Iterator<Item = &RunImageLayout> {
     paragraph
         .runs
@@ -804,8 +808,12 @@ where
                     || props.section.is_some()
                     || props.page_break_before == Some(true)
             }) || p.runs.iter().any(|r| {
-                r.text
-                    .contains([PAGE_BREAK_CHAR, jade_docx_reader::COLUMN_BREAK_CHAR])
+                memchr::memchr2(
+                    PAGE_BREAK_CHAR as u8,
+                    jade_docx_reader::COLUMN_BREAK_CHAR as u8,
+                    r.text.as_bytes(),
+                )
+                .is_some()
             }) {
                 first = index + 1;
                 continue;

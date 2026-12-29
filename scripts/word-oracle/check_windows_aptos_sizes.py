@@ -99,11 +99,21 @@ def assert_screen_outputs(drawing,native,screen,label):
     compare(drawing,screen,label+'/screen-without-export')
 
 
-def assert_outputs(drawing, word_visible, word_full, native, screen, painted_visible, painted_full, label):
+def assert_outputs(drawing, word_visible, word_full, native, screen, painted_visible, painted_full, label,
+                   *, pdf_layout=False):
     compare(drawing,native,label+'/EMF-with-export')
     compare(drawing,screen,label+'/EMF-without-export')
-    compare(word_full,native,label+'/logical-PDF-unclipped')
-    compare(word_visible,screen,label+'/logical-PDF-visible')
+    # The dedicated PDF recorder reports printer positions before
+    # serialization. Older probes check a shared layout on both surfaces.
+    if pdf_layout:
+        screen, native = screen['pdf_layout'], native['pdf_layout']
+    assert_pdf_outputs(word_visible,word_full,screen,native,painted_visible,painted_full,label)
+
+
+def assert_pdf_outputs(word_visible, word_full, logical_visible, logical_full,
+                       painted_visible, painted_full, label):
+    compare(word_full,logical_full,label+'/logical-PDF-unclipped')
+    compare(word_visible,logical_visible,label+'/logical-PDF-visible')
     compare(word_visible,painted_visible,label+'/painted-PDF-visible')
     compare(word_full,painted_full,label+'/painted-PDF-unclipped')
 
@@ -170,6 +180,8 @@ def check(executable,output,root=ROOT):
     for case,source,original,drawing,visible,full in cases:
         target=output/case['name'];target.mkdir();fonts=target/'fonts'
         extract_fonts(original,fonts);options=['--fonts-directory',str(fonts)]
+        if case['name'] in REQUIRED_CASE_NAMES:
+            options.append('--include-pdf-layout')
         actual,screen,painted=target/'native.json',target/'screen.json',target/'native.pdf'
         subprocess.run([str(executable),str(source),str(actual),'windows',str(painted),'--unclipped-tables',*options],check=True)
         subprocess.run([str(executable),str(source),str(screen),'windows',*options],check=True)
@@ -183,8 +195,8 @@ def check(executable,output,root=ROOT):
         assert_pending_pdf_text(visible,painted_visible,case['name']+'/PDF-visible')
         assert_pending_pdf_text(full,painted_full,case['name']+'/PDF-unclipped')
         if case['name'] in REQUIRED_CASE_NAMES:
-            assert_outputs(drawing,visible,full,native,without_export,
-                           painted_visible,painted_full,case['name'])
+            assert_pdf_outputs(visible,full,without_export['pdf_layout'],native['pdf_layout'],
+                               painted_visible,painted_full,case['name'])
         require(actual.with_suffix('.png').read_bytes()==screen.with_suffix('.png').read_bytes(),
                 case['name']+': PDF export changed screen pixels')
         require(painted.read_bytes()!=original.read_bytes(),'Word self-comparison')

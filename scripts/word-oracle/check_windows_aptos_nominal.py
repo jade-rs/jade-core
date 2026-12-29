@@ -90,6 +90,8 @@ def render_cases(executable, output, cases, pending_pdf):
         target = output / case['name']; target.mkdir(); fonts = target / 'fonts'; extract_fonts(original, fonts)
         actual, screen, painted = target / 'native.json', target / 'screen.json', target / 'native.pdf'
         options = ['--fonts-directory', str(fonts)]
+        if case['name'] not in pending_pdf:
+            options.append('--include-pdf-layout')
         subprocess.run([str(executable), str(source), str(actual), 'windows', str(painted), '--unclipped-tables', *options], check=True)
         subprocess.run([str(executable), str(source), str(screen), 'windows', *options], check=True)
         native, live = read_json(actual), read_json(screen)
@@ -107,7 +109,7 @@ def render_cases(executable, output, cases, pending_pdf):
         assert_pending_pdf_text(full, painted_full, case['name'] + '/PDF-unclipped')
         if case['name'] not in pending_pdf:
             assert_outputs(drawing, visible, full, native, live,
-                           painted_visible, painted_full, case['name'])
+                           painted_visible, painted_full, case['name'], pdf_layout=True)
         print(case['name'], 'screen: PASS;' if case['name'] in pending_pdf else 'screen + PDF: PASS;',
               'PDF pending' if case['name'] in pending_pdf else '', flush=True)
     return len(cases)

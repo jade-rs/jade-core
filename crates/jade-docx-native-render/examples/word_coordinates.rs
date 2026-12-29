@@ -3,6 +3,7 @@
 //! [--unclipped-tables | --painted-table-headers] [--password-file file]
 //! [--fonts-directory directory] [--line-details] [--without-formatting-marks]
 //! [--final-view|--original-view] [--without-page-image] [--word-pdf-patterns]
+//! [--include-pdf-layout]
 use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
 use jade_docx_native_render::{
     system_fonts, FontFace, NativeDocument, PdfExportOptions, PdfRenderingMode,
@@ -106,6 +107,8 @@ fn collect_coordinates() {
         });
     let line_details = args.iter().any(|arg| arg == "--line-details");
     args.retain(|arg| arg != "--line-details");
+    let include_pdf_layout = args.iter().any(|arg| arg == "--include-pdf-layout");
+    args.retain(|arg| arg != "--include-pdf-layout");
     let without_formatting_marks = args.iter().any(|arg| arg == "--without-formatting-marks");
     args.retain(|arg| arg != "--without-formatting-marks");
     let final_view = args.iter().any(|arg| arg == "--final-view");
@@ -200,10 +203,66 @@ fn collect_coordinates() {
     } else {
         doc.capture_full_layout_debug().unwrap()
     };
+    let project =
+        |snapshot| project_glyphs(snapshot, &bytes, windows, editable_controls, line_details);
+    let mut result = project(snapshot);
+    result["input_sha256"] = json!(input_sha256);
+    result["render_input_sha256"] = json!(render_input_sha256);
+    result["password_provided"] = json!(password_file.is_some());
+    result["table_glyph_projection"] = json!(if unclipped_tables {
+        "unclipped"
+    } else if painted_table_headers {
+        "painted-headers"
+    } else {
+        "visible"
+    });
+    result["fonts"] = json!(faces.iter().map(|f| json!({"family": f.family, "path": f.path, "index": f.index, "weight": f.weight, "italic": f.italic})).collect::<Vec<_>>());
+    if include_pdf_layout {
+        assert!(
+            !painted_table_headers && !word_pdf_patterns,
+            "incompatible PDF capture options"
+        );
+        result["pdf_layout"] = project(doc.capture_pdf_layout_debug(unclipped_tables).unwrap());
+    }
+    std::fs::write(&args[2], serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    if let Some(pdf_path) = args.get(4) {
+        let options = PdfExportOptions {
+            rendering: PdfRenderingMode::Vector,
+            ..Default::default()
+        };
+        let pdf = if word_pdf_patterns {
+            doc.export_pdf_with_options(options)
+        } else {
+            doc.export_pdf_for_word_print_comparison(options)
+        }
+        .unwrap();
+        std::fs::write(pdf_path, pdf).unwrap();
+    }
+    if !without_page_image {
+        if let Some((pixels, width, height)) = doc.page_pixels(0) {
+            image::save_buffer(
+                PathBuf::from(&args[2]).with_extension("png"),
+                &pixels,
+                width as u32,
+                height as u32,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn project_glyphs(
+    snapshot: jade_docx_editor::canvas_renderer::FullLayoutDebugSnapshot,
+    bytes: &[u8],
+    windows: bool,
+    editable_controls: bool,
+    line_details: bool,
+) -> serde_json::Value {
     assert!(snapshot.complete, "incomplete glyph capture");
     let mut lines = snapshot.body_lines;
     let hyphen_records = if windows {
-        word_hyphen_records(&bytes, &lines)
+        word_hyphen_records(bytes, &lines)
     } else {
         Default::default()
     };
@@ -280,34 +339,9 @@ fn collect_coordinates() {
             hyphen.baseline * 0.75
         ])
     }));
-    let mut result = json!({"input_sha256": input_sha256, "render_input_sha256": render_input_sha256, "password_provided": password_file.is_some(), "page_count": doc.page_count(), "table_glyph_projection": if unclipped_tables {"unclipped"} else if painted_table_headers {"painted-headers"} else {"visible"}, "glyphs": glyphs, "turned_glyphs": turned_glyphs, "cut_glyphs": cut_glyphs, "fonts": faces.iter().map(|f| json!({"family": f.family, "path": f.path, "index": f.index, "weight": f.weight, "italic": f.italic})).collect::<Vec<_>>()});
+    let mut result = json!({"page_count": snapshot.page_count, "glyphs": glyphs, "turned_glyphs": turned_glyphs, "cut_glyphs": cut_glyphs});
     if let Some(lines) = detailed_lines {
         result["line_details"] = lines;
     }
-    std::fs::write(&args[2], serde_json::to_vec_pretty(&result).unwrap()).unwrap();
-    if let Some(pdf_path) = args.get(4) {
-        let options = PdfExportOptions {
-            rendering: PdfRenderingMode::Vector,
-            ..Default::default()
-        };
-        let pdf = if word_pdf_patterns {
-            doc.export_pdf_with_options(options)
-        } else {
-            doc.export_pdf_for_word_print_comparison(options)
-        }
-        .unwrap();
-        std::fs::write(pdf_path, pdf).unwrap();
-    }
-    if !without_page_image {
-        if let Some((pixels, width, height)) = doc.page_pixels(0) {
-            image::save_buffer(
-                PathBuf::from(&args[2]).with_extension("png"),
-                &pixels,
-                width as u32,
-                height as u32,
-                image::ColorType::Rgba8,
-            )
-            .unwrap();
-        }
-    }
+    result
 }

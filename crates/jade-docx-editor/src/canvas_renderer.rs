@@ -4587,6 +4587,7 @@ pub struct LocalTextEditCache {
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+    no_page_relative_drawings: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -4721,6 +4722,9 @@ enum DeletedRunsWitness {
 struct HorizontalFloatWrapCache {
     document: std::rc::Weak<Document>,
     witness: Option<usize>,
+    /// Square wraps still guard seek replay, but only a page-relative
+    /// top/bottom drawing needs the section-wide search for preceding breaks.
+    no_page_relative_drawings: bool,
     /// Whether the last body render saw a wrapping float. Survives
     /// `drop_document_cache`, so an edit that removes the only float still
     /// treats its render as a float edit.
@@ -4737,6 +4741,16 @@ impl HorizontalFloatWrapCache {
         let identity = Rc::downgrade(document);
         if !self.document.ptr_eq(&identity) {
             self.witness = horizontal_float_wrap_witness(document);
+            // The first wrapping element is also the earliest possible such anchor.
+            self.no_page_relative_drawings = self.witness.is_none_or(|first| {
+                !document.body.as_ref().is_some_and(|body| {
+                    body.elements[first..].iter().any(|element| {
+                        element
+                            .as_paragraph()
+                            .is_some_and(float_lookahead::has_page_relative_drawing)
+                    })
+                })
+            });
             self.document = identity;
             #[cfg(test)]
             {
@@ -19610,6 +19624,7 @@ where
             footnote_surface_layout: None,
             no_horizontal_float_wrap: float_cache.is_some_and(|cache| cache.witness.is_none()),
             horizontal_float_wrap_witness: float_cache.and_then(|cache| cache.witness),
+            no_page_relative_drawings: float_cache.is_some_and(|c| c.no_page_relative_drawings),
         }
     }
 
@@ -19849,6 +19864,14 @@ where
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
+            // Recheck every changed paragraph even when an unchanged square
+            // wrap elsewhere still proves the positive horizontal-wrap fact.
+            self.horizontal_float_wrap_cache.no_page_relative_drawings = cache
+                .no_page_relative_drawings
+                && (witness.is_none()
+                    || !paragraphs
+                        .iter()
+                        .any(|p| float_lookahead::has_page_relative_drawing(p)));
         }
     }
 
@@ -21872,6 +21895,8 @@ where
 
         let explicit_disable = self.disable_seek_replay_once;
         let horizontal_float_wrap = self.horizontal_float_wrap_cache.get(&document_rc);
+        let needs_page_drawing_spans =
+            horizontal_float_wrap && !self.horizontal_float_wrap_cache.no_page_relative_drawings;
         let float_seek_guard =
             horizontal_float_wrap || self.horizontal_float_wrap_cache.last_render_wrapped;
         self.horizontal_float_wrap_cache.seek_guard = float_seek_guard;
@@ -22525,7 +22550,7 @@ where
                         start
                     };
 
-                let page_drawings = if horizontal_float_wrap {
+                let page_drawings = if needs_page_drawing_spans {
                     self.page_drawing_spans(&body.elements, element_start, end)
                 } else {
                     Vec::new()
@@ -22904,15 +22929,19 @@ where
                             })
                             .is_some_and(|_| {
                                 // A positioned frame can paint back into the band.
+                                // Every candidate here is a real body index in
+                                // the same section. Check the story and writing
+                                // direction once for the entire retained tail.
+                                if !self.allows_paragraph_frames() {
+                                    return true;
+                                }
                                 let next_element = body_element_index + 1;
                                 !body.elements[next_element..end].iter().enumerate().any(
                                     |(offset, element)| {
                                         let index = next_element + offset;
                                         element
                                             .as_paragraph()
-                                            .and_then(|paragraph| {
-                                                self.body_paragraph_frame(paragraph, index)
-                                            })
+                                            .and_then(Self::paragraph_frame_properties)
                                             .is_some()
                                             && options
                                                 .collapsed_blocks()
@@ -28528,7 +28557,14 @@ where
         let mut run_layout_starts: Vec<usize> = Vec::with_capacity(paragraph.runs.len());
         for (run_index, run) in paragraph.runs.iter().enumerate() {
             run_layout_starts.push(layout_text.len());
-            if print_run == Some(run_index) {
+            // Word can coalesce equal formatting inside a word. An isolated
+            // separator run has its own PDF text matrix on both sides.
+            if print_run == Some(run_index)
+                || (paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && (run.text == " "
+                        || run_index > 0 && paragraph.runs[run_index - 1].text == " "))
+            {
                 paragraph_style.record_windows_print_boundary(layout_text.len());
             }
             if let Some(from) = format_change_from.take() {
@@ -29320,7 +29356,26 @@ where
                 run_layout_starts[run_index]..end,
             );
         }
-        if layout_text.contains('\n')
+        // Runs, fields and note markers have now contributed all their
+        // layout text. Most paragraphs contain no breaks. Scan those once
+        // and share the result across wrapping, float and widow planning.
+        let (has_line_break, has_page_break, has_column_break) = {
+            const PAGE: u8 = PAGE_BREAK_CHAR as u8;
+            const COLUMN: u8 = jade_docx_reader::COLUMN_BREAK_CHAR as u8;
+            let bytes = layout_text.as_bytes();
+            match memchr::memchr3(b'\n', PAGE, COLUMN, bytes) {
+                None => (false, false, false),
+                Some(first) => {
+                    let tail = &bytes[first..];
+                    (
+                        tail.contains(&b'\n'),
+                        tail.contains(&PAGE),
+                        tail.contains(&COLUMN),
+                    )
+                }
+            }
+        };
+        if has_line_break
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_style.word_grid_line_sizing.is_none()
@@ -29606,7 +29661,7 @@ where
             && !floating_paint_objects.is_empty()
             && !self.measuring_keep_next
             && self.column_layout.count() == 1
-            && !layout_text.contains(jade_docx_reader::PAGE_BREAK_STR)
+            && !has_page_break
             && self.drawing_table_frames().next().is_some()
         {
             let collisions = self.plan_windows_drawing_overlap(
@@ -30776,7 +30831,7 @@ where
                     )
                 };
                 let fixed_page_clearance = self.column_layout.count() == 1
-                    && !layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                    && !has_column_break
                     && lookahead_exclusions.as_deref().is_some_and(|bounds| {
                         bounds.iter().any(|bounds| bounds.fixed_wrap_span.is_some())
                     });
@@ -30839,7 +30894,7 @@ where
                     }
                 }
                 if let Some(lookahead_exclusions) = lookahead_exclusions.filter(|_| same_flow) {
-                    if layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
+                    if has_column_break {
                         fixed_column_lookahead.extend(
                             lookahead_exclusions
                                 .iter()
@@ -30942,10 +30997,10 @@ where
         // break. The text beyond that break (including the empty end mark)
         // cannot force the line carrying the break onto the next page.
         let split_widow_at_authored_breaks = destination_page_lookahead.is_some()
-            && layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+            && has_column_break
             || paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-                && layout_text.contains(PAGE_BREAK_CHAR);
+                && has_page_break;
         let replan_fixed_breaks = owns_fixed_clearance
             || destination_page_lookahead.is_some()
             || keep_fixed_leading_columns
@@ -31143,8 +31198,7 @@ where
             // continued from the previous page, or the first line whose
             // references were renumbered on the page they moved to.
             let mut resume_from = note_resume_from.min(layout_text.len());
-            let mixed_picture_breaks = layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
-                && layout_text.contains(jade_docx_reader::PAGE_BREAK_CHAR);
+            let mixed_picture_breaks = has_column_break && has_page_break;
             let mut restarts = 0usize;
             let mut first_line_positioned = false;
             let mut continuing_in_column = false;
@@ -32946,10 +33000,16 @@ where
         paragraph: &Paragraph,
         body_element_index: usize,
     ) -> Option<ParagraphFrame> {
-        if body_element_index == usize::MAX
-            || self.rendering_note_story
-            || self.pageless_mode
-            || matches!(
+        if body_element_index == usize::MAX || !self.allows_paragraph_frames() {
+            return None;
+        }
+        Self::paragraph_frame_properties(paragraph)
+    }
+
+    fn allows_paragraph_frames(&self) -> bool {
+        !self.rendering_note_story
+            && !self.pageless_mode
+            && !matches!(
                 self.current_text_direction,
                 Some(
                     TextDirection::TbRl
@@ -32959,9 +33019,9 @@ where
                         | TextDirection::TbLrV
                 )
             )
-        {
-            return None;
-        }
+    }
+
+    fn paragraph_frame_properties(paragraph: &Paragraph) -> Option<ParagraphFrame> {
         let props = paragraph.properties.as_ref()?;
         if props.drop_cap.is_some() {
             return Self::word_drop_cap_frame(props);
@@ -61091,6 +61151,7 @@ fn windows_print_glyphs<'a>(
             style.resolved.enable_pair_kerning,
         )
         .with_substituted_ascii(style.resolved.windows_substituted_ascii)
+        .with_word_space_justification(style.resolved.has_same_requested_times_east_asia())
         .with_latin_east_asia(
             style.resolved.uses_requested_latin_east_asia_fallback()
                 || style.resolved.requested_latin_east_asia_face().is_some(),
@@ -66201,6 +66262,61 @@ mod tests {
             assert!(renderer.document_has_comment_anchors(model.document.as_ref().unwrap()));
             assert_eq!(renderer.comment_anchor_document_scans.get(), scans + 1);
         }
+    }
+
+    #[test]
+    fn local_text_edit_cache_rechecks_page_anchors_beyond_a_square_wrap() {
+        let mut document = horizontal_wrap_textbox_document(WrapMode::Square);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        elements.push(BodyElement::from_paragraph(band_test_paragraph(vec![
+            band_plain_run(),
+        ])));
+        elements.push(elements[0].clone());
+        let mut model = WordDocument::from_document(document);
+        let (mut renderer, _) = recording_renderer();
+        let doc = model.document.as_ref().unwrap();
+        renderer.last_document = Some(Rc::clone(doc));
+        assert!(renderer.horizontal_float_wrap_cache.get(doc));
+        assert!(
+            renderer
+                .horizontal_float_wrap_cache
+                .no_page_relative_drawings
+        );
+
+        let cache = renderer.local_text_edit_cache();
+        renderer.drop_document_cache();
+        let last = Rc::make_mut(model.document.as_mut().unwrap())
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[2]
+            .as_paragraph_mut()
+            .unwrap();
+        let layout = &mut last.runs[0].text_box.as_mut().unwrap().layout;
+        layout.wrap = WrapMode::TopAndBottom;
+        layout.position_h = Some(ImagePosition {
+            relative_from: Some("margin".into()),
+            offset_px: Some(0.0),
+            align: None,
+        });
+        layout.position_v = layout.position_h.clone();
+        // Text boxes add their own editable surfaces after their hosts.
+        let surface = model.surface_index_for_body(2).unwrap();
+        assert!(float_lookahead::has_page_relative_drawing(
+            model.paragraph(surface).unwrap()
+        ));
+        renderer.restore_local_text_edit_cache(cache, &model, surface);
+        let doc = model.document.as_ref().unwrap();
+        assert!(renderer.horizontal_float_wrap_cache.get(doc));
+        assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+        assert!(
+            !renderer
+                .horizontal_float_wrap_cache
+                .no_page_relative_drawings
+        );
+        let mut fresh = HorizontalFloatWrapCache::default();
+        assert!(fresh.get(doc));
+        assert!(!fresh.no_page_relative_drawings);
     }
 
     #[test]

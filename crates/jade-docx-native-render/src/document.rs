@@ -1055,9 +1055,18 @@ impl NativeDocument {
 
     fn export_pdf_with_word_patterns(
         &self,
-        mut pdf_options: PdfExportOptions,
+        pdf_options: PdfExportOptions,
         word_pdf_patterns: bool,
     ) -> Result<(Vec<u8>, usize), String> {
+        let (recording, options) = self.prepare_pdf_recording(pdf_options, word_pdf_patterns)?;
+        self.finish_pdf(recording, options)
+    }
+
+    fn prepare_pdf_recording(
+        &self,
+        mut pdf_options: PdfExportOptions,
+        word_pdf_patterns: bool,
+    ) -> Result<(PdfRecording, PdfExportOptions), String> {
         if pdf_options.tagged {
             // Marks survive only in vector drawing.
             pdf_options.rendering = PdfRenderingMode::Vector;
@@ -1101,7 +1110,7 @@ impl NativeDocument {
                     )?;
                 }
                 if recording.page_count == page_count_hint {
-                    return self.finish_pdf(recording, pdf_options);
+                    return Ok((recording, pdf_options));
                 }
             }
             bookmark_labels = updated;
@@ -3536,6 +3545,30 @@ impl NativeDocument {
         self.renderer
             .capture_full_layout_debug()
             .map_err(|_| "full layout capture failed".to_owned())
+    }
+
+    /// Capture the vector PDF renderer's glyph positions before serialization.
+    /// It uses a different coordinate transform from the editing surface.
+    /// Use a fresh recorder so the diagnostic pass cannot affect editing or
+    /// add duplicate marks to the exported PDF.
+    #[doc(hidden)]
+    pub fn capture_pdf_layout_debug(
+        &self,
+        unclipped_tables: bool,
+    ) -> Result<FullLayoutDebugSnapshot, String> {
+        let options = PdfExportOptions {
+            rendering: PdfRenderingMode::Vector,
+            ..Default::default()
+        };
+        let (mut recording, _) = self.prepare_pdf_recording(options, false)?;
+        let snapshot = if unclipped_tables {
+            recording
+                .renderer
+                .capture_full_layout_debug_unclipped_tables()
+        } else {
+            recording.renderer.capture_full_layout_debug()
+        };
+        snapshot.map_err(|_| "PDF layout capture failed".to_owned())
     }
 
     /// Capture painted repeated-table-header glyphs without changing ordinary

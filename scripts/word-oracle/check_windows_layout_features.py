@@ -6,6 +6,7 @@ so a renderer fix can add a group without replacing an earlier archive.
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12757,17 +12758,31 @@ def check_group(group, entry, output_directory, native_executable):
                   compare_vector_shapes=check_print_origins if exact else None)
 
 
-def check(output_directory, native_executable):
+def check(output_directory, native_executable, jobs=1):
+    require(jobs >= 1, '--jobs must be positive')
     count = check_inputs()
-    print(f'{count} page-layout feature inputs regenerate byte-for-byte')
-    for group, entry in CAPTURES.items():
-        check_group(group, entry, output_directory, native_executable)
+    print(f'{count} page-layout feature inputs regenerate byte-for-byte', flush=True)
+    if jobs == 1:
+        for group, entry in CAPTURES.items():
+            check_group(group, entry, output_directory, native_executable)
+        return
+
+    # check_inputs has verified that each fixture owns a distinct output
+    # directory. Use separate processes for the PDF library and start the
+    # largest archives first so they do not leave a long serial tail.
+    groups = sorted(CAPTURES, key=lambda group: len(CAPTURES[group][2]), reverse=True)
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        results = [pool.submit(check_group, group, CAPTURES[group], output_directory,
+                               native_executable) for group in groups]
+        for result in results:
+            result.result()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-directory', type=Path, required=True)
     parser.add_argument('--native-executable', type=Path)
+    parser.add_argument('--jobs', type=int, default=1, help='Processes to share the captures between.')
     args = parser.parse_args()
     check(args.output_directory.resolve(),
-          args.native_executable.resolve() if args.native_executable else None)
+          args.native_executable.resolve() if args.native_executable else None, args.jobs)

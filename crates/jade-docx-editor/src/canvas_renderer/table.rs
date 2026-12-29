@@ -20174,18 +20174,15 @@ fn resolve_cell_padding(
 fn explicit_zero_spacing(style: &crate::document::StyleMap, key: &str) -> bool {
     style
         .get(key)
-        .and_then(|value| value.split_once(':'))
-        .is_some_and(|(kind, width)| {
-            kind == "dxa" && (width.is_empty() || width.parse::<f32>().ok() == Some(0.0))
-        })
+        .and_then(|value| value.strip_prefix("dxa:"))
+        .is_some_and(|width| matches!(width, "" | "0") || width.parse::<f32>().ok() == Some(0.0))
 }
 
 fn windows_spacing_value(row: &TableRow, table: &Table) -> (f32, bool) {
-    let select = |value: Option<f32>, style: &crate::document::StyleMap, key| {
-        let zero = explicit_zero_spacing(style, key);
-        value
-            .map(|value| (value, (value.is_finite() && value > 0.0) || zero))
-            .or_else(|| zero.then_some((0.0, true)))
+    let select = |value: Option<f32>, style: &crate::document::StyleMap, key| match value {
+        Some(width) if width.is_finite() && width > 0.0 => Some((width, true)),
+        Some(width) => Some((width, explicit_zero_spacing(style, key))),
+        None => explicit_zero_spacing(style, key).then_some((0.0, true)),
     };
     select(row.cell_spacing, &row.style, "-jade-cell-spacing")
         .or_else(|| {

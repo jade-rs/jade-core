@@ -263,6 +263,7 @@ pub struct PrintSpacing {
     substituted_ascii: bool,
     automatic_hyphen: bool,
     latin_east_asia: bool,
+    word_spaces_only: bool,
 }
 
 /// Grid rules shared by every run in a paragraph. Table layout caches
@@ -327,6 +328,11 @@ impl PrintSpacing {
 
     pub fn with_latin_east_asia(mut self, enabled: bool) -> Self {
         self.latin_east_asia = enabled;
+        self
+    }
+
+    pub fn with_word_space_justification(mut self, enabled: bool) -> Self {
+        self.word_spaces_only = enabled;
         self
     }
 
@@ -744,7 +750,8 @@ impl PrintPage {
         let mut mixed_cells = matches!(
             alignment,
             PrintAlignment::Justified { .. } | PrintAlignment::TerminalStop { .. }
-        ) && (!first.spacing.balanced || balanced_numbers);
+        ) && (!first.spacing.balanced || balanced_numbers)
+            && !first.spacing.word_spaces_only;
         let mut full_cell = None;
         let mut space_average = None;
         let mut previous_text = None;
@@ -944,26 +951,27 @@ impl PrintPage {
             // stack cannot describe that program's hinted widths or pairs.
             // Keep the host's measured pair on screen. For PDF, separate the
             // nominal glyph width from the adjustment already in that pair.
-            let embedded_pair = match (device_face, text.as_bytes(), glyphs.peek()) {
-                (Some((_, family, bold, italic)), [ch], Some(next))
-                    if substituted_family.is_some()
-                        && !spacing.substituted_ascii
-                        && kerned
-                        && ch.is_ascii_graphic()
-                        && next
-                            .text
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_graphic)
-                        && next.descriptor == glyph.descriptor
-                        && next.spacing.pair_kerning =>
+            let embedded_width = match (device_face, text.as_bytes()) {
+                (Some((_, family, bold, italic)), [ch @ b' '..=b'~'])
+                    if substituted_family.is_some() && !spacing.substituted_ascii =>
                 {
                     crate::line_metrics::aptos_ascii_metrics(family, em_px, bold, italic)
                         .and_then(|metrics| metrics.advance_px(*ch))
                 }
                 _ => None,
             };
-            if embedded_pair.is_some()
+            let embedded_pair = embedded_width.is_some()
+                && kerned
+                && text != " "
+                && glyphs.peek().is_some_and(|next| {
+                    next.text
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_graphic)
+                        && next.descriptor == glyph.descriptor
+                        && next.spacing.pair_kerning
+                });
+            if embedded_pair
                 && self.x.pdf_scale.is_none()
                 && matches!(
                     alignment,
@@ -974,18 +982,46 @@ impl PrintPage {
             {
                 return None;
             }
+            // A balanced space next to a Japanese glyph can already
+            // include its pair adjustment in the layout interval. In
+            // that case measuring the ordinary space/A pair again would
+            // subtract it a second time. Preserve the word-space glyph
+            // for PDF and realize the wider interval as device padding.
+            let balanced_latin_cell = if text == " "
+                && spacing.latin_east_asia
+                && tracking_cells == 2.0
+                && !consecutive_space
+                && !fixed
+            {
+                crate::line_metrics::word_windows_average_character_width_px(glyph.descriptor)
+                    .filter(|cell| {
+                        (actual - cell).abs() < 0.02
+                            || native.is_some_and(|m| {
+                                m.kerning_em != 0.0
+                                    && (actual - em_px * (0.5 + m.kerning_em)).abs() < 0.02
+                            })
+                    })
+            } else {
+                None
+            };
             // A document font can have different advances or omit the pair
             // table present in the installed face. Only apply a system
             // kerning pair to host-measured text if the measured width
             // agrees, allowing the same subpixel rounding as below.
             let native = native.map(|mut metrics| {
-                if let Some(width) = embedded_pair {
+                if let Some(width) = embedded_width {
                     metrics.width_em = width / em_px;
-                    metrics.kerning_em = (actual - width) / em_px;
+                    metrics.kerning_em = if embedded_pair {
+                        (actual - width) / em_px
+                    } else {
+                        0.0
+                    };
                     metrics.advance_dots = (metrics.width_em * em.round()).round();
                     metrics.pdf_width = None;
                     metrics.has_latin_positioning = true;
-                } else if (ascii.is_none()
+                } else if balanced_latin_cell.is_some()
+                    || ((ascii.is_none() || text == " " && spacing.latin_east_asia
+                        && matches!(alignment, PrintAlignment::Start))
                     && text.is_ascii()
                     && metrics.kerning_em != 0.0
                     && (actual - (metrics.width_em + metrics.kerning_em) * em_px).abs() > 0.02)
@@ -993,6 +1029,13 @@ impl PrintPage {
                     // shapes the untracked run with OpenType features.
                     || (spacing.script_runs && matches!(ascii, Some(WordAsciiMetrics::Century(..)))
                         && (actual - metrics.width_em * em_px).abs() <= 0.02)
+                    // A mixed line can already contain a blank expanded to
+                    // the non-legacy limit (half its nominal width added).
+                    // Applying a negative pair here would shrink the base
+                    // used to redistribute space to the CJK characters.
+                    || (text == " " && !spacing.legacy && mixed_cells && !spacing.balanced
+                        && metrics.kerning_em < 0.0
+                        && (actual - 1.5 * metrics.width_em * em_px).abs() <= 0.02)
                 {
                     metrics.kerning_em = 0.0;
                 }
@@ -1026,9 +1069,15 @@ impl PrintPage {
                                 && !crate::font_resolver::document_opentype_features_enabled())
                         && (glyph.starts_run || space_average.is_none())
                     {
-                        let descriptor = substituted_family.map(|(family, substitute)| {
-                            glyph.descriptor.replacen(family, substitute, 1)
-                        });
+                        // Keep the document face's average when it provided
+                        // the outline. For a genuine fallback, replace the
+                        // authored spelling, which can differ in case.
+                        let descriptor = substituted_family
+                            .filter(|_| embedded_width.is_none())
+                            .and_then(|(_, substitute)| {
+                                let (_, requested) = split_font_descriptor(glyph.descriptor)?;
+                                Some(glyph.descriptor.replacen(requested, substitute, 1))
+                            });
                         let average = crate::line_metrics::word_windows_legacy_justification_average_width_px(
                             descriptor.as_deref().unwrap_or(glyph.descriptor),
                         ).map(units);
@@ -1042,6 +1091,7 @@ impl PrintPage {
             let balanced_blank = space
                 && spacing.balanced
                 && (balanced_sequence
+                    || balanced_latin_cell.is_some()
                     || (actual - em_px * 0.5).abs() < 1e-5
                     || !fitted_latin
                         && matches!(alignment, PrintAlignment::Justified { .. })
@@ -1210,7 +1260,9 @@ impl PrintPage {
             // Retain the font's own U+0020 advance in the PDF. Word adds
             // the difference to the half-em cell as a separate device gap.
             let blank_padding = if balanced_blank {
-                let cell = if balanced_sequence && spacing.latin_east_asia {
+                let cell = if let Some(cell) = balanced_latin_cell {
+                    cell
+                } else if balanced_sequence && spacing.latin_east_asia {
                     crate::line_metrics::word_windows_average_character_width_px(glyph.descriptor)
                         .unwrap_or(em_px * 0.5)
                 } else {
@@ -1283,6 +1335,13 @@ impl PrintPage {
                         && !spacing.legacy
                         && (text == " " || delta > 0.0))
                 && (delta.abs() <= em_px * 0.505
+                    // A short, manually broken line may spread a full
+                    // ideograph by more than half an em. Keep the measured
+                    // expansion on a filled line so the printer still
+                    // quantizes its anchor and cumulative advances.
+                    || full && spacing.balanced && delta > 0.0
+                        && matches!(alignment, PrintAlignment::Justified { right, .. }
+                            if (start_px + width_px - right).abs() < 0.002)
                     // A half punctuation cell includes its grid spacing
                     // and all tracking intervals, including on the last
                     // line of a justified table cell.

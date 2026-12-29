@@ -526,13 +526,16 @@ pub fn neutral_rule_east_asia_descriptor<'a>(
                 })
                 .or(p.font_family.as_deref())
         });
-        if let Some(name) = named.filter(|name| windows_latin_east_asia_fallback_face(name)) {
-            if descriptor.contains("'MS Mincho'") {
-                let family = if name.trim().eq_ignore_ascii_case("Arial") {
-                    "Arial"
-                } else {
-                    "Calibri"
-                };
+        if let Some(family) = named.and_then(|name| {
+            ["Arial", "Calibri", "Century"]
+                .into_iter()
+                .find(|family| name.trim().eq_ignore_ascii_case(family))
+        }) {
+            // Only undo a primary fallback, not a later entry in a
+            // Chinese or Korean stack that kept the authored face.
+            if crate::line_metrics::split_font_descriptor(descriptor)
+                .is_some_and(|(_, face)| face == "'MS Mincho'")
+            {
                 return std::borrow::Cow::Owned(descriptor.replacen("'MS Mincho'", family, 1));
             }
         }
@@ -1559,10 +1562,9 @@ struct CachedCjkMetrics {
     proportional_japanese: [std::cell::OnceCell<bool>; 4],
     observed_em_px: [Option<f64>; 4],
     compatible_em_px: [Option<f64>; 4],
-    // Only the East Asian slot is hot for printer realization. Retain its
-    // allocation with the facts so replaced public slots cannot inherit them,
-    // without growing the shared CJK metric allocation for every painted run.
-    windows_cjk_extra_px: std::cell::OnceCell<(Rc<str>, WindowsCjkAdvances)>,
+    // Auto-spacing at Latin and numeric boundaries needs the printer pitch
+    // of those slots too. Keep each fact with its retained descriptor.
+    windows_cjk_extra_px: [std::cell::OnceCell<WindowsCjkAdvances>; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1980,7 +1982,7 @@ impl ResolvedRunStyle {
                 proportional_japanese: Default::default(),
                 observed_em_px,
                 compatible_em_px,
-                windows_cjk_extra_px: std::cell::OnceCell::new(),
+                windows_cjk_extra_px: Default::default(),
             })
         })
     }
@@ -2032,20 +2034,18 @@ impl ResolvedRunStyle {
     #[inline(always)]
     fn windows_cjk_advances(&self, descriptor: &str) -> WindowsCjkAdvances {
         let cached = self.cjk_metrics();
-        let (key, extra) = cached.windows_cjk_extra_px.get_or_init(|| {
-            let descriptor = Rc::clone(&cached.descriptors[0]);
-            let extra = WindowsCjkAdvances::from_cells(
-                crate::line_metrics::word_windows_cjk_extra_advances_px(&descriptor),
-            );
-            (descriptor, extra)
-        });
-        if std::ptr::eq(key.as_ref(), descriptor) {
-            return *extra;
+        let measure = || {
+            WindowsCjkAdvances::from_cells(crate::line_metrics::word_windows_cjk_extra_advances_px(
+                descriptor,
+            ))
+        };
+        for (key, extra) in cached.descriptors.iter().zip(&cached.windows_cjk_extra_px) {
+            if std::ptr::eq(key.as_ref(), descriptor) {
+                return *extra.get_or_init(measure);
+            }
         }
         // Public slot replacement must not reuse facts for the old allocation.
-        WindowsCjkAdvances::from_cells(crate::line_metrics::word_windows_cjk_extra_advances_px(
-            descriptor,
-        ))
+        measure()
     }
 
     #[inline]
@@ -2439,6 +2439,15 @@ mod tests {
                 neutral_rule_east_asia_descriptor(&resolved, None),
                 &*resolved.font_descriptor_east_asia
             );
+            let mut century = properties.clone();
+            century.fonts.as_mut().unwrap().east_asia = Some("Century".into());
+            let resolved = resolve_run_style_for_wrap(Some(&century), None);
+            let rule = neutral_rule_east_asia_descriptor(&resolved, Some(&century));
+            if platform == WordLayoutPlatform::Windows {
+                assert!(rule.starts_with("10.50pt Century"), "{rule}");
+            } else {
+                assert_eq!(rule, &*resolved.font_descriptor_east_asia);
+            }
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }
