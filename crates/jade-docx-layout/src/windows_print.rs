@@ -961,13 +961,16 @@ impl PrintPage {
             };
             let actual = next - glyph.offset_px - tracking_px - grid_px;
             // Office may supply the document's Aptos font without installing
-            // it in the system collection. The next family in the fallback
-            // stack cannot describe that program's hinted widths or pairs.
+            // it in the system collection. A PDF subset may also keep
+            // the outlines but omit the original positioning tables.
+            // Keep the subset's hinted widths on runs without kerning.
             // Keep the host's measured pair on screen. For PDF, separate the
             // nominal glyph width from the adjustment already in that pair.
             let embedded_width = match (device_face, text.as_bytes()) {
                 (Some((_, family, bold, italic)), [ch @ b' '..=b'~'])
-                    if substituted_family.is_some() && !spacing.substituted_ascii =>
+                    if !spacing.substituted_ascii
+                        && (substituted_family.is_some()
+                            || kerned && native.is_some_and(|m| !m.has_latin_positioning)) =>
                 {
                     crate::line_metrics::aptos_ascii_metrics(family, em_px, bold, italic)
                         .and_then(|metrics| metrics.advance_px(*ch))
@@ -2819,6 +2822,44 @@ mod tests {
                 .unwrap();
             assert_eq!(((positions[1] - positions[0]) * DOTS_PER_PX).round(), dots);
         }
+    }
+
+    #[test]
+    fn aptos_subset_without_gpos_retains_the_layout_pair() {
+        // Word 16.0.19127.20936, positive-kern-bold-s13p5-V48-m14:
+        // the embedded face contains the outline but drops the +22 pair.
+        let page = PrintPage::new(1152.0, 16838.0 / 15.0)
+            .unwrap()
+            .with_device_metrics(|_, _, _, _, _, _| {
+                Some(DeviceGlyph {
+                    pdf_width: Some(601),
+                    width_em: 1230.0 / 2048.0,
+                    advance_dots: 68.0,
+                    kerning_em: 0.0,
+                    has_latin_positioning: false,
+                })
+            });
+        let step = 18.0 * 1252.0 / 2048.0;
+        let origins = |page: PrintPage| {
+            page.glyph_origins(
+                96.0,
+                47.0 * step + 18.0 * 1230.0 / 2048.0,
+                PrintAlignment::Start,
+                (0..48).map(|i| PrintGlyph {
+                    spacing: PrintSpacing::default().for_run(0.0, false, false, true),
+                    text: "V",
+                    offset_px: f64::from(i) * step,
+                    descriptor: "bold 13.50pt 'Aptos Display', sans-serif",
+                    starts_run: i == 0,
+                }),
+            )
+        };
+        assert!(
+            origins(page).is_none(),
+            "keep the layout's screen positions"
+        );
+        let pdf = origins(page.for_pdf()).unwrap();
+        assert_eq!((pdf[47] * 0.75) as f32, 459.545_04_f32);
     }
 
     #[test]
