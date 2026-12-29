@@ -80,6 +80,86 @@ pub fn patch_sheet_known(xml: &str, edits: &[CellEdit], ordered: bool) -> Result
         }
     }
 
+    if let Some(patched) = patch_styles_in_place(xml, edits)? {
+        debug_assert_eq!(
+            Some(&(patched.clone(), true)),
+            patch_checked(xml, edits, ordered).ok().as_ref(),
+            "tags given a style one by one read as the walk writes them"
+        );
+        return Ok((patched, true));
+    }
+    patch_checked(xml, edits, ordered)
+}
+
+/// Edits that only give another style to cells the sheet has, in a sheet
+/// whose cells one scan finds. `None` for anything else, and for so few edits
+/// that walking up to them costs less than the scan.
+fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>> {
+    if edits.len() < 256
+        || !edits
+            .iter()
+            .all(|edit| matches!(edit.value, NewValue::Unchanged) && edit.style_index.is_some())
+    {
+        return Ok(None);
+    }
+    let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
+        return Ok(None);
+    };
+    let key = |at: CellRef| (at.row, at.column);
+    // The last edit of a cell wins.
+    let styles: BTreeMap<_, _> = edits
+        .iter()
+        .map(|edit| (key(edit.reference), edit.style_index.unwrap_or_default()))
+        .collect();
+    let mut patched = String::with_capacity(xml.len() + xml.len() / 16);
+    let mut copied = 0;
+    let mut spans = grid.cells.iter();
+    for (at, style) in styles {
+        let Some(cell) = spans
+            .find(|span| key(span.at) >= at)
+            .filter(|span| key(span.at) == at)
+        else {
+            return Ok(None);
+        };
+        let Some(length) = crate::sort::tag_end(&xml[cell.start..cell.end]) else {
+            return Ok(None);
+        };
+        let head = &xml[cell.start..cell.start + length];
+        patched.push_str(&xml[copied..cell.start]);
+        push_head(&mut patched, head, &mut [(" s=\"", &style.to_string())]);
+        copied = cell.start + head.len();
+    }
+    patched.push_str(&xml[copied..]);
+    Ok(Some(patched))
+}
+
+/// Adds `head`, an opening tag from a grid that needs no interpretation, with
+/// attributes set: each given as the text up to its value (` r="`), which in
+/// such a tag stands nowhere else, and a value that needs no escaping. An
+/// attribute the tag lacks goes at its end.
+pub(crate) fn push_head(out: &mut String, head: &str, updates: &mut [(&str, &str)]) {
+    let close = head.len() - if head.ends_with("/>") { 2 } else { 1 };
+    let place = |key: &str| head.find(key).map_or(close, |at| at + key.len());
+    updates.sort_by_key(|(key, _)| place(key));
+    let mut copied = 0;
+    for (key, value) in updates {
+        let at = place(key);
+        out.push_str(&head[copied..at]);
+        copied = at;
+        if at == close {
+            out.push_str(key);
+            out.push_str(value);
+            out.push('"');
+        } else {
+            out.push_str(value);
+            copied += head[at..].find('"').unwrap_or(0);
+        }
+    }
+    out.push_str(&head[copied..]);
+}
+
+/// [`patch_sheet_known`] once the edits are known to be writable.
+fn patch_checked(xml: &str, edits: &[CellEdit], ordered: bool) -> Result<(String, bool)> {
     // Replacing one member of a shared formula leaves the other members
     // pointing at a group that no longer describes them. Expand only groups
     // touched by the edit, keeping each cell's cached <v> unchanged.
@@ -1045,4 +1125,42 @@ fn column_label(index: u32) -> String {
     }
     label.reverse();
     String::from_utf8(label).expect("ASCII")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn styled(row: u32, style: u32) -> CellEdit {
+        CellEdit {
+            reference: CellRef::new(1, row),
+            value: NewValue::Unchanged,
+            style_index: Some(style),
+        }
+    }
+
+    #[test]
+    fn many_styles_are_given_tag_by_tag_as_the_walk_gives_them() {
+        let rows: String = (1..=300)
+            .map(|row| {
+                let cell = match row % 4 {
+                    0 => format!("<c r=\"B{row}\"/>"),
+                    1 => format!("<c r=\"B{row}\" s=\"2\"><v>{row}</v></c>"),
+                    2 => format!("<c s=\"1\" r=\"B{row}\" t=\"b\"><v>1</v></c>"),
+                    _ => format!("<c r=\"B{row}\" t=\"str\"><f>A{row}</f><v>x</v></c>"),
+                };
+                format!("<row r=\"{row}\"><c r=\"A{row}\"/>{cell}</row>")
+            })
+            .collect();
+        let xml = format!("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows}</sheetData></worksheet>");
+        let mut edits: Vec<_> = (0..300).map(|row| styled(row, row % 5)).collect();
+        edits.push(styled(3, 9));
+        let patched = patch_styles_in_place(&xml, &edits)
+            .unwrap()
+            .expect("cells the sheet has");
+        assert_eq!(patched, patch_checked(&xml, &edits, false).unwrap().0);
+        // A cell the sheet does not have has to be made.
+        edits.push(styled(300, 1));
+        assert!(patch_styles_in_place(&xml, &edits).unwrap().is_none());
+    }
 }

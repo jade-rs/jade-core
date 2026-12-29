@@ -188,6 +188,14 @@ impl HeadlessWorkbook {
     }
     /// Sort complete records by one or more value columns in one history step.
     pub fn sort_range(&mut self, sheet_name: &str, request: &SortRequest) -> Result<SortSummary> {
+        self.packing_quickly(|book| book.sort_range_packed(sheet_name, request))
+    }
+
+    fn sort_range_packed(
+        &mut self,
+        sheet_name: &str,
+        request: &SortRequest,
+    ) -> Result<SortSummary> {
         let index = self.sheet_index(sheet_name)?;
         let canonical_name = self.workbook.sheets[index].name.clone();
         let sheet_name = canonical_name.as_str();
@@ -462,21 +470,15 @@ impl HeadlessWorkbook {
                 hidden.insert(destination, manual || is_filtered);
             }
         }
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
         let active = !state.filtered.is_empty();
         if !hidden.is_empty() {
+            let workbook = jade_xlsx_reader::read_xlsx(&written)?;
             written = jade_xlsx_writer::auto_filter::write_filter_visibility(
                 &written, &workbook, sheet_name, &hidden, active,
             )?;
         }
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        written = jade_xlsx_writer::filter_state::write_filter_row_state(
-            &written,
-            &workbook,
-            sheet_name,
-            &state.manual,
-            &state.filtered,
-        )?;
+        let (written, workbook) =
+            with_filter_row_state(written, sheet_name, &state.manual, &state.filtered)?;
         let summary = SortSummary {
             reference: format!(
                 "{}:{}",
@@ -491,14 +493,31 @@ impl HeadlessWorkbook {
         if written == self.source {
             return Ok(summary);
         }
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
-        self.workbook = workbook;
         self.remember(before);
         self.filter_row_state.insert(sheet_name.into(), state);
         self.recalculate_after_edit();
         Ok(summary)
     }
+}
+
+/// `written` with the sheet's hidden rows recorded, and the model it reads as.
+pub(crate) fn with_filter_row_state(
+    written: Vec<u8>,
+    sheet: &str,
+    manual: &HashSet<u32>,
+    filtered: &HashSet<u32>,
+) -> Result<(Vec<u8>, Workbook)> {
+    let workbook = jade_xlsx_reader::read_xlsx(&written)?;
+    let recorded = jade_xlsx_writer::filter_state::write_filter_row_state(
+        &written, &workbook, sheet, manual, filtered,
+    )?;
+    if recorded == written {
+        return Ok((written, workbook));
+    }
+    let workbook = jade_xlsx_reader::read_xlsx(&recorded)?;
+    Ok((recorded, workbook))
 }
 
 /// The colour of the cell at `at` as Sort On Cell Color (or, `font`, Font
@@ -700,8 +719,8 @@ impl HeadlessWorkbook {
             return Ok(summary);
         }
         let workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
-        self.workbook = workbook;
         self.remember(before);
         self.recalculate_after_edit();
         Ok(summary)

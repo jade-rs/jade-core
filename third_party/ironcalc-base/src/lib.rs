@@ -76,7 +76,7 @@ mod test;
 pub mod mock_time;
 
 mod anchored_formula;
-pub use anchored_formula::{AnchoredFormula, AnchoredValue};
+pub use anchored_formula::{AnchoredColumns, AnchoredFormula, AnchoredReads, AnchoredValue};
 pub use functions::xlsx_function_prefix;
 
 /// The English names registered by this engine, for compatibility audits.

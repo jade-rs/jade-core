@@ -254,6 +254,44 @@ class CorpusAuditTests(unittest.TestCase):
                     ["word/_rels/document.xml.rels: missing internal target media/missing.png (word/media/missing.png)"],
                 )
 
+    def test_audit_accepts_copied_run_properties_from_source_normalization(self) -> None:
+        def document(body: str) -> str:
+            return (
+                f'<w:document xmlns:w="{audit.WORD[1:-1]}">'
+                f"<w:body><w:p>{body}</w:p></w:body></w:document>"
+            )
+
+        properties = "<w:rPr><w:i/></w:rPr>"
+        source_body = f"<w:r>{properties}<w:t>A</w:t><w:drawing/><w:drawing/></w:r>"
+        normalized_body = (
+            f"<w:r>{properties}<w:t>A</w:t><w:drawing/></w:r>"
+            f"<w:r>{properties}<w:drawing/></w:r>"
+        )
+        edited_body = normalized_body.replace("<w:t>A", "<w:t>ZA")
+        content_types = (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '</Types>'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.docx"
+            edited = Path(directory) / "edited.docx"
+            with ZipFile(source, "w") as package:
+                package.writestr("[Content_Types].xml", content_types)
+                package.writestr("word/document.xml", document(source_body))
+            edited.with_suffix(".runs.xml").write_text(document(normalized_body), encoding="utf-8")
+            for body, errors in (
+                (edited_body, []),
+                (
+                    edited_body.replace("<w:i/>", "<w:b/>", 1),
+                    ["changed non-text document structure or attributes"],
+                ),
+            ):
+                with ZipFile(edited, "w") as package:
+                    package.writestr("[Content_Types].xml", content_types)
+                    package.writestr("word/document.xml", document(body))
+                self.assertEqual(audit.audit(source, edited), errors)
+
     def test_missing_content_type_is_reported_in_source_and_export(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.docx"

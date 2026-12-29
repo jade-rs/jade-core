@@ -5,7 +5,7 @@ use crate::{
     patch::{apply, local, namespace_prefix, Splice},
     xml_edit, Result, WriteError,
 };
-use jade_xlsx_reader::process_content::Scope;
+use jade_xlsx_reader::{plain_grid::WithoutRows, process_content::Scope};
 use quick_xml::{
     events::Event,
     name::{PrefixDeclaration, ResolveResult},
@@ -214,6 +214,17 @@ fn select(
     ns: Option<&[u8]>,
     processing: bool,
 ) -> Result<Vec<(usize, usize, ContextXml)>> {
+    if let Some(sheet) = Some(xml)
+        .filter(|_| !processing && name != b"sheetData")
+        .and_then(WithoutRows::of)
+    {
+        let mut found = select(&sheet.text, name, ns, processing)?;
+        for (start, end, _) in &mut found {
+            *start = sheet.opening(*start);
+            *end = sheet.closing(*end);
+        }
+        return Ok(found);
+    }
     let mut reader = NsReader::from_str(xml);
     let mut scope = Scope::for_xml(xml);
     let processed = if processing {

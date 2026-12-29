@@ -20,7 +20,7 @@ fn error_classification_and_parity_arrays_keep_error_anchors_through_history() {
         ("A1", "ISEVEN(B1:B3)"),
         ("C1", "ERROR.TYPE(B1:B3)"),
         ("D1", "SUM(IFERROR(C1#,0))"),
-        ("E1", "SUM(IFERROR(N(A1#),0))"),
+        ("E1", "SUM(IFERROR(--A1#,0))"),
         ("A6", "FILTER({#N/A;2},{1;1}*B6)"),
         ("D6", "IFERROR(ROWS(A6#),99)"),
     ] {
@@ -137,7 +137,7 @@ fn textjoin_delimiter_ranges_keep_blank_delimiters_and_recalculate_after_edits()
 }
 
 #[test]
-fn n_t_range_spills_and_textjoin_survive_edit_history_and_save() {
+fn n_t_array_spills_and_textjoin_survive_edit_history_and_save() {
     let mut package = OpcPackage::open(include_bytes!(
         "../../../public/fixtures/sample-workbook.xlsx"
     ))
@@ -149,8 +149,8 @@ fn n_t_range_spills_and_textjoin_survive_edit_history_and_save() {
     book.set(name, "B2", CellInput::Text("2".into())).unwrap();
     book.set(name, "B3", CellInput::Bool(true)).unwrap();
     for (at, formula) in [
-        ("A1", "N(B1:B4)"),
-        ("C1", "T(B1:B4)"),
+        ("A1", "N(IF(B1:B4=\"\",\"\",B1:B4))"),
+        ("C1", "T(IF(B1:B4=\"\",\"\",B1:B4))"),
         ("D1", "SUM(A1#)"),
         ("E1", "TEXTJOIN(\"|\",TRUE,C1#)"),
     ] {

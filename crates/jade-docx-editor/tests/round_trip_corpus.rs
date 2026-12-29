@@ -12,8 +12,7 @@ use std::path::PathBuf;
 
 use jade_docx_editor::headless_api::apply_headless_commands_to_document;
 use jade_docx_editor::word_document::WordDocument;
-use jade_docx_headless_api::HeadlessEditRequest;
-use serde_json::json;
+use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
 
 fn fixtures() -> Vec<(String, Vec<u8>)> {
     // The shared corpus, and the files another crate's tests keep.
@@ -81,14 +80,26 @@ fn part(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// The first paragraph surface that is in the body and has text.
-fn first_body_text_paragraph(document: &WordDocument) -> Option<usize> {
-    (0..document.paragraph_count()).find(|&index| {
-        document.is_body_paragraph_surface(index)
-            && document
-                .paragraph(index)
-                .is_some_and(|paragraph| paragraph.runs.iter().any(|run| !run.text.is_empty()))
-    })
+/// Type at the first editable start of a nonempty body paragraph.
+fn first_body_text_insertion(document: &WordDocument) -> Option<(usize, HeadlessCommand)> {
+    (0..document.paragraph_count())
+        .filter(|&index| {
+            document.is_body_paragraph_surface(index)
+                && document
+                    .paragraph(index)
+                    .is_some_and(|paragraph| paragraph.runs.iter().any(|run| !run.text.is_empty()))
+        })
+        .find_map(|paragraph| {
+            let command = HeadlessCommand::InsertText {
+                paragraph,
+                offset: 0,
+                text: "★".into(),
+            };
+            document
+                .headless_edit_refusal(&command)
+                .is_none()
+                .then_some((paragraph, command))
+        })
 }
 
 fn first_difference(before: &[String], after: &[String]) -> String {
@@ -148,11 +159,10 @@ fn check(name: &str, original: &[u8]) -> Vec<String> {
 
     // ---- edited, then saved -----------------------------------------------
     let mut edited = load(original).expect("opened once already");
-    if let Some(paragraph) = first_body_text_paragraph(&edited) {
-        let request: HeadlessEditRequest = serde_json::from_value(json!({
-            "commands": [{ "type": "insert_text", "paragraph": paragraph, "offset": 0, "text": "★" }]
-        }))
-        .expect("request");
+    if let Some((paragraph, command)) = first_body_text_insertion(&edited) {
+        let request = HeadlessEditRequest {
+            commands: vec![command],
+        };
         if let Err(error) = apply_headless_commands_to_document(&mut edited, &request) {
             problems.push(format!("{name}: typing fails: {error:?}"));
             return problems;
@@ -187,6 +197,18 @@ fn check(name: &str, original: &[u8]) -> Vec<String> {
         }
     }
     problems
+}
+
+#[test]
+fn fixture_with_locked_checkbox_saves_after_typing_in_an_editable_paragraph() {
+    let fixture = include_bytes!(
+        "../../../public/fixtures/word-windows-feature-probe-w6-sdt-w6-sdt-checkbox-text.docx"
+    );
+    let document = load(fixture).expect("checkbox fixture opens");
+    let (paragraph, _) = first_body_text_insertion(&document).expect("fixture has editable text");
+    assert_ne!(paragraph, 0, "typing starts outside the locked checkbox");
+    let problems = check("locked checkbox fixture", fixture);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[test]

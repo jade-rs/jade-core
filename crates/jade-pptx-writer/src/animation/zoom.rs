@@ -403,7 +403,7 @@ mod tests {
             ZoomOptions::defaults(ZoomKind::Slide),
         )
         .unwrap();
-        let (_, _, xml) = crate::slide_xml(&zoomed, 0).unwrap();
+        let xml = crate::read_slide_xml(&zoomed, 0).unwrap();
         assert!(xml.contains(r#"<mc:Choice xmlns:pslz="http://schemas.microsoft.com/office/powerpoint/2016/slidezoom" Requires="pslz">"#));
         assert!(xml.contains(r#"action="ppaction://hlinksldjump""#));
         let zooms = read_slide_animation(&xml).unwrap().zooms;
@@ -419,7 +419,7 @@ mod tests {
             show_background: false,
         };
         let changed = set_zoom_options(&zoomed, 0, id, options).unwrap();
-        let (_, _, xml) = crate::slide_xml(&changed, 0).unwrap();
+        let xml = crate::read_slide_xml(&changed, 0).unwrap();
         let zoom = &read_slide_animation(&xml).unwrap().zooms[0];
         assert!(zoom.return_to_parent && zoom.hide_background);
         assert_eq!(zoom.transition_ms, 1500);

@@ -9,6 +9,7 @@ use jade_xlsx_reader::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlankConditionalRule {
@@ -194,6 +195,54 @@ fn repeat_key(value: &CellValue) -> Option<String> {
     }
 }
 
+/// What rules that read past their own cell — formulas, ranks, colour scales
+/// — came to at each cell they cover, as a hash: a value changing elsewhere
+/// changes a cell where, and only where, this does. `None` where a sheet has
+/// no such rule, or a layout came without it. Like
+/// [`CellIndex`](crate::CellIndex), never part of what a layout says.
+#[derive(Debug, Clone, Default)]
+pub struct RuleOutcomes {
+    cells: Option<Vec<(CellRef, u64)>>,
+    /// The columns and rows formulas were decided over.
+    pub(crate) extent: (u32, u32),
+}
+
+impl PartialEq for RuleOutcomes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl RuleOutcomes {
+    /// The rows where `now` differs, or `None` when the two do not cover the
+    /// same cells in the same order. `typed` rows may hold other cells.
+    pub(crate) fn changed_rows(
+        &self,
+        now: &Self,
+        typed: &std::collections::BTreeSet<u32>,
+    ) -> Option<std::collections::BTreeSet<u32>> {
+        let kept = |outcomes: &'_ Self| -> Option<Vec<(CellRef, u64)>> {
+            let outcomes = outcomes.cells.as_ref()?;
+            let elsewhere = outcomes.iter().filter(|(at, _)| !typed.contains(&at.row));
+            Some(elsewhere.copied().collect())
+        };
+        let (was, now) = (kept(self)?, kept(now)?);
+        if was.len() != now.len() {
+            return None;
+        }
+        let mut rows = typed.clone();
+        for ((was_at, was), (at, now)) in was.iter().zip(&now) {
+            if was_at != at {
+                return None;
+            }
+            if was != now {
+                rows.insert(at.row);
+            }
+        }
+        Some(rows)
+    }
+}
+
 pub struct ConditionalStyles<'a> {
     rules: Vec<PreparedRule<'a>>,
     styles: &'a StyleTable,
@@ -203,6 +252,24 @@ pub struct ConditionalStyles<'a> {
 /// `expression`, `timePeriod`, or `cellIs` against a reference.
 pub fn is_formula_rule(rule: &ConditionalRule) -> bool {
     jade_xlsx_calc::conditional::rule_formula(rule, CellRef::new(0, 0)).is_some()
+}
+
+/// Whether a rule holds at a cell because of that cell's own value alone,
+/// not by a formula or by how the value ranks in the rule's range.
+pub(crate) fn reads_only_its_cell(rule: &ConditionalRule) -> bool {
+    let known = matches!(
+        rule.rule_type.as_str(),
+        "containsBlanks"
+            | "notContainsBlanks"
+            | "containsErrors"
+            | "notContainsErrors"
+            | "containsText"
+            | "notContainsText"
+            | "beginsWith"
+            | "endsWith"
+            | "cellIs"
+    );
+    known && rule.visual.is_none() && !is_formula_rule(rule)
 }
 
 impl<'a> ConditionalStyles<'a> {
@@ -308,7 +375,44 @@ impl<'a> ConditionalStyles<'a> {
     ) -> (DifferentialStyle, VisualOutcome) {
         let mut result = DifferentialStyle::default();
         let mut visuals = VisualOutcome::default();
-        for prepared in &self.rules {
+        self.each_match(reference, value, |_, prepared| {
+            if let Some(Ok(visual)) = &prepared.visual {
+                let outcome = visual.outcome(value);
+                if result.fill.is_none() {
+                    result.fill = outcome.fill.map(|color| jade_xlsx_reader::Fill {
+                        pattern: Some("solid".into()),
+                        foreground: Some(color),
+                        background: None,
+                        gradient: None,
+                    });
+                }
+                if visuals.bar.is_none() {
+                    visuals.bar = outcome.bar;
+                }
+                if visuals.icon.is_none() {
+                    visuals.icon = outcome.icon;
+                }
+            }
+            if let Some(style) = prepared
+                .rule
+                .differential_style_index
+                .and_then(|index| self.styles.differential_styles.get(index as usize))
+            {
+                inherit_missing(&mut result, style);
+            }
+        });
+        (result, visuals)
+    }
+
+    /// Calls `found` with each rule that applies to a cell holding `value`,
+    /// by priority, and its place among the rules.
+    fn each_match(
+        &self,
+        reference: CellRef,
+        value: &CellValue,
+        mut found: impl FnMut(usize, &PreparedRule),
+    ) {
+        for (position, prepared) in self.rules.iter().enumerate() {
             let rule = prepared.rule;
             if !prepared
                 .ranges
@@ -338,34 +442,55 @@ impl<'a> ConditionalStyles<'a> {
                 None if rule.stop_if_true => break,
                 _ => continue,
             }
-            if let Some(Ok(visual)) = &prepared.visual {
-                let outcome = visual.outcome(value);
-                if result.fill.is_none() {
-                    result.fill = outcome.fill.map(|color| jade_xlsx_reader::Fill {
-                        pattern: Some("solid".into()),
-                        foreground: Some(color),
-                        background: None,
-                        gradient: None,
-                    });
-                }
-                if visuals.bar.is_none() {
-                    visuals.bar = outcome.bar;
-                }
-                if visuals.icon.is_none() {
-                    visuals.icon = outcome.icon;
-                }
-            }
-            if let Some(style) = rule
-                .differential_style_index
-                .and_then(|index| self.styles.differential_styles.get(index as usize))
-            {
-                inherit_missing(&mut result, style);
-            }
+            found(position, prepared);
             if rule.stop_if_true {
                 break;
             }
         }
-        (result, visuals)
+    }
+
+    /// What the rules came to at every cell under one that reads past its own
+    /// cell, and at every merge there, in the sheet's order.
+    pub(crate) fn outcomes(&self, sheet: &Sheet, extent: (u32, u32)) -> RuleOutcomes {
+        let mut ranges: Vec<CellRange> = self
+            .rules
+            .iter()
+            .filter(|prepared| !reads_only_its_cell(prepared.rule))
+            .flat_map(|prepared| prepared.ranges.iter().copied())
+            .collect();
+        ranges.sort_by_key(|range| (range.start, range.end));
+        ranges.dedup();
+        if ranges.is_empty() {
+            return RuleOutcomes::default();
+        }
+        let under = |at: CellRef| ranges.iter().any(|range| range.contains(at));
+        let at_cell = |at: CellRef, value: &CellValue| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            self.each_match(at, value, |position, prepared| {
+                position.hash(&mut hasher);
+                if let Some(Ok(visual)) = &prepared.visual {
+                    visual.outcome(value).hash(&mut hasher);
+                }
+            });
+            (at, hasher.finish())
+        };
+        let cells = Some(
+            sheet
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| (cell.reference, &cell.value))
+                .chain(
+                    sheet
+                        .merges
+                        .iter()
+                        .map(|merge| (merge.start, &CellValue::Empty)),
+                )
+                .filter(|(at, _)| under(*at))
+                .map(|(at, value)| at_cell(at, value))
+                .collect(),
+        );
+        RuleOutcomes { cells, extent }
     }
 
     pub fn blank_rules(&self) -> Vec<BlankConditionalRule> {

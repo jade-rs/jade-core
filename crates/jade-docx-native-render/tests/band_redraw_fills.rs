@@ -11,8 +11,8 @@
 
 mod common;
 
-use common::{open_bytes, repo_path, Doc};
-use std::io::{Read, Write};
+use common::{open_bytes, repo_path, with_document, yokohama_without_floating_shape, Doc};
+use std::io::Write;
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
@@ -116,29 +116,6 @@ fn check_typing(name: &str, bytes: &[u8], paragraphs: usize) -> u64 {
             )
         })
         .sum()
-}
-
-/// Rewrites a package's `word/document.xml`.
-fn with_document(bytes: &[u8], edit: impl Fn(&str) -> String) -> Vec<u8> {
-    let mut source = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
-    let mut out = Vec::new();
-    {
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
-        let options = zip::write::SimpleFileOptions::default();
-        for index in 0..source.len() {
-            let mut file = source.by_index(index).expect("an entry");
-            let name = file.name().expect("an entry name").to_string();
-            let mut content = Vec::new();
-            file.read_to_end(&mut content).expect("read entry");
-            if name == "word/document.xml" {
-                content = edit(std::str::from_utf8(&content).expect("utf-8")).into_bytes();
-            }
-            zip.start_file(name, options).expect("zip entry");
-            zip.write_all(&content).expect("zip write");
-        }
-        zip.finish().expect("zip");
-    }
-    out
 }
 
 /// A Letter package around `body`, with `styles` in its style part.
@@ -364,7 +341,7 @@ fn an_overflow_in_an_earlier_section_matches_a_full_repaint() {
 #[test]
 fn typing_in_white_shaded_paragraphs_takes_the_band() {
     let name = "yokohama";
-    let mut document = open_bytes(&fixture(name));
+    let mut document = open_bytes(&yokohama_without_floating_shape());
     let paragraph = paragraphs_on_first_page(&mut document, 2)[1];
     let taken = band_taken(&document);
     for step in 0..12 {

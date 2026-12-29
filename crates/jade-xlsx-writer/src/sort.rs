@@ -1,7 +1,10 @@
 //! Permute a rectangular row range while preserving the original cell XML.
 use crate::{
     auto_filter::{children, head_attribute},
-    patch::{apply, attribute, detach_edited_shared_formulas, escape, namespace_prefix, Splice},
+    patch::{
+        apply, attribute, detach_edited_shared_formulas, escape, namespace_prefix, push_head,
+        Splice,
+    },
     shift::{range_text, reference_text},
     CellEdit, NewValue, Result, WriteError,
 };
@@ -39,7 +42,16 @@ struct RawCell {
     end: usize,
     xml: String,
 }
-fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
+/// The owned cells of `range`, with their XML when `text` asks for it.
+fn cells(xml: &str, range: CellRange, text: bool) -> Result<Vec<RawCell>> {
+    // What the sheet itself declares holds wherever a cell goes. Only when
+    // some row declares a namespace can a cell lose, or change, a prefix by
+    // moving, and then it takes along all it could see.
+    let rows_declare = text
+        && xml
+            .find("sheetData")
+            .zip(xml.rfind("sheetData"))
+            .is_some_and(|(start, end)| xml[start..end].contains("xmlns"));
     let mut reader = NsReader::from_str(xml);
     let mut stack = Vec::<(String, Option<Vec<u8>>, BTreeMap<String, String>)>::new();
     let mut root_ns = None;
@@ -61,7 +73,7 @@ fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
                     .last()
                     .map(|(_, _, attrs)| attrs.clone())
                     .unwrap_or_default();
-                for attr in element.attributes() {
+                for attr in element.attributes().filter(|_| rows_declare) {
                     let attr = attr?;
                     let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
                     if key == "xmlns" || key.starts_with("xmlns:") {
@@ -104,21 +116,26 @@ fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
                         .unwrap_or(CellRef::new(next_column, row));
                     next_column = at.column + 1;
                     let head = reader.buffer_position() as usize;
-                    let mut cell_head = xml[start..head].to_string();
-                    // A row can supply aliases absent at the destination row.
-                    for (key, value) in &declarations {
-                        cell_head = head_attribute(&cell_head, key, value)?;
-                    }
                     if !empty {
                         reader.read_to_end(QName(name.as_ref()))?;
                     }
                     let end = reader.buffer_position() as usize;
                     if range.contains(at) {
+                        let mut moved = String::new();
+                        if text {
+                            moved.push_str(&xml[start..head]);
+                            // A row can supply aliases absent at the
+                            // destination row.
+                            for (key, value) in &declarations {
+                                moved = head_attribute(&moved, key, value)?;
+                            }
+                            moved.push_str(&xml[head..end]);
+                        }
                         cells.push(RawCell {
                             at,
                             start,
                             end,
-                            xml: format!("{cell_head}{}", &xml[head..end]),
+                            xml: moved,
                         });
                     }
                     continue;
@@ -137,6 +154,13 @@ fn cells(xml: &str, range: CellRange) -> Result<Vec<RawCell>> {
     Ok(cells)
 }
 fn relocate_cell(raw: &str, to: CellRef, style: u32, formula: Option<&str>) -> Result<String> {
+    // Without a formula only the tag changes.
+    if !raw.contains("<f") && !raw.contains(":f") {
+        if let Some(head) = tag_end(raw) {
+            let tag = head_attribute(&raw[..head], "r", &reference_text(to))?;
+            return Ok(head_attribute(&tag, "s", &style.to_string())? + &raw[head..]);
+        }
+    }
     let mut reader = NsReader::from_str(raw);
     let mut root_ns = None;
     let mut depth = 0;
@@ -193,7 +217,25 @@ fn relocate_cell(raw: &str, to: CellRef, style: u32, formula: Option<&str>) -> R
     Ok(apply(raw, splices))
 }
 
+/// Where the tag opening `xml` ends, `>` in an attribute's value aside.
+pub(crate) fn tag_end(xml: &str) -> Option<usize> {
+    let mut quote = None;
+    for (at, byte) in xml.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if open == byte => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'>') => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn check_formula_regions(xml: &str, range: CellRange) -> Result<()> {
+    if !xml.contains("array") && !xml.contains("dataTable") {
+        return Ok(());
+    }
     let mut reader = NsReader::from_str(xml);
     let mut root_ns = None;
     let mut stack = Vec::<(String, Option<Vec<u8>>)>::new();
@@ -266,15 +308,6 @@ pub fn permute(
         Axis::Columns => range.start.column..=range.end.column,
     };
     let first = *lines.start();
-    // The cell `along` the axis and `across` it.
-    let at = |along: u32, across: u32| match axis {
-        Axis::Rows => CellRef::new(across, along),
-        Axis::Columns => CellRef::new(along, across),
-    };
-    let across = match axis {
-        Axis::Rows => range.start.column..=range.end.column,
-        Axis::Columns => range.start.row..=range.end.row,
-    };
     let height = range
         .end
         .row
@@ -337,76 +370,30 @@ pub fn permute(
     }) {
         return Err(error("protected/pivot sheets cannot yet be sorted"));
     }
-    let raw = cells(&xml, range)?;
-    let touched: Vec<_> = raw
-        .iter()
-        .filter(|cell| range.contains(cell.at))
-        .map(|cell| CellEdit {
-            reference: cell.at,
-            value: NewValue::Blank,
-            style_index: None,
-        })
-        .collect();
-    let expanded = detach_edited_shared_formulas(&xml, &touched)?;
-    let raw: BTreeMap<_, _> = cells(&expanded, range)?
-        .into_iter()
-        .filter(|cell| range.contains(cell.at))
-        .map(|cell| (cell.at, cell.xml))
-        .collect();
-    let model: BTreeMap<_, _> = sheet
-        .rows
-        .iter()
-        .flat_map(|row| &row.cells)
-        .filter(|cell| range.contains(cell.reference))
-        .map(|cell| (cell.reference, cell))
-        .collect();
-    let mut edits = vec![];
-    let mut moved = BTreeMap::new();
-    for (offset, source) in order.iter().enumerate() {
-        let destination = first + offset as u32;
-        for cross in across.clone() {
-            let from = at(*source, cross);
-            let to = at(destination, cross);
-            let cell = model.get(&from);
-            let style = sheet
-                .effective_style_index(from, cell.and_then(|cell| cell.style_index))
-                .unwrap_or(0);
-            if let Some(raw) = raw.get(&from) {
-                let formula = cell
-                    .and_then(|cell| cell.formula.as_ref())
-                    .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
-                moved.insert(to, relocate_cell(raw, to, style, formula.as_deref())?);
-                edits.push(CellEdit {
-                    reference: to,
-                    value: NewValue::Blank,
-                    style_index: Some(style),
-                });
-            } else {
-                let default = sheet.effective_style_index(to, None).unwrap_or(0);
-                edits.push(CellEdit {
-                    reference: to,
-                    value: if style == default {
-                        NewValue::Remove
-                    } else {
-                        NewValue::Blank
-                    },
-                    style_index: Some(style),
-                });
-            }
-        }
-    }
-    let skeleton = crate::patch_sheet(&expanded, &edits)?;
-    let splices = cells(&skeleton, range)?
-        .into_iter()
-        .filter_map(|cell| {
-            moved.remove(&cell.at).map(|text| Splice {
-                start: cell.start,
-                end: cell.end,
-                text,
+    let expanded = if xml.contains("shared") {
+        let touched: Vec<_> = cells(&xml, range, false)?
+            .iter()
+            .map(|cell| CellEdit {
+                reference: cell.at,
+                value: NewValue::Blank,
+                style_index: None,
             })
-        })
-        .collect();
-    let written = apply(&skeleton, splices);
+            .collect();
+        detach_edited_shared_formulas(&xml, &touched)?
+    } else {
+        xml
+    };
+    let written = match permuted_in_place(&expanded, sheet, range, axis, order)? {
+        Some(written) => {
+            debug_assert_eq!(
+                Some(&written),
+                permuted(&expanded, sheet, range, axis, order).ok().as_ref(),
+                "cells put straight in their places are where patching puts them"
+            );
+            written
+        }
+        None => permuted(&expanded, sheet, range, axis, order)?,
+    };
     let inverse: BTreeMap<_, _> = order
         .iter()
         .enumerate()
@@ -444,6 +431,168 @@ pub fn permute(
     }
     crate::mark_for_recalculation(&package.write()?)
 }
+/// Each cell of `range` a permutation fills, as `(from, to)`.
+fn moves(
+    range: CellRange,
+    axis: Axis,
+    order: &[u32],
+) -> impl Iterator<Item = (CellRef, CellRef)> + '_ {
+    let (first, across) = match axis {
+        Axis::Rows => (range.start.row, range.start.column..=range.end.column),
+        Axis::Columns => (range.start.column, range.start.row..=range.end.row),
+    };
+    // The cell `along` the axis and `across` it.
+    let at = move |along: u32, across: u32| match axis {
+        Axis::Rows => CellRef::new(across, along),
+        Axis::Columns => CellRef::new(along, across),
+    };
+    order.iter().enumerate().flat_map(move |(offset, source)| {
+        across
+            .clone()
+            .map(move |cross| (at(*source, cross), at(first + offset as u32, cross)))
+    })
+}
+
+/// [`permuted`] for a sheet whose cells one scan finds, and a move that only
+/// exchanges cells the sheet has: each goes straight to its new place.
+/// `None` when that does not describe this sort.
+fn permuted_in_place(
+    xml: &str,
+    sheet: &Sheet,
+    range: CellRange,
+    axis: Axis,
+    order: &[u32],
+) -> Result<Option<String>> {
+    // Outlined sheets are refused by the full path.
+    if xml.contains("outlineLevel") {
+        return Ok(None);
+    }
+    let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
+        return Ok(None);
+    };
+    let spans = grid.cells;
+    let mut rows = Vec::<(u32, std::ops::Range<usize>)>::new();
+    for (index, span) in spans.iter().enumerate() {
+        match rows.last_mut() {
+            Some((row, cells)) if *row == span.at.row => cells.end = index + 1,
+            _ => rows.push((span.at.row, index..index + 1)),
+        }
+    }
+    let find = |at: CellRef| {
+        let row = rows.binary_search_by_key(&at.row, |(row, _)| *row).ok()?;
+        let cells = rows[row].1.clone();
+        spans[cells.clone()]
+            .binary_search_by_key(&at.column, |span| span.at.column)
+            .ok()
+            .map(|index| cells.start + index)
+    };
+    let mut placed = Vec::new();
+    for (from, to) in moves(range, axis, order) {
+        // A cell on one side only is made, or leaves a format behind.
+        let (Some(source), Some(target)) = (find(from), find(to)) else {
+            return Ok(None);
+        };
+        let cell = sheet.row(from.row).and_then(|row| row.cell(from.column));
+        let style = sheet
+            .effective_style_index(from, cell.and_then(|cell| cell.style_index))
+            .unwrap_or(0);
+        let formula = cell
+            .and_then(|cell| cell.formula.as_ref())
+            .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
+        let raw = &xml[spans[source].start..spans[source].end];
+        let moved = match tag_end(raw).filter(|_| formula.is_none() && !raw.contains("<f")) {
+            Some(head) => {
+                let mut moved = String::with_capacity(raw.len() + 8);
+                push_head(
+                    &mut moved,
+                    &raw[..head],
+                    &mut [
+                        (" r=\"", &reference_text(to)),
+                        (" s=\"", &style.to_string()),
+                    ],
+                );
+                moved.push_str(&raw[head..]);
+                moved
+            }
+            None => relocate_cell(raw, to, style, formula.as_deref())?,
+        };
+        placed.push((target, moved));
+    }
+    placed.sort_unstable_by_key(|(target, _)| *target);
+    let mut written = String::with_capacity(xml.len() + xml.len() / 16);
+    let mut copied = 0;
+    for (target, text) in placed {
+        written.push_str(&xml[copied..spans[target].start]);
+        written.push_str(&text);
+        copied = spans[target].end;
+    }
+    written.push_str(&xml[copied..]);
+    Ok(Some(written))
+}
+
+/// The sheet with the cells of `range` in the places `order` gives them.
+fn permuted(
+    xml: &str,
+    sheet: &Sheet,
+    range: CellRange,
+    axis: Axis,
+    order: &[u32],
+) -> Result<String> {
+    let raw: BTreeMap<_, _> = cells(xml, range, true)?
+        .into_iter()
+        .map(|cell| (cell.at, cell.xml))
+        .collect();
+    let model: BTreeMap<_, _> = sheet
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .filter(|cell| range.contains(cell.reference))
+        .map(|cell| (cell.reference, cell))
+        .collect();
+    let mut edits = vec![];
+    let mut moved = BTreeMap::new();
+    for (from, to) in moves(range, axis, order) {
+        let cell = model.get(&from);
+        let style = sheet
+            .effective_style_index(from, cell.and_then(|cell| cell.style_index))
+            .unwrap_or(0);
+        if let Some(raw) = raw.get(&from) {
+            let formula = cell
+                .and_then(|cell| cell.formula.as_ref())
+                .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
+            moved.insert(to, relocate_cell(raw, to, style, formula.as_deref())?);
+            edits.push(CellEdit {
+                reference: to,
+                value: NewValue::Blank,
+                style_index: Some(style),
+            });
+        } else {
+            let default = sheet.effective_style_index(to, None).unwrap_or(0);
+            edits.push(CellEdit {
+                reference: to,
+                value: if style == default {
+                    NewValue::Remove
+                } else {
+                    NewValue::Blank
+                },
+                style_index: Some(style),
+            });
+        }
+    }
+    let skeleton = crate::patch_sheet(xml, &edits)?;
+    let splices = cells(&skeleton, range, false)?
+        .into_iter()
+        .filter_map(|cell| {
+            moved.remove(&cell.at).map(|text| Splice {
+                start: cell.start,
+                end: cell.end,
+                text,
+            })
+        })
+        .collect();
+    Ok(apply(&skeleton, splices))
+}
+
 /// Where a permutation moves the rows (or columns) it moves.
 struct Moved<'a> {
     axis: Axis,
@@ -511,6 +660,9 @@ fn relocate_comments(xml: &str, range: CellRange, order: &Moved<'_>) -> Result<S
     Ok(apply(xml, splices))
 }
 fn relocate_hyperlinks(xml: &str, range: CellRange, order: &Moved<'_>) -> Result<String> {
+    if !xml.contains("hyperlink") {
+        return Ok(xml.into());
+    }
     let mut reader = NsReader::from_str(xml);
     let mut root_ns = None;
     let mut depth = 0;
@@ -708,6 +860,9 @@ struct SavedSort {
     xml: String,
 }
 fn saved_sorts(xml: &str) -> Result<Vec<SavedSort>> {
+    if !xml.contains("sortState") {
+        return Ok(Vec::new());
+    }
     let mut reader = NsReader::from_str(xml);
     let mut root_ns = None;
     let mut stack = Vec::<(String, BTreeMap<String, String>, bool)>::new();
@@ -995,4 +1150,72 @@ pub fn write_sort_state(
     }
     package.replace(part, apply(&xml, splices).into_bytes());
     package.write().map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(xml: &str) -> Sheet {
+        jade_xlsx_reader::sheet::parse_sheet("Sheet1", "xl/worksheets/sheet1.xml", xml, &[])
+            .unwrap()
+    }
+
+    fn sheet(grid: &str) -> String {
+        format!(
+            concat!(
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+                "<cols><col min=\"2\" max=\"2\" style=\"4\"/></cols>",
+                "<sheetData>{}</sheetData></worksheet>"
+            ),
+            grid
+        )
+    }
+
+    fn range(reference: &str) -> CellRange {
+        CellRange::parse(reference).unwrap()
+    }
+
+    #[test]
+    fn cells_put_straight_in_their_places_are_where_patching_puts_them() {
+        let xml = sheet(concat!(
+            "<row r=\"1\"><c r=\"A1\" t=\"str\"><v>head</v></c><c r=\"B1\"/></row>\n",
+            "<row r=\"2\" s=\"7\" customFormat=\"1\"><c r=\"A2\"><v>3</v></c><c r=\"B2\"><f>A2*2</f><v>6</v></c><c r=\"C2\"/></row>",
+            "<row r=\"3\"> <c r=\"A3\" t=\"inlineStr\" s=\"2\"><is><t>a &lt; b</t></is></c><c s=\"1\" r=\"B3\"/></row>",
+            "<row r=\"4\"><c r=\"A4\"><v>1</v></c><c r=\"B4\" s=\"3\"><f>SUM(A$4:A4)</f><v>1</v></c></row>",
+        ));
+        let model = read(&xml);
+        for (reference, axis, order) in [
+            ("A2:B4", Axis::Rows, vec![3, 1, 2]),
+            ("A2:B4", Axis::Rows, vec![1, 2, 3]),
+            ("A2:B3", Axis::Columns, vec![1, 0]),
+        ] {
+            let straight = permuted_in_place(&xml, &model, range(reference), axis, &order)
+                .unwrap()
+                .expect("an ordinary, filled range");
+            assert_eq!(
+                straight,
+                permuted(&xml, &model, range(reference), axis, &order).unwrap()
+            );
+        }
+        // C3 and C4 do not exist: patching decides what the gap becomes.
+        assert!(
+            permuted_in_place(&xml, &model, range("A2:C4"), Axis::Rows, &[3, 1, 2])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_grid_that_needs_interpreting_is_not_moved_straight() {
+        for grid in [
+            "<row r=\"1\" outlineLevel=\"1\"><c r=\"A1\"/></row><row r=\"2\"><c r=\"A2\"/></row>",
+            "<row><c r=\"A1\"/></row><row r=\"2\"><c r=\"A2\"/></row>",
+            "<row r=\"1\"><c r=\"A1\"/></row><row r=\"2\" xmlns:x=\"urn:x\"><c r=\"A2\"/></row>",
+        ] {
+            let xml = sheet(grid);
+            let moved = permuted_in_place(&xml, &read(&xml), range("A1:A2"), Axis::Rows, &[1, 0]);
+            assert!(moved.unwrap().is_none(), "{grid}");
+        }
+    }
 }

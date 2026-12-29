@@ -1,10 +1,10 @@
 //! Applies one of Jade's stable nine-level list-gallery definitions.
 
 use super::paragraph_property_sync::sync_paragraph_numbering_xml;
+use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::Numbering;
 use crate::numbering::{MultilevelListPreset, NumberingLevel};
-use crate::word_document::WordDocumentSnapshot;
 use jade_docx_layout::selection::SelectionRange;
 
 pub struct ApplyMultilevelListCommand {
@@ -12,7 +12,7 @@ pub struct ApplyMultilevelListCommand {
     end_paragraph: usize,
     definition: MultilevelListDefinition,
     level: u32,
-    previous: Option<WordDocumentSnapshot>,
+    previous: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -86,10 +86,8 @@ impl Command for ApplyMultilevelListCommand {
             validate_custom_levels(levels, self.level)?;
         }
 
-        let snapshot = ctx
-            .document
-            .snapshot_including_package()
-            .ok_or(CommandError::DocumentUnavailable)?;
+        // The definitions are in the package; the body changes in the range.
+        let checkpoint = EditCheckpoint::begin(ctx, EditScope::Paragraphs(Some((start, end))))?;
         let previous_selection = *ctx.selection;
         let result = (|| {
             let num_id = match &self.definition {
@@ -128,12 +126,12 @@ impl Command for ApplyMultilevelListCommand {
 
         match result {
             Ok(()) => {
-                self.previous = Some(snapshot);
+                self.previous = Some(checkpoint.finish(ctx));
                 self.previous_selection = previous_selection;
                 Ok(())
             }
             Err(error) => {
-                ctx.document.restore_snapshot(snapshot);
+                checkpoint.abort(ctx)?;
                 *ctx.selection = previous_selection;
                 Err(error)
             }
@@ -141,10 +139,10 @@ impl Command for ApplyMultilevelListCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self.previous.take().ok_or_else(|| {
-            CommandError::Custom("multilevel list snapshot is missing".to_string())
-        })?;
-        ctx.document.restore_snapshot(snapshot);
+        self.previous
+            .take()
+            .ok_or_else(|| CommandError::Custom("multilevel list snapshot is missing".to_string()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
@@ -507,6 +505,7 @@ mod tests {
                     indent: Some(crate::numbering::NumberingIndent {
                         left: Some(indent_twips as f32 / 20.0),
                         hanging: Some(hanging_twips as f32 / 20.0),
+                        first_line: None,
                     }),
                     paragraph_style: None,
                     paragraph_props: None,
@@ -720,6 +719,7 @@ mod tests {
                     levels[0].indent = Some(crate::numbering::NumberingIndent {
                         left: Some(if seed % 2 == 0 { -0.05 } else { 1_584.05 }),
                         hanging: Some(18.0),
+                        first_line: None,
                     });
                 }
             }
