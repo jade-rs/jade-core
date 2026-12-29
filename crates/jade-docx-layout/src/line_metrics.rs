@@ -3539,6 +3539,21 @@ pub(crate) fn word_mac_legacy_space_kerning_px(
     )
 }
 
+pub(crate) fn aptos_ascii_metrics(
+    family: &str,
+    em_px: f64,
+    bold: bool,
+    italic: bool,
+) -> Option<WordAsciiMetrics> {
+    let family_offset = match family {
+        "Aptos" => 0,
+        "Aptos Display" => 4,
+        _ => return None,
+    };
+    let face = family_offset + 2 * usize::from(bold) + usize::from(italic);
+    Some(WordAsciiMetrics::Aptos(em_px / 2048.0, face))
+}
+
 pub(crate) fn word_ascii_metrics(font_descriptor: &str) -> Option<WordAsciiMetrics> {
     word_ascii_metrics_for_platform(font_descriptor, word_layout_platform())
 }
@@ -3665,9 +3680,7 @@ fn parse_word_ascii_metrics(
             Some(WordAsciiMetrics::Cambria(em_px / 2048.0))
         }
         "Aptos" | "Aptos Display" if platform == WordLayoutPlatform::Mac => {
-            let family_offset = if family == "Aptos Display" { 4 } else { 0 };
-            let face = family_offset + 2 * usize::from(bold) + usize::from(italic);
-            Some(WordAsciiMetrics::Aptos(em_px / 2048.0, face))
+            aptos_ascii_metrics(family, em_px, bold, italic)
         }
         "Noto Sans" if !bold && !italic => Some(WordAsciiMetrics::NotoSans(em_px / 2048.0)),
         "Noto Sans JP" | "NotoSansJP" if !bold && !italic => {
@@ -5120,8 +5133,8 @@ pub(crate) fn word_circled_number_advance_px(
     grapheme: &str,
     high_ansi_descriptor: &str,
 ) -> Option<f64> {
-    let mut chars = grapheme.chars();
-    if !matches!(chars.next(), Some('\u{2460}'..='\u{2473}')) || chars.next().is_some() {
+    // Exactly one circled number U+2460..U+2473 in UTF-8.
+    if !matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3]) {
         return None;
     }
     let (size, family) = split_font_descriptor(high_ansi_descriptor)?;

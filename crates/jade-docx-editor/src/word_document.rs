@@ -18098,6 +18098,7 @@ impl WordDocument {
             paragraph.runs.extend(tail);
             run_index
         };
+        self.apply_run_font_defaults_at(paragraph_index);
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
         self.rebuild_paragraph_surfaces();
         Ok(inserted_run_index)
@@ -18276,6 +18277,9 @@ impl WordDocument {
             run_index
         };
 
+        // An empty paragraph has no neighbouring run to copy. Resolve the
+        // drawing font as on load, keeping inherited formatting out of rPr.
+        self.apply_run_font_defaults_at(paragraph_index);
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
         self.rebuild_paragraph_surfaces();
         Ok(inserted_run_index)

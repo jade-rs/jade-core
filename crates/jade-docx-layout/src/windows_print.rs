@@ -939,10 +939,65 @@ impl PrintPage {
                 0.0
             };
             let actual = next - glyph.offset_px - tracking_px - grid_px;
-            // Host shaping can round the requested size to a subpixel
-            // before measuring. If this is the same face, retain its
-            // full design advance rather than scaling that error up to
-            // printer resolution.
+            // Office may supply the document's Aptos font without installing
+            // it in the system collection. The next family in the fallback
+            // stack cannot describe that program's hinted widths or pairs.
+            // Keep the host's measured pair on screen. For PDF, separate the
+            // nominal glyph width from the adjustment already in that pair.
+            let embedded_pair = match (device_face, text.as_bytes(), glyphs.peek()) {
+                (Some((_, family, bold, italic)), [ch], Some(next))
+                    if substituted_family.is_some()
+                        && !spacing.substituted_ascii
+                        && kerned
+                        && ch.is_ascii_graphic()
+                        && next
+                            .text
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_graphic)
+                        && next.descriptor == glyph.descriptor
+                        && next.spacing.pair_kerning =>
+                {
+                    crate::line_metrics::aptos_ascii_metrics(family, em_px, bold, italic)
+                        .and_then(|metrics| metrics.advance_px(*ch))
+                }
+                _ => None,
+            };
+            if embedded_pair.is_some()
+                && self.x.pdf_scale.is_none()
+                && matches!(
+                    alignment,
+                    PrintAlignment::Start | PrintAlignment::Left { .. }
+                )
+                && tracking_px == 0.0
+                && grid_px == 0.0
+            {
+                return None;
+            }
+            // A document font can have different advances or omit the pair
+            // table present in the installed face. Only apply a system
+            // kerning pair to host-measured text if the measured width
+            // agrees, allowing the same subpixel rounding as below.
+            let native = native.map(|mut metrics| {
+                if let Some(width) = embedded_pair {
+                    metrics.width_em = width / em_px;
+                    metrics.kerning_em = (actual - width) / em_px;
+                    metrics.advance_dots = (metrics.width_em * em.round()).round();
+                    metrics.pdf_width = None;
+                    metrics.has_latin_positioning = true;
+                } else if (ascii.is_none()
+                    && text.is_ascii()
+                    && metrics.kerning_em != 0.0
+                    && (actual - (metrics.width_em + metrics.kerning_em) * em_px).abs() > 0.02)
+                    // Century's legacy kern table is inactive when Word
+                    // shapes the untracked run with OpenType features.
+                    || (spacing.script_runs && matches!(ascii, Some(WordAsciiMetrics::Century(..)))
+                        && (actual - metrics.width_em * em_px).abs() <= 0.02)
+                {
+                    metrics.kerning_em = 0.0;
+                }
+                metrics
+            });
             let kern_px = native.map_or(0.0, |m| m.kerning_em * em_px);
             let space = text == " " && !fixed && native.is_some();
             if mixed_cells {
@@ -2588,6 +2643,41 @@ mod tests {
         assert_eq!(px(1270.0), 200.0 / DOTS_PER_PX);
         assert_eq!(px(1524.0), 201.0 / DOTS_PER_PX);
         assert_eq!(px(1905.0) * 4.0, 804.0 / DOTS_PER_PX);
+    }
+
+    #[test]
+    fn host_measured_pairs_use_only_kerning_present_in_the_layout() {
+        let page =
+            PrintPage::new(816.0, 1056.0)
+                .unwrap()
+                .with_device_metrics(|_, _, _, _, _, next| {
+                    Some(DeviceGlyph {
+                        pdf_width: Some(500),
+                        width_em: 0.5,
+                        advance_dots: 50.0,
+                        kerning_em: if next == Some('V') { -0.05 } else { 0.0 },
+                        has_latin_positioning: true,
+                    })
+                });
+        for (advance, dots) in [(8.0, 50.0), (7.2, 45.0), (6.72, 42.0)] {
+            let positions = page
+                .glyph_origins(
+                    96.0,
+                    advance + 8.0,
+                    PrintAlignment::Start,
+                    [("A", 0.0), ("V", advance)]
+                        .into_iter()
+                        .map(|(text, offset_px)| PrintGlyph {
+                            spacing: PrintSpacing::default().for_run(0.0, false, false, true),
+                            text,
+                            offset_px,
+                            descriptor: "12pt 'Document Font', sans-serif",
+                            starts_run: offset_px == 0.0,
+                        }),
+                )
+                .unwrap();
+            assert_eq!(((positions[1] - positions[0]) * DOTS_PER_PX).round(), dots);
+        }
     }
 
     #[test]

@@ -2445,7 +2445,73 @@ fn compute_resolved_grapheme_advance(
     } else {
         None
     };
+    if let Some(advance) = unspaced_windows_advance(&context, requested_ascii_width) {
+        return advance;
+    }
     compute_grapheme_advance_with_ascii_width(context, requested_ascii_width, Some(style))
+}
+
+/// Ordinary Windows text needs only the measured width and pair adjustment.
+/// Keep the grid, punctuation, and script-boundary paths out of the inner
+/// loop when they cannot contribute anything to the result.
+#[inline]
+fn unspaced_windows_advance(
+    context: &GraphemeAdvanceContext<'_>,
+    requested_ascii_width: Option<f64>,
+) -> Option<GraphemeAdvance> {
+    let paragraph = context.paragraph_style?;
+    if paragraph.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+        || context.text_scale_x != 1.0
+        || context.extra_spacing != 0.0
+        || context.measured_width_is_oracle
+        || (context.snap_to_grid
+            && (context.snap_cell_width.is_some() || paragraph.doc_grid_char_space_px.is_some()))
+        || context.prev_grapheme.is_some_and(is_ascii_digit_grapheme)
+    {
+        return None;
+    }
+    match context.script {
+        ScriptCategory::EastAsia => {
+            if paragraph.east_asian_advance_scale > 1.0
+                || context.grapheme == "…"
+                || is_ascii_digit_grapheme(context.grapheme)
+                || (context.is_line_start && paragraph.applies_top_line_punctuation_half_width())
+                || (paragraph.enable_line_break_rules
+                    && compresses_punctuation(
+                        paragraph
+                            .east_asian_rules
+                            .character_spacing_control
+                            .as_deref(),
+                    ))
+            {
+                return None;
+            }
+        }
+        ScriptCategory::Latin => {
+            if !matches!(context.grapheme.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
+                || context.prev_grapheme.is_some_and(|s| s.len() > 1)
+                || context.next_grapheme.is_some_and(|s| s.len() > 1)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let glyph_width = adjusted_glyph_advance_width(
+        context.script,
+        requested_ascii_width.unwrap_or(context.measured_glyph_width),
+        1.0,
+    );
+    let width = glyph_width.max(0.0);
+    Some(GraphemeAdvance {
+        glyph_width,
+        adjusted_glyph_width: width,
+        core_advance: width,
+        glyph_box_width: width,
+        kerning_adjustment: context.kerning_adjustment,
+        total_advance: (context.kerning_adjustment + width).max(0.0),
+        ..GraphemeAdvance::default()
+    })
 }
 
 #[inline]
@@ -3023,16 +3089,23 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     );
     // A proportional face follows the Japanese grid class, including
     // kana whose outline happens to occupy the full em.
-    let narrow_kana = !mac
-        && crate::line_metrics::windows_proportional_single_interval(grapheme)
-        && paragraph_style
-            .is_some_and(|style| style.east_asian_rules.balance_single_byte_double_byte_width)
-        && font_descriptor.is_some_and(crate::line_metrics::is_proportional_japanese_face);
-    let full_grid_cell = !narrow_kana
-        && (script == ScriptCategory::EastAsia && !half_width_kana
-            || mac && matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
-            || (observed_unicode_width.is_some() && grapheme == "…")
-            || full_width_symbol());
+    let full_grid_cell = || {
+        let narrow_kana = !mac
+            && crate::line_metrics::windows_proportional_single_interval(grapheme)
+            && paragraph_style
+                .is_some_and(|style| style.east_asian_rules.balance_single_byte_double_byte_width)
+            && font_descriptor.is_some_and(|descriptor| {
+                resolved_style.map_or_else(
+                    || crate::line_metrics::is_proportional_japanese_face(descriptor),
+                    |style| style.is_proportional_japanese_face(descriptor),
+                )
+            });
+        !narrow_kana
+            && (script == ScriptCategory::EastAsia && !half_width_kana
+                || mac && matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
+                || (observed_unicode_width.is_some() && grapheme == "…")
+                || full_width_symbol())
+    };
     let glyph_width = if measured_width_is_oracle {
         measured_glyph_width
     } else {
@@ -3076,22 +3149,28 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // widths. compressPunctuation keeps the same natural advances for
     // fixed cells and for proportional kana in MS PGothic, MS PMincho
     // and Meiryo UI. Only the fit of an overfull line can change them.
-    let windows_measured_cjk = script == ScriptCategory::EastAsia
-        && paragraph_style
-            .is_some_and(|p| p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows)
-        && font_descriptor.is_some_and(|descriptor| {
-            resolved_style
-                .map_or_else(
-                    || crate::line_metrics::cached_word_fixed_east_asian_em_px(descriptor),
-                    |style| style.fixed_cjk_em_px(descriptor),
-                )
-                .is_some()
-                || crate::line_metrics::is_proportional_japanese_face(descriptor)
-        });
+    let windows_measured_cjk = || {
+        script == ScriptCategory::EastAsia
+            && paragraph_style.is_some_and(|p| {
+                p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            })
+            && font_descriptor.is_some_and(|descriptor| {
+                resolved_style
+                    .map_or_else(
+                        || crate::line_metrics::cached_word_fixed_east_asian_em_px(descriptor),
+                        |style| style.fixed_cjk_em_px(descriptor),
+                    )
+                    .is_some()
+                    || resolved_style.map_or_else(
+                        || crate::line_metrics::is_proportional_japanese_face(descriptor),
+                        |style| style.is_proportional_japanese_face(descriptor),
+                    )
+            })
+    };
     let glyph_width = if !measured_width_is_oracle
-        && !windows_measured_cjk
         && script == ScriptCategory::EastAsia
         && paragraph_style.is_some_and(|style| style.east_asian_advance_scale > 1.0)
+        && !windows_measured_cjk()
     {
         glyph_width
             * paragraph_style
@@ -3100,11 +3179,12 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     } else {
         glyph_width
     };
-    let punctuation_adjustment = if measured_width_is_oracle || windows_measured_cjk {
+    let punctuation_adjustment = if measured_width_is_oracle || script != ScriptCategory::EastAsia {
         0.0
     } else {
         paragraph_style
             .map(|style| punctuation_compression_adjustment(style, grapheme, script, glyph_width))
+            .filter(|adjustment| *adjustment != 0.0 && !windows_measured_cjk())
             .unwrap_or(0.0)
     };
     let top_line_adjustment = if measured_width_is_oracle || !is_line_start {
@@ -3132,12 +3212,13 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
         paragraph_style
             .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
             .and_then(|style| {
-                let share = if full_grid_cell || !style.balances_half_width_cells() {
+                let space = style.doc_grid_char_space_px?;
+                let share = if !style.balances_half_width_cells() || full_grid_cell() {
                     1.0
                 } else {
                     0.5
                 };
-                style.doc_grid_char_space_px.map(|space| space * share)
+                Some(space * share)
             })
             .unwrap_or(0.0)
     };
@@ -3153,7 +3234,8 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // balanced 10.5pt kana tracked by -0.2pt are 10.1pt apart, and on a grid
     // tracked by -1pt they lose 1pt unbalanced.
     let extra_spacing = if extra_spacing != 0.0
-        && (full_grid_cell
+        && paragraph_style.is_some_and(|style| style.tracks_full_width_twice())
+        && (full_grid_cell()
             || (!mac
                 && grapheme == " "
                 && paragraph_style
@@ -3163,9 +3245,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                     next_grapheme,
                     false,
                     resolved_style.is_some_and(|s| s.font_hint == Some(FontHint::EastAsia)),
-                )))
-        && paragraph_style.is_some_and(|style| style.tracks_full_width_twice())
-    {
+                ))) {
         extra_spacing * 2.0
     } else {
         extra_spacing
@@ -3181,7 +3261,9 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             && (requested_ascii_width.is_some()
                 // A proportional Japanese font already supplied the
                 // advance. Balancing still affects the adjoining blank.
-                || font_descriptor.is_some_and(crate::line_metrics::is_proportional_japanese_face)
+                || font_descriptor.is_some_and(|descriptor| resolved_style.map_or_else(
+                    || crate::line_metrics::is_proportional_japanese_face(descriptor),
+                    |style| style.is_proportional_japanese_face(descriptor)))
                 || font_descriptor
                     .and_then(crate::line_metrics::cached_word_fixed_east_asian_em_px)
                     .is_some()
@@ -3323,12 +3405,11 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                 // a quarter of the synthesized MS Mincho/Gothic pitch.
                 // The extra advance survives even when balancing is off.
                 let weight = font_descriptor
-                    .filter(|descriptor| {
-                        !style.keeps_regular_cjk_cell()
-                            && resolved_style
-                                .is_some_and(|run| run.monospace_em_px(descriptor).is_some())
+                    .zip(resolved_style)
+                    .filter(|(descriptor, run)| {
+                        !style.keeps_regular_cjk_cell() && run.monospace_em_px(descriptor).is_some()
                     })
-                    .map(crate::line_metrics::word_windows_cjk_synthetic_bold_extra_advance_px)
+                    .map(|(descriptor, run)| run.windows_cjk_bold_extra_px(descriptor))
                     .unwrap_or(0.0);
                 (grid + weight) * 0.25
             }
@@ -5563,7 +5644,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         && style.joins_characters
         && script == ScriptCategory::EastAsia
         && state.prev_font_descriptor_hash == Some(font_descriptor_hash)
-        && crate::line_metrics::word_monospace_cell_em(grapheme) == Some(1.0)
+        && known_cell == Some(1.0)
         && state
             .prev_grapheme
             .as_deref()
@@ -7416,6 +7497,26 @@ impl WrappedLine {
     ) -> f64 {
         if advance <= available_width {
             return 0.0;
+        }
+        // An indivisible Western word can already extend across the
+        // margin by part of its final stop. Keep the ink of that stop
+        // inside the paint clip, even without an East Asian overflow
+        // table. This does not make a new break position eligible.
+        if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !paragraph.in_table_cell
+            && paragraph.float_line_segments.is_empty()
+            && self.tab_stops.is_empty()
+        {
+            if let [.., previous, stop] = self.clusters.as_slice() {
+                if matches!(stop.text.as_str(), "." | ",")
+                    && previous
+                        .text
+                        .ends_with(|ch: char| ch.is_ascii_alphanumeric())
+                    && advance - available_width <= stop.width
+                {
+                    return stop.width;
+                }
+            }
         }
         (advance - trailing_whitespace_width(&self.clusters) - available_width)
             .clamp(0.0, windows_hanging_mark_px(&self.clusters, paragraph))
@@ -13709,7 +13810,29 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     alignment,
                     decimal_prefix_dots,
                 });
-                let mut print_stop = None;
+                // If the fitting words of a decimal field have been pulled
+                // back to the line edge, align their printed advance at
+                // that edge. The decimal prefix is no longer the anchor.
+                // Rounding the logical start instead can lose several dots.
+                let mut print_stop = if normal_windows_tabs
+                    && explicit_decimal
+                    && gap_end > gap_start
+                    && decimal_prefix_width
+                        .is_some_and(|prefix| gap_end + prefix < target_x - WRAP_FIT_TOLERANCE_PX)
+                {
+                    let right = line_origin + margin_available.unwrap_or(current_available);
+                    let width = if move_tab_and_field {
+                        continuation.map_or(aligned_width, |(width, _)| width)
+                    } else {
+                        aligned_width
+                    };
+                    ((gap_end + width - right).abs() <= WRAP_FIT_TOLERANCE_PX).then_some((
+                        TabAlignment::Right,
+                        right - (frame_base_x + paragraph_style.tab_origin_offset),
+                    ))
+                } else {
+                    None
+                };
                 if let Some(stop) = windows_tab.as_ref().filter(|stop| {
                     (stop.decimal_prefix_dots.is_some()
                         || (matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center)
@@ -18471,9 +18594,9 @@ fn find_next_tab_stop(
         return hanging;
     }
     let interval = paragraph_style.default_tab_width.max(1.0);
-    // The default grid extends left of the margin. In Windows mode 15 a
-    // tab exactly on a negative multiple stays there. Older modes advance
-    // to the next stop, as they do on the positive side of the margin.
+    // A negative left indent or hanging first line extends the Windows
+    // grid left of the margin. A cursor before an unindented paragraph
+    // still goes to the first positive stop.
     let offset = cursor_x - tab_origin_x;
     let next_multiple = if paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
@@ -18481,7 +18604,11 @@ fn find_next_tab_stop(
     {
         let twips = (offset * 15.0).round();
         let pitch = (interval * 15.0).round();
-        if twips < 0.0 && !is_before_word_2013_layout(paragraph_style) {
+        if paragraph_style.tab_origin_offset <= 0.0 && paragraph_style.first_line_indent >= 0.0 {
+            1.0
+        } else if twips < 0.0 && !is_before_word_2013_layout(paragraph_style) {
+            // Mode 15 stays at an exact negative multiple. Older modes
+            // advance to the next stop, as on the positive side.
             (twips / pitch).ceil()
         } else {
             (twips / pitch).floor() + 1.0
@@ -29295,6 +29422,27 @@ mod tests {
     }
 
     #[test]
+    fn windows_paint_clip_keeps_only_the_overhanging_latin_stop() {
+        use crate::line_metrics::WordLayoutPlatform;
+
+        let line = finished_punctuation_test_line("word.");
+        let width = line.clusters.last().unwrap().width;
+        let mut style = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let clip = |style: &ParagraphStyle| line.windows_hang_px(style, 100.0 + width / 2.0, 100.0);
+        assert_eq!(clip(&style), width);
+        assert_eq!(line.windows_hang_px(&style, 100.0, 100.0), 0.0);
+        assert_eq!(line.windows_hang_px(&style, 101.0 + width, 100.0), 0.0);
+        style.in_table_cell = true;
+        assert_eq!(clip(&style), 0.0);
+        style.in_table_cell = false;
+        style.word_platform = WordLayoutPlatform::Mac;
+        assert_eq!(clip(&style), 0.0);
+    }
+
+    #[test]
     fn mac_tiny_hanging_overflow_keeps_other_line_modes_unchanged() {
         let mut line = finished_punctuation_test_line("甲、");
         line.break_kind = LineBreakKind::Soft;
@@ -34966,6 +35114,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_negative_indent_puts_tabs_on_the_grid_left_of_the_margin() {
+        for (mode, at_multiple) in [(14, 50.0), (15, 0.0)] {
+            let mut style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                tab_origin_offset: 80.0,
+                default_tab_width: 50.0,
+                ..ParagraphStyle::default()
+            };
+            style.east_asian_rules.compatibility_mode = Some(mode);
+            assert_eq!(find_next_tab_stop(&style, 0.0, 0.0, &[]).0, 30.0);
+            style.tab_origin_offset = 100.0;
+            assert_eq!(find_next_tab_stop(&style, 0.0, 0.0, &[]).0, at_multiple);
+        }
+    }
+
     // Word for Mac 16.118 wraps the whole word before it places a later tab.
     #[test]
     fn mac_whole_words_wrap_before_later_tabs() {
@@ -35288,6 +35452,7 @@ mod tests {
             assert_eq!(tab.start_offset, 3);
             assert_eq!(tab.start_x, 0.0);
             assert!((tab.end_x - 5.0).abs() < 0.001);
+            assert_eq!(tab.print_stop, Some((TabAlignment::Right, 125.0)));
         }
     }
 
@@ -37906,6 +38071,64 @@ mod tests {
                     (actual - plain - px(widened)).abs() < 1e-6,
                     "{grapheme} {balanced} {grid:?} {tracking}: {plain} -> {actual}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn unspaced_windows_advances_match_full_layout_and_exclude_boundaries() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let mut paragraph = ParagraphStyle {
+            enable_line_break_rules: true,
+            word_platform: WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        for (grapheme, prev, next, plain) in [
+            ("本", "日", "語", true),
+            ("ア", "あ", "1", true),
+            ("e", "T", "x", true),
+            ("本", "1", "語", false),
+            ("a", "本", "b", false),
+            ("a", "b", "本", false),
+            ("…", "文", "字", false),
+            ("1", "2", "文", false),
+        ] {
+            for grid in [None, Some(2.0)] {
+                paragraph.doc_grid_char_space_px = grid;
+                let script = classify_script(grapheme);
+                let ascii = (script == ScriptCategory::Latin).then_some(7.5);
+                let context = GraphemeAdvanceContext {
+                    snap_to_grid: true,
+                    paragraph_style: Some(&paragraph),
+                    grapheme,
+                    script,
+                    measured_glyph_width: 16.0,
+                    measured_width_is_oracle: false,
+                    text_scale_x: 1.0,
+                    extra_spacing: 0.0,
+                    kerning_adjustment: -0.25,
+                    is_line_start: false,
+                    prev_prev_grapheme: None,
+                    prev_grapheme: Some(prev),
+                    next_grapheme: Some(next),
+                    prev_glyph_width: Some(16.0),
+                    snap_cell_width: None,
+                    font_descriptor: Some("12pt 'MS Mincho'"),
+                    prev_auto_space: None,
+                    run_letter_spacing: 0.0,
+                };
+                let fast = unspaced_windows_advance(&context, ascii);
+                assert_eq!(
+                    fast.is_some(),
+                    plain && grid.is_none(),
+                    "{prev}{grapheme}{next}"
+                );
+                if let Some(fast) = fast {
+                    assert_eq!(
+                        fast,
+                        compute_grapheme_advance_for_grid::<true>(context, ascii, None)
+                    );
+                }
             }
         }
     }

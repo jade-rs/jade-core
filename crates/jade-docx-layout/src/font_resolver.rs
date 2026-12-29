@@ -1556,6 +1556,7 @@ struct CachedMonospaceMetrics {
 #[derive(Clone, Debug)]
 struct CachedCjkMetrics {
     descriptors: [Rc<str>; 4],
+    proportional_japanese: [std::cell::OnceCell<bool>; 4],
     observed_em_px: [Option<f64>; 4],
     compatible_em_px: [Option<f64>; 4],
     // Only the East Asian slot is hot for printer realization. Retain its
@@ -1976,6 +1977,7 @@ impl ResolvedRunStyle {
             });
             Rc::new(CachedCjkMetrics {
                 descriptors,
+                proportional_japanese: Default::default(),
                 observed_em_px,
                 compatible_em_px,
                 windows_cjk_extra_px: std::cell::OnceCell::new(),
@@ -1986,6 +1988,27 @@ impl ResolvedRunStyle {
     #[inline(always)]
     pub(crate) fn windows_cjk_extra_px(&self, descriptor: &str, cell: usize) -> f64 {
         self.windows_cjk_advances(descriptor).cell(cell)
+    }
+
+    #[inline]
+    pub(crate) fn windows_cjk_bold_extra_px(&self, descriptor: &str) -> f64 {
+        match self.windows_cjk_advances(descriptor) {
+            WindowsCjkAdvances::SyntheticBold(weight) => weight,
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_proportional_japanese_face(&self, descriptor: &str) -> bool {
+        let cached = self.cjk_metrics();
+        for (key, value) in cached.descriptors.iter().zip(&cached.proportional_japanese) {
+            if std::ptr::eq(key.as_ref(), descriptor) {
+                return *value.get_or_init(|| {
+                    crate::line_metrics::is_proportional_japanese_face(descriptor)
+                });
+            }
+        }
+        crate::line_metrics::is_proportional_japanese_face(descriptor)
     }
 
     #[inline(always)]
@@ -2600,6 +2623,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn japanese_face_facts_follow_the_current_descriptor_after_cloning() {
+        let mut style = ResolvedRunStyle::new(
+            "12pt Arial",
+            "12pt Arial",
+            "12pt 'MS PMincho'",
+            "12pt Arial",
+            0.0,
+            1.0,
+            false,
+            None,
+        );
+        assert!(style.is_proportional_japanese_face(&style.font_descriptor_east_asia));
+        let original = style.clone();
+        style.font_descriptor_east_asia = Rc::from("bold 12pt 'MS Mincho'");
+        for run in [&original, &style] {
+            let face = &run.font_descriptor_east_asia;
+            assert_eq!(
+                run.is_proportional_japanese_face(face),
+                crate::line_metrics::is_proportional_japanese_face(face)
+            );
+            assert_eq!(
+                run.windows_cjk_bold_extra_px(face),
+                crate::line_metrics::word_windows_cjk_synthetic_bold_extra_advance_px(face)
+            );
         }
     }
 

@@ -1297,7 +1297,21 @@ impl InlinePrintGrid {
         let remaining =
             position_units(config.available_width) - position_units(grid_width + left + right);
         let (nominal_left, alignment_units, first_edge) = match alignment.map(str::trim) {
-            Some("center" | "centre") => (room * 0.5, (remaining * 0.5).floor(), left),
+            Some("center" | "centre") => {
+                // The layout already shifted this grid when an outer cell
+                // rule won the collapsed-border conflict. Account for the
+                // same shift in the nominal origin before converting to
+                // printer units, which already include both outer rules.
+                let shift = table
+                    .rows
+                    .iter()
+                    .find(|row| !table_row_is_hidden(row))
+                    .map_or(0.0, |row| {
+                        centered_collapsed_rule_offset(table, row, leading)
+                    });
+                let nominal = room * 0.5 + shift + windows_centered_single_cell_dash_offset(table);
+                (nominal, (remaining * 0.5).floor(), left)
+            }
             Some("right" | "end") => (room - trailing, remaining, left),
             _ => {
                 let indent = indent.unwrap_or(0.0);
@@ -13149,6 +13163,11 @@ fn modern_leading_border_half_px(table: &Table, enabled: bool) -> f64 {
     leading_cell_border_half_px(table, false)
 }
 
+fn centered_collapsed_rule_offset(table: &Table, row: &TableRow, leading: f64) -> f64 {
+    let frame = spacing_frame_width(row, table, TableBorderSide::Left);
+    (2.0 * leading - frame).max(0.0) * 0.25
+}
+
 fn leading_cell_border_half_px(table: &Table, include_spacing: bool) -> f64 {
     first_cell_border_half_px(table, include_spacing, !table.bidi_visual)
 }
@@ -13466,9 +13485,11 @@ fn compute_inline_body_table_x_inner(
         }
         if !separated && centered {
             if let Some(row) = first_row {
-                let frame = spacing_frame_width(row, table, TableBorderSide::Left);
-                let outer = 2.0 * leading_cell_border_half_px(table, false);
-                return x + (outer - frame).max(0.0) * 0.25;
+                return x + centered_collapsed_rule_offset(
+                    table,
+                    row,
+                    leading_cell_border_half_px(table, false),
+                );
             }
         }
     }

@@ -2840,6 +2840,19 @@ struct PendingNumberingRender {
     picture: Option<NumberingPicture>,
 }
 
+impl PendingNumberingRender {
+    // A cleared list (numId=0) may still carry a level after saving.
+    // The marker has no ink, so it must not move an empty line's caret.
+    fn has_text_label(&self) -> bool {
+        self.picture.is_none()
+            && (!self.display_text.is_empty()
+                || self
+                    .deleted_text
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty()))
+    }
+}
+
 /// A list level's picture bullet as it is drawn: the image and its box in
 /// px, as tall as the bullet's text.
 #[derive(Clone, Debug, PartialEq)]
@@ -18526,7 +18539,9 @@ where
         // Word's single line box is the font's ascent + descent with no
         // leading, so the split above stops inside the edited line's own
         // descent and every repaint of that line escapes the band. Extend the
-        // band to the paragraph's own line boxes (never past its advance end);
+        // band to the paragraph's own line boxes. On Windows the printer
+        // baseline can put that box just past its logical advance end even
+        // at single spacing. Include the measured ink in the neighbour check;
         // a following line the clip then reaches is repainted under the clip.
         let own_box_bottom = paragraphs
             .get(edited)
@@ -18545,7 +18560,22 @@ where
             })
             .map(|absolute| absolute - layout.start_page_offset_y);
         let local_bottom = own_box_bottom
-            .map(|bottom| local_bottom.max(bottom.min(end_local)))
+            .map(|bottom| {
+                let limit = if bottom > end_local
+                    && bottom <= end_local + 96.0 / 600.0
+                    && self
+                        .host
+                        .windows_print_page(self.page_width, self.page_height)
+                        .is_some()
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    bottom
+                } else {
+                    end_local
+                };
+                local_bottom.max(bottom.min(limit))
+            })
             .unwrap_or(local_bottom);
         // A numbering marker paints with the first line, at its baseline, in
         // the marker's own font, so its ink can reach past the text lines'.
@@ -28404,12 +28434,7 @@ where
         // Exact line spacing owns its authored height, including any overflow.
         if !paragraph_style.exact_line_spacing {
             if let Some(numbering) = pending_numbering.as_ref().filter(|numbering| {
-                numbering.picture.is_none()
-                    && (!numbering.display_text.is_empty()
-                        || numbering
-                            .deleted_text
-                            .as_ref()
-                            .is_some_and(|text| !text.is_empty()))
+                numbering.has_text_label()
                     && numbering
                         .display_props
                         .as_ref()
@@ -30287,7 +30312,7 @@ where
             && layout_text.is_empty()
             && pending_numbering
                 .as_ref()
-                .is_some_and(|n| n.picture.is_none());
+                .is_some_and(PendingNumberingRender::has_text_label);
         let (paragraph_mark_font_box, object_line_extra_px) = if (paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && (object_only || text_single_line_spacing))
@@ -31902,7 +31927,7 @@ where
                 && !numbering_consumed
                 && pending_numbering
                     .as_ref()
-                    .is_some_and(|n| n.picture.is_none()))
+                    .is_some_and(PendingNumberingRender::has_text_label))
             .then(|| {
                 self.host
                     .windows_print_page(self.page_width, self.page_height)
@@ -38042,6 +38067,7 @@ where
                     bottom_offset: planned.bottom_offset,
                     glyph_steps: planned.glyph_steps,
                     has_soft_hyphen: planned.has_soft_hyphen,
+                    has_print_origins: false,
                     text_alignment_shift: 0.0,
                 });
                 build_state = planned.end_state;
@@ -40584,13 +40610,19 @@ where
                 // line the band cull skips draws no glyphs, so it needs no
                 // color: this is the same check `draw_planned_text` makes, at
                 // the same `current_y`.
-                let text_style = self.cmd_text_style_on_background(
+                let mut text_style = self.cmd_text_style_on_background(
                     prepared.segment.properties.as_deref(),
                     style,
                     paragraph_shading
                         .as_ref()
                         .and_then(|shading| shading.fill.as_deref()),
                 );
+                if prepared.has_print_origins && context.text_output_dpi().is_some() {
+                    // The physical glyph origins already include tracking at
+                    // the realized em. Do not rescale the advances again in
+                    // the PDF executor. The source style stays unchanged.
+                    text_style.letter_spacing_px = 0.0;
+                }
                 if self.should_draw_current_page_for_render() {
                     self.set_fill_style_if_changed(text_style.fill_color.as_ref());
                 }
@@ -61008,6 +61040,7 @@ struct PreparedSegment<'segment, 'arena> {
     bottom_offset: f64,
     glyph_steps: BumpVec<'arena, PlannedGlyphLayoutStep>,
     has_soft_hyphen: bool,
+    has_print_origins: bool,
     text_alignment_shift: f64,
 }
 
@@ -61272,6 +61305,7 @@ fn position_windows_text(
                 start + width,
                 &origins[i..],
             );
+            part.has_print_origins = true;
             i += part.glyph_steps.len();
         }
     }

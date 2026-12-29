@@ -884,7 +884,11 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
     }
     execute_text_run_with_font_state(
         context,
-        (text, text.has_arabic()),
+        RunText {
+            text,
+            has_arabic: text.has_arabic(),
+            bmp_stride: text.bmp_stride(),
+        },
         x,
         y,
         style,
@@ -967,7 +971,11 @@ fn execute_windows_control_text<P: Painter>(
     }
     execute_text_run_with_font_state(
         context,
-        (text, has_arabic),
+        RunText {
+            text,
+            has_arabic,
+            bmp_stride: 0,
+        },
         x,
         y,
         style,
@@ -977,11 +985,18 @@ fn execute_windows_control_text<P: Painter>(
     )
 }
 
+#[derive(Clone, Copy)]
+struct RunText<'a> {
+    text: &'a str,
+    has_arabic: bool,
+    bmp_stride: usize,
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn execute_text_run_with_font_state<P: Painter>(
     context: &P,
-    run_text: (&str, bool),
+    run_text: RunText<'_>,
     x: f64,
     y: f64,
     style: &TextStyle,
@@ -1003,7 +1018,7 @@ fn execute_text_run_with_font_state<P: Painter>(
 #[allow(clippy::too_many_arguments)]
 fn execute_text_run_with_effects<P: Painter>(
     context: &P,
-    run_text: (&str, bool),
+    run_text: RunText<'_>,
     x: f64,
     y: f64,
     style: &TextStyle,
@@ -1011,7 +1026,7 @@ fn execute_text_run_with_effects<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    let (text, _) = run_text;
+    let text = run_text.text;
     if let Some(enclosure) = style
         .effects
         .as_ref()
@@ -1515,7 +1530,7 @@ fn draw_unscaled_outline_glyphs<P: Painter>(
 #[allow(clippy::too_many_arguments)]
 fn paint_text_run_glyphs<P: Painter>(
     context: &P,
-    run_text: (&str, bool),
+    run_text: RunText<'_>,
     x: f64,
     y: f64,
     style: &TextStyle,
@@ -1523,7 +1538,9 @@ fn paint_text_run_glyphs<P: Painter>(
     glyphs: &[crate::draw_command::GlyphRunStep],
     font_state: &mut FontStateTracker,
 ) -> Result<(), P::Error> {
-    let (text, has_arabic) = run_text;
+    let RunText {
+        text, has_arabic, ..
+    } = run_text;
     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
     font_state.ensure_text_baseline_alphabetic(context);
 
@@ -1602,12 +1619,20 @@ fn paint_text_run_glyphs<P: Painter>(
     // visible paragraph expansion/contraction when cache-replayed commands are
     // drawn at positions computed from individual glyph measurements.
     if (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
-        && try_fill_featured_glyph_run(context, run_text, x, y, fonts, glyphs, font_state)?
+        && try_fill_featured_glyph_run(
+            context,
+            (text, has_arabic),
+            x,
+            y,
+            fonts,
+            glyphs,
+            font_state,
+        )?
     {
         record_replay_batch_run(glyphs.len() as u64);
         return Ok(());
     }
-    if try_execute_bmp_glyph_run_batch(context, text, x, y, fonts, glyphs, font_state)? {
+    if try_execute_bmp_glyph_run_batch(context, run_text, x, y, fonts, glyphs, font_state)? {
         record_replay_batch_run(glyphs.len() as u64);
         return Ok(());
     }
@@ -1639,7 +1664,11 @@ fn draw_text_run_glyphs<P: Painter>(
 ) -> Result<(), P::Error> {
     paint_text_run_glyphs(
         context,
-        (text, text_has_arabic(text)),
+        RunText {
+            text,
+            has_arabic: text_has_arabic(text),
+            bmp_stride: CommandText::from(text).bmp_stride(),
+        },
         x,
         y,
         style,
@@ -1913,7 +1942,7 @@ pub(crate) fn is_single_bmp_glyph_range(text: &str, start: usize, end: usize) ->
 
 fn try_execute_bmp_glyph_run_batch<P: Painter>(
     context: &P,
-    run_text: &str,
+    source: RunText<'_>,
     x: f64,
     y: f64,
     fonts: &[Rc<str>],
@@ -1930,6 +1959,7 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     let Some(first_font) = fonts.get(first_font_index as usize) else {
         return Ok(false);
     };
+    let run_text = source.text;
     // The buffer stores UTF-8 bytes, not glyphs: a BMP character needs up to
     // three bytes. Use the source length as a bounded estimate so dense CJK
     // runs do not repeatedly grow, without reserving an entire large source
@@ -1956,18 +1986,36 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
         &mut heap_positions[..]
     };
     let mut suffix_start = glyphs.len();
-    for (index, (glyph, x_position)) in glyphs.iter().zip(x_positions.iter_mut()).enumerate() {
-        let start = glyph.text_start as usize;
-        if glyph.font_index != first_font_index || start != text_end {
-            suffix_start = index;
-            break;
+    let stride = source.bmp_stride;
+    if stride != 0 && text_start == 0 && glyphs.len() * stride == run_text.len() {
+        // Only the string is immutable. Check the font slot and both ends
+        // of every source range even when its UTF-8 stride is known.
+        for (index, (glyph, x_position)) in glyphs.iter().zip(x_positions.iter_mut()).enumerate() {
+            let end = text_end + stride;
+            if glyph.font_index != first_font_index
+                || glyph.text_start as usize != text_end
+                || glyph.text_end as usize != end
+            {
+                suffix_start = index;
+                break;
+            }
+            text_end = end;
+            x_position.write(x + glyph.x_offset);
         }
-        let end = glyph.text_end as usize;
-        if !is_single_bmp_glyph_range(run_text, start, end) {
-            return Ok(false);
+    } else {
+        for (index, (glyph, x_position)) in glyphs.iter().zip(x_positions.iter_mut()).enumerate() {
+            let start = glyph.text_start as usize;
+            if glyph.font_index != first_font_index || start != text_end {
+                suffix_start = index;
+                break;
+            }
+            let end = glyph.text_end as usize;
+            if !is_single_bmp_glyph_range(run_text, start, end) {
+                return Ok(false);
+            }
+            text_end = end;
+            x_position.write(x + glyph.x_offset);
         }
-        text_end = end;
-        x_position.write(x + glyph.x_offset);
     }
 
     let mut single_font_run = true;
@@ -2809,6 +2857,24 @@ mod tests {
         assert!(!text_has_arabic("abcdefg\u{0800}日本￥"));
         assert!(text_has_arabic("abcdefg\u{0800}日本￥ع"));
         assert!(text_has_arabic("￥abc\u{fb50}"));
+    }
+
+    #[test]
+    fn cached_bmp_stride_requires_uniform_scalar_boundaries() {
+        for (source, stride) in [
+            ("English", 1),
+            ("日本語", 3),
+            ("日a本", 0),
+            ("aé", 0),
+            ("😀ab", 0),
+            ("あéa", 0),
+            ("日\u{200b}本", 3),
+        ] {
+            let text = CommandText::from(source);
+            assert_eq!(text.bmp_stride(), stride);
+            assert_eq!(text.as_ref(), source);
+            assert_eq!(text.has_zero_width_controls(), source.contains('\u{200b}'));
+        }
     }
 
     #[test]

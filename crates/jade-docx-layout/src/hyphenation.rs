@@ -282,7 +282,12 @@ pub(crate) fn word_windows_hyphenation_points(
     language: Option<&str>,
     legacy: bool,
 ) -> Vec<usize> {
-    if Language::of(language) == Some(Language::AmericanEnglish) && word.is_ascii() {
+    // An untagged run has no selected Windows proofing dictionary. Keep
+    // the language-neutral fallback used by hyphenation_points for it.
+    if word.is_ascii()
+        && language.is_some_and(|tag| !tag.trim().is_empty())
+        && Language::of(language) == Some(Language::AmericanEnglish)
+    {
         if let Some((_, points)) = WORD_WINDOWS_US_ENGLISH
             .iter()
             .find(|(entry, _)| word.eq_ignore_ascii_case(entry))
@@ -330,6 +335,14 @@ pub(crate) fn word_mac_hyphenation_points(word: &str, language: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_proofing_overrides_require_a_language() {
+        let points = |tag| word_windows_hyphenation_points("hyphenation", tag, false);
+        assert_eq!(points(Some("en-US")), [2, 6, 7]);
+        assert_eq!(points(None), [2, 6]);
+        assert_eq!(points(Some(" ")), points(None));
+    }
 
     fn hyphenated(word: &str, language: Option<&str>) -> String {
         let points = hyphenation_points(word, language);
