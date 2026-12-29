@@ -5870,8 +5870,8 @@ impl WordDocument {
         // the twip values. A paragraph can repeat w:left and w:hanging
         // in twips while retaining the style's w:leftChars. An authored
         // character value, including zero, replaces the inherited unit.
-        if jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        if jade_docx_reader::word_platform::word_layout_platform()
+            == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
         {
             if (target.left.is_some() || target.start.is_some())
                 && target.left_chars.is_none()
