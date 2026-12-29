@@ -33,6 +33,7 @@ use crate::commands::insert_text::InsertTextCommand;
 use crate::commands::insert_toc::{InsertTableOfContentsCommand, UpdateTableOfContentsCommand};
 use crate::commands::merge_table_cells::{MergeTableCellsCommand, TableCellSelection};
 use crate::commands::replace_equation::ReplaceEquationCommand;
+use crate::commands::replace_in_paragraph::ReplaceInParagraphCommand;
 use crate::commands::resize_table_column::{NestedColumnResizeGeometry, ResizeTableColumnCommand};
 use crate::commands::resize_table_row::ResizeTableRowCommand;
 use crate::commands::set_bold::SetBoldCommand;
@@ -2499,7 +2500,26 @@ fn apply_headless_commands(
         }
     }
 
+    let mut joined = 0;
     for (index, command) in request.commands.iter().enumerate() {
+        if index < joined {
+            continue;
+        }
+        // Outside a group each replacement is an undo step of its own.
+        if !protected && command_executor.is_grouping() {
+            if let Some((command, count)) =
+                ReplaceInParagraphCommand::from_leading(word_doc, &request.commands[index..])
+            {
+                command_executor
+                    .execute(
+                        Box::new(command),
+                        &mut CommandContext::new(word_doc, &mut selection),
+                    )
+                    .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
+                joined = index + count;
+                continue;
+            }
+        }
         if protected {
             validate_protected_edit(word_doc, index, command)?;
         }
@@ -6768,19 +6788,8 @@ fn trimmed_replacement<'a>(
     let Some(selected) = text.get(model_start..model_end) else {
         return (start, end, replacement);
     };
-    let prefix = selected
-        .chars()
-        .zip(replacement.chars())
-        .take_while(|(left, right)| left == right)
-        .map(|(character, _)| character.len_utf8())
-        .sum::<usize>();
-    let suffix = selected[prefix..]
-        .chars()
-        .rev()
-        .zip(replacement[prefix..].chars().rev())
-        .take_while(|(left, right)| left == right)
-        .map(|(character, _)| character.len_utf8())
-        .sum::<usize>();
+    let (prefix, suffix) =
+        crate::commands::replace_in_paragraph::common_ends(selected, replacement);
     (
         start + prefix,
         end - suffix,

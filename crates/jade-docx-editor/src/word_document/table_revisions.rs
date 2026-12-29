@@ -137,7 +137,7 @@ impl RevisionTargets {
 }
 
 // A deleted outer row also hides paragraphs in nested tables and text boxes.
-fn collect_row_paragraphs(
+pub(super) fn collect_row_paragraphs(
     elements: &[BodyElement],
     index_of: &HashMap<XmlNodeId, usize>,
     paragraphs: &mut Vec<usize>,

@@ -2003,6 +2003,26 @@ impl CommentAnchorIds {
     }
 }
 
+/// The paragraph and table structure of a selection crossing a table edge.
+pub struct ExpandedTableRowSelection {
+    /// Paragraph indices in document order and whether each is selected whole.
+    pub paragraphs: BTreeMap<usize, bool>,
+    /// The whole row ranges selected at the table edges.
+    pub tables: Vec<SelectedTableRows>,
+}
+
+/// Consecutive rows from a table entered or left by a selection.
+pub struct SelectedTableRows {
+    /// The table's XML identity, once the round-trip tree has been loaded.
+    pub table_node_id: Option<XmlNodeId>,
+    /// The table's depth-first order in the document.
+    pub table_order: usize,
+    /// The selected physical rows, excluding the end bound.
+    pub rows: std::ops::Range<usize>,
+    /// The selected paragraphs in those rows in clipboard order.
+    pub paragraphs: Vec<usize>,
+}
+
 /// A selection of whole cells within one body table. Paths stay valid when
 /// cell contents change, even when a note or text box shifts surface indices.
 pub struct TableCellRectangle {
@@ -41807,33 +41827,40 @@ impl WordDocument {
             return false;
         }
 
-        let next_body_index = self.paragraph_surfaces[surface_index + 1..]
+        let Some(body_index) = self.body_index_for_surface(surface_index) else {
+            return false;
+        };
+        let start = surface_index + 1;
+        let suffix = self.paragraph_surfaces[start..]
             .iter()
             .position(|surface| {
                 !matches!(surface, ParagraphSurface::TextBox { host_path, .. }
                     if host_path.as_slice() == original_path)
             })
-            .map(|offset| surface_index + 1 + offset)
+            .map(|offset| start + offset)
             .unwrap_or(self.paragraph_surfaces.len());
-
-        let mut updated = Vec::with_capacity(self.paragraph_surfaces.len() + 1);
-        updated.extend_from_slice(&self.paragraph_surfaces[..=surface_index]);
-
-        updated.extend(original_text_boxes);
-
-        updated.push(ParagraphSurface::Body {
-            path: new_path.clone(),
-        });
         let mut new_text_boxes = Vec::new();
         Self::enumerate_paragraph_text_boxes(new_paragraph, &new_path, &mut new_text_boxes);
-        updated.extend(new_text_boxes);
 
-        for mut surface in self.paragraph_surfaces[next_body_index..].iter().cloned() {
-            Self::bump_surface_path_after_insert(&mut surface, prefix, insert_index);
-            updated.push(surface);
+        let tail_surface = start + original_text_boxes.len();
+        let removed = suffix - start;
+        let added = original_text_boxes.len() + 1 + new_text_boxes.len();
+        for surface in &mut self.paragraph_surfaces[suffix..] {
+            Self::bump_surface_path_after_insert(surface, prefix, insert_index);
         }
+        let replacement = original_text_boxes
+            .into_iter()
+            .chain(std::iter::once(ParagraphSurface::Body { path: new_path }))
+            .chain(new_text_boxes);
+        drop(self.paragraph_surfaces.splice(start..suffix, replacement));
 
-        self.set_paragraph_surfaces(updated);
+        // The replacement range previously held only text-box surfaces. Keep
+        // the body prefix and rebase the ordinals' surface indices after it.
+        for index in &mut self.body_surface_indices[body_index + 1..] {
+            *index = *index - removed + added;
+        }
+        self.body_surface_indices
+            .insert(body_index + 1, tail_surface);
         true
     }
 
@@ -50403,8 +50430,9 @@ impl WordDocument {
             if let ChildToken::NonRun(mut node) = token {
                 match &mut node {
                     XmlNode::Element(element) if element.name == "mc:AlternateContent" => {
-                        Self::remove_deleted_runs_in_container(element, runs, &run_alternates);
-                        new_children.push(node);
+                        if Self::remove_deleted_runs_in_alternate(element, runs, &run_alternates) {
+                            new_children.push(node);
+                        }
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
@@ -51898,6 +51926,26 @@ impl WordDocument {
         ))
     }
 
+    /// Removes the deleted runs of an `mc:AlternateContent` and says whether
+    /// the block stays. One whose selected branch held runs and holds none now
+    /// goes whole: the branch not read would otherwise bring the deleted text
+    /// back in an application that selects it.
+    fn remove_deleted_runs_in_alternate(
+        alternate: &mut XmlElement,
+        runs: &[Run],
+        run_alternates: &HashMap<XmlNodeId, XmlNodeId>,
+    ) -> bool {
+        let holds_run = |alternate: &mut XmlElement| {
+            run_alternates
+                .get(&alternate.id)
+                .and_then(|id| Self::descendant_element_mut(alternate, *id))
+                .is_some_and(|branch| Self::element_contains_any_run(branch))
+        };
+        let held = holds_run(alternate);
+        Self::remove_deleted_runs_in_container(alternate, runs, run_alternates);
+        !held || holds_run(alternate)
+    }
+
     fn remove_deleted_runs_in_container(
         container: &mut XmlElement,
         runs: &[Run],
@@ -51931,8 +51979,7 @@ impl WordDocument {
                 return true;
             }
             if element.name == "mc:AlternateContent" {
-                Self::remove_deleted_runs_in_container(element, runs, run_alternates);
-                return true;
+                return Self::remove_deleted_runs_in_alternate(element, runs, run_alternates);
             }
             let maps_runs = element.name == "w:ins"
                 || element.name == "w:del"
@@ -78004,6 +78051,40 @@ mod tests {
         assert_eq!(paragraph_text(second), "World");
         assert_eq!(paragraph_text(table_paragraph), "Cell");
         assert_eq!(paragraph_text(last), "After");
+    }
+
+    #[test]
+    fn split_body_paragraph_preserves_box_and_later_body_order() {
+        for (offset, expected, tail) in [
+            (2, ["Be", "foreAfter", "Hello", "World", "Following"], 1),
+            (8, ["BeforeAf", "Hello", "World", "ter", "Following"], 3),
+        ] {
+            let mut host = text_box_host_document();
+            let mut document = Rc::unwrap_or_clone(host.document.take().unwrap());
+            let elements = &mut document.body.as_mut().unwrap().elements;
+            let runs = &mut elements[0].as_paragraph_mut().unwrap().runs;
+            drop(runs.splice(0..0, make_paragraph("Before").runs));
+            runs.extend(make_paragraph("After").runs);
+            elements.push(BodyElement::from_paragraph(make_paragraph("Following")));
+            let mut word_doc = WordDocument::from_document(document);
+
+            assert!(word_doc.split_paragraph_at(0, offset));
+            let texts = (0..word_doc.paragraph_count())
+                .map(|index| {
+                    word_doc
+                        .paragraph(index)
+                        .unwrap()
+                        .runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(texts, expected);
+            assert_eq!(word_doc.body_paragraph_count(), 3);
+            assert_eq!(word_doc.surface_index_for_body(1), Some(tail));
+            assert_eq!(word_doc.surface_index_for_body(2), Some(4));
+        }
     }
 
     #[test]
