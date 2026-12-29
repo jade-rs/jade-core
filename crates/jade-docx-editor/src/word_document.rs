@@ -4293,6 +4293,7 @@ impl WordDocument {
                         &mut counter,
                         referenced.contains(&index).then_some(index),
                         &mut labels,
+                        false,
                     );
                 }
             }
@@ -4339,14 +4340,15 @@ impl WordDocument {
     }
 
     /// Advances the list counters through `element` in document order and
-    /// records the label when this top-level paragraph is referenced and its
-    /// level text names only its own level.
+    /// records the label of a selected top-level paragraph. A TOC includes
+    /// ancestor numbers. A numbered REF is limited to its own level.
     fn count_list_labels(
         element: &BodyElement,
         numbering: &NumberingPart,
         counter: &mut NumberingCounter,
         top_level_index: Option<usize>,
         labels: &mut HashMap<usize, String>,
+        include_ancestors: bool,
     ) {
         match element {
             BodyElement::Paragraph(paragraph) => {
@@ -4378,7 +4380,7 @@ impl WordDocument {
                     text.match_indices('%')
                         .all(|(at, _)| text[at..].starts_with(&own))
                 });
-                if own_level_only {
+                if include_ancestors || own_level_only {
                     // The number without the level's suffix (space or tab).
                     let label = numbering.format_number(num_id, level, counter);
                     labels.insert(index, label.trim_end().to_string());
@@ -4391,7 +4393,14 @@ impl WordDocument {
                     .flat_map(|row| row.cells.iter())
                     .flat_map(|cell| cell.blocks.iter())
                 {
-                    Self::count_list_labels(block, numbering, counter, None, labels);
+                    Self::count_list_labels(
+                        block,
+                        numbering,
+                        counter,
+                        None,
+                        labels,
+                        include_ancestors,
+                    );
                 }
             }
             BodyElement::Math(_) => {}
@@ -27877,6 +27886,15 @@ impl WordDocument {
         // refreshes a TOC on open. This line contributes to pagination and
         // bookmark offsets, but is not itself an entry.
         let separate_end = refresh.is_some_and(|r| r.on_open);
+        let numbered = if options.caption_label.is_none()
+            && !options.use_toc_entry_fields
+            && jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+        {
+            self.numbered_toc_headings(&entries)
+        } else {
+            HashMap::new()
+        };
         let paragraph_count = entries.len() + usize::from(separate_end);
         let mut xml = String::from(
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
@@ -27924,6 +27942,7 @@ impl WordDocument {
                     page_number_separator: page_number_separator.as_deref(),
                     sequence_page_prefix: sequence_page_prefix.as_deref(),
                     paragraph_style: &paragraph_style,
+                    heading_number: numbered.get(&entry.paragraph),
                 },
             ));
         }
@@ -28113,6 +28132,123 @@ impl WordDocument {
         }
     }
 
+    /// Walk all lists in document order, including items outside the
+    /// TOC. Only headings acquire a number in their generated text.
+    fn numbered_toc_headings(&self, entries: &[TocEntry]) -> HashMap<usize, TocHeadingNumber> {
+        let mut result = HashMap::new();
+        let Some(doc) = self.document.as_ref() else {
+            return result;
+        };
+        let (Some(body), Some(numbering)) = (&doc.body, self.numbering_part.as_ref()) else {
+            return result;
+        };
+        let wanted: HashSet<_> = entries.iter().map(|e| e.paragraph).collect();
+        let mut counter = NumberingCounter::new();
+        let mut labels = HashMap::new();
+        for (i, element) in body.elements.iter().enumerate() {
+            Self::count_list_labels(
+                element,
+                numbering,
+                &mut counter,
+                wanted.contains(&i).then_some(i),
+                &mut labels,
+                true,
+            );
+        }
+        if labels.is_empty() {
+            return result;
+        }
+        // The built-in TOC styles progress by one Japanese character.
+        // A document can replace the stops, including with zero indents.
+        const STEP: i64 = 210;
+        let styles = self.styles_part.as_ref();
+        let levels: Vec<_> = (1_u8..=9)
+            .map(|level| {
+                let indent = styles.and_then(|s| s.toc_level_indent(level));
+                let left = indent.as_ref().map_or(i64::from(level - 1) * STEP, |i| {
+                    (i.physical_left(false).unwrap_or_default() * 20.0).round() as i64
+                });
+                let chars = indent
+                    .and_then(|i| i.physical_left_chars(false))
+                    .map(|chars| i64::from(chars) * STEP / 100);
+                (left, chars)
+            })
+            .collect();
+        for entry in entries {
+            let index = entry.paragraph;
+            let Some(label) = labels.remove(&index).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(props) = body
+                .elements
+                .get(index)
+                .and_then(BodyElement::as_paragraph)
+                .and_then(|p| p.properties.as_ref())
+                .and_then(|p| p.numbering.as_ref())
+            else {
+                continue;
+            };
+            let info = props
+                .list_id()
+                .and_then(|id| numbering.get_level_info(id, props.level?));
+            let Some(info) = info else { continue };
+            let Some(&(left, chars)) = levels.get(usize::from(entry.level.saturating_sub(1)))
+            else {
+                continue;
+            };
+            let fonts = info.run_props.as_ref().and_then(|r| r.fonts.clone());
+            let tab = if info.suffix.as_deref().is_none_or(|s| s == "tab") {
+                let declared = styles
+                    .and_then(|s| s.resolve_run_properties(s.toc_paragraph_style_id(entry.level)?));
+                let east_asia = fonts
+                    .as_ref()
+                    .and_then(|f| f.east_asia.as_deref())
+                    .or_else(|| declared.as_ref()?.fonts.as_ref()?.east_asia.as_deref());
+                let style = styles.and_then(|s| {
+                    let label_style = fonts.clone().map(|f| RunProperties {
+                        fonts: Some(f),
+                        ..Default::default()
+                    });
+                    s.resolve_effective_run_properties(
+                        s.toc_paragraph_style_id(entry.level),
+                        label_style.as_ref(),
+                    )
+                });
+                let resolved = jade_docx_layout::font_resolver::resolve_run_style_for_wrap(
+                    style.as_ref(),
+                    None,
+                );
+                let width = jade_docx_layout::line_metrics::windows_toc_label_width_twips(
+                    &resolved.font_descriptor_latin_ascii,
+                    east_asia,
+                    &label,
+                )
+                .unwrap_or_default();
+                let edge = chars.unwrap_or(left) + width + STEP;
+                Some(
+                    levels
+                        .iter()
+                        .map(|&(pos, _)| pos)
+                        .filter(|&pos| pos > edge)
+                        .min()
+                        .unwrap_or_else(|| (edge / STEP + 1) * STEP),
+                )
+            } else {
+                None
+            };
+            result.insert(
+                index,
+                TocHeadingNumber {
+                    label,
+                    fonts,
+                    tab,
+                    left: chars,
+                },
+            );
+        }
+        result
+    }
+
     /// Build the entry's result and its share of the enclosing field.
     fn build_toc_entry_xml(
         entry: &TocEntry,
@@ -28122,7 +28258,36 @@ impl WordDocument {
         field_options: TocEntryFieldOptions,
     ) -> String {
         let bm = xml_escape_attr(bookmark);
-        let text_runs = toc_entry_text_runs_xml(&entry.text);
+        let mut text_runs = String::new();
+        let mut indent = String::new();
+        let mut stops = String::new();
+        if let Some(number) = field_options.heading_number {
+            // List typography belongs to the label. The tab and heading
+            // text use the TOC paragraph's own font slots.
+            text_runs.push_str("<w:r>");
+            if let Some(fonts) = number.fonts.as_ref().filter(|f| !f.is_empty()) {
+                text_runs.push_str("<w:rPr><w:rFonts");
+                for (name, value) in Self::run_font_attributes(fonts) {
+                    if let Some(value) = value {
+                        text_runs.push_str(&format!(r#" {name}="{}""#, xml_escape_attr(value)));
+                    }
+                }
+                text_runs.push_str("/></w:rPr>");
+            }
+            text_runs.push_str("<w:t xml:space=\"preserve\">");
+            text_runs.push_str(&xml_escape_text(&number.label));
+            text_runs.push_str("</w:t></w:r>");
+            if let Some(left) = number.left {
+                indent = format!(r#"<w:ind w:left="{left}"/>"#);
+            }
+            if let Some(pos) = number.tab {
+                stops = format!(r#"<w:tab w:val="left" w:pos="{pos}"/>"#);
+                text_runs.push_str("<w:r><w:tab/></w:r>");
+            } else {
+                text_runs.push_str("<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+            }
+        }
+        text_runs.push_str(&toc_entry_text_runs_xml(&entry.text));
         let field_begin = if field_options.is_first {
             format!(
                 "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
@@ -28138,15 +28303,16 @@ impl WordDocument {
         } else {
             String::new()
         };
-        let tabs = if field_options.hide_page_number
-            || field_options.page_number_separator.is_some()
-        {
+        if !field_options.hide_page_number && field_options.page_number_separator.is_none() {
+            stops.push_str(&format!(
+                "<w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{tab_pos_twips}\"/>",
+                field_options.leader
+            ));
+        }
+        let tabs = if stops.is_empty() {
             String::new()
         } else {
-            format!(
-                "<w:tabs><w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{tab_pos_twips}\"/></w:tabs>",
-                field_options.leader
-            )
+            format!("<w:tabs>{stops}</w:tabs>")
         };
         let page_number = if field_options.hide_page_number {
             String::new()
@@ -28187,7 +28353,7 @@ impl WordDocument {
         };
         format!(
             "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>\
-             {tabs}</w:pPr>\
+             {tabs}{indent}</w:pPr>\
              {begin}\
              {entry_contents}\
              {end}</w:p>",
@@ -48321,6 +48487,25 @@ impl WordDocument {
         }
     }
 
+    fn run_font_attributes(fonts: &RunFonts) -> [(&'static str, Option<&str>); 9] {
+        let hint = fonts.hint.as_ref().map(|hint| match hint {
+            FontHint::Default => "default",
+            FontHint::EastAsia => "eastAsia",
+            FontHint::Complex => "cs",
+        });
+        [
+            ("w:ascii", fonts.ascii.as_deref()),
+            ("w:hAnsi", fonts.h_ansi.as_deref()),
+            ("w:eastAsia", fonts.east_asia.as_deref()),
+            ("w:cs", fonts.complex.as_deref()),
+            ("w:asciiTheme", fonts.ascii_theme.as_deref()),
+            ("w:hAnsiTheme", fonts.h_ansi_theme.as_deref()),
+            ("w:eastAsiaTheme", fonts.east_asia_theme.as_deref()),
+            ("w:cstheme", fonts.complex_theme.as_deref()),
+            ("w:hint", hint),
+        ]
+    }
+
     fn upsert_run_fonts_child(
         doc: &mut DocxXmlDocument,
         element: &mut XmlElement,
@@ -48331,22 +48516,7 @@ impl WordDocument {
             return;
         }
 
-        let hint = fonts.hint.as_ref().map(|hint| match hint {
-            FontHint::Default => "default",
-            FontHint::EastAsia => "eastAsia",
-            FontHint::Complex => "cs",
-        });
-        let values = [
-            ("w:ascii", fonts.ascii.as_deref()),
-            ("w:hAnsi", fonts.h_ansi.as_deref()),
-            ("w:eastAsia", fonts.east_asia.as_deref()),
-            ("w:cs", fonts.complex.as_deref()),
-            ("w:asciiTheme", fonts.ascii_theme.as_deref()),
-            ("w:hAnsiTheme", fonts.h_ansi_theme.as_deref()),
-            ("w:eastAsiaTheme", fonts.east_asia_theme.as_deref()),
-            ("w:cstheme", fonts.complex_theme.as_deref()),
-            ("w:hint", hint),
-        ];
+        let values = Self::run_font_attributes(fonts);
         let attribute_count = values.iter().filter(|(_, value)| value.is_some()).count();
         if attribute_count == 0 {
             Self::remove_run_property_child(element, "w:rFonts");
@@ -53241,8 +53411,16 @@ struct TocRefresh<'a> {
     on_open: bool,
 }
 
+struct TocHeadingNumber {
+    label: String,
+    fonts: Option<RunFonts>,
+    tab: Option<i64>,
+    left: Option<i64>,
+}
+
 #[derive(Clone, Copy)]
 struct TocEntryFieldOptions<'a> {
+    heading_number: Option<&'a TocHeadingNumber>,
     leader: &'a str,
     is_first: bool,
     is_last: bool,
@@ -55809,6 +55987,7 @@ mod tests {
             9000,
             r#"TOC \o "1-3" \p "&""#,
             TocEntryFieldOptions {
+                heading_number: None,
                 leader: "dot",
                 is_first: true,
                 is_last: true,
@@ -55845,6 +56024,7 @@ mod tests {
             9000,
             r#"TOC \o "1-3" \w \x"#,
             TocEntryFieldOptions {
+                heading_number: None,
                 leader: "dot",
                 is_first: true,
                 is_last: true,

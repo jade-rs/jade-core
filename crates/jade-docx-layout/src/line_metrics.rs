@@ -28,6 +28,33 @@ pub(crate) fn word_windows_calibri_pair_kerning_px(
     windows_calibri_kern::pair_units(left, right).map(|units| unit_px * f64::from(units))
 }
 
+/// Unemboldened advance in a 2048-unit em and the synthetic weight flag.
+/// The printer applies synthetic weight after fitting a glyph to a dot.
+/// The PDF font program always supplies its original width.
+pub(crate) fn windows_leader_units(font_descriptor: &str, leader: &str) -> Option<(f64, bool)> {
+    let (_, family) = split_font_descriptor(font_descriptor)?;
+    let (bold, _) = font_descriptor_style(font_descriptor);
+    let family = family.trim_matches(['\'', '"']);
+    let units = match (family, leader) {
+        ("Arial" | "Century", ".") => 569.0,
+        ("Arial" | "Century" | "Times New Roman", "-" | "·") => 682.0,
+        ("Arial", "_") => 1139.0,
+        ("Century" | "Times New Roman", "_") => 1024.0,
+        ("Times New Roman", ".") => 512.0,
+        ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", "." | "·") => 559.0,
+        ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", "-") => 805.0,
+        ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", "_") => 1024.0,
+        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", "." | "-" | "_" | "·") => {
+            1024.0
+        }
+        _ => return None,
+    };
+    Some((
+        units,
+        bold && !matches!(family, "Arial" | "Times New Roman"),
+    ))
+}
+
 pub(crate) fn word_windows_tab_leader_advance_px(
     font_descriptor: &str,
     leader: &str,
@@ -37,35 +64,29 @@ pub(crate) fn word_windows_tab_leader_advance_px(
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
     }
-    // These Arial advances are shared by all four installed faces. Original
-    // Word PDFs use the same 600 dpi grid for each of these leader characters.
-    // MS Mincho's half-em leaders use the equivalent 1024/2048 here.
+    let (units, synthesize) = windows_leader_units(font_descriptor, leader)?;
     let family = family.trim_matches(['\'', '"']);
-    let units = match (family, leader) {
-        ("Arial", ".") => 569.0,
-        ("Arial", "-" | "·") => 682.0,
-        ("Arial", "_") => 1139.0,
-        ("Century", ".") if !bold && !italic => 569.0,
-        ("Yu Mincho" | "游明朝" | "游明朝体" | "YuMincho", ".") if !bold && !italic => 559.0,
-        ("MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "MSMincho", "." | "-" | "_" | "·")
-            if !bold && !italic =>
-        {
-            1024.0
-        }
-        _ => return None,
-    };
     // Windows Word realizes the requested em on its 600dpi drawing grid,
     // then rounds the glyph advance on that grid. Rounding only the final
     // requested-size advance differs at 20pt (MS Mincho and Yu Mincho).
     let em = (f64::from(size_pt) * 600.0 / 72.0).round();
-    let advance = if family == "Arial" && leader == "_" && em == 71.0 {
-        // Word's 8.5 pt captures use 40 printer dots for the underscore in
-        // every Arial face. The outline advance rounds to 39 at this size.
-        40.0
+    let advance = if family == "Times New Roman"
+        && leader == "-"
+        && !bold
+        && !italic
+        && matches!(em as u32, 50 | 92)
+    {
+        // The regular hyphen is hinted down at 6 and 11 pt.
+        (em * units / 2048.0).floor()
+    } else if units == 559.0 && em == 42.0 {
+        // Both Yu Mincho dot leaders round up on the 5 pt grid.
+        12.0
     } else {
-        (em * units / 2048.0).round()
+        // Word rounds to sixteenths of a dot before hinting to a
+        // whole dot (Yu Mincho at 9 and 13 pt, Arial at 8.5 pt).
+        ((em * units / 128.0).round() / 16.0).round()
     };
-    Some(advance * 96.0 / 600.0)
+    Some((advance + f64::from(u8::from(synthesize))) * 96.0 / 600.0)
 }
 
 /// The tab leader pitch of a face without measured advances above, from the
@@ -1951,7 +1972,7 @@ pub fn word_fixed_ascii_advance_px(font_descriptor: &str) -> Option<f64> {
         | WordAsciiMetrics::YuGothicLight(_)
         | WordAsciiMetrics::YuGothicLightBold(_)
         | WordAsciiMetrics::Century(..)
-        | WordAsciiMetrics::CenturyBold(_)
+        | WordAsciiMetrics::CenturyBold(..)
         | WordAsciiMetrics::NotoSansJp(_)
         | WordAsciiMetrics::NotoSans(_)
         | WordAsciiMetrics::Calibri(_, _)
@@ -1977,7 +1998,7 @@ pub(crate) enum WordAsciiMetrics {
     YuGothicLight(f64),
     YuGothicLightBold(f64),
     Century(f64, WordLayoutPlatform),
-    CenturyBold(f64),
+    CenturyBold(f64, WordLayoutPlatform),
     NotoSansJp(f64),
     NotoSans(f64),
     Calibri(f64, bool),
@@ -3063,15 +3084,20 @@ impl WordAsciiMetrics {
                 };
                 Some(unit_px * units)
             }
-            Self::Century(unit_px, WordLayoutPlatform::Windows) => {
+            Self::Century(unit_px, WordLayoutPlatform::Windows)
+            | Self::CenturyBold(unit_px, WordLayoutPlatform::Windows) => {
                 let units = WINDOWS_CENTURY_ASCII_UNITS[usize::from(ascii - b' ')];
-                Some(unit_px * f64::from(units))
+                // Word for Windows synthesizes Century Bold by adding
+                // one design unit to every cell, including the space.
+                let extra = u16::from(matches!(self, Self::CenturyBold(..)));
+                Some(unit_px * (f64::from(units) + f64::from(extra)))
             }
-            Self::Century(unit_px, WordLayoutPlatform::Mac) | Self::CenturyBold(unit_px) => {
+            Self::Century(unit_px, WordLayoutPlatform::Mac)
+            | Self::CenturyBold(unit_px, WordLayoutPlatform::Mac) => {
                 let units = CENTURY_ASCII_UNITS[usize::from(ascii - b' ')];
                 // Word for Mac emboldens Century's regular glyphs. A space
                 // has no outline to widen, and unknown widths stay with the host.
-                let bold_units = if matches!(self, Self::CenturyBold(_)) && ascii != b' ' {
+                let bold_units = if matches!(self, Self::CenturyBold(..)) && ascii != b' ' {
                     2048.0 * MAC_SYNTHETIC_BOLD_EM
                 } else {
                     0.0
@@ -3621,10 +3647,11 @@ fn parse_word_ascii_metrics(
         "Times New Roman" if platform == WordLayoutPlatform::Windows => Some(
             WordAsciiMetrics::TimesNewRoman(em_px / 2048.0, bold, italic),
         ),
-        "Century" if !bold && !italic => Some(WordAsciiMetrics::Century(em_px / 2048.0, platform)),
-        "Century" if bold && !italic && platform == WordLayoutPlatform::Mac => {
-            Some(WordAsciiMetrics::CenturyBold(em_px / 2048.0))
-        }
+        "Century" if !italic || platform == WordLayoutPlatform::Windows => Some(if bold {
+            WordAsciiMetrics::CenturyBold(em_px / 2048.0, platform)
+        } else {
+            WordAsciiMetrics::Century(em_px / 2048.0, platform)
+        }),
         "Bookman Old Style" if !bold && !italic => Some(WordAsciiMetrics::Bookman(em_px / 2048.0)),
         "Calibri" if !italic => Some(WordAsciiMetrics::Calibri(em_px / 2048.0, bold)),
         // Browser hosts may substitute Cambria. Native painting retains the
@@ -3802,6 +3829,18 @@ pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
     }
 }
 
+/// In the proportional Japanese fonts the balanced grid follows
+/// character classes. Even an em-wide kana such as MS PGothic の
+/// gets one interval, while its half-em brackets get two.
+pub(crate) fn windows_proportional_single_interval(grapheme: &str) -> bool {
+    grapheme.starts_with(|c: char| {
+        matches!(c,
+            '\u{2015}' | '\u{2026}' | '\u{3000}'..='\u{3007}'
+                | '\u{3040}'..='\u{30fa}' | '\u{30fc}'..='\u{30ff}'
+        )
+    })
+}
+
 /// On Windows the Latin-1 range takes one tracking interval even
 /// when the MS face gives a symbol (e.g. × or ÷) an em-wide glyph.
 /// Both the JIS parallel sign and its double-vertical-line spelling
@@ -3816,6 +3855,80 @@ pub(crate) fn windows_double_grid_interval(grapheme: &str) -> bool {
 pub fn word_monospace_advance_px(font_descriptor: &str, grapheme: &str) -> Option<f64> {
     let cell = word_monospace_cell_em(grapheme)?;
     Some(word_monospace_em_px(font_descriptor)? * cell)
+}
+
+/// Width of the number inserted before a generated TOC heading. Word
+/// selects the tab from the TOC style before it lays out the page.
+pub fn windows_toc_label_width_twips(
+    font_descriptor: &str,
+    east_asia: Option<&str>,
+    text: &str,
+) -> Option<i64> {
+    let em = font_em_px(font_descriptor)?;
+    let metrics = word_ascii_metrics(font_descriptor);
+    // A Latin face explicitly chosen for both scripts can suppress
+    // the East Asian / number spacing while Word sizes the field.
+    let gap = if east_asia == Some("Times New Roman") {
+        0.0
+    } else {
+        em / 4.0
+    };
+    let mut width = 0.0;
+    let mut previous = None;
+    for ch in text.chars() {
+        let asian = !ch.is_ascii();
+        if previous.is_some_and(|before| before != asian) && !ch.is_ascii_punctuation() {
+            width += gap;
+        }
+        width += if asian {
+            em
+        } else {
+            // Measure punctuation and tabular digits independently of
+            // the text shaper, which is not attached during field update.
+            let letter = match ch {
+                'A'..='Z' => Some(ch as usize - 'A' as usize),
+                'a'..='z' => Some(ch as usize - 'a' as usize + 26),
+                _ => None,
+            };
+            // hmtx advances of the regular A-Z and a-z list labels.
+            const TIMES: [u16; 52] = [
+                1479, 1366, 1366, 1479, 1251, 1139, 1479, 1479, 682, 797, 1479, 1251, 1821, 1479,
+                1479, 1139, 1479, 1366, 1139, 1251, 1479, 1479, 1933, 1479, 1479, 1251, 909, 1024,
+                909, 1024, 909, 682, 1024, 1024, 569, 569, 1024, 569, 1593, 1024, 1024, 1024, 1024,
+                682, 797, 569, 1024, 1024, 1479, 1024, 1024, 909,
+            ];
+            const ARIAL: [u16; 52] = [
+                1366, 1366, 1479, 1479, 1366, 1251, 1593, 1479, 569, 1024, 1366, 1139, 1706, 1479,
+                1593, 1366, 1593, 1479, 1366, 1251, 1479, 1366, 1933, 1366, 1366, 1251, 1139, 1139,
+                1024, 1139, 1139, 569, 1139, 1139, 455, 455, 1024, 455, 1706, 1139, 1139, 1139,
+                1139, 682, 1024, 569, 1139, 1024, 1479, 1024, 1024, 1024,
+            ];
+            match metrics {
+                Some(WordAsciiMetrics::TimesNewRoman(unit, _, _)) => {
+                    unit * match ch {
+                        '.' | ',' | ' ' => 512.0,
+                        '(' | ')' | '-' => 682.0,
+                        _ => letter.map_or(1024.0, |i| f64::from(TIMES[i])),
+                    }
+                }
+                Some(
+                    WordAsciiMetrics::ArialWindows(unit)
+                    | WordAsciiMetrics::ArialWindowsStyled(unit, _),
+                ) => {
+                    unit * match ch {
+                        '.' | ',' | ' ' => 569.0,
+                        '(' | ')' | '-' => 682.0,
+                        _ => letter.map_or(1139.0, |i| f64::from(ARIAL[i])),
+                    }
+                }
+                _ => metrics
+                    .and_then(|m| m.advance_px(ch as u8))
+                    .unwrap_or(em * 0.5),
+            }
+        };
+        previous = (!ch.is_ascii_punctuation()).then_some(asian);
+    }
+    Some((width * 15.0).round() as i64)
 }
 
 // MS PGothic uses a 256-unit em with proportional kana and punctuation.
@@ -4710,10 +4823,13 @@ fn word_latin_font_vertical_units(
         // hhea metrics. Lato has a 2000-unit em, including paragraph marks.
         "Lato" => Some((1974.0 * 2048.0 / 2000.0, 426.0 * 2048.0 / 2000.0)),
         "Nova Mono" => Some((2215.0, 639.0)),
-        "Segoe UI Symbol" if word_layout_platform() == WordLayoutPlatform::Mac => {
+        // Windows Word's Segoe UI and Segoe UI Symbol use identical
+        // hhea and usWin boxes. A single bullet can set an entire row's pitch.
+        "Segoe UI" if word_layout_platform() == WordLayoutPlatform::Windows => {
             Some((2210.0, 514.0))
         }
-        "Arial Black" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2254.0, 634.0)),
+        "Segoe UI Symbol" => Some((2210.0, 514.0)),
+        "Arial Black" => Some((2254.0, 634.0)),
         // Word for Mac uses hhea; Windows Word 16.0.19127.20936 uses
         // Courier New 6.95's identical usWin box (1705/615, 2048 upem).
         // Both give an 11.895pt single-line pitch at 10.5pt, rather than
@@ -4997,10 +5113,10 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
 
 /// The advance, in px, of a circled number in a run without the East Asian
 /// font hint whose high-ANSI face is Century, Times New Roman or Arial. Those
-/// have no such glyph and Word for Mac 16.118 sets it in Cambria Math,
-/// 2459/2048 em wide.
+/// have no such glyph. Word for Mac 16.118 and Windows 16.0.19127.20936
+/// set it in Cambria Math, 2459/2048 em wide.
 #[inline]
-pub(crate) fn word_mac_circled_number_advance_px(
+pub(crate) fn word_circled_number_advance_px(
     grapheme: &str,
     high_ansi_descriptor: &str,
 ) -> Option<f64> {

@@ -1668,6 +1668,9 @@ pub struct ResolvedRunStyle {
     requested_east_asia_font_is_distinct: bool,
     requested_east_asia_uses_latin_fallback: bool,
     requested_same_times_east_asia: bool,
+    /// On first opening a document, Word hints a missing Latin
+    /// family's replacement before applying the pair adjustment.
+    pub windows_substituted_ascii: bool,
     /// `text_scale_x` fits the run to a `w:fitText` width: it is applied as
     /// it is, where a `w:w` scale selects a face of a whole average width.
     pub fits_text_width: bool,
@@ -1705,6 +1708,38 @@ impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
         self.fits_text_width = properties.is_some_and(|props| props.fit_text.is_some());
+        self.windows_substituted_ascii = crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Windows
+            && self.enable_pair_kerning
+            && properties.is_some_and(|props| {
+                let fonts = props.fonts.as_ref();
+                let Some(requested) = fonts
+                    .and_then(|f| f.ascii.as_deref())
+                    .or(props.font_family.as_deref())
+                    .or_else(|| fonts.and_then(|f| f.h_ansi.as_deref()))
+                else {
+                    return false;
+                };
+                let Some((_, primary)) =
+                    crate::line_metrics::split_font_descriptor(&self.font_descriptor_latin_ascii)
+                else {
+                    return false;
+                };
+                if primary
+                    .trim_matches(['\'', '"'])
+                    .eq_ignore_ascii_case(requested.trim())
+                {
+                    return false;
+                }
+                let key = normalize_font_identifier(requested);
+                matches!(key.as_str(), "serif" | "sans-serif" | "monospace")
+                    || HOST_FONT_FAMILIES.with(|registry| {
+                        registry
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|available| !available.contains(&key))
+                    })
+            });
         self.requested_east_asia_font_is_distinct = properties.is_some_and(|props| {
             let Some(fonts) = props.fonts.as_ref() else {
                 return false;
@@ -1872,6 +1907,7 @@ impl ResolvedRunStyle {
             requested_east_asia_font_is_distinct: false,
             requested_east_asia_uses_latin_fallback: false,
             requested_same_times_east_asia: false,
+            windows_substituted_ascii: false,
             fits_text_width: false,
             windows_hangul_font: None,
             joins_characters,

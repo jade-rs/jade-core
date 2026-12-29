@@ -3132,6 +3132,1561 @@ def print_ideographic_fit_cases():
     yield from _print_space_fit_cases('　', 200)
 
 
+def print_tab_punctuation_cases():
+    tab = '<w:r><w:tab/></w:r>'
+    props = ('<w:rFonts w:ascii="Cambria" w:hAnsi="Cambria" w:eastAsia="Cambria"/>'
+             '<w:b/><w:sz w:val="22"/><w:kern w:val="2"/>')
+    dots = props.replace('<w:b/>', '').replace('val="22"', 'val="18"')
+    opts = ('<w:defaultTabStop w:val="840"/><w:characterSpacingControl w:val="doNotCompress"/>'
+            '<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for kind, prefix in (('single', run('Green', props)), ('double', run('Green', props) + tab + run('Now', props)),
+                         ('many', run('Green River in Forest Road', props))):
+        for positions, stops in (('default', ''), ('authored', '<w:tabs><w:tab w:val="left" w:pos="3360"/></w:tabs>')):
+            for width in (4750,6400,8560,9760):
+                for align in ('left','both'):
+                    p = []
+                    for punct in ('.', ',', '-'):
+                        for count in (45,78,105,127,154,181,203,218):
+                            ppr = (f'{stops}<w:ind w:left="680" w:hanging="680"/><w:jc w:val="{align}"/>'
+                                   '<w:spacing w:line="259" w:lineRule="auto" w:after="112"/>')
+                            text = prefix + tab + run('Information',props) + run(' '+punct*count,dots) + run('7',props)
+                            p.append(para(text,ppr))
+                    yield f'{kind}-{positions}-{align}-{width}', package(''.join(p),
+                        section(size=f'<w:pgSz w:w="{width+2880}" w:h="31000"/>'), settings=opts)
+
+
+def _print_drawing_gaps(kinds):
+    """Alternate object-only paragraphs and text to expose cumulative Y drift."""
+    page = section(size='<w:pgSz w:w="11906" w:h="31100"/>')
+    def fmt(face, size):
+        return (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                f'<w:sz w:val="{size}"/><w:kern w:val="2"/>')
+    mark = fmt('Calibri', 22)
+    for kind in kinds:
+        for step in (240, 259, 265, 360):
+            base = ('<w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body"/>'
+                    '<w:basedOn w:val="Normal"/><w:pPr>'
+                    f'<w:spacing w:after="160" w:line="{step}" w:lineRule="auto"/></w:pPr>'
+                    f'<w:rPr>{mark}</w:rPr></w:style>')
+            for props, face in (('auto', '<w:noProof/>'), ('cal', mark), ('cam', fmt('Cambria', 20))):
+                for blank in (0, 1):
+                    body = ''
+                    for i in range(12):
+                        height = (152400, 534924, 708752, 1267206)[i%4] + 37*i
+                        if kind == 'raster':
+                            obj = (f'<w:r><w:rPr>{face}</w:rPr><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+                                   '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+                                   f'<wp:extent cx="1219200" cy="{height}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>'
+                                   f'<wp:docPr id="{i+1}" name="Sample {i+1}"/><wp:cNvGraphicFramePr/>'
+                                   '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                                   '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                                   '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                                   '<pic:nvPicPr><pic:cNvPr id="0" name="Image"/><pic:cNvPicPr/></pic:nvPicPr>'
+                                   '<pic:blipFill><a:blip r:embed="rImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+                                   f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="{height}"/></a:xfrm>'
+                                   '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+                                   '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>')
+                        elif kind == 'group':
+                            obj = _inline_group(i+1, 1219200, height, face)
+                        else:
+                            obj = _inline_shape(i+1, 1219200, height, 0, 0, face)
+                        body += para(obj, f'<w:pStyle w:val="Body"/><w:spacing w:after="{31+i*12}"/>')
+                        if blank:
+                            body += para(run(' ',fmt('Cambria', 20) + '<w:b/>'),
+                                         '<w:pStyle w:val="Body"/><w:spacing w:after="43"/>')
+                        for sz in (20, 22):
+                            body += para(run('Item', fmt('Cambria', sz)),
+                                '<w:pStyle w:val="Body"/><w:spacing w:line="265" w:lineRule="auto" w:after="81"/>')
+                    yield f'{kind}-{props}-b{blank}-p{step}', package(body, page, styles=base, settings=_INLINE_SHAPE_SETTINGS)
+
+def print_inline_object_gap_cases():
+    yield from _print_drawing_gaps(('shape', 'group'))
+
+
+def print_inline_raster_gap_cases():
+    media = 'word/media/image1.png'
+    seed = ROOT / 'public/fixtures/word-windows-mixed-picture-inline-inline-alternate-separate.docx'
+    with ZipFile(seed) as archive:
+        png = archive.read(media)
+    for name, parts in _print_drawing_gaps(('raster',)):
+        parts[media] = png
+        key = 'word/_rels/document.xml.rels'
+        parts[key] = parts[key].replace('</Relationships>', f'<Relationship Id="rImg" Type="{R}/image" Target="media/image1.png"/></Relationships>')
+        key = '[Content_Types].xml'
+        parts[key] = parts[key].replace('</Types>', '<Default Extension="png" ContentType="image/png"/></Types>')
+        yield name, parts
+
+
+def print_blank_page_fit_cases():
+    opts = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    page = section(size='<w:pgSz w:w="11906" w:h="10480"/>')
+    def fmt(face, size):
+        return (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                f'<w:sz w:val="{size}"/><w:kern w:val="2"/>')
+    mark = fmt('Calibri', 22)
+    base = (f'<w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body"/>'
+            f'<w:basedOn w:val="Normal"/><w:rPr>{mark}</w:rPr></w:style>')
+    for blank, piece in (('empty', ''), ('space', ' '), ('double', '  '), ('letter', 'A')):
+        for step in (240, 360, 480):
+            for sz in (20,24):
+                props = fmt('Cambria', sz) + '<w:b/>'
+                body = ''
+                for gap in range(190, 591, 25):
+                    before = '<w:pageBreakBefore/>' if body else ''
+                    top = (f'<w:pStyle w:val="Body"/>{before}'
+                           f'<w:spacing w:line="{7600-gap}" w:lineRule="exact" w:after="0"/>')
+                    body += para(run('Top',mark),top)
+                    spacing = (f'<w:pStyle w:val="Body"/><w:spacing w:line="{step}" '
+                               'w:lineRule="auto" w:after="43"/>')
+                    body += para(run(piece, props) if piece else '', spacing)
+                    body += para(run('Day', fmt('Cambria', 20)),
+                                 '<w:pStyle w:val="Body"/><w:spacing w:line="265" '
+                                 'w:lineRule="auto" w:after="0"/>')
+                yield f'{blank}-s{sz}-p{step}', package(body, page, styles=base, settings=opts)
+
+
+def _print_table_edges(alignments, kinds, sizes, dimensions, split=None):
+    """Vary fractional printer-dot ties without changing the visible text."""
+    page = section('<w:docGrid w:type="lines" w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11906" w:h="29500"/>',
+                   margins='<w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701" '
+                           'w:header="851" w:footer="992" w:gutter="0"/>')
+    opts = ('<w:characterSpacingControl w:val="doNotCompress"/>'
+            '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+            '<w:compatSetting w:name="compatibilityMode" '
+            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/>'
+             '<w:sz w:val="18"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    ppr = ('<w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="left"/>'
+           f'<w:rPr>{props}</w:rPr>')
+
+    def cell(text, width):
+        return (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
+                + para(run(text, props), ppr) + '</w:tc>')
+
+    for outer in alignments:
+        for kind in kinds:
+            for edge in sizes:
+                if split is None:
+                    edges = [(part, edge) for part in ('top', 'bottom', 'left', 'right', 'insideH', 'insideV')] if edge else []
+                else:
+                    inside, right = split(kind)
+                    edges = [('left', edge), ('insideV', inside), ('right', right)]
+                borders = ''.join(f'<w:{part} w:val="single" w:sz="{v}"/>' if v else f'<w:{part} w:val="nil"/>'
+                                  for part, v in edges)
+                body = ''
+                for i in range(30):
+                    indent, margin, col, width = dimensions(kind, i)
+                    position = '' if indent is None else f'<w:tblInd w:w="{indent}" w:type="dxa"/>'
+                    body += (f'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:jc w:val="{outer}"/>{position}'
+                             f'<w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type="fixed"/>'
+                             f'<w:tblCellMar><w:left w:w="{margin}" w:type="dxa"/><w:right w:w="102" w:type="dxa"/>'
+                             f'</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="{col}"/><w:gridCol w:w="{width}"/>'
+                             f'</w:tblGrid><w:tr>{cell("森", col)}{cell("春", width)}</w:tr></w:tbl>'
+                             + para(run('秋', props), ppr))
+                yield f'{outer}-s18-{kind}-b{edge}', package(body, page, settings=opts)
+
+
+def print_table_origin_cases():
+    def dimensions(kind, i):
+        indent = 101 + (i if kind in ('indent', 'mixed') else 0)
+        margin = 102 + (i if kind == 'margin' else 7*i % 30 if kind == 'mixed' else 0)
+        col = 1455 + (i if kind == 'width' else 13*i % 30 if kind == 'mixed' else 0)
+        return indent, margin, col, 5517
+    return _print_table_edges(('left', 'center'), ('indent', 'margin', 'width', 'mixed'),
+                              (0, 2, 4, 6, 8, 12), dimensions)
+
+
+def print_table_frame_cases():
+    def dimensions(kind, i):
+        indent = 35 + (13*i % 31 if kind != 'margin' else 0)
+        col = 1395 + (i if kind == 'inner' else 3*i % 31 if kind == 'margin' else 0)
+        return indent, 91 + 19*i % 31, col, 5457 + 7*i % 31
+    return _print_table_edges(('left', 'center', 'right'), ('inner', 'margin', 'outer'),
+                              (0, 2, 4, 6, 8, 10), dimensions)
+
+
+def print_split_rule_cases():
+    def dimensions(kind, i):
+        indent = 27 + 7*i % 29 if kind != 'nil' else None
+        return indent, 82 + 23*i % 29, 1330 + 11*i % 29, 5353 + 3*i % 29
+
+    def rules(kind):
+        return (2 if kind in ('in', 'pair') else 4, 2 if kind in ('out', 'pair') else 4)
+    return _print_table_edges(('left', 'center', 'right'), ('in', 'out', 'pair', 'nil'),
+                              (0, 2, 4, 6), dimensions, rules)
+
+
+def print_rule_width_cases():
+    def dimensions(kind, i):
+        return 23 + 3*i % 31, 82 + 17*i % 37, 1299 + 5*i % 43, 5349 + 11*i % 41
+
+    def rules(kind):
+        return (6 if kind in ('left', 'both') else 8, 6 if kind in ('right', 'both') else 8)
+    return _print_table_edges(('left', 'center', 'right'), ('left', 'right', 'both', 'same'),
+                              (0, 2, 4, 6), dimensions, rules)
+
+
+def print_table_spread_cases():
+    page = section('<w:docGrid w:type="lines" w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11906" w:h="29500"/>',
+                   margins='<w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701" '
+                           'w:header="851" w:footer="992" w:gutter="0"/>')
+    opts = ('<w:characterSpacingControl w:val="doNotCompress"/>'
+            '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+            '<w:compatSetting w:name="compatibilityMode" '
+            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for align in ('both','left'):
+        for size in (18,21):
+            props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            ppr = (f'<w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="{align}"/>'
+                   f'<w:rPr>{props}</w:rPr>')
+            for intro, title in (('basic',''), ('blank','１　'), ('half','第2章')):
+                for edge in (0,2,4,8):
+                    borders = ''.join(f'<w:{part} w:val="single" w:sz="{edge}"/>' for part in
+                                      ('top','bottom','left','right','insideH','insideV')) if edge else ''
+                    body = ''
+                    for i in range(10):
+                        width = 6679-17*i
+                        def cell(content,w):
+                            return (f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/></w:tcPr>'
+                                    + para(run(content,props),ppr) + '</w:tc>')
+                        label = cell('森',1455)
+                        text = cell(title + '春夏秋冬'*21, width)
+                        body += ('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblInd w:w="101" w:type="dxa"/>'
+                                 f'<w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type="fixed"/>'
+                                 '<w:tblCellMar><w:left w:w="102" w:type="dxa"/><w:right w:w="102" w:type="dxa"/>'
+                                 f'</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1455"/><w:gridCol w:w="{width}"/>'
+                                 f'</w:tblGrid><w:tr>{label}{text}</w:tr></w:tbl>' + para(run('秋', props),ppr))
+                    yield f'{align}-s{size}-{intro}-b{edge}', package(body, page, settings=opts)
+
+
+def print_tracking_edge_cases():
+    page = section('<w:docGrid w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="965" w:right="1627" w:bottom="1440" w:left="806" '
+                           'w:header="640" w:footer="992" w:gutter="0"/>')
+    face = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+            '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    for balance in (0,1):
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                    '<w:compat>' + ('<w:balanceSingleByteDoubleByteWidth/>' if balance else '') +
+                    '<w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+        for length in (5, 6, 15, 40):
+            for marker, lead, gap in [('plain', '', 0), ('half', ' ', 2), ('full', '　', 2)]:
+                body = ''
+                for tracking in range(-18, 19):
+                    total = length * (200 + tracking*(1+balance))
+                    if lead:
+                        total += (100 if lead == ' ' else 200) + gap*(1+balance)
+                    tail = ('春夏秋冬'*10)[:length]
+                    first = run(lead, face+f'<w:spacing w:val="{gap}"/>') if lead else ''
+                    last = run(tail, face+f'<w:spacing w:val="{tracking}"/>')
+                    ppr = (f'<w:ind w:right="{9474-total}"/><w:jc w:val="left"/>'
+                           '<w:adjustRightInd w:val="0"/><w:spacing w:line="260" w:lineRule="exact" w:after="0"/>'
+                           f'<w:rPr>{face}</w:rPr>')
+                    body += para(first + last,ppr)
+                yield f'b{balance}-{marker}-n{length}', package(body,page,settings=settings)
+
+
+def print_line_end_cases():
+    page = section('<w:docGrid w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="965" w:right="1627" w:bottom="1440" w:left="806" '
+                           'w:header="640" w:footer="992" w:gutter="0"/>')
+    for track, size in [(10,20), (-7,20), (0,21), (0,20), (0,22), (0,24)]:
+        for balanced in (0,1):
+            opts = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                    '<w:compat>' + ('<w:balanceSingleByteDoubleByteWidth/>' if balanced else '') +
+                    '<w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+            fmt = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                   f'<w:sz w:val="{size}"/><w:spacing w:val="{track}"/>'
+                   '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            pitch = size*10 + (balanced + 1)*track
+            for align in ('left','both'):
+                body = ''
+                for length in range(31, min(47, 9460//pitch+1)):
+                    for extra in (0,1,2,3,5,8):
+                        tail = ('春夏秋冬'*12)[:length]
+                        ppr = (f'<w:ind w:right="{9474-pitch*length-extra}"/><w:jc w:val="{align}"/>'
+                               '<w:adjustRightInd w:val="0"/><w:spacing w:line="260" w:lineRule="exact" w:after="0"/>'
+                               f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(run(tail,fmt),ppr)
+                yield f'b{balanced}-{align}-t{track}-s{size}', package(body,page,settings=opts)
+
+
+def print_cell_tracking_cases():
+    opts = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+            '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+            '<w:compatSetting w:name="compatibilityMode" '
+            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    face = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+            '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    mark = face.replace('val="20"', 'val="21"')
+    for grid in (0, 12288):
+        page = section(f'<w:docGrid w:type="linesAndChars" w:linePitch="299" w:charSpace="{grid}"/>',
+                       size='<w:pgSz w:w="11907" w:h="29900"/>',
+                       margins='<w:pgMar w:top="1418" w:right="1134" w:bottom="851" w:left="1474" '
+                               'w:header="720" w:footer="720" w:gutter="0"/>')
+        for align in ('left','both'):
+            for spacing in (-13,-5,0,3):
+                fmt = face + f'<w:spacing w:val="{spacing}"/>'
+                for kind, bodytext in (('point','６．３４'),('comma','春、夏冬'),('open','春「夏冬')):
+                    gap = grid // 4096 * 20
+                    total = 100 + gap//2 + 4 + 5*(200 + gap + spacing*2)
+                    body = ''
+                    for d in (0, 1, 2, 3, 5, 8, 10, 12, 13, 14, 16, 20, 24, 28, 30, 36, 42, 48, 52, 56, 58, 59, 60, 61, 62, 64, 67, 71, 80, 90, 100, 110):
+                        col = total + 26 - d
+                        cell = run(' ',face+'<w:spacing w:val="2"/>') + run('　'+bodytext,fmt)
+                        ppr = (f'<w:spacing w:line="344" w:lineRule="exact" w:after="0"/><w:jc w:val="{align}"/>'
+                               f'<w:rPr>{mark}</w:rPr>')
+                        borders = ''.join(f'<w:{part} w:val="single" w:sz="2"/>' for part in
+                                          ('top','bottom','left','right','insideH','insideV'))
+                        body += ('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:jc w:val="center"/>'
+                                 f'<w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type="fixed"/>'
+                                 '<w:tblCellMar><w:left w:w="13" w:type="dxa"/><w:right w:w="13" w:type="dxa"/>'
+                                 f'</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="{col}"/></w:tblGrid>'
+                                 f'<w:tr><w:trPr><w:jc w:val="center"/></w:trPr>'
+                                 f'<w:tc><w:tcPr><w:tcW w:w="{col}" w:type="dxa"/></w:tcPr>'
+                                 + para(cell,ppr)+'</w:tc></w:tr></w:tbl>' + para(run('空',face),ppr))
+                    yield f'{align}-g{grid}-s{spacing}-{kind}', package(body,page,settings=opts)
+
+
+def print_mixed_spaces_cases():
+    page = section('<w:docGrid w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="965" w:right="1627" w:bottom="1440" w:left="806" '
+                           'w:header="640" w:footer="992" w:gutter="0"/>')
+    for mode in (14, 15):
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                    '<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for family, font in (('cal', 'Calibri'), ('tnr', 'Times New Roman'), ('ar', 'Arial')):
+            fmt = (f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="ＭＳ ゴシック"/>'
+                   '<w:kern w:val="2"/><w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for key, word in (('lat', 'New River'), ('sym', '「New River」'), ('mid', '春 夏'), ('edge', '天 Day')):
+                for on in (0, 1):
+                    body = ''
+                    for i in range(36):
+                        indent = (630, 628, 510)[i%3]
+                        gap = (i//3)*17
+                        count = 7 + (i//3)%3
+                        text = '春夏秋冬'*2 + word + ('森川山海'*count)[:27] + '秋冬春夏'*4
+                        props = (f'<w:ind w:left="{indent}" w:right="{gap}"/><w:jc w:val="both"/>'
+                                 f'<w:autoSpaceDE w:val="{on}"/><w:autoSpaceDN w:val="{on}"/>'
+                                 '<w:adjustRightInd w:val="0"/><w:snapToGrid w:val="0"/>'
+                                 '<w:spacing w:line="288" w:lineRule="auto" w:after="0"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(run(text, fmt), props)
+                    yield f'{family}-m{mode}-{key}-a{on}', package(body, page, settings=settings)
+
+
+def balanced_tracking_cases():
+    for key, face in (('ms', 'ＭＳ 明朝'), ('go', 'ＭＳ ゴシック')):
+        for grid in (-4251, -2850, -1591, -923, -792, -652, 0, 652, 923, 1620, 3523, 11900, 12288, 12500):
+            for bold in (False, True):
+                body = ''
+                for size in (18, 20, 21, 22, 23, 24, 28):
+                    for track in (-13, -10, -5, 0, 3, 10):
+                        props = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                                 + ('<w:b/>' if bold else '')
+                                 + f'<w:spacing w:val="{track}"/><w:sz w:val="{size}"/>'
+                                   '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                        fmt = ('<w:autoSpaceDN w:val="0"/><w:autoSpaceDE w:val="0"/>'
+                               '<w:spacing w:line="360" w:lineRule="exact"/>'
+                               f'<w:jc w:val="left"/><w:rPr>{props}</w:rPr>')
+                        body += para(run('春' * 13 + '1234567890' + '秋' * 8 + '12' + '夏' * 3, props), fmt)
+                final = _cell_grid_section(grid, 17640, 22680)
+                yield f'{key}-b{int(bold)}-g{grid}', package(body, final, settings=_FIXED_CELL_SETTINGS)
+
+
+def print_boundary_step_cases():
+    page = section(size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="1200" w:right="1111" w:bottom="1200" w:left="1125" '
+                           'w:header="620" w:footer="680" w:gutter="0"/>')
+    style = ('<w:rFonts w:ascii="Cambria" w:hAnsi="Cambria" w:eastAsia="Cambria"/>'
+             '<w:sz w:val="20"/>')
+    ppr = ('<w:spacing w:line="285" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+           '<w:wordWrap/><w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+    for offset in (5,39,83,121,177,222,255,260,271,328,377,444,525,594):
+        for mode in ('color','island'):
+            body = ''
+            for length in (1032,1032,1032,1032):
+                text = ('LateWinterTapestryFirstDayAutumn'*40)[:length]
+                cuts = [0, offset, length] if mode == 'color' else [0,offset,offset+20,length]
+                parts = []
+                for a,b in zip(cuts,cuts[1:]):
+                    other = '<w:color w:val="112266"/>' if (a==0 if mode=='color' else a==offset) else ''
+                    parts.append(run(text[a:b], style+other))
+                body += para(''.join(parts),ppr)
+            yield f'{mode}-x{offset}', package(body,page)
+
+
+def printer_tie_cases():
+    for size in (23, 46, 50, 69, 73):
+        for off in (-32, 0):
+            for mode in ('mixed', 'wide', 'all'):
+                body = ''
+                for gap in range(off, off + 32):
+                    props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                             f'<w:sz w:val="{size}"/><w:spacing w:val="{gap}"/>'
+                              '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                    fmt = ('<w:autoSpaceDN w:val="0"/><w:autoSpaceDE w:val="0"/>'
+                           '<w:spacing w:line="760" w:lineRule="exact"/><w:jc w:val="left"/>')
+                    text = {'mixed':'春夏秋冬' + '1234567890' + '夏'*6, 'wide':'春'*22, 'all':'1234567890'*3}[mode]
+                    body += para(run(text, props), fmt)
+                final = section(size='<w:pgSz w:w="21240" w:h="28980"/>')
+                yield f'{mode}-s{size}-o{off}', package(body, final)
+
+
+def print_char_indent_cases():
+    for size in (18, 19, 20, 21, 22, 23, 24, 28):
+        props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                 f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        for kind in ('left', 'hang', 'first', 'sum'):
+            for start in (0, 40, 160, 280):
+                rows = []
+                for count in range(start, start + 40):
+                    spec = {
+                        'left': f'w:leftChars="{count}"',
+                        'hang': f'w:leftChars="{count}" w:hangingChars="85"',
+                        'first': f'w:firstLineChars="{count}"',
+                        'sum': f'w:leftChars="{count}" w:hangingChars="{300 - count}"',
+                    }[kind]
+                    ppr = (f'<w:spacing w:line="310" w:lineRule="exact"/><w:ind {spec}/>'
+                           f'<w:jc w:val="left"/><w:rPr>{props}</w:rPr>')
+                    rows.append(para(run('春夏秋冬', props) + '<w:r><w:br/></w:r>' + run('印刷位置', props), ppr))
+                end = section(size='<w:pgSz w:w="12240" w:h="28560"/>')
+                parts = package(''.join(rows), end, settings=_FIXED_CELL_SETTINGS)
+                parts['word/styles.xml'] = parts['word/styles.xml'].replace(
+                    '<w:name w:val="Normal"/>',
+                    f'<w:name w:val="Normal"/><w:rPr><w:sz w:val="{size}"/></w:rPr>')
+                yield f'{kind}-h{size}-i{start}', parts
+
+
+def gap_float_cases():
+    for start in range(10, 130, 10):
+        body = ''
+        for size in range(start, start + 10):
+            props = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                     f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            fmt = '<w:spacing w:line="600" w:lineRule="exact"/><w:jc w:val="left"/>'
+            for text in ('春夏', '12', '春夏秋冬', '月月'):
+                body += para(run(text, props), fmt)
+        final = section(size='<w:pgSz w:w="12240" w:h="28980"/>')
+        yield f's{start}', package(body, final)
+
+
+def print_wrapped_record_cases():
+    page = section(size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="1200" w:right="1111" w:bottom="1200" w:left="1125" '
+                           'w:header="620" w:footer="680" w:gutter="0"/>')
+    for key, face, pattern in (('cal','Calibri','LateSpringSummerAutumnWinterLeaves'),
+                               ('cam','Cambria','NightAndEveningFirstDaySunrise'),
+                               ('min','ＭＳ 明朝','春夏秋冬花鳥風月山川日月')):
+        for kern in (0, 1):
+            style = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                     '<w:sz w:val="21"/>' + ('<w:kern w:val="2"/>' if kern else ''))
+            ppr = ('<w:spacing w:line="285" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+                   '<w:wordWrap/><w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+            for mode in ('one', 'multi', 'short', 'color'):
+                body = ''
+                for length in (579, 541, 655, 793, 603):
+                    text = (pattern * 80)[:length]
+                    cuts = [0, length]
+                    if mode == 'multi':
+                        cuts = [0, 43, 299, 555, length] if length > 555 else [0, 43, 299, length]
+                    if mode == 'short':
+                        cuts = list(range(0, length, 13)) + [length]
+                    if mode == 'color':
+                        cuts = [0, 31, length]
+                    parts = []
+                    for a, b in zip(cuts, cuts[1:]):
+                        other = '<w:color w:val="004488"/>' if mode == 'color' and not a else ''
+                        parts.append(run(text[a:b], style + other))
+                    body += para(''.join(parts),ppr)
+                yield f'{key}-k{kern}-{mode}', package(body,page)
+
+
+def printer_font_rounding_cases():
+    import string
+    for label,fam in [('arial','Arial'), ('times','Times New Roman'), ('cal','Calibri'),
+                      ('cam','Cambria'), ('century','Century'), ('verdana','Verdana')]:
+        for bold in (False,True):
+            for size in (18, 23, 24, 25):
+                props = (f'<w:rFonts w:ascii="{fam}" w:hAnsi="{fam}"/>'
+                         + ('<w:b/>' if bold else '')
+                         + f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                opts = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                        'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                body = ''
+                alphabet = string.ascii_letters + '0123456789+-'
+                samples = ['Line 001', 'More text 0123', 'Second line', 'Quarterly report', 'ABC sample']
+                samples += [''.join(alphabet[(i + j*7 + i*j*2) % len(alphabet)] for j in range(44))
+                            for i in range(32)]
+                for text in samples:
+                    body += para(run(text,props),'<w:spacing w:line="300" w:lineRule="exact"/>')
+                yield f'{label}-s{size}-b{int(bold)}',package(body,settings=opts)
+
+
+def print_synthetic_century_cases():
+    for size in (12, 16, 18, 20, 21, 22, 23, 24, 25, 28, 32, 36, 48, 64):
+        for italic in (0,1):
+            for bold in (0,1):
+                style = ('<w:rFonts w:ascii="Century" w:hAnsi="Century"/>'
+                         + ('<w:b/>' if bold else '') + ('<w:i/>' if italic else '')
+                         + f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                ppr = ('<w:spacing w:line="760" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+                       '<w:wordWrap/><w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+                body = ''
+                for text in ('ABC Junior 9', 'Winter Afternoon', '35 51 5718', 'Daily payment', 'Three calls',
+                             'abcd efg hij klmn', 'op qr st uv wx yz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                             '012345678901234567890', 'A      qui    720', 'November 21, 2025', 'Test Stage On'):
+                    body += para(run(text,style),ppr)
+                page = section(size='<w:pgSz w:w="28800" w:h="21890"/>')
+                yield f's{size}-b{bold}-i{italic}',package(body,page)
+
+
+def print_script_record_cases():
+    page = section(size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="1200" w:right="1111" w:bottom="1200" w:left="1125" '
+                           'w:header="620" w:footer="680" w:gutter="0"/>')
+    for face, size in (("ＭＳ 明朝", 21), ("ＭＳ ゴシック", 24)):
+        for alternative in (0,1):
+            latin = "Calibri" if alternative else face
+            style = (f'<w:rFonts w:ascii="{latin}" w:hAnsi="{latin}" w:eastAsia="{face}"/>'
+                     f'<w:sz w:val="{size}"/>')
+            ppr = ('<w:spacing w:line="285" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+                   '<w:wordWrap/><w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+            for offset in (15, 150, 270, 455):
+                body = ''
+                jp = '春夏秋冬松竹梅月火水木金土日'
+                en = 'LateWinterTapestryFirstDayAutumn'
+                for pattern, insert in ((jp,'abcd'),(jp,'1234'),(jp,'    '),(jp,'　　'),
+                                        (jp,'+-.,'),(jp,'１２３４'),(en,'春夏秋冬')):
+                    text = (pattern*50)[:offset] + insert + (pattern*50)[:680-offset-len(insert)]
+                    body += para(run(text,style),ppr)
+                yield f's{size}-a{alternative}-r{offset}', package(body,page)
+
+
+def print_word_break_cases():
+    page = section(size='<w:pgSz w:w="8500" w:h="30800"/>',
+                   margins='<w:pgMar w:top="1200" w:right="1230" w:bottom="1200" w:left="1350" '
+                           'w:header="620" w:footer="680" w:gutter="0"/>')
+    for key, face in (('min','ＭＳ 明朝'),('cal','Calibri')):
+        style = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="ＭＳ 明朝"/>'
+                 '<w:sz w:val="21"/>')
+        for fe in (0,1):
+            for mode in (14,15):
+                opts = ('<w:compat>' + ('<w:useFELayout/>' if fe else '')
+                         + '<w:compatSetting w:name="compatibilityMode" '
+                         f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                for wrap in ('default','no','yes'):
+                    ppr = ('<w:spacing w:line="285" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+                           + {'default':'','yes':'<w:wordWrap/>','no':'<w:wordWrap w:val="0"/>'}[wrap]
+                           + '<w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+                    body = ''
+                    e = 'LateSpringSummerAutumnWinterLeaves'
+                    w = 'Morning Evening Afternoon Night '
+                    for pattern in (e, e+' ', w, e+'-', e+'冬', w+'夏', '1234 ', '1234567890123春夏'):
+                        body += para(run((pattern*120)[:531],style),ppr)
+                    yield f'{key}-fe{fe}-m{mode}-{wrap}', package(body,page,settings=opts)
+
+
+def print_mixed_word_wrap_cases():
+    page = section(size='<w:pgSz w:w="11200" w:h="27600"/>',
+                   margins='<w:pgMar w:top="1200" w:right="1100" w:bottom="1200" w:left="1100" '
+                           'w:header="620" w:footer="680" w:gutter="0"/>')
+    for key,face in (('min','ＭＳ 明朝'),('cal','Calibri')):
+        style = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="ＭＳ 明朝"/>'
+                 '<w:sz w:val="20"/>')
+        for mode in (14,15):
+            opts = ('<w:compat><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            for wrap in ('default','no','yes'):
+                ppr = ('<w:spacing w:line="272" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+                       + {'default':'','yes':'<w:wordWrap/>','no':'<w:wordWrap w:val="0"/>'}[wrap]
+                       + '<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+                       '<w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+                body = ''
+                for text in ('春ABCDEF','春Summer','春123456','春AB CD','Spring Summer','春SpringSummer'):
+                    for width in (544,622,714,828,1041):
+                        prop = ppr + f'<w:ind w:right="{9000-width}"/>'
+                        body += para(run(text,style),prop)
+                yield f'{key}-m{mode}-{wrap}', package(body,page,settings=opts)
+
+
+def print_proportional_japanese_cases():
+    page = section(size='<w:pgSz w:w="11906" w:h="24740"/>',
+                   margins='<w:pgMar w:top="930" w:right="1134" w:bottom="851" w:left="1134" '
+                           'w:header="654" w:footer="720" w:gutter="0"/>')
+    for key,face in (('pg','ＭＳ Ｐゴシック'),('pm','ＭＳ Ｐ明朝'),('mui','Meiryo UI'),
+                     ('meiryo','メイリオ'),('min','ＭＳ 明朝'),('yumin','游明朝')):
+        for bal in (0,1):
+            for mode in (14,15):
+                for method in ('compressPunctuation','doNotCompress'):
+                    opts = (f'<w:characterSpacingControl w:val="{method}"/><w:compat>'
+                            + ('<w:balanceSingleByteDoubleByteWidth/>' if bal else '')
+                            + '<w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                            f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                    body = ''
+                    for size in (21,20,22,24):
+                        fmt = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+                               f'w:eastAsia="{face}" w:hint="eastAsia"/><w:sz w:val="{size}"/>'
+                               '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                        for pattern in ('春夏秋冬花鳥風月','あいうえおやゆよさしすせそ',
+                                        'アイウエオヤユヨサシスセソ','春の花と夏の海を巡る',
+                                        '（春夏秋冬花鳥風月を巡る旅）','「春」、夏。北西部（初秋）'):
+                            text = (pattern*4)[:29]
+                            ppr = ('<w:jc w:val="left"/><w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+                                   '<w:spacing w:line="348" w:lineRule="exact" w:after="0"/>'
+                                   + f'<w:rPr>{fmt}</w:rPr>')
+                            body += para(run(text,fmt),ppr)
+                    yield f'{key}-m{mode}-b{bal}-{method[:3].lower()}',package(body,page,settings=opts)
+
+
+def print_nested_merge_cases():
+    opts = ('<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+            '<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    fmt = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+           '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+
+    def line(text):
+        return para(run(text,fmt) if text else '',
+                    '<w:spacing w:before="0" w:after="0" w:line="260" w:lineRule="exact"/>'
+                    f'<w:jc w:val="left"/><w:rPr>{fmt}</w:rPr>')
+
+    def box(content, width, extra=''):
+        return ('<w:tc><w:tcPr>' + f'<w:tcW w:w="{width}" w:type="dxa"/>' + extra
+                + '</w:tcPr>' + content + '</w:tc>')
+
+    def table(widths, rows, borders=''):
+        return ('<w:tbl><w:tblPr>' + f'<w:tblW w:w="{sum(widths)}" w:type="dxa"/>' + borders
+                + '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="100" w:type="dxa"/>'
+                  '<w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>'
+                + ''.join(f'<w:gridCol w:w="{w}"/>' for w in widths)
+                + '</w:tblGrid>' + ''.join('<w:tr>' + row + '</w:tr>' for row in rows) + '</w:tbl>')
+
+    for border in (0, 4):
+        rules = '' if not border else ('<w:tblBorders>' + ''.join(
+            f'<w:{side} w:val="single" w:sz="{border}" w:color="auto"/>'
+            for side in ('top','left','bottom','right','insideH','insideV')) + '</w:tblBorders>')
+        for align in ('top','center','bottom'):
+            for count in (1,2,4):
+                rows = []
+                for span in (2,6):
+                    for i in range(span):
+                        merge = '<w:vMerge/>' if i else '<w:vMerge w:val="restart"/>'
+                        content = line('') if i else ''.join(line(x) for x in '春夏秋冬'[:count])
+                        rows.append(box(content, 3000, merge + f'<w:vAlign w:val="{align}"/>')
+                                    + box(line('花鳥風月雪星'[i]), 3400))
+                inner = table((3000,3400), rows, rules)
+                for level in ('body', 'nested'):
+                    frame = (inner if level == 'body' else
+                             table((7200,), [box(line('空') + inner + line('光'),7200)]))
+                    yield f'{level}-b{border}-{align}-l{count}', package(
+                        line('前') + frame + line('後'), section(), settings=opts)
+
+
+def print_page_record_cases():
+    for key, face, pattern in (('cal','Calibri','LateSpringSummerAutumnWinterLeaves'),
+                               ('cam','Cambria','NightAndEveningFirstDaySunrise'),
+                               ('min','ＭＳ 明朝','春夏秋冬花鳥風月山川日月')):
+        style = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                 '<w:sz w:val="21"/><w:kern w:val="0"/>')
+        ppr = ('<w:spacing w:line="285" w:lineRule="exact" w:after="0"/><w:jc w:val="left"/>'
+               '<w:wordWrap/><w:widowControl w:val="0"/>' + f'<w:rPr>{style}</w:rPr>')
+        for mode in (14, 15):
+            opts = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            for capacity in (5, 8, 11, 17, 12, 15, 21, 24):
+                length = 1237 if capacity in (5, 8, 11, 17) else (1261 if key == 'min' else 2113)
+                page = section(size=f'<w:pgSz w:w="11907" w:h="{2400+capacity*285+56}"/>',
+                               margins='<w:pgMar w:top="1200" w:right="1111" w:bottom="1200" w:left="1125" '
+                                       'w:header="620" w:footer="680" w:gutter="0"/>')
+                body = para(run((pattern * 180)[:length],style),ppr) + para(run('End',style),ppr)
+                yield f'{key}-h{capacity}-m{mode}', package(body,page,settings=opts)
+
+
+def print_half_cell_stop_cases():
+    page = section('<w:docGrid w:linePitch="286"/>',
+                   size='<w:pgSz w:w="11906" w:h="30838"/>',
+                   margins='<w:pgMar w:top="851" w:right="1134" w:bottom="851" w:left="1134" '
+                           'w:header="851" w:footer="992" w:gutter="0"/>')
+    opts = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+            '<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+            '<w:compatSetting w:name="compatibilityMode" '
+            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for face, ascii_face in (('ms', 'ＭＳ 明朝'), ('tnr', 'Times New Roman')):
+        for tracking in (0, 3, -3):
+            fmt = (f'<w:rFonts w:ascii="{ascii_face}" w:hAnsi="{ascii_face}" '
+                   'w:eastAsia="ＭＳ 明朝" w:hint="eastAsia"/>'
+                   f'<w:spacing w:val="{tracking}"/><w:sz w:val="21"/>'
+                   '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for stop, mark in (('comma', '、'), ('period', '。')):
+                body = ''
+                for num in ('1', '123', '12', '３', '12345'):
+                    for delta in (0, 10, 21, 49, 77, 101, 105, 110, 138, 171, 207):
+                        width = 210 + tracking * 2
+                        count = 43 - ((len(num) + 1) // 2 if num.isascii() else 1)
+                        half = 1 if num.isascii() and len(num) % 2 else 0
+                        label = '２　春夏' + num + ('春夏秋冬花鳥風月' * 8)[:count - 5] + mark
+                        delta += 9638 - 539 - width * 43 + half * width // 2
+                        ppr = ('<w:ind w:left="718" w:hanging="179" '
+                               f'w:right="{delta}"/><w:jc w:val="both"/>'
+                               '<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+                               '<w:spacing w:line="292" w:lineRule="exact" w:after="0"/>'
+                               f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(run(label, fmt), ppr)
+                yield f'{face}-t{tracking}-{stop}', package(body, page, settings=opts)
+
+
+def _nested_width_case(shape, fixed, grid, cell, pref, offsets=None, left_indent=0):
+    fmt = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/>'
+           '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+
+    def line(text):
+        return para(run(text, fmt) if text else '',
+                    '<w:spacing w:before="0" w:after="0" w:line="260" w:lineRule="exact"/>'
+                    '<w:jc w:val="left"/>' + f'<w:rPr>{fmt}</w:rPr>')
+
+    def box(content, width):
+        return ('<w:tc><w:tcPr>' + f'<w:tcW w:w="{width}" w:type="dxa"/>'
+                + '</w:tcPr>' + content + '</w:tc>')
+
+    def table(widths, row, total, indent, margin, fixed):
+        return ('<w:tbl><w:tblPr>' + f'<w:tblW w:w="{total}" w:type="dxa"/>'
+                + f'<w:tblInd w:w="{indent}" w:type="dxa"/>'
+                + ('<w:tblLayout w:type="fixed"/>' if fixed else '')
+                + '<w:tblCellMar>' + f'<w:left w:w="{margin}" w:type="dxa"/>'
+                + '<w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>'
+                + ''.join(f'<w:gridCol w:w="{w}"/>' for w in widths)
+                + '</w:tblGrid><w:tr>' + row + '</w:tr></w:tbl>')
+
+    body = ''
+    geometry = ([(True, 45, 64)] * len(offsets) if offsets else
+                [(False, 0, 0), (True, 0, 0), (True, 45, 64), (True, 90, 120)])
+    for i, (nested, pad, indent) in enumerate(geometry, 1):
+        size = grid * 635
+        drawing = (_inline_group(i, size, 406400, fmt) if shape == 'group' else
+                   _inline_shape(i, size, 406400, 0, 0, fmt) if shape == 'inline' else '')
+        left = para(drawing, f'<w:rPr>{fmt}</w:rPr>')
+        right = line('春夏秋冬')
+        if offsets:
+            right = para('', f'<w:ind w:left="{left_indent}" w:right="{offsets[i - 1]}"/><w:rPr>{fmt}</w:rPr>')
+        if nested:
+            tail = 4335 if offsets else 4100
+            inside = table((3600, tail), box(line('花鳥風月'), 3600)
+                           + box(line('山川草木'), tail), 3600 + tail, indent, pad, False)
+            right += inside
+        right += line('後')
+        body += table((grid, 8800), box(left, cell) + box(right, 8000),
+                      pref, 0, 0, fixed) + line('次')
+    return package(body, settings=_INLINE_SHAPE_SETTINGS)
+
+
+def print_nested_width_cases():
+    widths = (('equal', 48, 48, 8048), ('wide', 48, 114, 8114),
+              ('auto', 48, 114, 0), ('large', 164, 260, 8260),
+              ('shrink', 48, 114, 7800), ('grow', 48, 114, 8514))
+    for shape in ('none', 'inline', 'group'):
+        for fixed in (0, 1):
+            for key, grid, cell, pref in widths:
+                yield f'{shape}-f{fixed}-{key}', _nested_width_case(shape, fixed, grid, cell, pref)
+
+
+def print_parent_autofit_cases():
+    widths = (('base', 48, 114, 8114), ('minus', 48, 114, 8113),
+              ('add', 48, 114, 8115), ('less', 48, 114, 8060),
+              ('wide', 48, 200, 8200), ('gap', 48, 140, 8250),
+              ('large', 154, 200, 8200), ('broad', 154, 200, 8199))
+    offsets = (800, 7800, 8700, 8750, 8799, 8800, 8801, 8900)
+    for shape in ('none', 'group'):
+        for key, grid, cell, pref in widths:
+            yield f'{shape}-f0-{key}', _nested_width_case(shape, 0, grid, cell, pref, offsets, -800)
+
+
+def print_nested_indent_cases():
+    offsets = (0, 7600, 7780, 7850, 7920, 7970, 7990, 8000, 8025, 8050, 8090, 8225)
+    for shape in ('none', 'group'):
+        for key, cell, pref in (('base', 114, 8114), ('wide', 200, 8200)):
+            for left in (-800, 0, 150):
+                yield f'{shape}-l{left}-{key}', _nested_width_case(shape, 0, 48, cell, pref, offsets, left)
+
+
+def _floating_anchor_cases(columns):
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for x in ('default', 'page', 'text', 'margin'):
+            for y in (('text', 'margin') if columns else ('default', 'page', 'text', 'margin')):
+                anchors = (('' if x == 'default' else f' w:horzAnchor="{x}"')
+                           + ('' if y == 'default' else f' w:vertAnchor="{y}"'))
+                for offset in (10, 700 if columns else 3100):
+                    table = ('<w:tbl><w:tblPr>' + f'<w:tblpPr{anchors} w:tblpX="{offset}" w:tblpY="2280"/>'
+                             '<w:tblOverlap w:val="never"/><w:tblW w:w="3120" w:type="dxa"/>'
+                             '<w:tblLayout w:type="fixed"/></w:tblPr>'
+                             '<w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                             '<w:tr><w:trPr><w:trHeight w:val="720"/></w:trPr>'
+                             '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                             + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                    body = lines(2, 'Above', line) + table + lines(2, 'Below', line)
+                    if columns:
+                        body = para('<w:r><w:br w:type="column"/></w:r>', line) + body
+                        parts = package(body, section('<w:cols w:num="2" w:space="600"/>'), settings=settings)
+                    else:
+                        parts = package(body, settings=settings)
+                    yield f'm{mode}-{x}-{y}-{offset}', parts
+
+
+def floating_default_anchor_cases():
+    yield from _floating_anchor_cases(False)
+
+
+def floating_column_anchor_cases():
+    yield from _floating_anchor_cases(True)
+
+
+def floating_outer_edge_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for y, base in (('page', 14400), ('margin', 12960), ('text', 12240)):
+            for rule in ('exact', 'atLeast'):
+                for gap in (400, 360, 358, 110, 0, -400, -1600):
+                    offset = base - gap
+                    table = ('<w:tbl><w:tblPr>'
+                             f'<w:tblpPr w:vertAnchor="{y}" w:horzAnchor="margin" w:tblpX="3840" w:tblpY="{offset}"/>'
+                             '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                             '<w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                             f'<w:tr><w:trPr><w:trHeight w:val="360" w:hRule="{rule}"/></w:trPr>'
+                             '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                             + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                    body = lines(2, 'Above', line) + table + lines(2, 'Below', line)
+                    yield f'm{mode}-{y}-{rule.lower()}-{gap}', package(body, settings=settings)
+
+
+def floating_sentinel_cases():
+    line = '<w:spacing w:line="300" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for x in ('default', 'page', 'margin'):
+            for left in (1440,):
+                page = section('', margins=f'<w:pgMar w:left="{left}" w:top="1440" w:right="1440" w:bottom="1440"/>')
+                anchor = '' if x == 'default' else f' w:horzAnchor="{x}"'
+                for pad in (0, 10, 45):
+                    body = ''
+                    for i in range(16):
+                        offset = (-4, -8, -12, -16, -20, -24, -28, -32, -36, -40, 0,
+                                  'left', 'center', 'right', 'inside', 'outside')[i]
+                        xpos = f'w:tblpX="{offset}"' if isinstance(offset, int) else f'w:tblpXSpec="{offset}"'
+                        y = 1159 + i * 680
+                        table = ('<w:tbl><w:tblPr>' + f'<w:tblpPr{anchor} w:vertAnchor="page" '
+                                 f'{xpos} w:tblpY="{y}"/>'
+                                 '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                                 f'<w:tblCellMar><w:left w:w="{pad}" w:type="dxa"/></w:tblCellMar>'
+                                 '</w:tblPr><w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                                 '<w:tr><w:trPr><w:trHeight w:val="360"/></w:trPr>'
+                                 '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                                 + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                        body += table + para('', line)
+                    yield f'm{mode}-{x}-{left}-pad{pad}', package(body, page, settings=settings)
+
+
+def floating_origin_cases():
+    line = '<w:spacing w:line="300" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for x in ('page', 'margin'):
+            for left in (730, 731, 732, 733, 734):
+                page = section('', margins=f'<w:pgMar w:left="{left}" w:top="1440" w:right="1440" w:bottom="1440"/>')
+                anchor = '' if x == 'default' else f' w:horzAnchor="{x}"'
+                for pad in (0, 43, 104):
+                    body = ''
+                    for i in range(36):
+                        offset = 3090 + i
+                        y = 1040 + i * 366
+                        table = ('<w:tbl><w:tblPr>' + f'<w:tblpPr{anchor} w:vertAnchor="page" '
+                                 f'w:tblpX="{offset}" w:tblpY="{y}"/>'
+                                 '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                                 f'<w:tblCellMar><w:left w:w="{pad}" w:type="dxa"/></w:tblCellMar>'
+                                 '</w:tblPr><w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                                 '<w:tr><w:trPr><w:trHeight w:val="360"/></w:trPr>'
+                                 '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                                 + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                        body += table + para('', line)
+                    yield f'm{mode}-{x}-{left}-pad{pad}', package(body, page, settings=settings)
+
+
+def floating_offset_cases():
+    line = '<w:spacing w:line="300" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for x in ('default', 'page', 'text', 'margin'):
+            for left in (1440, 737):
+                page = section('', margins=f'<w:pgMar w:left="{left}" w:top="1440" w:right="1440" w:bottom="1440"/>')
+                anchor = '' if x == 'default' else f' w:horzAnchor="{x}"'
+                for pad in (0, 10, 45):
+                    body = ''
+                    for i in range(20):
+                        offset = 3090 + i
+                        y = 1159 + i * 680
+                        table = ('<w:tbl><w:tblPr>' + f'<w:tblpPr{anchor} w:vertAnchor="page" '
+                                 f'w:tblpX="{offset}" w:tblpY="{y}"/>'
+                                 '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                                 f'<w:tblCellMar><w:left w:w="{pad}" w:type="dxa"/></w:tblCellMar>'
+                                 '</w:tblPr><w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                                 '<w:tr><w:trPr><w:trHeight w:val="360"/></w:trPr>'
+                                 '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                                 + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                        body += table + para('Top', line)
+                    yield f'm{mode}-{x}-{left}-pad{pad}', package(body, page, settings=settings)
+
+
+def floating_signed_vertical_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for y in ('page', 'margin', 'text'):
+            for i, offset in enumerate((-2200, -650, -49, -24, -15, -6, -3, -1, 1, 2, 5, 6)):
+                ypos = f'w:tblpY="{offset}"'
+                table = ('<w:tbl><w:tblPr>'
+                         f'<w:tblpPr w:vertAnchor="{y}" w:horzAnchor="margin" w:tblpX="3840" {ypos}/>'
+                         '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                         '<w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                         '<w:tr><w:trPr><w:trHeight w:val="360" w:hRule="exact"/></w:trPr>'
+                         '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                         + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                body = lines(2, 'Above', line) + table + lines(2, 'Below', line)
+                yield f'm{mode}-{y}-i{i}', package(body, settings=settings)
+
+
+def floating_facing_margin_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for top, bottom in ((1440, 1440), (720, 2160), (2880, 720)):
+            page = section('', margins=f'<w:pgMar w:left="1440" w:top="{top}" w:right="1440" w:bottom="{bottom}"/>')
+            for height in (360, 720, 1200):
+                for offset in ('inside', 'outside'):
+                    table = ('<w:tbl><w:tblPr>'
+                             f'<w:tblpPr w:vertAnchor="margin" w:horzAnchor="margin" w:tblpX="3840" w:tblpYSpec="{offset}"/>'
+                             '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                             '<w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                             f'<w:tr><w:trPr><w:trHeight w:val="{height}" w:hRule="exact"/></w:trPr>'
+                             '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                             + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                    body = lines(2, 'Above', line) + table + lines(2, 'Below', line)
+                    body += para('Next', '<w:pageBreakBefore/>' + line) + body
+                    yield f'm{mode}-t{top}-h{height}-{offset}', package(body, page, settings=settings)
+
+
+def floating_signed_offset_cases():
+    line = '<w:spacing w:line="300" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for x in ('text', 'margin'):
+            for left in (1440, 737):
+                page = section('', margins=f'<w:pgMar w:left="{left}" w:top="1440" w:right="1440" w:bottom="1440"/>')
+                anchor = '' if x == 'default' else f' w:horzAnchor="{x}"'
+                for pad in (0, 45):
+                    body = ''
+                    for i in range(20):
+                        offset = (-25, -24, -23, -20, -18, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 10, 24)[i]
+                        y = 1159 + i * 680
+                        table = ('<w:tbl><w:tblPr>' + f'<w:tblpPr{anchor} w:vertAnchor="margin" '
+                                 f'w:tblpX="{offset}" w:tblpY="{y}"/>'
+                                 '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                                 f'<w:tblCellMar><w:left w:w="{pad}" w:type="dxa"/></w:tblCellMar>'
+                                 '</w:tblPr><w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                                 '<w:tr><w:trPr><w:trHeight w:val="360"/></w:trPr>'
+                                 '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                                 + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                        body += table + para('', line)
+                    yield f'm{mode}-{x}-{left}-pad{pad}', package(body, page, settings=settings)
+
+
+def _mixed_print_symbols(toggle):
+    page = section('<w:docGrid w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11907" w:h="30838"/>',
+                   margins='<w:pgMar w:top="965" w:right="1627" w:bottom="1440" w:left="805" '
+                           'w:header="640" w:footer="992" w:gutter="0"/>')
+    for mode in (14, 15):
+        features = ('<w:compatSetting w:name="enableOpenTypeFeatures" w:uri="http://schemas.microsoft.com/office/word" '
+                    f'w:val="{int(mode == 14)}"/>') if toggle else ''
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                    '<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/>'
+                    f'{features}</w:compat>')
+        for family, font in (('cal', 'Calibri'), ('tnr', 'Times New Roman')):
+            fmt = (f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="ＭＳ ゴシック"/>'
+                   '<w:kern w:val="2"/><w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for key, middle in (('black', '●●'), ('digits', '12'), ('single', '3'), ('blank', ' ●●')):
+                for terminal in (0, 1):
+                    body = ''
+                    for i in range(36):
+                        indent = (630, 626, 513)[i % 3]
+                        gap = 17 * (i // 3) - 85
+                        label = '春夏秋冬'*3 + middle
+                        if key in ('black', 'blank'):
+                            label += '夏秋冬春'*3 + '●●' + '春夏秋冬'*3 + '春夏秋'
+                        else:
+                            label += '春夏秋冬'*7
+                        text = label + '。' + ('' if terminal else '春夏秋冬'*3)
+                        props = (f'<w:ind w:left="{indent}" w:right="{gap}"/><w:jc w:val="both"/>'
+                                 '<w:adjustRightInd w:val="0"/><w:snapToGrid w:val="0"/>'
+                                 '<w:spacing w:line="280" w:lineRule="exact" w:after="0"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(run(text, fmt), props)
+                    yield f'{family}-m{mode}-{key}-end{terminal}', package(body, page, settings=settings)
+
+
+def print_mixed_symbol_cases():
+    yield from _mixed_print_symbols(False)
+
+
+def print_mixed_opentype_cases():
+    yield from _mixed_print_symbols(True)
+
+
+def _floating_vertical_values(dual):
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for y in ('page', 'margin', 'text'):
+            specs = ('inline', 'top', 'center', 'bottom', 'inside', 'outside')
+            values = specs if dual else (-4, -8, -12, -16, -20, 0, *specs)
+            for i, offset in enumerate(values):
+                ypos = f'w:tblpY="{offset}"' if isinstance(offset, int) else f'w:tblpYSpec="{offset}"'
+                if dual:
+                    ypos = 'w:tblpY="1440" ' + ypos
+                table = ('<w:tbl><w:tblPr>'
+                         f'<w:tblpPr w:vertAnchor="{y}" w:horzAnchor="margin" w:tblpX="3840" {ypos}/>'
+                         '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                         '<w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                         '<w:tr><w:trPr><w:trHeight w:val="360" w:hRule="exact"/></w:trPr>'
+                         '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                         + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                body = lines(2, 'Above', line) + table + lines(2, 'Below', line)
+                yield f'm{mode}-{y}-i{i}', package(body, settings=settings)
+
+
+def floating_vertical_values_cases():
+    yield from _floating_vertical_values(False)
+
+
+def floating_dual_vertical_cases():
+    yield from _floating_vertical_values(True)
+
+
+def floating_facing_edge_cases():
+    line = '<w:spacing w:line="360" w:lineRule="exact"/>'
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for top, bottom in ((1440, 1440), (720, 2160), (2880, 720)):
+            page = section('', margins=f'<w:pgMar w:left="1440" w:top="{top}" w:right="1440" w:bottom="{bottom}"/>')
+            for height in (360, 720, 1200):
+                for offset in ('inside', 'outside'):
+                    table = ('<w:tbl><w:tblPr>'
+                             f'<w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpX="3840" w:tblpYSpec="{offset}"/>'
+                             '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                             '<w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                             f'<w:tr><w:trPr><w:trHeight w:val="{height}" w:hRule="exact"/></w:trPr>'
+                             '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                             + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+                    body = lines(2, 'Above', line) + table + lines(2, 'Below', line)
+                    body += para('Next', '<w:pageBreakBefore/>' + line) + body
+                    yield f'm{mode}-t{top}-h{height}-{offset}', package(body, page, settings=settings)
+
+
+def _balanced_numeric_lines(continued):
+    page = section('<w:docGrid w:linePitch="354"/>',
+                   size='<w:pgSz w:w="11906" w:h="30420"/>',
+                   margins='<w:pgMar w:top="851" w:right="1701" w:bottom="851" w:left="1701" '
+                           'w:header="851" w:footer="992" w:gutter="0"/>')
+    for mode in (11, 14, 15):
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+                    '<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for key, font in (('hg', 'HG丸ｺﾞｼｯｸM-PRO'), ('ms', 'ＭＳ 明朝')):
+            fmt = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+                   f'w:eastAsia="{font}"/><w:sz w:val="20"/>'
+                   '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for marks in range(4):
+                for kind in ('one', 'two', 'none'):
+                    body = ''
+                    for index in range(41):
+                        inner = ('山、' * marks).ljust(8, '山')
+                        first = {'one': '春1夏　春夏2秋冬3花', 'two': '春12夏　春3夏秋冬花',
+                                 'none': '春1夏秋春夏2秋冬3花'}[kind]
+                        label = first + inner + '森川山海' * 6 + '。'
+                        right = index * 8 - 160
+                        props = ('<w:jc w:val="both"/><w:adjustRightInd w:val="0"/>'
+                                 '<w:autoSpaceDE/><w:autoSpaceDN/>'
+                                 f'<w:ind w:right="{right}"/><w:snapToGrid w:val="0"/>'
+                                 '<w:spacing w:line="260" w:lineRule="exact" w:after="0"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        if continued:
+                            label += '春夏秋冬' * 3
+                        body += para(run(label, fmt), props)
+                    prefix = 's' if continued else ''
+                    yield f'{prefix}{key}-m{mode}-p{marks}-{kind}', package(body, page, settings=settings)
+
+
+def print_balanced_numeric_stop_cases():
+    yield from _balanced_numeric_lines(False)
+
+
+def print_balanced_numeric_wrap_cases():
+    yield from _balanced_numeric_lines(True)
+
+
+def _floating_text_stack(settings, left, anchor, pad, count, step, delta, text):
+    line = '<w:spacing w:line="300" w:lineRule="exact"/>'
+    page = section('', margins=f'<w:pgMar w:left="{left}" w:top="1440" w:right="1440" w:bottom="1440"/>')
+    body = ''
+    for i in range(count):
+        offset = 3090 + i * step
+        y = 901 + i * delta
+        table = ('<w:tbl><w:tblPr>' + f'<w:tblpPr{anchor} w:vertAnchor="text" '
+                 f'w:tblpX="{offset}" w:tblpY="{y}"/>'
+                 '<w:tblW w:w="3120" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                 f'<w:tblCellMar><w:left w:w="{pad}" w:type="dxa"/></w:tblCellMar>'
+                 '</w:tblPr><w:tblGrid><w:gridCol w:w="3120"/></w:tblGrid>'
+                 '<w:tr><w:trPr><w:trHeight w:val="360"/></w:trPr>'
+                 '<w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/></w:tcPr>'
+                 + para('Cell', line) + '</w:tc></w:tr></w:tbl>')
+        body += table + para(text, '<w:spacing w:line="393" w:lineRule="exact"/>')
+    return package(body, page, settings=settings)
+
+
+def floating_stacked_text_cases():
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for step in (-100, -1, 0, 1, 100):
+            for left in (737, 1440):
+                for delta in (0, 50):
+                    yield f'm{mode}-x{step}-{left}-d{delta}', _floating_text_stack(
+                        settings, left, ' w:horzAnchor="margin"', 0, 12, step, delta, 'Body')
+
+
+def floating_text_distance_cases():
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for x in ('default', 'text', 'margin'):
+            anchor = '' if x == 'default' else f' w:horzAnchor="{x}"'
+            for pad in (0, 45):
+                yield f'm{mode}-{x}-737-pad{pad}', _floating_text_stack(
+                    settings, 737, anchor, pad, 22, 1, 50, '')
+
+
+def _negative_tab_cases(kinds):
+    for mode in (14, 15):
+        for pitch in (720, 840, 960):
+            settings = (f'<w:defaultTabStop w:val="{pitch}"/><w:compat>'
+                        '<w:compatSetting w:name="compatibilityMode" '
+                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            fmt = ('<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'
+                   '<w:sz w:val="20"/><w:lang w:val="en-US"/>')
+            tab = '<w:r><w:tab/></w:r>'
+            page = section('', size='<w:pgSz w:w="12300" w:h="29000"/>',
+                           margins='<w:pgMar w:top="720" w:right="510" w:bottom="720" w:left="2400"/>')
+            for key, prefix in (('empty', ''), ('letter', run('X', fmt)), ('break', run('Y', fmt) + '<w:r><w:br/></w:r>')):
+                for kind, count in kinds:
+                    hang = ' w:hanging="10"' if kind == 'hanging' else ''
+                    body = ''
+                    for left in (-2*pitch-1, -2*pitch, -2*pitch+1, -pitch-55, -pitch-6, -pitch-1,
+                                 -pitch, -pitch+1, -pitch+10, -260, -156, -127, -121, -120, -119,
+                                 -62, -16, -8, -6, -5, -4, -3, -2, -1, 0, 1, 30, 50):
+                        props = (f'<w:ind w:left="{left}"{hang}/><w:adjustRightInd w:val="0"/>'
+                                 '<w:spacing w:line="270" w:lineRule="exact" w:after="90"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(prefix + tab * count + run('Mark', fmt), props)
+                    yield f'm{mode}-p{pitch}-{key}-{kind}', package(body, page, settings=settings)
+
+
+def negative_indent_tab_cases():
+    yield from _negative_tab_cases((('plain', 1), ('hanging', 1)))
+
+
+def successive_negative_indent_tab_cases():
+    yield from _negative_tab_cases(((2, 2), (3, 3)))
+
+
+def print_center_tab_trailing_space_cases():
+    page = section('', size='<w:pgSz w:w="11906" w:h="29860"/>')
+    for mode in (14,15):
+        settings = ('<w:defaultTabStop w:val="840"/><w:compat>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for face, tag in (('Cambria','cam'), ('Arial','ar')):
+            fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}"/>'
+                   '<w:kern w:val="2"/><w:sz w:val="20"/><w:lang w:val="en-US"/>')
+            for stop in ('center','right'):
+                for n in (0,1,2,4,8,12):
+                    body = ''
+                    for i in range(25):
+                        mark = 6029 + i
+                        props = (f'<w:tabs><w:tab w:val="{stop}" w:pos="{mark}"/></w:tabs>'
+                                 '<w:spacing w:line="300" w:lineRule="exact" w:after="0"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        content = run('Text', fmt) + '<w:r><w:tab/></w:r>' + run('Midwinter notes for June' + ' '*n, fmt)
+                        body += para(content, props)
+                    yield f'{tag}-m{mode}-{stop}-s{n}', package(body, page, settings=settings)
+
+
+def print_number_label_spacing_cases():
+    page = section('', size='<w:pgSz w:w="11906" w:h="29660"/>',
+                   margins='<w:pgMar w:top="720" w:right="1707" w:bottom="720" w:left="1701"/>')
+    for mode in (14, 15):
+        opts = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for key, face in (('ce', 'Century'), ('ar', 'Arial'), ('tn', 'Times New Roman')):
+            for size in (20, 24):
+                fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="ＭＳ 明朝"/>'
+                       f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                for suff in ('tab', 'space', 'nothing'):
+                    nums = ('<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                            '<w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+                            f'<w:suff w:val="{suff}"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/>'
+                            '<w:pPr><w:ind w:left="960" w:hanging="960"/></w:pPr>'
+                            f'<w:rPr>{fmt}</w:rPr></w:lvl></w:abstractNum>'
+                            '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+                    num = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+                    body = ''.join(para(run('Test', fmt), num +
+                                        f'<w:ind w:left="960" w:hanging="960"/><w:rPr>{fmt}</w:rPr>')
+                                   for _ in range(25))
+                    yield f'm{mode}-{key}-s{size}-{suff}', package(body, page, numbering=nums, settings=opts)
+
+
+def print_leader_weight_cases():
+    page = section('', size='<w:pgSz w:w="11906" w:h="29600"/>',
+                   margins='<w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701"/>')
+    for mode in (14, 15):
+        opts = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for name,face in (('yu', '游明朝'), ('ms', 'ＭＳ 明朝'), ('ce', 'Century'), ('tn', 'Times New Roman')):
+            for bold in (0, 1):
+                for italic in (0, 1):
+                    body = ''
+                    for size in (14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 30, 32, 35, 36, 40):
+                        fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}"/>'
+                               f'<w:b w:val="{bold}"/><w:i w:val="{italic}"/>'
+                               f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                        props = ('<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8494"/></w:tabs>'
+                                 '<w:spacing w:line="510" w:lineRule="exact" w:after="35"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(run('AB', fmt) + f'<w:r><w:rPr>{fmt}</w:rPr><w:tab/></w:r>'
+                                     + run('1', fmt), props)
+                    yield f'm{mode}-{name}-b{bold}-i{italic}', package(body, page, settings=opts)
+
+
+def print_symbol_row_height_cases():
+    page = section('', size='<w:pgSz w:w="11906" w:h="26936"/>')
+    for label, face in (('symbol', 'Segoe UI Symbol'), ('ui', 'Segoe UI'), ('black', 'Arial Black')):
+        for mode in (14, 15):
+            settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            for scope in ('text', 'table'):
+                for line in (240, 259, 276):
+                    body = ''
+                    for size in (12, 16, 17, 18, 19, 20, 21, 22, 24, 26, 28, 36):
+                        def fmt(name):
+                            return (f'<w:rFonts w:ascii="{name}" w:hAnsi="{name}" w:eastAsia="{name}"/>'
+                                    f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                        ordinary = fmt('Arial')
+                        style = fmt(face)
+                        for word in ('•', 'Ab'):
+                            props = (f'<w:spacing w:after="0" w:line="{line}" w:lineRule="auto"/>'
+                                     f'<w:rPr>{ordinary}</w:rPr>')
+                            sample = para(run(word, style) + run(' ', ordinary), props)
+                            label_row = para(run('Row', ordinary), props)
+                            if scope == 'text':
+                                body += sample + label_row
+                            else:
+                                def cell(text):
+                                    return ('<w:tc><w:tcPr><w:tcW w:w="2520" w:type="dxa"/></w:tcPr>'
+                                            + text + '</w:tc>')
+                                body += ('<w:tbl><w:tblPr><w:tblW w:w="5040" w:type="dxa"/>'
+                                         '<w:tblLayout w:type="fixed"/></w:tblPr>'
+                                         '<w:tblGrid><w:gridCol w:w="2520"/><w:gridCol w:w="2520"/></w:tblGrid>'
+                                         '<w:tr>' + cell(sample) + cell(label_row) + '</w:tr></w:tbl>')
+                    yield f'{label}-m{mode}-{scope}-l{line}', package(body, page, settings=settings)
+
+
+def print_latin_device_kern_cases():
+    page = section('', size='<w:pgSz w:w="18000" w:h="24000"/>')
+    for face, label in (('Arial', 'ar'), ('Times New Roman', 'tn'), ('Calibri', 'cal'),
+                        ('Cambria', 'cam'), ('Century', 'ce')):
+        for kern in (0, 1):
+            for mode, opentype, fe in ((15, 1, 0), (15, 0, 0), (15, 1, 1), (14, 1, 0), (14, 0, 1)):
+                options = '<w:useFELayout/>' if fe else ''
+                start = '<w:compatSetting w:uri="http://schemas.microsoft.com/office/word" '
+                settings = (f'<w:compat>{options}{start}w:name="compatibilityMode" w:val="{mode}"/>'
+                            f'{start}w:name="enableOpenTypeFeatures" w:val="{opentype}"/></w:compat>')
+                body = ''
+                for size in (16, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30):
+                    fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}"/><w:kern w:val="{2 if kern else 0}"/>'
+                           f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                    for phrase in ('summer film Monday common atom map film meter', 'afford coffee offer letter to a staff member',
+                                   'ABCDE ZXYK abcdefghijk lmnopq rstuvwxyz', 'Very WAVY Toffee AV Yards To Take AWAY'):
+                        body += para(run(phrase, fmt), f'<w:spacing w:line="420" w:lineRule="exact"/><w:rPr>{fmt}</w:rPr>')
+                yield f'{label}-k{kern}-m{mode}-o{opentype}-f{fe}', package(body, page, settings=settings)
+
+
+def print_kerning_source_cases():
+    page = section('', size='<w:pgSz w:w="18000" w:h="24000"/>')
+    for face,label in (('Arial','ar'),('Calibri','cal')):
+        for i in range(16):
+            start = '<w:compatSetting w:uri="http://schemas.microsoft.com/office/word" '
+            br = '<w:doNotExpandShiftReturn/>'
+            settings = (f'<w:compat>{br}</w:compat><w:compat>' if i&1 else f'<w:compat>{br}')
+            settings += (f'{start}w:name="compatibilityMode" w:val="15"/>'
+                         f'{start}w:name="enableOpenTypeFeatures" w:val="1"/></w:compat>')
+            kern = '<w:kern w:val="2"/>'
+            props = '<w:pStyle w:val="Book"/>'
+            if i&2: props += '<w:jc w:val="both"/>'
+            if i&4: props += '<w:ind w:left="720"/>'
+            props += '<w:spacing w:line="420" w:lineRule="exact"/>'
+            style = ('<w:style w:type="paragraph" w:styleId="Book"><w:name w:val="Book"/>'
+                     f'<w:rPr>{kern if i&8 else ""}</w:rPr></w:style>')
+            body = ''
+            for size in (16, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30):
+                fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}"/>{"" if i&8 else kern}'
+                       f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                for phrase in ('summer film Monday common atom map film meter', 'afford coffee offer letter to a staff member',
+                               'ABCDE ZXYK abcdefghijk lmnopq rstuvwxyz', 'Very WAVY Toffee AV Yards To Take AWAY'):
+                    body += para(run(phrase, fmt), props + f'<w:rPr>{fmt}</w:rPr>')
+            yield f'{label}-s{i}', package(body, page, settings=settings, styles=style)
+
+
+def print_latin_alternate_device_cases():
+    page = section('', size='<w:pgSz w:w="18000" w:h="24000"/>')
+    for target, label in (('Arial', 'ar'), ('Calibri', 'cal'), ('Times New Roman', 'tn'), ('Cambria', 'cam')):
+        kern = 1
+        for code in ('same', 'missing'):
+            for mode, opentype, fe in ((15, 1, 0), (15, 0, 0), (15, 1, 1)):
+                # Word remembers its first fallback for each family as long
+                # as the application is open. Give each probe a unique name.
+                face = target if code == 'same' else f'Absent {label} {opentype} {fe}'
+                alias = face
+                options = '<w:useFELayout/>' if fe else ''
+                start = '<w:compatSetting w:uri="http://schemas.microsoft.com/office/word" '
+                settings = (f'<w:compat>{options}{start}w:name="compatibilityMode" w:val="{mode}"/>'
+                            f'{start}w:name="enableOpenTypeFeatures" w:val="{opentype}"/></w:compat>')
+                body = ''
+                for size in (16, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30):
+                    fmt = (f'<w:rFonts w:ascii="{face}" w:hAnsi="{face}"/><w:kern w:val="{2 if kern else 0}"/>'
+                           f'<w:sz w:val="{size}"/><w:lang w:val="en-US"/>')
+                    for phrase in ('summer film Monday common atom map film meter', 'afford coffee offer letter to a staff member',
+                                   'ABCDE ZXYK abcdefghijk lmnopq rstuvwxyz', 'Very WAVY Toffee AV Yards To Take AWAY'):
+                        body += para(run(phrase, fmt), f'<w:spacing w:line="420" w:lineRule="exact"/><w:rPr>{fmt}</w:rPr>')
+                parts = package(body, page, settings=settings)
+                override = f'<Override PartName="/word/fontTable.xml" ContentType="{CONTENT}fontTable+xml"/>'
+                rel = f'<Relationship Id="rIdTable" Type="{REL}fontTable" Target="fontTable.xml"/>'
+                parts['[Content_Types].xml'] = parts['[Content_Types].xml'].replace('</Types>', override + '</Types>')
+                key = 'word/_rels/document.xml.rels'
+                parts[key] = parts[key].replace('</Relationships>', rel + '</Relationships>')
+                alt = f'<w:altName w:val="{target}"/>' if alias != target else ''
+                parts['word/fontTable.xml'] = (
+                    f'<w:fonts xmlns:w="{W}"><w:font w:name="{alias}">{alt}'
+                    '<w:charset w:val="01"/><w:family w:val="auto"/>'
+                    '<w:pitch w:val="default"/></w:font></w:fonts>')
+                yield f'{label}-{code}-o{opentype}-f{fe}', parts
+
+
+def print_mixed_edge_spaces_cases():
+    page = section('', size='<w:pgSz w:w="11904" w:h="30838"/>',
+                   margins='<w:pgMar w:top="720" w:right="500" w:bottom="720" w:left="496"/>')
+    for mode in (14, 15):
+        settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for key, family, asian in (('uni', 'Arial Unicode MS', 'Arial Unicode MS'),
+                                   ('ar', 'Arial', 'ＭＳ 明朝'), ('cal', 'Calibri', 'ＭＳ 明朝')):
+            fmt = (f'<w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:eastAsia="{asian}"/>'
+                   '<w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for front in (0, 1):
+                for tail in (0, 1):
+                    for count in (1, 2):
+                        body = ''
+                        for i in range(28):
+                            label = ' ' * front + ('森林公園 ' * count) + ('木陰散歩' * 11)[:48 - 4 * count]
+                            text = label + ' ' * tail + '竹林小道' * 3
+                            indent = (221, 236, 255, 264)[i % 4]
+                            width = 48 * 210 + round((front + count) * (51 if key == 'cal' else 58)) + i * 6
+                            props = (f'<w:ind w:left="{indent}" w:right="{10908-indent-width}"/><w:jc w:val="both"/>'
+                                     '<w:adjustRightInd w:val="0"/><w:snapToGrid w:val="0"/>'
+                                     '<w:spacing w:line="280" w:lineRule="exact" w:after="0"/>'
+                                     f'<w:rPr>{fmt}</w:rPr>')
+                            body += para(run(text, fmt), props)
+                        yield f'{key}-m{mode}-f{front}-t{tail}-n{count}', package(body, page, settings=settings)
+
+
+def print_anchor_before_cases():
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for top in (0, 104, 288):
+        for before in (0, 3, 48, 144):
+            for label in ('empty', 'small', 'full', 'big'):
+                body = ''
+                for i in range(2):
+                    shape = shape_graphic('shape').replace('cy="609600"', 'cy="1391920"')
+                    pos = (f'<w:r><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}">'
+                           '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+                           'relativeHeight="10" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">'
+                           '<wp:simplePos x="0" y="0"/>'
+                           '<wp:positionH relativeFrom="column"><wp:posOffset>127000</wp:posOffset></wp:positionH>'
+                           f'<wp:positionV relativeFrom="paragraph"><wp:posOffset>{top * 635}</wp:posOffset></wp:positionV>'
+                           '<wp:extent cx="1219200" cy="1391920"/><wp:wrapTopAndBottom/>'
+                           f'<wp:docPr id="{i+1}" name="Mark"/><wp:cNvGraphicFramePr/>'
+                           f'{shape}</wp:anchor></w:drawing></w:r>')
+                    size = {'empty': 6, 'small': 6, 'full': 24, 'big': 34}[label]
+                    font = (f'<w:rFonts w:ascii="ＭＳ Ｐゴシック" w:eastAsia="ＭＳ Ｐゴシック"/>'
+                            f'<w:sz w:val="{size}"/>')
+                    pos = pos.replace('<w:r>', f'<w:r><w:rPr>{font}</w:rPr>')
+                    if label != 'empty':
+                        pos += run('Here', font)
+                    body += para('Above', '<w:spacing w:line="300" w:lineRule="exact"/>')
+                    body += para(pos, f'<w:spacing w:before="{before}"/><w:rPr>{font}</w:rPr>')
+                    body += para('Below', '<w:spacing w:line="321" w:lineRule="exact"/>')
+                yield f'{label}-t{top}-b{before}', package(body, settings=settings)
+
+
+def drawing_beside_offset_table_cases():
+    for x in range(5090, 5110):
+        for name, parts in _drawing_after_table(320, x):
+            if name in ('never-0-96-200', 'never-0-250-510', 'overlap-1-96-200'):
+                yield f'x{x}-{name}', parts
+
+
+def windows_printer_text_buffer_cases():
+    page = section('', size='<w:pgSz w:w="11655" w:h="30400"/>',
+                   margins='<w:pgMar w:top="540" w:right="600" w:bottom="600" w:left="600"/>')
+    props = '<w:jc w:val="left"/><w:spacing w:line="333" w:lineRule="exact" w:after="0"/>'
+    for face, font in enumerate(('', 'Times New Roman', 'Cambria', 'Arial', 'Calibri', 'ＭＳ 明朝', 'Yu Mincho')):
+        for kerning in ('', '<w:kern w:val="2"/>'):
+            fmt = ((f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="ＭＳ 明朝"/>'
+                   '<w:sz w:val="24"/>') if font else '') + kerning
+            for fe in (0, 1):
+                settings = ('<w:compat>' + ('<w:useFELayout/>' if fe else '')
+                    + '<w:compatSetting w:name="compatibilityMode" '
+                    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                for long in (0,1):
+                    body = ''
+                    for word in ('alphabetagammadelta', 'alpha theta omega ', 'a b c d ', '春夏秋冬', 'aa aa a bbbaaaaba '):
+                        value = (word * 200)[:(638 if long else 295)]
+                        body += para(run(value.rstrip(), fmt), props)
+                    yield f'f{face}-k{int(bool(kerning))}-e{fe}-d{long}', package(body,page,settings=settings)
+
+
+def print_english_breakpoint_cases():
+    page = section('', size='<w:pgSz w:w="12360" w:h="31120"/>',
+                   margins='<w:pgMar w:top="600" w:right="600" w:bottom="600" w:left="600"/>')
+    style = ('<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'
+             '<w:sz w:val="20"/><w:lang w:val="en-US"/>')
+    for mode in (14, 15):
+        settings = ('<w:autoHyphenation/><w:hyphenationZone w:val="0"/><w:compat>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        prefix = 'alphabeticprefixtext '
+        for k, group in enumerate((
+            ('accessibility', 'adipiscing', 'aliqua', 'aliquam', 'aliquip', 'apple'),
+            ('application', 'architecture', 'attention', 'automatic', 'beautiful', 'campus'),
+            ('characteristics', 'cillum', 'commodo', 'communication', 'complicated', 'computation'),
+            ('conditions', 'consectetur', 'consequat', 'consideration', 'culpa', 'cupidatat'),
+            ('database', 'demonstration', 'deserunt', 'development', 'difference', 'division'),
+            ('documents', 'dolor', 'dolore', 'edition', 'education', 'eiusmod'),
+            ('elephant', 'example', 'excellent', 'excepteur', 'exercitation', 'financial'),
+            ('fugiat', 'generally', 'history', 'hyphenating', 'incididunt', 'information'),
+            ('interactive', 'international', 'ipsum', 'irure', 'labore', 'laboris'),
+            ('laborum', 'language', 'local', 'lorem', 'magna', 'maintenance'),
+            ('mechanical', 'meetings', 'minim', 'minimum', 'mollit', 'nostrud'),
+            ('nulla', 'occaecat', 'office', 'officia', 'operating', 'opportunity'),
+            ('organization', 'paragraph', 'pariatur', 'policy', 'processing', 'proident'),
+            ('protected', 'quantity', 'reprehenderit', 'section', 'services', 'software'),
+            ('structure', 'tempor', 'tempus', 'typography', 'ullamco', 'ullamcorper'),
+            ('velit', 'veniam', 'viverra', 'voluptate', 'water', 'windows'),
+        )):
+            body = ''
+            for word in group:
+                for keep in range(1, len(word) - 1):
+                    width = 120 * (len(prefix) + keep + 1) + 36
+                    props = (f'<w:ind w:right="{11160 - width}"/><w:jc w:val="left"/>'
+                             '<w:spacing w:line="222" w:lineRule="exact" w:after="0"/>')
+                    body += para(run(prefix + word + ' q.', style), props)
+            yield f'm{mode}-g{k}-left-p0', package(body, page, settings=settings)
+
+
+def _shared_horizontal_rules(modes, sizes, insets, columns_per_row):
+    page = section('', size='<w:pgSz w:w="11906" w:h="29600"/>',
+                   margins='<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>')
+    style = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+             '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    for mode in modes:
+        opts = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for size in sizes:
+            def border(edge, kind):
+                return f'<w:{edge} w:val="{kind}" w:sz="{size}" w:space="0" w:color="000000"/>'
+            grid = ''.join(border(k, 'single') for k in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'))
+            for padding, side in insets:
+                margins = ''.join(f'<w:{s} w:w="{padding if side is None or s == side else 0}" w:type="dxa"/>'
+                                  for s in ('top', 'left', 'bottom', 'right'))
+                for count in columns_per_row:
+                    width = 8400 // count
+                    columns = f'<w:gridCol w:w="{width}"/>' * count
+                    for unit, spacing in (('auto', ''), ('exact', '<w:spacing w:line="320" w:lineRule="exact"/>')):
+                        body = ''
+                        for bottom in ('single', 'double', 'thick'):
+                            for top in ('single', 'double', 'thick'):
+                                rows = ''
+                                for i in range(3):
+                                    cells = ''
+                                    for j in range(count):
+                                        lines = (border('top', top if i == 1 and not j else 'single')
+                                                 + border('bottom', bottom if i == 0 and not j else 'single'))
+                                        p = para(run('春の花', style), spacing + f'<w:rPr>{style}</w:rPr>')
+                                        cells += (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>'
+                                                  f'<w:tcBorders>{lines}</w:tcBorders></w:tcPr>{p}</w:tc>')
+                                    rows += f'<w:tr>{cells}</w:tr>'
+                                body += ('<w:tbl><w:tblPr><w:tblW w:w="8400" w:type="dxa"/>'
+                                         f'<w:tblBorders>{grid}</w:tblBorders><w:tblLayout w:type="fixed"/>'
+                                         f'<w:tblCellMar>{margins}</w:tblCellMar></w:tblPr>'
+                                         f'<w:tblGrid>{columns}</w:tblGrid>{rows}</w:tbl>' + para('End'))
+                        target = side or f'c{count}'
+                        yield f'm{mode}-s{size}-p{padding}-{target}-{unit}', package(body, page, settings=opts)
+
+
+def shared_horizontal_rule_cases():
+    yield from _shared_horizontal_rules((14, 15), (2, 4, 8, 12), ((0, None), (16, None)), (1, 2))
+
+
+def asymmetric_horizontal_rule_cases():
+    insets = [(padding, side) for padding in (4, 16, 60) for side in ('top', 'bottom')]
+    yield from _shared_horizontal_rules((15,), (4, 8), insets, (1,))
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -3377,6 +4932,71 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-shared-cell-padding': ('shared-cell-padding-', asymmetric_horizontal_rule_cases),
+    'feature-shared-cell-rule': ('shared-cell-rule-', shared_horizontal_rule_cases),
+    'feature-hyphen-dictionary': ('hyphen-dictionary-', print_english_breakpoint_cases),
+    'feature-print-buffer': ('print-buffer-', windows_printer_text_buffer_cases),
+    'feature-drawing-beside-table': ('drawing-beside-table-', drawing_beside_offset_table_cases),
+    'feature-print-anchor-before': ('print-anchor-before-', print_anchor_before_cases),
+    'feature-print-edge-space': ('print-edge-space-', print_mixed_edge_spaces_cases),
+    'feature-print-alternate-kern': ('print-alternate-kern-', print_latin_alternate_device_cases),
+    'feature-print-kern-source': ('print-kern-source-', print_kerning_source_cases),
+    'feature-print-device-kern': ('print-device-kern-', print_latin_device_kern_cases),
+    'feature-symbol-row-height': ('symbol-row-height-', print_symbol_row_height_cases),
+    'feature-tab-leader-weight': ('tab-leader-weight-', print_leader_weight_cases),
+    'feature-number-label-space': ('number-label-space-', print_number_label_spacing_cases),
+    'feature-center-tab-tail': ('center-tab-tail-', print_center_tab_trailing_space_cases),
+    'feature-repeated-negative-tab': ('repeated-negative-tab-', successive_negative_indent_tab_cases),
+    'feature-negative-tab': ('negative-tab-', negative_indent_tab_cases),
+    'feature-floating-text-distance': ('floating-text-distance-', floating_text_distance_cases),
+    'feature-floating-stacked-text': ('floating-stacked-text-', floating_stacked_text_cases),
+    'feature-balanced-numeric-wrap': ('balanced-numeric-wrap-', print_balanced_numeric_wrap_cases),
+    'feature-balanced-numeric-stop': ('balanced-numeric-stop-', print_balanced_numeric_stop_cases),
+    'feature-floating-facing-edge': ('floating-facing-edge-', floating_facing_edge_cases),
+    'feature-floating-dual-vertical': ('floating-dual-vertical-', floating_dual_vertical_cases),
+    'feature-floating-vertical-values': ('floating-vertical-values-', floating_vertical_values_cases),
+    'feature-mixed-opentype': ('mixed-opentype-', print_mixed_opentype_cases),
+    'feature-mixed-symbol': ('mixed-symbol-', print_mixed_symbol_cases),
+    'feature-floating-signed-x': ('floating-signed-x-', floating_signed_offset_cases),
+    'feature-floating-margin-parity': ('floating-margin-parity-', floating_facing_margin_cases),
+    'feature-floating-signed-y': ('floating-signed-y-', floating_signed_vertical_cases),
+    'feature-floating-offset': ('floating-offset-', floating_offset_cases),
+    'feature-floating-origin': ('floating-origin-', floating_origin_cases),
+    'feature-floating-x-codes': ('floating-x-codes-', floating_sentinel_cases),
+    'feature-floating-outer-edge': ('floating-outer-edge-', floating_outer_edge_cases),
+    'feature-floating-column-anchor': ('floating-column-anchor-', floating_column_anchor_cases),
+    'feature-floating-default-anchor': ('floating-default-anchor-', floating_default_anchor_cases),
+    'feature-print-nested-indent': ('print-nested-indent-', print_nested_indent_cases),
+    'feature-print-parent-autofit': ('print-parent-autofit-', print_parent_autofit_cases),
+    'feature-print-nested-width': ('print-nested-width-', print_nested_width_cases),
+    'feature-print-half-cell-stop': ('print-half-cell-stop-', print_half_cell_stop_cases),
+    'feature-print-page-records': ('print-page-records-', print_page_record_cases),
+    'feature-print-nested-merge': ('print-nested-merge-', print_nested_merge_cases),
+    'feature-print-proportional-japanese': ('print-proportional-japanese-', print_proportional_japanese_cases),
+    'feature-print-mixed-word-wrap': ('print-mixed-word-wrap-', print_mixed_word_wrap_cases),
+    'feature-print-word-break': ('print-word-break-', print_word_break_cases),
+    'feature-print-script-records': ('print-script-records-', print_script_record_cases),
+    'feature-print-synthetic-century': ('print-synthetic-century-', print_synthetic_century_cases),
+    'feature-print-font-rounding': ('print-font-rounding-', printer_font_rounding_cases),
+    'feature-print-wrapped-records': ('print-wrapped-records-', print_wrapped_record_cases),
+    'feature-print-font-spacing': ('print-font-spacing-', gap_float_cases),
+    'feature-print-char-indents': ('print-char-indents-', print_char_indent_cases),
+    'feature-print-printer-tie': ('print-printer-tie-', printer_tie_cases),
+    'feature-print-boundary-step': ('print-boundary-step-', print_boundary_step_cases),
+    'feature-print-balanced-tracking': ('print-balanced-tracking-', balanced_tracking_cases),
+    'feature-print-mixed-spaces': ('print-mixed-spaces-', print_mixed_spaces_cases),
+    'feature-print-cell-tracking': ('print-cell-tracking-', print_cell_tracking_cases),
+    'feature-print-line-end': ('print-line-end-', print_line_end_cases),
+    'feature-print-tracking-edge': ('print-tracking-edge-', print_tracking_edge_cases),
+    'feature-print-table-spread': ('print-table-spread-', print_table_spread_cases),
+    'feature-print-rule-width': ('print-rule-width-', print_rule_width_cases),
+    'feature-print-split-rule': ('print-split-rule-', print_split_rule_cases),
+    'feature-print-table-frame': ('print-table-frame-', print_table_frame_cases),
+    'feature-print-table-origin': ('print-table-origin-', print_table_origin_cases),
+    'feature-print-blank-page-fit': ('print-blank-page-fit-', print_blank_page_fit_cases),
+    'feature-print-inline-raster-gap': ('print-inline-raster-gap-', print_inline_raster_gap_cases),
+    'feature-print-inline-object-gap': ('print-inline-object-gap-', print_inline_object_gap_cases),
+    'feature-print-tab-punctuation': ('print-tab-punctuation-', print_tab_punctuation_cases),
     'feature-print-ideographic-fit': ('print-ideographic-fit-', print_ideographic_fit_cases),
     'feature-print-japanese-space-fit': ('print-japanese-space-fit-', print_japanese_space_fit_cases),
     'feature-print-manual-label': ('print-manual-label-', print_manual_label_cases),
@@ -3536,7 +5156,8 @@ def write(path, parts):
         for name, data in sorted(parts.items()):
             info = ZipInfo(name, (2000, 1, 1, 0, 0, 0))
             info.compress_type = ZIP_DEFLATED
-            archive.writestr(info, data.encode('utf-8'))
+            # ZipFile encodes XML strings as UTF-8 and preserves image bytes.
+            archive.writestr(info, data)
 
 
 def generate(directory, cohort):

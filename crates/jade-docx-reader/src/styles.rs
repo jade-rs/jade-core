@@ -1090,6 +1090,24 @@ impl StylesPart {
             .map(|style| style.style_id.as_str())
     }
 
+    /// Word keeps the first built-in TOC style's identity but takes a
+    /// later definition of its indent when a producer repeats that name.
+    /// Numbered entries use both the saved twips and the character count.
+    pub fn toc_level_indent(&self, level: u8) -> Option<Indent> {
+        let name = format!("toc {level}");
+        self.paragraph_style_order.iter().rev().find_map(|id| {
+            let style = self.paragraph_styles.get(id)?;
+            if !style.name.as_deref()?.eq_ignore_ascii_case(&name) {
+                return None;
+            }
+            Some(
+                self.resolve_paragraph_properties(id)
+                    .and_then(|p| p.indent)
+                    .unwrap_or_default(),
+            )
+        })
+    }
+
     /// Every character (run) style definition in the part.
     pub fn character_style_definitions(&self) -> impl Iterator<Item = &StyleDefinition> {
         self.character_styles.values()

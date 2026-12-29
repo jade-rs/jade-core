@@ -10,12 +10,17 @@ use ttf_parser::{
 };
 use windows::core::{Interface, BOOL, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateFontIndirectW, DeleteDC, DeleteObject, GetCharWidth32W, SelectObject,
+    LOGFONTW,
+};
 
 struct Face {
     face: IDWriteFontFace,
     units: f64,
     kerning: Option<IDWriteFontFace1>,
     positioning: OnceCell<Option<Positioning>>,
+    pdf_widths: OnceCell<Option<Box<[i32; 224]>>>,
     advances: HashMap<(char, Option<char>), Option<DeviceGlyph>>,
 }
 
@@ -123,14 +128,22 @@ impl Face {
         if family.is_empty() || family.contains('\0') {
             return None;
         }
-        let name: Vec<_> = family.encode_utf16().chain([0]).collect();
         let mut found = BOOL::default();
         let mut index = 0;
-        let weight = if bold {
-            DWRITE_FONT_WEIGHT_BOLD
+        // DirectWrite groups these named weights with their base family.
+        // A failed family lookup would silently measure the next font
+        // in the fallback stack instead of the selected outline.
+        let (family, weight) = if family.eq_ignore_ascii_case("Arial Black") {
+            ("Arial", DWRITE_FONT_WEIGHT_BLACK)
+        } else if family.eq_ignore_ascii_case("Yu Gothic Light") || family == "游ゴシック Light"
+        {
+            ("Yu Gothic", DWRITE_FONT_WEIGHT_LIGHT)
+        } else if bold {
+            (family, DWRITE_FONT_WEIGHT_BOLD)
         } else {
-            DWRITE_FONT_WEIGHT_NORMAL
+            (family, DWRITE_FONT_WEIGHT_NORMAL)
         };
+        let name: Vec<_> = family.encode_utf16().chain([0]).collect();
         let style = if italic {
             DWRITE_FONT_STYLE_ITALIC
         } else {
@@ -159,6 +172,7 @@ impl Face {
             (units > 0.0).then(|| Self {
                 kerning: face.cast().ok(),
                 positioning: OnceCell::new(),
+                pdf_widths: OnceCell::new(),
                 face,
                 units,
                 advances: HashMap::new(),
@@ -220,12 +234,68 @@ impl Face {
             } else {
                 0.0
             };
+            let pdf_width = (32..=255)
+                .contains(&u32::from(ch))
+                .then(|| {
+                    let widths = self
+                        .pdf_widths
+                        .get_or_init(|| pdf_widths(&self.face))
+                        .as_ref()?;
+                    u16::try_from(widths[ch as usize - 32])
+                        .ok()
+                        .filter(|w| *w != 0)
+                })
+                .flatten();
             (dots > 0.0).then_some(DeviceGlyph {
+                pdf_width,
                 width_em: design,
                 advance_dots: dots,
                 kerning_em,
+                has_latin_positioning: !ch.is_ascii() && !('\u{2000}'..='\u{2bff}').contains(&ch)
+                    || self
+                        .positioning
+                        .get_or_init(|| Positioning::read(&self.face))
+                        .is_some(),
             })
         }
+    }
+}
+
+// A Word PDF's simple font Widths array uses GDI at 1000 pixels/em.
+// Re-scaling the design units or the printer's hinted advance gives
+// different results, for example for Cambria Bold Y and Verdana i.
+// Read the Latin range once, then release both GDI handles immediately.
+fn pdf_widths(face: &IDWriteFontFace) -> Option<Box<[i32; 224]>> {
+    let mut font = LOGFONTW::default();
+    let mut widths = Box::new([0; 224]);
+    // SAFETY: the face is live, the buffer has one element per code
+    // point from U+0020 through U+00FF, and the DC is private. Restore
+    // its previous font before releasing the objects on all paths.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        factory
+            .GetGdiInterop()
+            .ok()?
+            .ConvertFontFaceToLOGFONT(face, &mut font)
+            .ok()?;
+        font.lfHeight = -1000;
+        font.lfWidth = 0;
+        let handle = CreateFontIndirectW(&font);
+        if handle.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(None);
+        let mut read = false;
+        if !dc.is_invalid() {
+            let saved = SelectObject(dc, handle.into());
+            if !saved.is_invalid() {
+                read = GetCharWidth32W(dc, 32, 255, widths.as_mut_ptr()).as_bool();
+                SelectObject(dc, saved);
+            }
+            let _ = DeleteDC(dc);
+        }
+        let _ = DeleteObject(handle.into());
+        read.then_some(widths)
     }
 }
 

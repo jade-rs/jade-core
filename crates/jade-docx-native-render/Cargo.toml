@@ -40,4 +40,4 @@ sha2 = "0.10"
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62.2", features = ["Win32_Graphics_DirectWrite"] }
+windows = { version = "0.62.2", features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi"] }
