@@ -176,8 +176,7 @@ impl<'a> PartReader<'a> {
         let Some(index) = self.archive.index_for_name(name) else {
             return Ok(None);
         };
-        let entry = self.archive.by_index(index)?;
-        let bytes = package_limits::read_part(entry, self.limits, &mut self.total)?;
+        let bytes = inflated::part(&mut self.archive, index, self.limits, &mut self.total)?;
         String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| OpcError::Encoding {
@@ -380,31 +379,13 @@ impl PreservingOpcPackage<'_> {
             }
             writer.finish()?;
         }
-        // What was just deflated is what the next open of these bytes would
-        // inflate: keep the large parts.
-        if let Ok(mut written) = zip::ZipArchive::new(std::io::Cursor::new(&buffer)) {
-            for name in &self.package.modified {
-                let Some(contents) = self.package.parts.get(name) else {
-                    continue;
-                };
-                let Some(index) = written.index_for_name(name) else {
-                    continue;
-                };
-                let Ok(raw) = written.by_index_raw(index) else {
-                    continue;
-                };
-                let Some(identity) = inflated::Identity::from_entry(&raw) else {
-                    continue;
-                };
-                if identity.compressed_size < inflated::MIN_COMPRESSED {
-                    continue;
-                }
-                let mut compressed = Vec::new();
-                if std::io::Read::read_to_end(&mut { raw }, &mut compressed).is_ok() {
-                    inflated::keep(name, identity, compressed, contents);
-                }
-            }
-        }
+        inflated::keep_written(
+            &buffer,
+            self.package
+                .modified
+                .iter()
+                .filter_map(|name| Some((name.as_str(), self.package.parts.get(name)?.as_slice()))),
+        );
         Ok((buffer, stats))
     }
 }
@@ -427,43 +408,13 @@ impl OpcPackage {
         let mut order = Vec::new();
         let mut total = 0u64;
         for index in 0..archive.len() {
-            // A large entry inflated lately — this package's own last write,
-            // most often — comes back without inflating it again.
-            let mut compressed = None;
-            {
-                let raw = archive.by_index_raw(index)?;
-                if let Some(identity) = inflated::Identity::from_entry(&raw).filter(|_| {
-                    !raw.is_dir()
-                        && raw.compressed_size() >= inflated::MIN_COMPRESSED
-                        && raw.compressed_size() <= limits.max_part_bytes
-                }) {
-                    let name = raw.name()?.into_owned();
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(
-                        &mut std::io::Read::take(raw, identity.compressed_size),
-                        &mut bytes,
-                    )?;
-                    if let Some(contents) = inflated::recall(&name, identity, &bytes) {
-                        package_limits::account(contents.len() as u64, limits, &mut total)?;
-                        if parts.insert(name.clone(), contents.to_vec()).is_none() {
-                            order.push(name);
-                        }
-                        continue;
-                    }
-                    compressed = Some((identity, bytes));
-                }
-            }
-            let entry = archive.by_index(index)?;
+            let entry = archive.by_index_raw(index)?;
             if entry.is_dir() {
                 continue;
             }
             let name = entry.name()?.into_owned();
-            // Not `Vec::with_capacity(entry.size())`: that size comes from the
-            // archive and would let it pick our allocation.
-            let contents = package_limits::read_part(entry, limits, &mut total)?;
-            if let Some((identity, compressed)) = compressed {
-                inflated::keep(&name, identity, compressed, &contents);
-            }
+            drop(entry);
+            let contents = inflated::part(&mut archive, index, limits, &mut total)?;
             if parts.insert(name.clone(), contents).is_none() {
                 order.push(name);
             }
@@ -538,7 +489,15 @@ impl OpcPackage {
             }
             writer.write_part(name, contents)?;
         }
-        writer.finish()
+        let written = writer.finish()?;
+        inflated::keep_written(
+            &written,
+            self.order
+                .iter()
+                .filter(|name| *name != CONTENT_TYPES_PART)
+                .filter_map(|name| Some((name.as_str(), self.parts.get(name)?.as_slice()))),
+        );
+        Ok(written)
     }
 
     /// `[Content_Types].xml` with a `Default` added for each extension of a

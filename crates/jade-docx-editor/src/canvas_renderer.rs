@@ -13832,6 +13832,26 @@ where
         }
     }
 
+    /// Every page (0-indexed) the just-completed edit render painted whole.
+    /// Empty when it painted a band, or reported no page: only a full paint of
+    /// the edited page vouches for the others the same walk cleared and drew.
+    pub fn last_edit_fully_painted_pages(&self) -> Vec<usize> {
+        if !matches!(
+            self.last_edit_full_page_valid,
+            Some((_, EditRenderKind::Full))
+        ) {
+            return Vec::new();
+        }
+        let mut pages: Vec<usize> = self
+            .edit_render_painted_pages
+            .iter()
+            .map(|page| page.saturating_sub(1))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
     fn record_edit_render_page(
         &mut self,
         edited_paragraph: Option<usize>,
@@ -21636,8 +21656,11 @@ where
                     page_origins,
                 }
             });
-        self.selection
-            .begin_render_incremental(incremental_dirty_from);
+        let defer_selection_reset = self.render_full_repaint && band_retry_seek.is_some();
+        if !defer_selection_reset {
+            self.selection
+                .begin_render_incremental(incremental_dirty_from);
+        }
         self.paragraph_render_cache
             .borrow_mut()
             .begin_pass(incremental_dirty_from, options.any_formatting_marks());
@@ -22067,6 +22090,15 @@ where
         // Filtered before `walks_from_start`: a seek rejected here walks
         // from the top.
         let seek_snapshot = seek_snapshot.filter(|seek| owners_cover(seek));
+        if defer_selection_reset {
+            // A band retry repaints visible canvases. A confirmed window seek
+            // skips the unchanged prefix, whose selection geometry is still valid.
+            let retained_prefix = seek_snapshot
+                .as_ref()
+                .filter(|seek| window_seek_active && !seek.spanning)
+                .map(|seek| seek.paragraph_index);
+            self.selection.begin_render_incremental(retained_prefix);
+        }
         // Neither skipped nor replayed from cache: every table and header
         // this pass reaches records itself again.
         let walks_from_start = seek_snapshot.is_none() && self.prefix_replay_until.is_none();
@@ -27953,37 +27985,50 @@ where
                 requested_before,
                 preceding_spacing_after,
             );
-            self.ensure_space(spacing_before)?;
-            if flow_container != (self.current_page_number, self.column_index) {
-                // The paragraph now starts in another column or page: its
-                // lines take that column's origin and width.
-                self.sync_column_state(&mut x, &mut column_x, &mut column_width, &mut column_right);
-                self.trailing_spacing_after = None;
-                spacing_before = self.body_paragraph_spacing_before(
-                    paragraph,
-                    body_element_index,
-                    section_index,
-                    requested_before,
-                    if self.column_balance_foot.is_some()
-                        || Self::windows_text_after_leading_break_collapses(paragraph)
-                    {
-                        preceding_spacing_after
-                    } else {
-                        0.0
-                    },
-                );
-                // The original page-start snapshot still owns the pending
-                // after spacing. Replace it only when reservation actually
-                // advances the flow; a zero-before pass must not erase it.
-                self.record_page_start_seek_snapshot(
-                    paragraph_index,
-                    body_element_index,
-                    section_index,
-                    numbering_counter,
-                );
+            if current_direction == Some(TextDirection::TbRl)
+                && !self.rendering_header_footer_story
+                && !self.rendering_note_story
+                && self.paragraph_frame_column.is_none()
+            {
+                self.apply_tb_rl_paragraph_spacing(spacing_before, true);
+            } else {
+                self.ensure_space(spacing_before)?;
+                if flow_container != (self.current_page_number, self.column_index) {
+                    // The paragraph now starts in another column or page: its
+                    // lines take that column's origin and width.
+                    self.sync_column_state(
+                        &mut x,
+                        &mut column_x,
+                        &mut column_width,
+                        &mut column_right,
+                    );
+                    self.trailing_spacing_after = None;
+                    spacing_before = self.body_paragraph_spacing_before(
+                        paragraph,
+                        body_element_index,
+                        section_index,
+                        requested_before,
+                        if self.column_balance_foot.is_some()
+                            || Self::windows_text_after_leading_break_collapses(paragraph)
+                        {
+                            preceding_spacing_after
+                        } else {
+                            0.0
+                        },
+                    );
+                    // The original page-start snapshot still owns the pending
+                    // after spacing. Replace it only when reservation actually
+                    // advances the flow; a zero-before pass must not erase it.
+                    self.record_page_start_seek_snapshot(
+                        paragraph_index,
+                        body_element_index,
+                        section_index,
+                        numbering_counter,
+                    );
+                }
+                self.current_y += spacing_before;
+                applied_spacing_before = spacing_before;
             }
-            self.current_y += spacing_before;
-            applied_spacing_before = spacing_before;
         }
 
         self.float_space_before_px = if paragraph_style.word_platform
@@ -32240,7 +32285,7 @@ where
                     && !self.rendering_note_story
                     && self.paragraph_frame_column.is_none()
                 {
-                    self.apply_tb_rl_spacing_after(spacing_after);
+                    self.apply_tb_rl_paragraph_spacing(spacing_after, false);
                 } else {
                     self.apply_spacing_after_value(spacing_after)?;
                 }
@@ -48945,14 +48990,20 @@ where
         self.effective_body_top() + self.current_page_valign_offset()
     }
 
-    /// Space after a top-to-bottom paragraph lies between right-to-left columns.
-    /// Consume what fits on this page without starting a page for the gap alone.
-    fn apply_tb_rl_spacing_after(&mut self, spacing: f64) {
-        if let Some((page, edge)) = self.vertical_flow {
-            if page == self.current_page_number && spacing > 0.0 {
-                let left = self.current_column_x();
-                self.vertical_flow = Some((page, (edge - spacing).max(left)));
-            }
+    /// Vertical paragraph spacing lies between right-to-left columns.
+    /// Space before can begin the flow, while space after only extends it.
+    fn apply_tb_rl_paragraph_spacing(&mut self, spacing: f64, before: bool) {
+        if spacing <= 0.0 {
+            return;
+        }
+        let left = self.current_column_x();
+        let edge = self
+            .vertical_flow
+            .filter(|&(page, _)| page == self.current_page_number)
+            .map(|(_, edge)| edge)
+            .or_else(|| before.then(|| left + self.current_column_width()));
+        if let Some(edge) = edge {
+            self.vertical_flow = Some((self.current_page_number, (edge - spacing).max(left)));
         }
     }
 
@@ -55421,9 +55472,13 @@ where
             .as_deref()
             .and_then(|document| document.sections.get(section_index))
             .map_or(0, |section| section.start);
-        let at_flow_start =
+        let at_flow_start = if self.current_text_direction == Some(TextDirection::TbRl) {
+            self.vertical_flow
+                .is_none_or(|(page, _)| page != self.current_page_number)
+        } else {
             (self.current_y - self.effective_body_top() - self.current_page_valign_offset()).abs()
-                <= 1e-3;
+                <= 1e-3
+        };
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -64212,6 +64267,9 @@ mod tests {
         );
         if previous_page_visible {
             assert_eq!(renderer.seek_pass_record.borrow().from, 1);
+            let skipped = &renderer.selection.paragraphs()[0];
+            assert_eq!(skipped.text, "Page zero");
+            assert!(!skipped.lines.is_empty());
             let repainted_lines = clipped_lines(&pages[1]);
             assert!(
                 repainted_lines
@@ -91104,6 +91162,42 @@ mod tests {
     }
 
     #[test]
+    fn vertical_paragraph_space_before_collapses_on_the_column_axis() {
+        let columns = |before: u32, after: u32| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+                <w:p><w:pPr><w:spacing w:after="{after}"/></w:pPr><w:r><w:t>甲</w:t></w:r></w:p>
+                <w:p><w:pPr><w:spacing w:before="{before}"/></w:pPr><w:r><w:t>乙</w:t></w:r></w:p>
+                <w:sectPr><w:textDirection w:val="tbRl"/></w:sectPr>
+            </w:body></w:document>"#
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let (mut renderer, painter) = recording_renderer();
+            renderer
+                .render(&document, &options_for_seek_tests())
+                .unwrap();
+            let positions = painted_at(&painter.ops(), &["甲", "乙"]);
+            assert_eq!(positions.len(), 2, "{positions:?}");
+            assert!(
+                (positions[0].2 - positions[1].2).abs() < 0.5,
+                "{positions:?}"
+            );
+            positions[0].1 - positions[1].1
+        };
+        let unspaced = columns(0, 0);
+        let collapsed = columns(120, 60);
+        let expected = points_to_px(6.0);
+        assert!(
+            (collapsed - unspaced - expected).abs() < 0.5,
+            "gap from spacing: {}",
+            collapsed - unspaced,
+        );
+    }
+
+    #[test]
     fn measuring_a_vertical_footnote_preserves_the_body_flow() {
         for paragraphs in [1, 80] {
             let mut document = vertical_document(&vec!["脚注"; paragraphs]);
@@ -100390,6 +100484,13 @@ mod tests {
             Some((3, EditRenderKind::Full)),
             "the forced full repaint validates the edited paragraph's page"
         );
+
+        renderer.edit_render_painted_pages.extend([5, 4]);
+        assert_eq!(renderer.last_edit_fully_painted_pages(), [3, 4]);
+        renderer.last_edit_full_page_valid = Some((3, EditRenderKind::Band));
+        assert!(renderer.last_edit_fully_painted_pages().is_empty());
+        renderer.last_edit_full_page_valid = None;
+        assert!(renderer.last_edit_fully_painted_pages().is_empty());
     }
 
     #[test]

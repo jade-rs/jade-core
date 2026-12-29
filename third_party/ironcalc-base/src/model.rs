@@ -314,6 +314,19 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Makes room for `cells` cells in a row about to be filled, which would
+    /// otherwise move them again each time it grows.
+    pub fn reserve_row(&mut self, sheet: u32, row: i32, cells: usize) -> Result<(), String> {
+        if !is_valid_row(row) {
+            return Err("Incorrect row".to_string());
+        }
+        if cells > 0 {
+            let rows = &mut self.workbook.worksheet_mut(sheet)?.sheet_data;
+            rows.entry(row).or_default().reserve(cells);
+        }
+        Ok(())
+    }
+
     /// Registers a host-owned legacy CSE area without allocating its cells.
     /// Its top-left cell supplies the original formula text. Register after
     /// projecting cached values; dynamic spill areas must not be registered.

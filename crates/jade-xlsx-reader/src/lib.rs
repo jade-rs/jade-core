@@ -47,6 +47,7 @@ pub mod object_protection;
 pub mod phonetic;
 pub mod pivot;
 pub mod plain_grid;
+mod plain_rows;
 pub mod process_content;
 pub mod protected_ranges;
 pub mod rich_text;
@@ -238,25 +239,28 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
             // and Excel's own numbering is 1-based and positional.
             .map(|target| jade_opc::resolve_target(&workbook_part, target))
             .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", position + 1));
-        let Some(xml) = package.part_text(&target)? else {
+        let Some(full) = package.part_text(&target)? else {
             continue;
         };
         let relationships = match package.part_text(&jade_opc::rels_part_name(&target))? {
             Some(xml) => jade_opc::parse_relationships(xml)?,
             None => Default::default(),
         };
-        let (mut sheet, ordered) = sheet::parse_sheet_noting_order(
+        let parsed = sheet::parse_sheet_noting_order(
             &entry.name,
             &target,
-            xml,
+            full,
             &shared_strings,
             &relationships,
             Some(&array_flags),
             &rich_errors,
         )?;
-        if ordered {
+        if parsed.in_order {
             in_order.push(target.clone());
         }
+        let mut sheet = parsed.sheet;
+        // Nothing but cells is in rows read as plain ones.
+        let xml = parsed.around.as_deref().unwrap_or(full);
         read_sheet_parts(
             package,
             &target,
@@ -269,7 +273,11 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
         if shared_furigana || xml.contains("rPh") {
             sheet.phonetic_readings = furigana(package, &target, &sheet);
         }
-        sheet.rich_text = rich_text::sheet_runs(xml, &shared_runs)?;
+        sheet.rich_text = if shared_runs.iter().any(Option::is_some) {
+            rich_text::sheet_runs(full, &shared_runs)?
+        } else {
+            rich_text::sheet_runs(xml, &shared_runs)?
+        };
         sheet.visibility = entry.visibility;
         read_print_titles(&part.defined_names, position, &mut sheet.page_setup);
         sheets.push(sheet);
@@ -286,7 +294,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
                     Some(xml) => jade_opc::parse_relationships(xml)?,
                     None => Default::default(),
                 };
-                let (mut sheet, ordered) = sheet::parse_sheet_noting_order(
+                let parsed = sheet::parse_sheet_noting_order(
                     "Sheet1",
                     &part,
                     xml,
@@ -295,9 +303,12 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
                     Some(&array_flags),
                     &rich_errors,
                 )?;
-                if ordered {
+                if parsed.in_order {
                     in_order.push(part.clone());
                 }
+                let mut sheet = parsed.sheet;
+                // Nothing but cells is in rows read as plain ones.
+                let xml = parsed.around.as_deref().unwrap_or(xml);
                 read_sheet_parts(
                     package,
                     &part,
