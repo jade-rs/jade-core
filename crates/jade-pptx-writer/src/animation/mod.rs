@@ -838,7 +838,7 @@ pub fn retarget(effect: &mut AnimationEffect, target: &AnimationTarget) {
 
 /// The slide's animation as the editor sees it.
 pub fn slide_animation(bytes: &[u8], slide: usize) -> Result<SlideAnimation> {
-    let (_, _, xml) = crate::slide_xml(bytes, slide)?;
+    let xml = crate::read_slide_xml(bytes, slide)?;
     Ok(read_slide_animation(&xml)?)
 }
 

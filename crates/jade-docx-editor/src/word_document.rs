@@ -905,6 +905,11 @@ impl BorderSide {
 
 #[path = "word_document/change_tracking.rs"]
 mod change_tracking;
+#[path = "word_document/drop_cap.rs"]
+mod drop_cap;
+#[path = "word_document/drop_cap_size.rs"]
+mod drop_cap_size;
+pub(crate) use drop_cap::{CaretShift, DropCapEdits, DropCapTarget};
 #[path = "word_document/protection.rs"]
 mod protection;
 #[path = "word_document/review_tools.rs"]
@@ -1998,6 +2003,26 @@ impl CommentAnchorIds {
     }
 }
 
+/// The paragraph and table structure of a selection crossing a table edge.
+pub struct ExpandedTableRowSelection {
+    /// Paragraph indices in document order and whether each is selected whole.
+    pub paragraphs: BTreeMap<usize, bool>,
+    /// The whole row ranges selected at the table edges.
+    pub tables: Vec<SelectedTableRows>,
+}
+
+/// Consecutive rows from a table entered or left by a selection.
+pub struct SelectedTableRows {
+    /// The table's XML identity, once the round-trip tree has been loaded.
+    pub table_node_id: Option<XmlNodeId>,
+    /// The table's depth-first order in the document.
+    pub table_order: usize,
+    /// The selected physical rows, excluding the end bound.
+    pub rows: std::ops::Range<usize>,
+    /// The selected paragraphs in those rows in clipboard order.
+    pub paragraphs: Vec<usize>,
+}
+
 /// A selection of whole cells within one body table. Paths stay valid when
 /// cell contents change, even when a note or text box shifts surface indices.
 pub struct TableCellRectangle {
@@ -2638,6 +2663,17 @@ struct MixedRunDrawing {
     unmodeled_vml: bool,
 }
 
+/// See [`WordDocument::background_header_stories`].
+// Read by the renderer, which the document core does not have.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct BackgroundHeaderStories {
+    /// Follows the header the page has.
+    pub(crate) after_header: Rc<Body>,
+    /// Stands for the header of a page that has none.
+    pub(crate) without_header: Rc<Body>,
+}
+
 // Some header/footer editing helpers are consumed only by the visual editor.
 // The headless core intentionally compiles this implementation without those
 // callers, so retain the shared methods without treating them as dead code.
@@ -2672,6 +2708,39 @@ impl WordDocument {
             Some(section) => hf_reference_for_section(document, section, role, variant),
             None => document_wide_hf_reference(document, role, variant),
         }
+    }
+
+    /// The empty paragraphs Word for Mac lays out in the header for a page
+    /// background, or `None` for a document without one.
+    pub(crate) fn background_header_stories(&self) -> Option<BackgroundHeaderStories> {
+        self.document.as_ref()?.background_color.as_ref()?;
+        let styles = self.styles_part.as_ref();
+        let story = |style_ids: &[Option<&str>]| {
+            let mut elements = style_ids
+                .iter()
+                .map(|style_id| {
+                    BodyElement::from_paragraph(Paragraph {
+                        runs: Vec::new(),
+                        properties: Some(ParagraphProperties {
+                            style: style_id.map(Into::into),
+                            ..Default::default()
+                        }),
+                        node_id: None,
+                        comment_ranges: Vec::new(),
+                        comment_markers: Vec::new(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(styles) = styles {
+                Self::apply_style_paragraph_defaults_to_elements(&mut elements, styles, false);
+            }
+            Rc::new(Body { elements })
+        };
+        let header = styles.and_then(|styles| styles.resolve_paragraph_style_id("header"));
+        Some(BackgroundHeaderStories {
+            after_header: story(&[None]),
+            without_header: story(&[header, None]),
+        })
     }
 
     fn header_footer_body_for_reference(&self, relationship_id: &str) -> Option<Rc<Body>> {
@@ -2996,6 +3065,16 @@ impl WordDocument {
             .unwrap_or_default()
     }
 
+    /// The parser for stories that are laid out under `settings`.
+    fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        DocumentParser::new().marking_field_results(
+            jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
+                &settings.compat,
+                settings.compatibility_mode,
+            ),
+        )
+    }
+
     async fn load_with_roundtrip_xml(
         data: &[u8],
         options: &Options,
@@ -3049,12 +3128,13 @@ impl WordDocument {
             .iter()
             .find(|r| r.r#type == RelationshipTypes::OfficeDocument.as_str())
         {
-            doc_rel.target.clone()
+            Self::resolve_target_path("", &doc_rel.target)
         } else {
             return Ok(document);
         };
 
         document.load_part(&doc_target)?;
+        document.document_part = document.parts.get(&doc_target).cloned();
 
         // Parse the document XML if loaded
         if let Some(doc_part) = document.document_part.clone() {
@@ -3090,7 +3170,7 @@ impl WordDocument {
                 reading_theme.as_ref(),
                 &reading_settings.color_scheme_mapping,
             );
-            let parser = DocumentParser::new();
+            let parser = Self::story_parser(&reading_settings);
             // When the raw tree is needed, one tokenization feeds both the
             // layout model and the lossless tree patched on save. Initial
             // rendering can defer building that tree until the first edit.
@@ -3490,6 +3570,15 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
+            if jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
+            {
+                let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
+                if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
+                    let margins = jade_docx_reader::web_settings::div_left_margins(web_settings);
+                    Self::apply_web_div_margins(&mut body.elements, &margins);
+                }
+            }
 
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
@@ -3497,6 +3586,9 @@ impl WordDocument {
             Self::give_textless_shapes_an_inner_paragraph(&mut parsed_doc);
             if let Some(styles_part) = document.styles_part.as_ref() {
                 parsed_doc.default_font_size = styles_part.doc_default_font_size();
+                parsed_doc.default_language = styles_part
+                    .doc_default_run_properties()
+                    .and_then(|properties| properties.language.clone());
                 Self::apply_style_paragraph_defaults_to_document(
                     &mut parsed_doc,
                     styles_part,
@@ -3641,20 +3733,15 @@ impl WordDocument {
         self.loaded_document_settings().document_variables
     }
 
-    fn loaded_document_settings(&self) -> DocumentSettings {
-        let Some(document_part) = self.document_part.as_ref() else {
-            return DocumentSettings::default();
-        };
-        let Some(settings_rel) = document_part
+    /// The document part's related part of a type, as text.
+    fn loaded_related_part(&self, relationship: RelationshipTypes) -> Option<&str> {
+        let document_part = self.document_part.as_ref()?;
+        let related = document_part
             .relationships
             .iter()
-            .find(|rel| rel.r#type == RelationshipTypes::Settings.as_str())
-        else {
-            return DocumentSettings::default();
-        };
-        let path = Self::resolve_target_path(&document_part.path, &settings_rel.target);
-        let content = self
-            .parts
+            .find(|rel| rel.r#type == relationship.as_str())?;
+        let path = Self::resolve_target_path(&document_part.path, &related.target);
+        self.parts
             .get(&path)
             .map(|part| part.content.as_str())
             .or_else(|| {
@@ -3662,8 +3749,33 @@ impl WordDocument {
                     .as_ref()
                     .and_then(|package| package.get(&path))
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            });
-        content
+            })
+    }
+
+    /// Word for Mac 16.118 moves a paragraph with a `w:divId` right by its
+    /// `div`'s left margin, on top of the paragraph's own indent.
+    fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
+        for element in elements {
+            match element {
+                BodyElement::Paragraph(paragraph) => {
+                    if let Some(props) = paragraph.properties.as_mut() {
+                        if let Some(left) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
+                            props.div_left_margin = *left;
+                        }
+                    }
+                }
+                BodyElement::Table(table) => {
+                    for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                        Self::apply_web_div_margins(&mut cell.blocks, margins);
+                    }
+                }
+                BodyElement::Math(_) => {}
+            }
+        }
+    }
+
+    fn loaded_document_settings(&self) -> DocumentSettings {
+        self.loaded_related_part(RelationshipTypes::Settings)
             .and_then(|xml| DocumentSettings::from_xml(xml).ok())
             .unwrap_or_default()
     }
@@ -4471,14 +4583,14 @@ impl WordDocument {
                                     });
                             }
                         }
-                        if let Some(text_box) = run.text_box.as_mut() {
+                        run.visit_box_blocks_mut(&mut |blocks| {
                             Self::resolve_package_value_fields_in_elements(
-                                &mut text_box.blocks,
+                                blocks,
                                 properties,
                                 variables,
                                 package_size_bytes,
                             );
-                        }
+                        });
                     }
                 }
                 BodyElement::Table(table) => {
@@ -4613,12 +4725,9 @@ impl WordDocument {
                 }
                 BodyElement::Paragraph(paragraph) => {
                     for run in &mut paragraph.runs {
-                        if let Some(text_box) = run.text_box.as_mut() {
-                            Self::apply_table_style_cell_margins_to_elements(
-                                &mut text_box.blocks,
-                                styles,
-                            );
-                        }
+                        run.visit_box_blocks_mut(&mut |blocks| {
+                            Self::apply_table_style_cell_margins_to_elements(blocks, styles);
+                        });
                     }
                 }
                 BodyElement::Math(_) => {}
@@ -4674,9 +4783,9 @@ impl WordDocument {
                 }
                 BodyElement::Paragraph(paragraph) => {
                     for run in &mut paragraph.runs {
-                        if let Some(text_box) = run.text_box.as_mut() {
-                            Self::apply_table_styles_to_elements(&mut text_box.blocks, styles);
-                        }
+                        run.visit_box_blocks_mut(&mut |blocks| {
+                            Self::apply_table_styles_to_elements(blocks, styles);
+                        });
                     }
                 }
                 BodyElement::Math(_) => {}
@@ -4870,7 +4979,7 @@ impl WordDocument {
         }
     }
 
-    fn apply_style_paragraph_defaults_to_paragraph(
+    pub(crate) fn apply_style_paragraph_defaults_to_paragraph(
         paragraph: &mut Paragraph,
         styles: &StylesPart,
         table_style: Option<&ParagraphProperties>,
@@ -4885,6 +4994,28 @@ impl WordDocument {
         if let Some(mut style_props) =
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
+            let mut keeps_style_indent = false;
+            if jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
+            {
+                let numbering = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.numbering.as_ref());
+                if numbering.is_some_and(|numbering| numbering.id.as_deref() == Some("0")) {
+                    // Taking the numbering off a paragraph takes away the
+                    // style's left and first-line indent too, whether or not
+                    // the style numbers its paragraphs.
+                    style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
+                } else if let Some(numbering) = numbering {
+                    keeps_style_indent =
+                        numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
+                } else if let Some((own, indent)) =
+                    paragraph_style_id.zip(style_props.indent.as_mut())
+                {
+                    styles.drop_indent_the_style_numbering_replaces(own, indent);
+                }
+            }
             Self::apply_table_justification_exception(
                 &mut style_props,
                 paragraph_style_id,
@@ -4892,6 +5023,9 @@ impl WordDocument {
                 table_style,
                 override_table_justification,
             );
+            if keeps_style_indent {
+                Self::inherit_style_indent_under_numbering(paragraph, &style_props);
+            }
             match paragraph.properties.as_mut() {
                 Some(props) => Self::fill_missing_paragraph_props(props, &style_props),
                 None => paragraph.properties = Some(style_props),
@@ -4919,13 +5053,13 @@ impl WordDocument {
         }
 
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
+            run.visit_box_blocks_mut(&mut |blocks| {
                 Self::apply_style_paragraph_defaults_to_elements(
-                    &mut text_box.blocks,
+                    blocks,
                     styles,
                     override_table_justification,
                 );
-            }
+            });
         }
     }
 
@@ -4976,6 +5110,22 @@ impl WordDocument {
         }
 
         if let Some(props) = paragraph.properties.as_mut() {
+            if let Some(before) = props
+                .list_before_change
+                .as_mut()
+                .filter(|before| before.id.is_none() || before.level.is_none())
+            {
+                let style = props
+                    .properties_before_change
+                    .as_ref()
+                    .and_then(|previous| previous.style.as_deref())
+                    .or_else(|| styles.default_paragraph_style_id())
+                    .and_then(|id| styles.resolve_numbering(id));
+                if let Some(style) = style {
+                    before.id = before.id.take().or(style.id);
+                    before.level = before.level.or(style.level);
+                }
+            }
             if props.tabs.is_empty() {
                 if let Some(style_id) = props.style.as_deref() {
                     if let Some(style) = styles.get_style(style_id) {
@@ -4994,9 +5144,9 @@ impl WordDocument {
         }
 
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_style_numbering_to_elements(&mut text_box.blocks, styles);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                Self::apply_style_numbering_to_elements(blocks, styles);
+            });
         }
     }
 
@@ -5170,10 +5320,9 @@ impl WordDocument {
 
         let mut fonts_changed = false;
         for run in &mut paragraph.runs {
-            if let Some(text_box) = run.text_box.as_mut() {
-                fonts_changed |=
-                    Self::apply_run_font_defaults_to_elements(&mut text_box.blocks, styles);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                fonts_changed |= Self::apply_run_font_defaults_to_elements(blocks, styles);
+            });
 
             if !has_fallback {
                 continue;
@@ -5319,6 +5468,11 @@ impl WordDocument {
 
     fn apply_theme_to_shape_group(group: &mut RunShapeGroup, theme: &ThemePart, force: bool) {
         for shape in &mut group.children {
+            if force {
+                Self::force_apply_theme_to_elements(&mut shape.blocks.0, theme);
+            } else {
+                Self::apply_theme_to_elements(&mut shape.blocks.0, theme);
+            }
             if let Some(style) = shape.text_style.as_mut() {
                 if force || style.color.is_none() {
                     if let Some(slot) = style.theme_color.as_deref() {
@@ -5573,6 +5727,28 @@ impl WordDocument {
             }
             _ => false,
         }
+    }
+
+    /// Under a list level without a `w:ind` Word for Mac 16.118 keeps the
+    /// style's left and first-line indent. A direct `w:leftChars="0"` only takes the character
+    /// indent away, not the one in twips.
+    fn inherit_style_indent_under_numbering(
+        paragraph: &mut Paragraph,
+        style_props: &ParagraphProperties,
+    ) {
+        let Some(style) = style_props.indent.as_ref() else {
+            return;
+        };
+        let indent = paragraph
+            .properties
+            .get_or_insert_with(Default::default)
+            .indent
+            .get_or_insert_with(Default::default);
+        if indent.left_chars == Some(0) && indent.left.is_none() && indent.start.is_none() {
+            indent.left = style.left;
+            indent.start = style.start;
+        }
+        Self::fill_missing_indent_groups(indent, style);
     }
 
     /// Fills style-derived indent values into a paragraph's direct indent,
@@ -8391,10 +8567,6 @@ impl WordDocument {
                     parsed_document: None,
                 };
 
-                if path.contains("document.xml") {
-                    self.document_part = Some(part.clone());
-                }
-
                 self.parts.insert(path.to_string(), part);
             }
         }
@@ -9011,8 +9183,8 @@ impl WordDocument {
                 let paragraph = paragraph.as_mut();
                 for run in &mut paragraph.runs {
                     // A text box's pictures are related from the same part.
-                    if let Some(text_box) = run.text_box.as_mut() {
-                        for block in &mut text_box.blocks {
+                    run.visit_box_blocks_mut(&mut |blocks| {
+                        for block in blocks {
                             Self::resolve_images_in_element(
                                 block,
                                 doc_part,
@@ -9022,7 +9194,7 @@ impl WordDocument {
                                 convert_metafile,
                             );
                         }
-                    }
+                    });
                     if let Some(group) = run
                         .image
                         .as_mut()
@@ -9174,11 +9346,11 @@ impl WordDocument {
                         }
                     }
 
-                    if let Some(text_box) = run.text_box.as_mut() {
-                        for block in &mut text_box.blocks {
+                    run.visit_box_blocks_mut(&mut |blocks| {
+                        for block in blocks {
                             Self::resolve_hyperlinks_in_element(block, doc_part, rel_map);
                         }
-                    }
+                    });
                 }
             }
             BodyElement::Table(table) => {
@@ -9813,6 +9985,7 @@ impl WordDocument {
                             }
                         }
                         crate::document::RunFieldKind::EqDistributed { text, .. }
+                        | crate::document::RunFieldKind::EqOverstrike { text, .. }
                         | crate::document::RunFieldKind::EqRuby { text, .. }
                         | crate::document::RunFieldKind::EqEnclosed { text, .. } => {
                             Self::push_header_text(
@@ -14076,6 +14249,26 @@ impl WordDocument {
         self.rebuild_paragraph_surfaces();
     }
 
+    /// [`Self::restore_snapshot`] that returns the state it replaces, as
+    /// [`Self::snapshot_including_package`] would have copied it. The body and
+    /// the round-trip XML move, so undo and redo can pass them back and forth.
+    pub(crate) fn exchange_snapshot(
+        &mut self,
+        snapshot: WordDocumentSnapshot,
+    ) -> Option<WordDocumentSnapshot> {
+        let package_state = self.package_state();
+        let replaced = WordDocumentSnapshot {
+            source_package: None,
+            source_archive: None,
+            document: Rc::unwrap_or_clone(self.document.take()?),
+            raw_document: self.raw_document.take(),
+            next_revision_id: self.next_revision_id,
+            package_state: Some(package_state),
+        };
+        self.restore_snapshot(snapshot);
+        Some(replaced)
+    }
+
     pub fn set_revision_session(&mut self, session: Option<RevisionSession>) {
         self.revision_session = session;
     }
@@ -16724,17 +16917,25 @@ impl WordDocument {
         let mut lines = Vec::new();
         collect(elements, &mut lines);
         let mut text = lines.join("\n");
-        // The separator after the note's number: Word saves a space there
-        // as a run of its own, other tools start the text with a tab. A
-        // space the text itself starts with stays.
+        // The separator after the note's number: Word saves a space there,
+        // and text typed right after it joins that space's run. Other tools
+        // start the text with a tab.
         let separator_run = elements
             .iter()
             .find_map(|element| match element {
                 BodyElement::Paragraph(paragraph) => Some(paragraph),
                 _ => None,
             })
-            .and_then(|paragraph| paragraph.runs.iter().find(|run| !run.text.is_empty()))
-            .is_some_and(|run| run.text == " ");
+            .is_some_and(|paragraph| {
+                let Some(first) = paragraph.runs.iter().position(|run| !run.text.is_empty()) else {
+                    return false;
+                };
+                let follows_number = paragraph.runs[..=first]
+                    .iter()
+                    .any(|run| run.has_footnote_ref || run.has_endnote_ref);
+                let text = &paragraph.runs[first].text;
+                text == " " || (follows_number && text.starts_with(' '))
+            });
         if separator_run || text.starts_with('\t') {
             text.remove(0);
         }
@@ -31471,6 +31672,33 @@ impl WordDocument {
             .find(|boundary| column >= boundary.start && column < boundary.end)
     }
 
+    /// Puts back a table and its `<w:tbl>` as they were before an edit, node
+    /// ids included. The edit may have rebuilt the element under a new id; the
+    /// undo of an earlier edit names the old one. Returns `false`, with only
+    /// the model restored, when there is no XML to put back.
+    pub(crate) fn restore_table(
+        &mut self,
+        table_order_index: usize,
+        table: Table,
+        raw_table: Option<&XmlElement>,
+    ) -> Result<bool, String> {
+        let current = self
+            .table_mut_by_order(table_order_index)
+            .ok_or_else(|| format!("table {table_order_index} was not found"))?;
+        let live_id = current.node_id.or(table.node_id);
+        *current = table;
+        let (Some(live_id), Some(raw_table)) = (live_id, raw_table) else {
+            current.node_id = live_id;
+            return Ok(false);
+        };
+        let Some(raw) = self.raw_document.as_mut() else {
+            return Ok(false);
+        };
+        raw.replace_element(live_id, raw_table.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     pub(crate) fn rewrite_table_xml_from_model(
         &mut self,
         table_order_index: usize,
@@ -33458,6 +33686,21 @@ impl WordDocument {
     /// `comments.xml` and not by `w:id`. A resolution or a reply written
     /// anywhere else is a resolution or a reply Word does not show.
     fn ensure_comments_extended_part(&mut self) -> Result<String, String> {
+        self.ensure_comment_side_part(
+            RelationshipTypes::CommentsExtended,
+            "commentsExtended.xml",
+            COMMENTS_EXTENDED_CONTENT_TYPE,
+            &format!(r#"<w15:commentsEx xmlns:w15="{W15_NAMESPACE}"/>"#),
+        )
+    }
+
+    fn ensure_comment_side_part(
+        &mut self,
+        kind: RelationshipTypes,
+        target_name: &str,
+        content_type: &str,
+        empty_root: &str,
+    ) -> Result<String, String> {
         let (doc_path, target, added_relationship) = {
             let doc_part = self
                 .document_part
@@ -33466,14 +33709,14 @@ impl WordDocument {
             match doc_part
                 .relationships
                 .iter()
-                .find(|rel| rel.r#type == RelationshipTypes::CommentsExtended.as_str())
+                .find(|rel| rel.r#type == kind.as_str())
             {
                 Some(rel) => (doc_part.path.clone(), rel.target.clone(), None),
                 None => {
                     let rel = Relationship {
                         id: Self::next_relationship_id(&doc_part.relationships),
-                        r#type: RelationshipTypes::CommentsExtended.as_str().to_string(),
-                        target: "commentsExtended.xml".to_string(),
+                        r#type: kind.as_str().to_string(),
+                        target: target_name.to_string(),
                         target_mode: None,
                     };
                     doc_part.relationships.push(rel.clone());
@@ -33491,17 +33734,108 @@ impl WordDocument {
         let path = Self::resolve_target_path(&doc_path, &target);
         if let Some(relationship) = added_relationship {
             self.ensure_document_relationships_part_has_relationship(&relationship)?;
-            self.ensure_content_types_has_override(&path, COMMENTS_EXTENDED_CONTENT_TYPE)?;
+            self.ensure_content_types_has_override(&path, content_type)?;
         }
 
-        if !self.parts.contains_key(&path) {
+        // Optional parts may still live only in the original ZIP. Creating a
+        // blank root over one would discard earlier comments' IDs and dates.
+        if !self.parts.contains_key(&path)
+            && self
+                .package
+                .as_ref()
+                .and_then(|package| package.get(&path))
+                .is_none()
+        {
             let default = format!(
-                "{}\n<w15:commentsEx xmlns:w15=\"{W15_NAMESPACE}\"/>",
+                "{}\n{empty_root}",
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#
             );
             self.upsert_xml_part_content(&path, default);
         }
         Ok(path)
+    }
+
+    /// Word links a UTC comment timestamp through the last paragraph of
+    /// the comment and its durable ID. Neither ID is the numeric w:id.
+    fn record_comment_utc(&mut self, para_id: &str, utc: &str) -> Result<(), String> {
+        const CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
+        const CEX: &str = "http://schemas.microsoft.com/office/word/2018/wordml/cex";
+        let ids = self.ensure_comment_side_part(
+            RelationshipTypes::CommentsIds,
+            "commentsIds.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml",
+            &format!(r#"<w16cid:commentsIds xmlns:w16cid="{CID}"/>"#),
+        )?;
+        let ext = self.ensure_comment_side_part(
+            RelationshipTypes::CommentsExtensible,
+            "commentsExtensible.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtensible+xml",
+            &format!(r#"<w16cex:commentsExtensible xmlns:w16cex="{CEX}"/>"#),
+        )?;
+        let parts = [
+            (
+                &ids,
+                "w16cid:commentId",
+                "xmlns:w16cid",
+                CID,
+                "w16cid:durableId",
+                "w16cid:paraId",
+                para_id,
+            ),
+            (
+                &ext,
+                "w16cex:commentExtensible",
+                "xmlns:w16cex",
+                CEX,
+                "w16cex:durableId",
+                "w16cex:dateUtc",
+                utc,
+            ),
+        ];
+        let mut used = HashSet::new();
+        let mut docs = Vec::new();
+        for (path, ..) in &parts {
+            let xml = self
+                .read_xml_part_content(path)
+                .ok_or_else(|| format!("missing {path}"))?;
+            let doc = DocxXmlDocument::parse(&xml).map_err(|err| err.to_string())?;
+            for child in &doc.root().children {
+                if let XmlNode::Element(element) = child {
+                    for attr in &element.attributes {
+                        if attr.name.rsplit(':').next() == Some("durableId") {
+                            used.insert(attr.value.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+            docs.push(doc);
+        }
+        let durable_id = Self::mint_para_id(&used);
+        for (mut doc, (path, name, ns, uri, key, attribute, value)) in docs.into_iter().zip(parts) {
+            let root = doc.root().id;
+            let entry = doc.create_element(
+                name,
+                vec![
+                    XmlAttribute {
+                        name: ns.into(),
+                        value: uri.into(),
+                    },
+                    XmlAttribute {
+                        name: key.into(),
+                        value: durable_id.clone(),
+                    },
+                    XmlAttribute {
+                        name: attribute.into(),
+                        value: value.into(),
+                    },
+                ],
+                Vec::new(),
+            );
+            doc.insert_node(root, doc.root().children.len(), XmlNode::Element(entry))
+                .map_err(|err| err.to_string())?;
+            self.upsert_xml_part_content(path, doc.to_string().map_err(|err| err.to_string())?);
+        }
+        Ok(())
     }
 
     /// Path of an existing `commentsExtended` part, or `None` when the document
@@ -34919,6 +35253,12 @@ impl WordDocument {
         }
         let comment_id = next_id.to_string();
 
+        let (date, utc) = match date {
+            Some(date) => (Some(date), None),
+            None => crate::revision_clock::comment_date_now()
+                .map(|(local, utc)| (Some(local), Some(utc)))
+                .unwrap_or_default(),
+        };
         let mut comment_attrs = vec![XmlAttribute {
             name: "w:id".to_string(),
             value: comment_id.clone(),
@@ -34968,6 +35308,11 @@ impl WordDocument {
 
         let serialized = comments_doc.to_string().map_err(|err| err.to_string())?;
         self.upsert_xml_part_content(comments_part_path, serialized);
+        if let Some(utc) = utc {
+            let para_id = self.ensure_comment_para_id(comments_part_path, &comment_id)?;
+            self.upsert_comment_extended_entry(&para_id, None, None)?;
+            self.record_comment_utc(&para_id, &utc)?;
+        }
         self.comments.insert(
             comment_id.clone(),
             DocumentComment {
@@ -36339,7 +36684,7 @@ impl WordDocument {
         _variant: HeaderFooterVariant,
         part_path: &str,
     ) -> Result<(), String> {
-        let parser = DocumentParser::new();
+        let parser = Self::story_parser(&self.loaded_document_settings());
         let part = self
             .parts
             .get(part_path)
@@ -37990,6 +38335,84 @@ impl WordDocument {
         )
     }
 
+    /// Puts `paragraphs` back in place of the top-level body paragraph at
+    /// surface `index` they were joined into. The model alone changes, for an
+    /// undo that restores the round-trip XML itself and rebuilds the section
+    /// ranges and paragraph surfaces. Returns `false`, with nothing changed,
+    /// for a paragraph elsewhere.
+    pub(crate) fn restore_joined_body_paragraphs(
+        &mut self,
+        index: usize,
+        paragraphs: &[Paragraph],
+    ) -> bool {
+        let Some(body_index) = self.top_level_body_index(index) else {
+            return false;
+        };
+        let Some(document) = self.document_mut() else {
+            return false;
+        };
+        let Some(elements) = document.body.as_mut().map(|body| &mut body.elements) else {
+            return false;
+        };
+        if !matches!(elements.get(body_index), Some(BodyElement::Paragraph(_))) {
+            return false;
+        }
+        elements.splice(
+            body_index..=body_index,
+            paragraphs.iter().cloned().map(BodyElement::from_paragraph),
+        );
+        true
+    }
+
+    /// The top-level body element that paragraph surface `index` is, or `None`
+    /// for one inside a table, a text box or a note.
+    pub(crate) fn top_level_body_index(&self, index: usize) -> Option<usize> {
+        match self.paragraph_surfaces.get(index) {
+            Some(ParagraphSurface::Body { path }) => match path.as_slice() {
+                [PathEntry::Element(body_index)] => Some(*body_index),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The top-level body element that holds a surface, a text box counting
+    /// with the paragraph it hangs from; `None` for a note.
+    fn surface_body_element(surface: &ParagraphSurface) -> Option<usize> {
+        let path = match surface {
+            ParagraphSurface::Body { path } => path,
+            ParagraphSurface::TextBox { host_path, .. } => host_path,
+            ParagraphSurface::Math { path, text_box, .. } => path
+                .as_ref()
+                .or_else(|| text_box.as_ref().map(|location| &location.host_path))?,
+            ParagraphSurface::Note { .. } => return None,
+        };
+        match path.first() {
+            Some(PathEntry::Element(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// The first paragraph surface of the top-level table that is, or holds,
+    /// the table with this order index.
+    pub(crate) fn first_paragraph_of_table_order(&self, table_order_index: usize) -> Option<usize> {
+        let element = self.body_index_holding_table_order(table_order_index)?;
+        self.paragraph_surfaces
+            .iter()
+            .position(|surface| Self::surface_body_element(surface) == Some(element))
+    }
+
+    /// The top-level body element that is, or holds, the table with this
+    /// order index.
+    pub(crate) fn body_index_holding_table_order(&self, table_order_index: usize) -> Option<usize> {
+        let body = self.document.as_ref()?.body.as_ref()?;
+        let mut counter = 0;
+        body.elements.iter().position(|element| {
+            counter += Self::count_tables_in_element(element);
+            table_order_index < counter
+        })
+    }
+
     /// Whether surface `index` is a text box's paragraph, which Find
     /// searches with the main text.
     pub fn is_text_box_paragraph_surface(&self, index: usize) -> bool {
@@ -39427,6 +39850,23 @@ impl WordDocument {
             position.paragraph,
             (base.offset as isize + extra).max(0) as usize,
         )
+    }
+
+    /// [`Self::model_to_rendered_text_position`], on the side of the inline
+    /// objects at that model offset that `rendered_offset` is on.
+    pub(crate) fn model_to_rendered_text_position_beside_objects(
+        &self,
+        position: TextPosition,
+        rendered_offset: usize,
+    ) -> TextPosition {
+        let before = self.model_to_rendered_text_position(position);
+        let objects = self
+            .rendered_object_spans(position.paragraph)
+            .into_iter()
+            .filter(|&(offset, len)| offset == position.offset && len == 0)
+            .count();
+        let passed = (rendered_offset.saturating_sub(before.offset) / OBJECT_CHAR_LEN).min(objects);
+        TextPosition::new(position.paragraph, before.offset + passed * OBJECT_CHAR_LEN)
     }
 
     /// [`Self::model_to_rendered_text_position`] with fields at their run
@@ -41504,33 +41944,40 @@ impl WordDocument {
             return false;
         }
 
-        let next_body_index = self.paragraph_surfaces[surface_index + 1..]
+        let Some(body_index) = self.body_index_for_surface(surface_index) else {
+            return false;
+        };
+        let start = surface_index + 1;
+        let suffix = self.paragraph_surfaces[start..]
             .iter()
             .position(|surface| {
                 !matches!(surface, ParagraphSurface::TextBox { host_path, .. }
                     if host_path.as_slice() == original_path)
             })
-            .map(|offset| surface_index + 1 + offset)
+            .map(|offset| start + offset)
             .unwrap_or(self.paragraph_surfaces.len());
-
-        let mut updated = Vec::with_capacity(self.paragraph_surfaces.len() + 1);
-        updated.extend_from_slice(&self.paragraph_surfaces[..=surface_index]);
-
-        updated.extend(original_text_boxes);
-
-        updated.push(ParagraphSurface::Body {
-            path: new_path.clone(),
-        });
         let mut new_text_boxes = Vec::new();
         Self::enumerate_paragraph_text_boxes(new_paragraph, &new_path, &mut new_text_boxes);
-        updated.extend(new_text_boxes);
 
-        for mut surface in self.paragraph_surfaces[next_body_index..].iter().cloned() {
-            Self::bump_surface_path_after_insert(&mut surface, prefix, insert_index);
-            updated.push(surface);
+        let tail_surface = start + original_text_boxes.len();
+        let removed = suffix - start;
+        let added = original_text_boxes.len() + 1 + new_text_boxes.len();
+        for surface in &mut self.paragraph_surfaces[suffix..] {
+            Self::bump_surface_path_after_insert(surface, prefix, insert_index);
         }
+        let replacement = original_text_boxes
+            .into_iter()
+            .chain(std::iter::once(ParagraphSurface::Body { path: new_path }))
+            .chain(new_text_boxes);
+        drop(self.paragraph_surfaces.splice(start..suffix, replacement));
 
-        self.set_paragraph_surfaces(updated);
+        // The replacement range previously held only text-box surfaces. Keep
+        // the body prefix and rebase the ordinals' surface indices after it.
+        for index in &mut self.body_surface_indices[body_index + 1..] {
+            *index = *index - removed + added;
+        }
+        self.body_surface_indices
+            .insert(body_index + 1, tail_surface);
         true
     }
 
@@ -42279,7 +42726,10 @@ impl WordDocument {
             || offset != run.text.len()
             || run.node_id != Some(raw.id)
             || raw.name != "w:r"
-            || run.text_controls.is_some()
+            || run
+                .text_controls
+                .as_ref()
+                .is_some_and(|controls| !controls.only_mark_field_result())
             || run.image.is_some()
             || run.text_box.is_some()
             || run.math.is_some()
@@ -44057,9 +44507,9 @@ impl WordDocument {
             if let Some(props) = run.properties.as_mut() {
                 Self::apply_theme_fonts_to_run_props(props, theme);
             }
-            if let Some(text_box) = run.text_box.as_mut() {
-                Self::apply_theme_fonts_to_blocks(&mut text_box.blocks, theme);
-            }
+            run.visit_box_blocks_mut(&mut |blocks| {
+                Self::apply_theme_fonts_to_blocks(blocks, theme);
+            });
         }
     }
 
@@ -46920,6 +47370,13 @@ impl WordDocument {
                 ),
             );
         }
+        let style_draws_line = child_mut(wsp, "wps:style")
+            .and_then(|style| child_mut(style, "a:lnRef"))
+            .is_some_and(|line| {
+                line.attributes
+                    .iter()
+                    .any(|attribute| attribute.name == "idx" && attribute.value != "0")
+            });
         let Some(sp_pr) = child_mut(wsp, "wps:spPr") else {
             return;
         };
@@ -46998,11 +47455,24 @@ impl WordDocument {
                 .width_px
                 .map(|width| (width.max(0.0) * EMU_PER_PX).round() as i64);
             let has_line = child_mut(sp_pr, "a:ln").is_some();
-            if !has_line
-                && (desired_color.is_some() || text_box.border.style == TextBoxBorderStyle::None)
-            {
+            // A shape that has no outline of its own or from its style needs
+            // none taken away.
+            let removes_line =
+                text_box.border.style == TextBoxBorderStyle::None && style_draws_line;
+            if !has_line && (desired_color.is_some() || removes_line) {
                 let line = doc.create_element("a:ln", Vec::new(), Vec::new());
-                sp_pr.children.push(XmlNode::Element(line));
+                let at = child_index(
+                    sp_pr,
+                    &[
+                        "a:effectLst",
+                        "a:effectDag",
+                        "a:scene3d",
+                        "a:sp3d",
+                        "a:extLst",
+                    ],
+                )
+                .unwrap_or(sp_pr.children.len());
+                sp_pr.children.insert(at, XmlNode::Element(line));
             }
             if let Some(line) = child_mut(sp_pr, "a:ln") {
                 if let Some(width_emu) = width_emu.filter(|width| *width > 0) {
@@ -48878,6 +49348,30 @@ impl WordDocument {
                 }
             }
         }
+        // A range left without text is wanted at one offset. Its end went
+        // after the text before that offset and its start in front of the
+        // text after it, which can put the end first.
+        for range in ranges.iter_mut() {
+            let position = |children: &[XmlNode], start: bool| {
+                children.iter().position(|child| {
+                    marker_id(child)
+                        .is_some_and(|(is_start, id)| is_start == start && id == range.id)
+                })
+            };
+            let (Some(start), Some(end)) = (position(children, true), position(children, false))
+            else {
+                continue;
+            };
+            if end < start {
+                let node = children.remove(start);
+                children.insert(end, node);
+                range.start = children[..end]
+                    .iter()
+                    .map(|child| text_length(child, &run_lengths))
+                    .sum();
+                range.end = range.start;
+            }
+        }
     }
 
     fn build_paragraph_children(
@@ -50053,8 +50547,9 @@ impl WordDocument {
             if let ChildToken::NonRun(mut node) = token {
                 match &mut node {
                     XmlNode::Element(element) if element.name == "mc:AlternateContent" => {
-                        Self::remove_deleted_runs_in_container(element, runs, &run_alternates);
-                        new_children.push(node);
+                        if Self::remove_deleted_runs_in_alternate(element, runs, &run_alternates) {
+                            new_children.push(node);
+                        }
                     }
                     XmlNode::Element(element)
                         if Self::element_contains_any_run(element)
@@ -50275,6 +50770,7 @@ impl WordDocument {
                 trailing_floating_drawing: false,
                 symbols,
                 source_alternate: None,
+                in_field_result: false,
             })
         });
         Some((combined, pieces.len()))
@@ -50520,7 +51016,9 @@ impl WordDocument {
             RunFieldKind::Date {
                 format: Some(picture),
             } => format!(" DATE \\@ \"{picture}\" \\* MERGEFORMAT "),
-            RunFieldKind::EqEnclosed { text, enclosure } => {
+            RunFieldKind::EqEnclosed {
+                text, enclosure, ..
+            } => {
                 format!(" EQ \\o\\ac({enclosure},{text}) ")
             }
             RunFieldKind::Time {
@@ -51545,6 +52043,26 @@ impl WordDocument {
         ))
     }
 
+    /// Removes the deleted runs of an `mc:AlternateContent` and says whether
+    /// the block stays. One whose selected branch held runs and holds none now
+    /// goes whole: the branch not read would otherwise bring the deleted text
+    /// back in an application that selects it.
+    fn remove_deleted_runs_in_alternate(
+        alternate: &mut XmlElement,
+        runs: &[Run],
+        run_alternates: &HashMap<XmlNodeId, XmlNodeId>,
+    ) -> bool {
+        let holds_run = |alternate: &mut XmlElement| {
+            run_alternates
+                .get(&alternate.id)
+                .and_then(|id| Self::descendant_element_mut(alternate, *id))
+                .is_some_and(|branch| Self::element_contains_any_run(branch))
+        };
+        let held = holds_run(alternate);
+        Self::remove_deleted_runs_in_container(alternate, runs, run_alternates);
+        !held || holds_run(alternate)
+    }
+
     fn remove_deleted_runs_in_container(
         container: &mut XmlElement,
         runs: &[Run],
@@ -51578,8 +52096,7 @@ impl WordDocument {
                 return true;
             }
             if element.name == "mc:AlternateContent" {
-                Self::remove_deleted_runs_in_container(element, runs, run_alternates);
-                return true;
+                return Self::remove_deleted_runs_in_alternate(element, runs, run_alternates);
             }
             let maps_runs = element.name == "w:ins"
                 || element.name == "w:del"
@@ -54439,7 +54956,6 @@ mod tests {
             Ok(expected) => {
                 result.expect("load normalized part bytes");
                 assert_eq!(doc.parts[path].content, expected);
-                assert_eq!(doc.document_part.as_ref().unwrap().content, expected);
             }
             Err(expected) => assert_eq!(result.unwrap_err().to_string(), expected.to_string()),
         }
@@ -58280,6 +58796,30 @@ mod tests {
         zip.finish().expect("finish zip").into_inner()
     }
 
+    #[test]
+    fn main_part_named_by_an_absolute_target_opens() {
+        let bytes = build_docx_from_parts(&[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/document2.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Renamed</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        ]);
+        let doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        assert_eq!(doc.rendered_paragraph_text(0), "Renamed");
+        let exported = doc.export_docx().unwrap();
+        let reopened =
+            executor::block_on(WordDocument::load(&exported, &Options::default())).unwrap();
+        assert_eq!(reopened.rendered_paragraph_text(0), "Renamed");
+    }
+
     const SMARTART_DATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dgm:ptLst/><dgm:cxnLst/><dgm:bg/><dgm:whole/><dgm:extLst><a:ext uri="http://schemas.microsoft.com/office/drawing/2008/diagram"><dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="rId8" minVer="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:ext></dgm:extLst></dgm:dataModel>"#;
 
@@ -58613,6 +59153,59 @@ mod tests {
         );
         assert!(document.contains("w14:textOutline"), "{document}");
         assert!(document.contains("<a:outerShdw"), "{document}");
+    }
+
+    /// Resizing a shape that has no outline writes none, and one its style
+    /// outlines gets its `a:ln` before the effects, where the schema has it.
+    #[test]
+    fn resizing_a_shape_keeps_its_outline_valid() {
+        use crate::commands::{
+            transform_object::TransformObjectCommand, CommandContext, CommandExecutor,
+        };
+        let resized = |style: &str, remove_outline: bool| {
+            let body = format!(
+                r#"<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="952500" cy="952500"/><wp:wrapNone/><wp:docPr id="3" name="Shape 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:effectLst/></wps:spPr>{style}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#
+            );
+            let data = object_docx(&body, "", &[]);
+            let mut word_doc =
+                executor::block_on(WordDocument::load(&data, &Options::default())).expect("shape");
+            if remove_outline {
+                let text_box = word_doc.paragraph_mut(0).unwrap().runs[0].text_box.as_mut();
+                text_box.unwrap().border.style = TextBoxBorderStyle::None;
+            }
+            let transform = FloatingObjectTransform {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+                rotation_deg: 0.0,
+            };
+            let target = FloatingObjectTarget {
+                paragraph_index: 0,
+                run_index: 0,
+                kind: FloatingObjectKind::TextBox,
+            };
+            let mut selection = None;
+            let mut context = CommandContext::new(&mut word_doc, &mut selection);
+            CommandExecutor::new()
+                .execute(
+                    Box::new(TransformObjectCommand::new(target, transform)),
+                    &mut context,
+                )
+                .expect("resize");
+            exported_document_xml(&word_doc)
+        };
+        let plain = resized("", false);
+        assert!(plain.contains(r#"cx="1905000""#), "{plain}");
+        assert!(!plain.contains("<a:ln"), "{plain}");
+        let styled = resized(
+            r#"<wps:style><a:lnRef idx="2"><a:srgbClr val="000000"/></a:lnRef></wps:style>"#,
+            true,
+        );
+        assert!(
+            styled.contains("<a:ln><a:noFill/></a:ln><a:effectLst/>"),
+            "{styled}"
+        );
     }
 
     #[test]
@@ -77578,6 +78171,40 @@ mod tests {
     }
 
     #[test]
+    fn split_body_paragraph_preserves_box_and_later_body_order() {
+        for (offset, expected, tail) in [
+            (2, ["Be", "foreAfter", "Hello", "World", "Following"], 1),
+            (8, ["BeforeAf", "Hello", "World", "ter", "Following"], 3),
+        ] {
+            let mut host = text_box_host_document();
+            let mut document = Rc::unwrap_or_clone(host.document.take().unwrap());
+            let elements = &mut document.body.as_mut().unwrap().elements;
+            let runs = &mut elements[0].as_paragraph_mut().unwrap().runs;
+            drop(runs.splice(0..0, make_paragraph("Before").runs));
+            runs.extend(make_paragraph("After").runs);
+            elements.push(BodyElement::from_paragraph(make_paragraph("Following")));
+            let mut word_doc = WordDocument::from_document(document);
+
+            assert!(word_doc.split_paragraph_at(0, offset));
+            let texts = (0..word_doc.paragraph_count())
+                .map(|index| {
+                    word_doc
+                        .paragraph(index)
+                        .unwrap()
+                        .runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(texts, expected);
+            assert_eq!(word_doc.body_paragraph_count(), 3);
+            assert_eq!(word_doc.surface_index_for_body(1), Some(tail));
+            assert_eq!(word_doc.surface_index_for_body(2), Some(4));
+        }
+    }
+
+    #[test]
     fn split_paragraph_distributes_bookmark_and_comment_anchors_without_duplicates() {
         let data = build_document_docx(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -80080,6 +80707,48 @@ mod tests {
                 .unwrap();
             check(&doc);
             assert_eq!(doc.export_docx().unwrap(), split_bytes);
+        }
+    }
+
+    #[test]
+    fn note_text_leaves_out_the_separator_after_typing_beside_the_number() {
+        use crate::commands::{insert_text::InsertTextCommand, CommandContext, CommandExecutor};
+        use jade_docx_layout::selection::{SelectionRange, TextPosition};
+
+        let bytes = std::fs::read(fixture_path("hello.docx")).unwrap();
+        let mut doc = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
+        let endnote = doc.insert_endnote_at(0, 0, "earlier").unwrap();
+        let spaced = doc.insert_endnote_at(0, 1, " spaced").unwrap();
+        let surface = doc
+            .surface_index_for_story("endnote", 0, None, Some(&endnote))
+            .unwrap();
+        let range = SelectionRange::collapsed(TextPosition::new(surface, 2));
+        let mut selection = Some(range);
+        CommandExecutor::new()
+            .execute(
+                Box::new(InsertTextCommand::new(range, "Edited ".into(), None)),
+                &mut CommandContext::new(&mut doc, &mut selection),
+            )
+            .unwrap();
+
+        let reopened = executor::block_on(WordDocument::load(
+            &doc.export_docx().unwrap(),
+            &Options::default(),
+        ))
+        .unwrap();
+        for document in [&doc, &reopened] {
+            let texts: Vec<_> = document
+                .endnote_infos()
+                .into_iter()
+                .map(|note| (note.id, note.text))
+                .collect();
+            assert_eq!(
+                texts,
+                [
+                    (endnote.clone(), "Edited earlier".to_string()),
+                    (spaced.clone(), " spaced".to_string()),
+                ]
+            );
         }
     }
 

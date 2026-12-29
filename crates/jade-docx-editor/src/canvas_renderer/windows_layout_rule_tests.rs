@@ -15,7 +15,7 @@ const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
 
 /// A 12pt Times New Roman document on a Letter page with 1in margins, whose
 /// list 1 has `level` as the content of its first level.
-fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> {
+pub(super) fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     let part = |name: &str, kind: &str| {
         format!(
@@ -93,7 +93,7 @@ fn package(body: &str, level: &str, styles: &str, mode: Option<u32>) -> Vec<u8> 
 }
 
 /// Restores Windows, the thread's default, when a test ends or fails.
-struct Platform;
+pub(super) struct Platform;
 
 impl Drop for Platform {
     fn drop(&mut self) {
@@ -109,7 +109,7 @@ fn origins(platform: WordLayoutPlatform, body: &str, level: &str, marks: &str) -
 
 /// [`origins`] in a document that also defines `styles` and may declare a
 /// compatibility mode.
-fn styled_origins(
+pub(super) fn styled_origins(
     platform: WordLayoutPlatform,
     body: &str,
     level: &str,
@@ -502,10 +502,58 @@ fn a_tall_label_lowers_cell_text_and_empty_paragraphs() {
     );
 }
 
+/// Word for Mac 16.118 counts the character spacing after the last character
+/// when it aligns a line of a cell: 6pt condensed ends 6pt past the edge.
+#[test]
+fn mac_cell_alignment_counts_the_last_characters_spacing() {
+    let x = |alignment: &str, spacing: i32| {
+        let text = format!(
+            r#"<w:p><w:pPr><w:jc w:val="{alignment}"/></w:pPr><w:r><w:rPr><w:spacing w:val="{spacing}"/></w:rPr><w:t>A</w:t></w:r></w:p>"#
+        );
+        let body = [
+            table("", 0, &[vec![cell(2000, "", &text)]]),
+            paragraph("", "z"),
+        ]
+        .concat();
+        origins(MAC, &body, "", "A")[0].0
+    };
+    assert_near(
+        &[
+            x("right", -120) - x("right", 0),
+            x("center", -120) - x("center", 0),
+            x("left", -120) - x("left", 0),
+        ],
+        &[6.0, 3.0, 0.0],
+    );
+}
+
+/// Word for Mac 16.118 widens a column whose `w:tcW` is too narrow for text
+/// that may not break, and for the indent before it.
+#[test]
+fn mac_autofit_column_holds_bracketed_text_and_its_indent() {
+    let next_cell = |text: &str, indent: u32| {
+        let text = paragraph(
+            &format!(r#"<w:ind w:left="{indent}" w:hanging="{indent}"/>"#),
+            text,
+        );
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="300"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl>"#,
+            cell(300, "", &text),
+            cell(1000, "", &paragraph("", "Z"))
+        );
+        origins(MAC, &[body, paragraph("", "z")].concat(), "", "Z")[0].0
+    };
+    // Two characters may not break in `（ああ）` and three in `（あ）`, 7.5pt each.
+    let two = next_cell("（ああ）", 0);
+    let three = next_cell("（あ）", 0);
+    let indented = next_cell("（あ）", 200);
+    assert_near(&[three - two, indented - three], &[7.5, 10.0]);
+}
+
 const EXACT: &str = r#"<w:spacing w:line="400" w:lineRule="exact"/>"#;
 
 /// `count` lines of 20pt; 32 of them fill a page to its last 8pt.
-fn filled(count: usize) -> String {
+pub(super) fn filled(count: usize) -> String {
     paragraph(EXACT, "x").repeat(count)
 }
 
@@ -555,6 +603,10 @@ fn a_merged_cell_continues_on_the_next_page_with_its_rows() {
         .collect();
     let body = [filled(30), table("", 4, &rows), paragraph("", "z")].concat();
     let found = origins(WINDOWS, &body, "", "ACDF1345z");
+    // Word for Mac 16.118 lets the text run beside the rows as well.
+    let mac = origins(MAC, &body, "", "ACDF1345z");
+    assert!(mac[1].1 > 690.0 && mac[2].1 < 100.0, "{mac:?}");
+    assert_near(&[mac[0].1 - mac[4].1, mac[2].1 - mac[6].1], &[0.0, 0.0]);
     let y = |index: usize| found[index].1;
     assert!(y(1) > 690.0 && y(5) > 690.0, "three rows stay: {found:?}");
     assert_near(&[y(0) - y(4), y(2) - y(6)], &[0.0, 0.0]);

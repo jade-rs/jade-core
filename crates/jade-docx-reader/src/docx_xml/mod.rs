@@ -592,6 +592,48 @@ impl DocxXmlDocument {
         Ok(())
     }
 
+    /// Puts `element`, with the ids it has, in the place of the element `id`:
+    /// one that was in this tree before, or was built from its ids.
+    pub fn replace_element(
+        &mut self,
+        id: XmlNodeId,
+        element: XmlElement,
+    ) -> Result<(), DocxXmlError> {
+        let path = self.path(id).ok_or(DocxXmlError::UnknownNode(id))?;
+        let (Some(parent), Some(position)) = (self.parent_id(id), path.as_slice().last().copied())
+        else {
+            return Err(DocxXmlError::InvalidInsertion(
+                "cannot replace root element".into(),
+            ));
+        };
+        let new_id = element.id;
+        let Self { root, index, .. } = self;
+        let place = Self::element_by_path_mut(root, path.as_slice())
+            .ok_or(DocxXmlError::UnknownNode(id))?;
+        let replaced = std::mem::replace(place, element);
+        index.remove(&id);
+        Self::remove_subtree_from_index_recursive(&replaced, index);
+        index.insert(
+            new_id,
+            IndexEntry {
+                parent: Some(parent),
+                position,
+            },
+        );
+        Self::index_descendants(place, index);
+        self.mark_changed(parent);
+        self.record(|| JournalEntry::Removed {
+            parent,
+            index: position,
+            node: XmlNode::Element(replaced),
+        });
+        self.record(|| JournalEntry::Inserted {
+            parent,
+            index: position,
+        });
+        Ok(())
+    }
+
     /// Puts a removed child back with the ids it had.
     fn restore_child(
         &mut self,
@@ -1705,8 +1747,7 @@ impl XmlElement {
         fn push_attribute(buffer: &mut String, name: &str, value: &str) {
             buffer.push(' ');
             buffer.push_str(name);
-            buffer.push('=');
-            buffer.push('"');
+            buffer.push_str("=\"");
             push_escaped_attribute(buffer, value);
             buffer.push('"');
         }
@@ -3149,6 +3190,9 @@ pub(crate) mod tests {
         RebuildSubtree {
             element: usize,
         },
+        Replace {
+            element: usize,
+        },
     }
 
     fn index_op() -> impl Strategy<Value = IndexOp> {
@@ -3171,6 +3215,7 @@ pub(crate) mod tests {
             (any::<usize>(), any::<u8>())
                 .prop_map(|(parent, mask)| IndexOp::RemoveChildren { parent, mask }),
             any::<usize>().prop_map(|element| IndexOp::RebuildSubtree { element }),
+            any::<usize>().prop_map(|element| IndexOp::Replace { element }),
         ]
     }
 
@@ -3278,6 +3323,18 @@ pub(crate) mod tests {
             }
             IndexOp::RebuildSubtree { element } => {
                 document.rebuild_index_for_subtree(pick(element));
+            }
+            IndexOp::Replace { element } => {
+                let element = pick(element);
+                if element != document.root().id {
+                    let child = document.create_element("w:t", Vec::new(), Vec::new());
+                    let with = document.create_element_preserving_child_ids(
+                        "w:r",
+                        Vec::new(),
+                        vec![XmlNode::Element(child)],
+                    );
+                    document.replace_element(element, with).expect("replace");
+                }
             }
         }
     }

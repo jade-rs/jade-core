@@ -304,7 +304,8 @@ pub fn effective_tabs(tabs: &[TabStop]) -> Vec<Tab> {
     out
 }
 
-/// What the dialogs read from a paragraph's properties.
+/// What the dialogs read from a paragraph's properties. The drop cap is left
+/// out: it can be in the paragraph before.
 pub fn options_of(props: &ParagraphProperties) -> ParagraphOptionsState {
     let borders = props
         .borders
@@ -342,15 +343,7 @@ pub fn options_of(props: &ParagraphProperties) -> ParagraphOptionsState {
         borders,
         shading,
         alignment: props.alignment.as_deref().map(str::to_string),
-        drop_cap: props.drop_cap.map(|drop_cap| {
-            (
-                match drop_cap.kind {
-                    crate::document::DropCapKind::Drop => DropCapPosition::Dropped,
-                    crate::document::DropCapKind::Margin => DropCapPosition::InMargin,
-                },
-                drop_cap.lines,
-            )
-        }),
+        drop_cap: None,
         default_tab: 0.0,
     }
 }
@@ -415,6 +408,16 @@ pub trait WordParagraphOptions: WordSession {
             .and_then(|paragraph| paragraph.properties.as_ref())
             .map(options_of)
             .unwrap_or_default();
+        // The caret in the text beside a drop cap shows it too.
+        state.drop_cap = self.word_document().drop_cap_at(start).map(|drop_cap| {
+            (
+                match drop_cap.kind {
+                    crate::document::DropCapKind::Drop => DropCapPosition::Dropped,
+                    crate::document::DropCapKind::Margin => DropCapPosition::InMargin,
+                },
+                drop_cap.lines,
+            )
+        });
         state.default_tab = self.default_tab_stop();
         state
     }

@@ -194,7 +194,8 @@ fn windows_pageref_counts_the_page_breaks_before_its_bookmark() {
         ),
         "[3]"
     );
-    assert_eq!(shown(WordLayoutPlatform::Mac, page), "[1]");
+    // Word for Mac 16 prints the saved result.
+    assert_eq!(shown(WordLayoutPlatform::Mac, page), "[9]");
 }
 
 /// Word for Windows 16.0.19127.20936 numbers the page a body PAGE field is

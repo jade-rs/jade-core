@@ -37,7 +37,14 @@ impl Config {
 
     fn start(&self, num: usize, level: usize) -> Option<u32> {
         self.override_start(num, level)
-            .or_else(|| self.level(num, level)?.start)
+            .or_else(|| self.definition_start(num, level))
+    }
+
+    /// A level that omits its start begins at zero on Word for Mac.
+    fn definition_start(&self, num: usize, level: usize) -> Option<u32> {
+        let mac = crate::word_platform::word_layout_platform()
+            == crate::word_platform::WordLayoutPlatform::Mac;
+        self.level(num, level)?.start.or(mac.then_some(0))
     }
 
     fn part(&self) -> NumberingPart {
@@ -151,7 +158,7 @@ impl Model {
             // with it from the definition's own start.
             if override_start && self.shared[definition][level].is_none() {
                 if let Some(config) = config {
-                    start = config.level(num, level).and_then(|level| level.start);
+                    start = config.definition_start(num, level);
                 }
             }
             previous = self.shared[definition][level];
@@ -207,13 +214,8 @@ impl Model {
             if self.concrete[num][ancestor].is_some() {
                 continue;
             }
-            // In Word for Windows an overridden level is unused until the num
-            // numbers it itself.
-            if let Some(start) = config.override_start(num, ancestor) {
-                if !self.windows {
-                    self.concrete[num][ancestor] = Some(start);
-                }
-            } else {
+            // An overridden level is unused until the num numbers it itself.
+            if config.override_start(num, ancestor).is_none() {
                 let value = self.shared[definition][ancestor]
                     .unwrap_or_else(|| config.start(num, ancestor).unwrap_or(1));
                 self.concrete[num][ancestor] = Some(value);

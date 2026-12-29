@@ -96,6 +96,9 @@ pub struct Document {
     /// carry the materialized style cascade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_font_size: Option<f32>,
+    /// `w:docDefaults/w:rPrDefault/w:rPr/w:lang/@w:val`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<Rc<str>>,
     #[serde(default)]
     pub east_asian_line_breaking: EastAsianLineBreakingSettings,
     /// Document-level `w:gutterAtTop` setting. When enabled, page gutters
@@ -2320,6 +2323,21 @@ pub struct Run {
 }
 
 impl Run {
+    /// Visits the blocks of the text box this run anchors, or of every text
+    /// box in the group it anchors. Boxes nested in those are left to `visit`.
+    pub fn visit_box_blocks_mut(&mut self, visit: &mut impl FnMut(&mut Vec<BodyElement>)) {
+        if let Some(text_box) = self.text_box.as_mut() {
+            visit(&mut text_box.blocks);
+        }
+        if let Some(group) = self
+            .image
+            .as_mut()
+            .and_then(|image| image.shape_group.as_mut())
+        {
+            group.visit_box_blocks_mut(visit);
+        }
+    }
+
     /// Plain-text snapshot of this run's saved or structurally resolved result.
     /// This does not evaluate fields that require live page geometry, and must
     /// not be used for editable paragraph offsets: computed fields occupy no
@@ -2863,6 +2881,13 @@ pub enum RunFieldKind {
         text: String,
         guide: String,
     },
+    /// Two plain strings printed over each other on one baseline
+    /// (`EQ \o\ad(text,over)`, §17.16.5.22), in a box as wide as the wider.
+    EqOverstrike {
+        text: String,
+        over: String,
+        align: EqOverstrikeAlign,
+    },
     /// Word's 囲い文字: an `EQ` overstrike of an enclosure and a character
     /// (`EQ \o\ac(○,秘)`, §17.16.5.22), drawn one over the other.
     EqEnclosed {
@@ -2870,6 +2895,10 @@ pub enum RunFieldKind {
         text: String,
         /// The enclosure: ○, □, △ or ◇.
         enclosure: String,
+        /// What the field code's runs give each argument; `None` for a field
+        /// that did not come from a field code of its own runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        formats: Option<Box<EqEnclosedFormats>>,
     },
     /// Ruby written as an `EQ` overstrike (`EQ \* jc2 \* hps11
     /// \o\ad(\s\up11(guide),text)`, §17.16.5.22): `text` is the base and
@@ -2903,7 +2932,53 @@ pub enum RunFieldKind {
     },
 }
 
+/// `w:rFonts`, and `w:sz` and `w:position` in half-points, of the runs that spell the two
+/// arguments of an [`RunFieldKind::EqEnclosed`] field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqEnclosedFormats {
+    pub text: EqArgumentFormat,
+    pub enclosure: EqArgumentFormat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqArgumentFormat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fonts: Option<RunFonts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i32>,
+}
+
+/// How an `EQ \o` overstrike sets each string in its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EqOverstrikeAlign {
+    /// `\al`
+    Left,
+    /// `\ac`, and without a switch.
+    Center,
+    /// `\ar`
+    Right,
+    /// `\ad`: spread from edge to edge with equal gaps between characters.
+    Distribute,
+}
+
 impl RunFieldKind {
+    /// Marks `properties` to spread an `EQ \o\ad` field's text over its guide.
+    /// Word for Mac 16.118 keeps the characters at their own size, as
+    /// `w:fitText` does, and leaves text wider than its guide alone.
+    pub fn fit_mac_eq_distributed(&self, properties: &mut RunProperties) {
+        if let Self::EqDistributed { guide, .. } = self {
+            if !guide.is_empty() {
+                properties.fit_text = Some(RunFitText { val: 0, id: None });
+                properties.fit_guide = Some(guide.as_str().into());
+            }
+        }
+    }
+
     /// The ruby an `EQ` overstrike field draws, as a `w:ruby` annotation.
     pub fn eq_ruby_annotation(&self) -> Option<RubyAnnotation> {
         let RunFieldKind::EqRuby {
@@ -2921,6 +2996,72 @@ impl RunFieldKind {
             size_pt: size_half_points.map(|half_points| half_points as f32 / 2.0),
             align: align.clone(),
             raise_half_points: Some(raise_points * 2),
+            ..RubyAnnotation::default()
+        })
+    }
+
+    /// Word for Mac 16.118 sets both arguments of an enclosure at their own
+    /// size and position, centred in a box as wide as the wider one, and the
+    /// line holds them both.
+    pub fn set_mac_enclosure(&self, properties: &mut RunProperties) -> bool {
+        let Self::EqEnclosed {
+            enclosure,
+            formats: Some(formats),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let points = |half_points: u32| half_points as f32 / 2.0;
+        let field_size = properties.font_size.unwrap_or(12.0);
+        let field_position = properties.text_position.unwrap_or(0.0);
+        let position = |format: &EqArgumentFormat| {
+            format
+                .position
+                .map_or(field_position, |position| position as f32 / 2.0)
+        };
+        let text_position = position(&formats.text);
+        let mut enclosure_fonts = properties.fonts.clone().unwrap_or_default();
+        if let Some(fonts) = &formats.enclosure.fonts {
+            enclosure_fonts.merge_from(fonts);
+        }
+        if let Some(fonts) = &formats.text.fonts {
+            properties
+                .fonts
+                .get_or_insert_with(Default::default)
+                .merge_from(fonts);
+        }
+        properties.font_size = Some(formats.text.size.map_or(field_size, points));
+        properties.text_position = (text_position != 0.0).then_some(text_position);
+        properties.ruby = Some(Box::new(RubyAnnotation {
+            text: enclosure.clone(),
+            size_pt: Some(formats.enclosure.size.map_or(field_size, points)),
+            align: Some("center".into()),
+            raise_half_points: Some(0),
+            fonts: (!enclosure_fonts.is_empty()).then_some(enclosure_fonts),
+            overstrike: Some(((position(&formats.enclosure) - text_position) * 2.0).round() as i32),
+            ..RubyAnnotation::default()
+        }));
+        true
+    }
+
+    /// The second string of an `EQ` overstrike, as a guide on the baseline of
+    /// the first: Word sizes and aligns both as it does a ruby's.
+    pub fn eq_overstrike_annotation(&self) -> Option<RubyAnnotation> {
+        let Self::EqOverstrike { over, align, .. } = self else {
+            return None;
+        };
+        let align = match align {
+            EqOverstrikeAlign::Left => "left",
+            EqOverstrikeAlign::Center => "center",
+            EqOverstrikeAlign::Right => "right",
+            EqOverstrikeAlign::Distribute => "justify",
+        };
+        Some(RubyAnnotation {
+            text: over.clone(),
+            align: Some(align.to_string()),
+            raise_half_points: Some(0),
+            overstrike: Some(0),
             ..RubyAnnotation::default()
         })
     }
@@ -3229,6 +3370,10 @@ pub struct RunGroupShape {
     /// Plain text contained by this grouped WordprocessingShape.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The child's `w:txbxContent`, laid out like a stand-alone text box.
+    /// Empty for a DrawingML text body, which has only [`Self::text`].
+    #[serde(default, skip_serializing_if = "GroupedStory::is_empty")]
+    pub blocks: GroupedStory,
     /// Inner text margins authored on the child's `wps:bodyPr`.
     #[serde(default)]
     pub insets: TextBoxInsets,
@@ -3243,6 +3388,44 @@ pub struct RunGroupShape {
     /// A picture in the group (`pic:pic`), drawn in the child's box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Box<GroupPicture>>,
+}
+
+/// The blocks of a grouped text box. Document blocks have no equality of
+/// their own, so two stories are equal when they print the same.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct GroupedStory(pub Vec<BodyElement>);
+
+impl GroupedStory {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl PartialEq for GroupedStory {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && (self.is_empty() || format!("{:?}", self.0) == format!("{:?}", other.0))
+    }
+}
+
+impl RunGroupShape {
+    pub fn has_text_story(&self) -> bool {
+        !self.text.is_empty() || !self.blocks.is_empty()
+    }
+}
+
+impl RunShapeGroup {
+    fn visit_box_blocks_mut(&mut self, visit: &mut impl FnMut(&mut Vec<BodyElement>)) {
+        for shape in &mut self.children {
+            if !shape.blocks.is_empty() {
+                visit(&mut shape.blocks.0);
+            }
+        }
+        for group in &mut self.groups {
+            group.visit_box_blocks_mut(visit);
+        }
+    }
 }
 
 /// A grouped picture: its media relationship, the data URI loading
@@ -4463,7 +4646,9 @@ mod tests {
         // annotations; their offset vectors are not stored inline in every run.
         // 8 more: the layout-only flag of the reduced letters of Windows small
         // capitals (`RunProperties::small_caps_reduced`).
-        assert_eq!(std::mem::size_of::<Run>(), 3208);
+        // 16 more: the guide an `EQ \o\ad` field is spread over on Word for
+        // Mac (`RunProperties::fit_guide`).
+        assert_eq!(std::mem::size_of::<Run>(), 3224);
         let kind = RunFieldKind::NumPages.with_lock(true);
         let clone = kind.clone();
         match (&kind, &clone) {
@@ -5419,6 +5604,13 @@ pub struct ParagraphProperties {
     /// formatting before it stays in the XML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_change_author: Option<Rc<str>>,
+    /// The web settings `w:div` the paragraph came from (`w:divId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div_id: Option<Rc<str>>,
+    /// Left margin of that `div` in points, which the paragraph's own indent
+    /// adds to. Set when the document is loaded.
+    #[serde(skip)]
+    pub div_left_margin: f32,
     /// Whether the paragraph's formatting carries a tracked change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_format_change: bool,
@@ -5435,6 +5627,11 @@ pub struct ParagraphProperties {
     /// list marker in review without applying historical paragraph properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbering_before_change: Option<Numbering>,
+    /// The list item the paragraph was before the tracked change on its
+    /// formatting, by its own numbering or its style's; without an id when it
+    /// was none. `None` when no change is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_before_change: Option<Numbering>,
     /// The direct formatting before the tracked change (`w:pPrChange`), for
     /// the view of the original document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6553,6 +6750,11 @@ pub struct RunProperties {
     /// Fit-text width metadata (`w:fitText`, ECMA-376 Part 1 §17.3.2.14).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fit_text: Option<RunFitText>,
+    /// Text whose width takes the place of `fit_text`'s when it is wider than
+    /// the run: the guide of an `EQ \o\ad` field on Word for Mac. Set while
+    /// laying out.
+    #[serde(skip)]
+    pub fit_guide: Option<Rc<str>>,
     pub font_size: Option<f32>,
     pub font_family: Option<Rc<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7040,6 +7242,10 @@ pub struct RubyAnnotation {
     /// but only the run that starts it (`false`) draws the guide.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continuation: bool,
+    /// Render-time only: the guide is the second string of an `EQ` overstrike,
+    /// in the base's own formatting, this many half-points above its baseline.
+    #[serde(skip)]
+    pub overstrike: Option<i32>,
 }
 
 /// Run-level fixed-width fit text property (`w:fitText`).
@@ -7106,6 +7312,20 @@ pub struct ParagraphSpacingValues {
 }
 
 impl Spacing {
+    /// Reads `w:line` under the `w:lineRule` already read. A negative value is
+    /// an exact height whatever the rule says: Word for Mac 16.118 sets
+    /// `w:line="-362" w:lineRule="auto"` in 18.1pt lines.
+    pub(crate) fn set_line_units(&mut self, raw: f32) {
+        if raw < 0.0 {
+            self.line_rule = Some("exact".to_string());
+        }
+        let rule = self.line_rule.get_or_insert_with(|| "auto".to_string());
+        self.line = Some(match rule.as_str() {
+            "atLeast" | "exact" | "exactly" => raw.abs() / 20.0,
+            _ => raw / 240.0,
+        });
+    }
+
     fn before_values(&self) -> ParagraphSpacingValues {
         if self.before_auto {
             self.before_auto_fallback.unwrap_or_default()

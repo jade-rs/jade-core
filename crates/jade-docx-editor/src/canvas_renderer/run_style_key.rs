@@ -13,6 +13,9 @@ pub(super) fn hash_windows_source_controls<H: Hasher>(run: &Run, start: usize, h
     let Some(controls) = run.text_controls.as_ref() else {
         return;
     };
+    if controls.in_field_result {
+        (0x4649_454c_4452_5355_u64, start).hash(hasher);
+    }
     // `w:clear` moves lines on every platform.
     for &(offset, clear) in &controls.break_clears {
         (start + offset, clear).hash(hasher);
@@ -123,7 +126,7 @@ pub(super) fn windows_key_impl<const INCLUDE_LANGUAGES: bool>(
             ruby.raise_half_points.hash(&mut hasher);
             ruby.fonts.hash(&mut hasher);
             format!("{:?}", ruby.guide_runs).hash(&mut hasher);
-            ruby.continuation.hash(&mut hasher);
+            (ruby.continuation, ruby.overstrike).hash(&mut hasher);
         }
         if let Some(border) = props.border.as_ref() {
             present |= 1 << 7;

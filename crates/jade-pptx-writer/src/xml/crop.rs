@@ -116,7 +116,7 @@ fn valid(crop: SourceRect) -> bool {
         && i64::from(crop.top) + i64::from(crop.bottom) < 100_000
 }
 pub fn picture_crop(bytes: &[u8], slide: usize, id: u32) -> Result<Option<PictureCropInfo>> {
-    let (_, _, xml) = crate::slide_xml(bytes, slide)?;
+    let xml = crate::read_slide_xml(bytes, slide)?;
     state(&xml, id)
 }
 fn plan(
@@ -129,7 +129,7 @@ fn plan(
     if !valid(crop) {
         return Err(WriteError::InvalidPictureCrop);
     }
-    let (_, _, xml) = crate::slide_xml(bytes, slide)?;
+    let xml = crate::read_slide_xml(bytes, slide)?;
     let state = state(&xml, id)?.ok_or(WriteError::NoShape(id))?;
     if !state.can_edit {
         return Err(WriteError::UnsupportedObjectOperation(id));

@@ -17,19 +17,10 @@ fn hidden_styles_toggle_but_direct_formatting_sets_an_absolute_value() {
 </w:styles>"#
                     );
                     let styles = StylesPart::from_xml(&xml).unwrap();
-                    // Word for Mac switches the property of every style in
-                    // the chain; Windows Word takes the chain's nearest one
-                    // and counts a level that differs from the default.
-                    for (platform, toggled) in [
-                        (
-                            WordLayoutPlatform::Mac,
-                            default ^ paragraph ^ child ^ character,
-                        ),
-                        (
-                            WordLayoutPlatform::Windows,
-                            default ^ (child ^ default) ^ (character ^ default),
-                        ),
-                    ] {
+                    // Word takes the chain's nearest value and counts a level
+                    // that differs from the default.
+                    let toggled = default ^ (child ^ default) ^ (character ^ default);
+                    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
                         set_word_layout_platform(platform);
                         for direct in [None, Some(false), Some(true)] {
                             let hint = RunProperties {

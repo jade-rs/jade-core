@@ -166,33 +166,6 @@ fn collect_paragraphs_mut<'a>(blocks: &'a mut [BodyElement], out: &mut Vec<&'a m
     }
 }
 
-/// Reads the text of each shape of `group` again from `raw_group`, the
-/// `wpg:wgp` or `wpg:grpSp` it was read from, as loading reads it.
-fn refresh_group_texts(group: &mut RunShapeGroup, raw_group: &XmlElement) {
-    let shapes: Vec<&XmlElement> = child_elements(raw_group)
-        .filter(|child| matches!(local(child), "wsp" | "pic"))
-        .collect();
-    let groups: Vec<&XmlElement> = child_elements(raw_group)
-        .filter(|child| local(child) == "grpSp")
-        .collect();
-    if shapes.len() != group.children.len() || groups.len() != group.groups.len() {
-        return;
-    }
-    for (shape, raw_shape) in group.children.iter_mut().zip(shapes) {
-        if let Some(content) = find_descendant(raw_shape, "txbxContent") {
-            let inner: String = child_elements(content)
-                .map(super::rewrite::element_xml)
-                .collect();
-            if let Ok((_, text)) = DocumentParser::new().parse_text_box_xml(&inner) {
-                shape.text = text;
-            }
-        }
-    }
-    for (group, raw_group) in group.groups.iter_mut().zip(groups) {
-        refresh_group_texts(group, raw_group);
-    }
-}
-
 /// The paragraphs of a box's `content`, with their paths (element child
 /// indices) in it: in its tables and content controls too, but not in a box
 /// inside it.
@@ -469,7 +442,32 @@ impl WordDocument {
                 .and_then(|image| image.shape_group.as_mut()),
             find_descendant(raw_run, "wgp"),
         ) {
-            refresh_group_texts(group, raw_group);
+            self.refresh_group_texts(group, raw_group);
+        }
+    }
+
+    /// Reads the text of the shapes of `group` again from `raw_group`, its
+    /// `wpg:wgp` or `wpg:grpSp`.
+    fn refresh_group_texts(&self, group: &mut RunShapeGroup, raw_group: &XmlElement) {
+        let shapes: Vec<&XmlElement> = child_elements(raw_group)
+            .filter(|child| matches!(local(child), "wsp" | "pic"))
+            .collect();
+        let groups: Vec<&XmlElement> = child_elements(raw_group)
+            .filter(|child| local(child) == "grpSp")
+            .collect();
+        if shapes.len() != group.children.len() || groups.len() != group.groups.len() {
+            return;
+        }
+        for (shape, raw_shape) in group.children.iter_mut().zip(shapes) {
+            if let Some((blocks, text)) = find_descendant(raw_shape, "txbxContent")
+                .and_then(|content| self.text_box_blocks(content))
+            {
+                shape.blocks = jade_docx_reader::document::GroupedStory(blocks);
+                shape.text = text;
+            }
+        }
+        for (group, raw_group) in group.groups.iter_mut().zip(groups) {
+            self.refresh_group_texts(group, raw_group);
         }
     }
 

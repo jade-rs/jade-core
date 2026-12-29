@@ -10,10 +10,10 @@
 //! `w:doNotHyphenateCaps` a word in capitals is left whole.
 
 use super::{
-    classify_script, detach_leading_cluster, detach_trailing_cluster,
-    prepend_cluster_to_line_preserving_rules, InlineCluster, InlineClusterKind, LineBreakKind,
-    LineHyphen, LineWrapContext, ParagraphHyphenation, ParagraphStyle, TextSegment, WrappedLine,
-    WRAP_FIT_TOLERANCE_PX,
+    classify_script, detach_leading_cluster, detach_trailing_cluster, is_justified_alignment,
+    justified_word_space_shrink_capacity, prepend_cluster_to_line_preserving_rules, InlineCluster,
+    InlineClusterKind, LineBreakKind, LineHyphen, LineWrapContext, ParagraphHyphenation,
+    ParagraphStyle, TextSegment, WrappedLine, WRAP_FIT_TOLERANCE_PX,
 };
 
 /// An authored soft hyphen is a preferred break within a word when its
@@ -432,15 +432,7 @@ pub(super) fn hyphenate_lines<C: LineWrapContext>(
         let limited = settings
             .consecutive_limit
             .is_some_and(|limit| consecutive >= limit);
-        if !limited
-            && hyphenate_at_wrap(
-                ctx,
-                lines,
-                index,
-                &available,
-                settings,
-                paragraph_style.word_platform,
-            )?
+        if !limited && hyphenate_at_wrap(ctx, lines, index, &available, settings, paragraph_style)?
         {
             reflow_after(lines, index + 1, &available);
         }
@@ -457,7 +449,7 @@ fn hyphenate_at_wrap<C: LineWrapContext>(
     index: usize,
     available: &impl Fn(usize, &WrappedLine) -> f64,
     settings: ParagraphHyphenation,
-    platform: crate::line_metrics::WordLayoutPlatform,
+    paragraph_style: &ParagraphStyle,
 ) -> Result<bool, C::Error> {
     let width = available(index, &lines[index]);
     if hyphenate_line_end(
@@ -467,11 +459,11 @@ fn hyphenate_at_wrap<C: LineWrapContext>(
         width,
         settings.zone_px,
         settings.hyphenate_caps,
-        platform,
+        paragraph_style,
     )? {
         return Ok(true);
     }
-    if platform == crate::line_metrics::WordLayoutPlatform::Mac
+    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
         && (hyphenate_split_word(
             ctx,
             lines,
@@ -496,8 +488,9 @@ fn hyphenate_line_end<C: LineWrapContext>(
     available: f64,
     zone_px: f64,
     hyphenate_caps: bool,
-    platform: crate::line_metrics::WordLayoutPlatform,
+    paragraph_style: &ParagraphStyle,
 ) -> Result<bool, C::Error> {
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let (head, tail) = lines.split_at_mut(index + 1);
     let line = &mut head[index];
     let next = &mut tail[0];
@@ -554,7 +547,7 @@ fn hyphenate_line_end<C: LineWrapContext>(
     let language = properties
         .as_deref()
         .and_then(|properties| properties.language.as_deref());
-    let points = if platform == crate::line_metrics::WordLayoutPlatform::Mac {
+    let points = if mac {
         crate::hyphenation::word_mac_hyphenation_points(&word, language)
     } else {
         crate::hyphenation::hyphenation_points(&word, language)
@@ -563,7 +556,16 @@ fn hyphenate_line_end<C: LineWrapContext>(
         return Ok(false);
     }
     let hyphen = measure_hyphen(ctx, properties.as_deref())?;
-    let room = available - used;
+    // Word for Mac 16.118 narrows the spaces of a justified line for the part
+    // before the hyphen as it does for a whole word.
+    let narrowing = if mac && is_justified_alignment(&paragraph_style.alignment) {
+        let mut clusters = line.clusters.clone();
+        clusters.push(next.clusters[0].clone());
+        justified_word_space_shrink_capacity(&clusters, paragraph_style)
+    } else {
+        0.0
+    };
+    let room = available - used + narrowing;
     let Some(kept) = points
         .iter()
         .rev()
@@ -1172,6 +1174,38 @@ mod tests {
             lines("abcde\u{ad}fghi", 30.0, None),
             ["abc", "de\u{ad}-", "fgh", "i"],
         );
+    }
+
+    /// Word for Mac 16.118 sets `tem-` 5.2pt past the edge of a justified
+    /// 10.5pt line, which its thirteen spaces give up by a sixth of theirs.
+    #[test]
+    fn mac_narrows_the_spaces_of_a_justified_line_for_a_hyphen() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let first = |word_platform, alignment: &str| {
+            let text = "a b c d e tempor a";
+            let style = ParagraphStyle {
+                hyphenation: on(10.0),
+                word_platform,
+                alignment: alignment.into(),
+                ..ParagraphStyle::default()
+            };
+            let run = RunStyle {
+                start: 0,
+                end: text.len(),
+                properties: None,
+                revision: None,
+                hyperlink: None,
+                inline_object: None,
+            };
+            let lines =
+                wrap_text_into_lines(&Fixed::new(), text, &[run], 0.0, &style, 0, 133.0).unwrap();
+            let width: f64 = lines[0].clusters.iter().map(|cluster| cluster.width).sum();
+            (lines[0].hyphen.is_some(), width)
+        };
+        let (hyphen, width) = first(Mac, "both");
+        assert!(hyphen && (width - 133.0).abs() < 1e-6, "{width}");
+        assert!(!first(Mac, "left").0);
+        assert!(!first(Windows, "both").0);
     }
 
     #[test]

@@ -814,6 +814,47 @@ pub(crate) fn insert_after_inline_objects(
     true
 }
 
+/// Types `insert` at the start of a paragraph in front of the inline picture
+/// or text box that opens it. The text after the object shares the caret's
+/// model offset, and a plain edit would type into that. The new run is
+/// formatted like that text. Returns whether an object opens the paragraph.
+pub(crate) fn insert_before_leading_inline_object(
+    runs: &mut Vec<Run>,
+    equations_are_objects: bool,
+    insert: &str,
+    zero_width: &ZeroWidthRuns,
+) -> bool {
+    if insert.is_empty() {
+        return false;
+    }
+    let is_object = |run: &Run| {
+        crate::word_document::WordDocument::is_inline_object_run(run)
+            || (equations_are_objects
+                && crate::word_document::WordDocument::is_inline_math_run(run))
+    };
+    let Some(object) = runs.iter().position(|run| {
+        is_object(run)
+            || !run.text.is_empty()
+            || run.field.is_some()
+            || run_holds_object(run)
+            || zero_width.keeps(run)
+    }) else {
+        return false;
+    };
+    if !is_object(&runs[object]) || !runs[object].text.is_empty() {
+        return false;
+    }
+    let template = runs
+        .iter()
+        .find(|run| !run.text.is_empty() && !run_holds_object(run))
+        .cloned();
+    let mut run = create_run_from_template(template.as_ref(), insert);
+    run.revision = None;
+    runs.insert(object, run);
+    normalize_break_runs(runs);
+    true
+}
+
 /// Whether `run` holds an object that is not text: a text box, an image,
 /// an equation, a comment/note reference or a note's own number.
 fn run_holds_object(run: &Run) -> bool {
@@ -1165,6 +1206,10 @@ pub(crate) struct FieldChars {
 }
 
 impl ZeroWidthRuns {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.field_chars.is_empty() && self.field_code.is_empty() && self.opaque_drawings.is_empty()
+    }
+
     pub(crate) fn insert(&mut self, run_id: XmlNodeId, field_chars: FieldChars) {
         self.field_chars.insert(run_id, field_chars);
     }

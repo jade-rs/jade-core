@@ -5,6 +5,7 @@
 
 use super::word_models::{from_js, to_js};
 use super::*;
+use crate::commands::insert_manual_page_break::InsertManualPageBreakCommand;
 use crate::word::lists::{list_styles, ListLevel, Suffix, WordLists};
 use crate::word::WordSession;
 use serde_json::{json, Value};
@@ -186,9 +187,54 @@ impl OffscreenDocumentView {
             "textWrapping" => PageBreak::TextWrapping,
             other => return Err(JsValue::from_str(&format!("unknown break {other}"))),
         };
+        if let Some(payload) = self.insert_break_at_visible_page(kind)? {
+            return Ok(payload);
+        }
         self.run_word_session("word_insert_break", move |session| {
             session.insert_page_break(kind)
         })
+    }
+
+    /// [`Self::insert_break`] for a caret in a body paragraph of a lazy view.
+    /// Such a break changes nothing before the caret's paragraph, so the
+    /// layout resumes at the first visible page.
+    fn insert_break_at_visible_page(
+        &self,
+        kind: crate::word::page_setup::PageBreak,
+    ) -> Result<Option<JsValue>, JsValue> {
+        let selection = self.current_selection();
+        let caret = selection.focus;
+        let (applies, own_paragraph) = {
+            let state = self.state.borrow();
+            let Some(document) = state.word_doc.as_ref() else {
+                return Ok(None);
+            };
+            (
+                state.lazy_mode
+                    && !state.preview_mode
+                    && self.body_commands_allowed()
+                    && selection.is_collapsed()
+                    && document.top_level_body_index(caret.paragraph).is_some(),
+                kind.takes_own_paragraph(document, selection),
+            )
+        };
+        if !applies {
+            return Ok(None);
+        }
+        if own_paragraph {
+            return self
+                .apply_inline_style(
+                    |_| {},
+                    |range| Box::new(InsertManualPageBreakCommand::new(range)),
+                )
+                .map(Some);
+        }
+        self.apply_paragraph_style_headless(|_, _| HeadlessCommand::InsertText {
+            paragraph: caret.paragraph,
+            offset: caret.offset,
+            text: kind.text().to_string(),
+        })
+        .map(Some)
     }
 
     /// A list style applied to the selection: it joins that style's list.

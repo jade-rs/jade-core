@@ -3213,6 +3213,32 @@ impl Painter for SkiaPainter {
         }))
     }
 
+    fn measure_upright_vertical_origin(&self, text: &str) -> Result<Option<f64>, Self::Error> {
+        if text.graphemes(true).count() != 1 {
+            return Ok(None);
+        }
+        let font = self.font_covering(text);
+        let Some(data) = Self::shaping_data(&font.typeface()) else {
+            return Ok(None);
+        };
+        let Ok(face) = rustybuzz::ttf_parser::Face::parse(&data.0, data.1) else {
+            return Ok(None);
+        };
+        // A blank glyph has no box; its cell has nothing to place.
+        let origin = Self::upright_glyph(&font, text)
+            .map(rustybuzz::ttf_parser::GlyphId)
+            .and_then(|glyph| {
+                face.glyph_y_origin(glyph).map(i32::from).or_else(|| {
+                    let bearing = face.glyph_ver_side_bearing(glyph)?;
+                    let top = face.glyph_bounding_box(glyph)?.y_max;
+                    Some(i32::from(bearing) + i32::from(top))
+                })
+            });
+        Ok(origin.map(|origin| {
+            f64::from(origin) * f64::from(font.size()) / f64::from(face.units_per_em())
+        }))
+    }
+
     /// Mirrors what Chromium's canvas reports.
     ///
     /// The font bounding box comes from the face's `hhea` ascender and
