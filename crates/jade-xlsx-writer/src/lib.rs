@@ -74,6 +74,7 @@ mod pivots;
 pub mod protected_ranges;
 pub mod protection;
 mod refresh;
+mod rich_error_cache;
 pub mod scenarios;
 pub mod shapes;
 pub mod sheet_protection;
@@ -295,7 +296,7 @@ pub fn set_calculation_options(
 
 /// Keep incomplete evaluations visible to the next spreadsheet opening the file.
 pub fn mark_for_recalculation(original: &[u8]) -> Result<Vec<u8>> {
-    let mut package = OpcPackage::open(original)?;
+    let mut package = OpcPackage::open_preserving(original)?;
     let part = workbook_part_name(&package)?;
     let xml = package
         .part_str(&part)?
@@ -445,6 +446,7 @@ pub(crate) fn prepare_xlsx_with_parts<'a>(
     // Parts the edit leaves alone are copied compressed, not deflated again.
     let mut package = OpcPackage::open_preserving(original)?;
     let mut changed = false;
+    let mut stale = false;
     if let Some((name, xml)) = styles {
         styles::install_styles_relationship(&mut package, name)?;
         package.replace(name, xml.as_bytes().to_vec());
@@ -465,9 +467,15 @@ pub(crate) fn prepare_xlsx_with_parts<'a>(
         let patched = patch_sheet(&xml, &sheet.cells)?;
         package.replace(&sheet.part_name, patched.into_bytes());
         changed = true;
+        // A new format moves no value a formula reads.
+        stale |= sheet
+            .cells
+            .iter()
+            .any(|edit| !matches!(edit.value, NewValue::Unchanged));
     }
+    rich_error_cache::encode(&mut package, sheets, &[])?;
 
-    if changed {
+    if stale {
         // Dependent formulas now hold stale cached values. Nothing here can
         // recalculate them, so the file says it needs recalculating.
         let name = workbook_part_name(&package)?;
@@ -509,6 +517,7 @@ pub fn write_cached_values_verified(
 ) -> Result<Vec<u8>> {
     let mut package = OpcPackage::open_preserving(original)?;
     let mut fresh = verified.clone();
+    let mut rich_errors = None;
     for sheet in sheets {
         if sheet.cells.is_empty() {
             continue;
@@ -516,13 +525,21 @@ pub fn write_cached_values_verified(
         let xml = package
             .part_str(&sheet.part_name)?
             .ok_or_else(|| WriteError::MissingPart(sheet.part_name.clone()))?;
-        let refreshed = refresh_sheet(&xml, &sheet.cells)?;
+        if rich_errors.is_none() && xml.contains("vm") {
+            rich_errors = Some(rich_error_cache::existing_errors(&package)?);
+        }
+        let refreshed = refresh::refresh_sheet_with_metadata(
+            &xml,
+            &sheet.cells,
+            rich_errors.as_ref().unwrap_or(&Default::default()),
+        )?;
         fresh
             .entry(sheet.part_name.clone())
             .or_default()
             .extend(sheet.cells.iter().map(|cell| cell.reference));
         package.replace(&sheet.part_name, refreshed.into_bytes());
     }
+    rich_error_cache::encode(&mut package, &[], sheets)?;
     if withdraw_recalculation {
         let name = workbook_part_name(&package)?;
         if let Some(xml) = package.part_str(&name)? {
@@ -570,6 +587,7 @@ pub fn write_edits_with_cached_values(
         parts.push((sheet.part_name.clone(), patched));
     }
     let mut fresh = verified.clone();
+    let mut rich_errors = None;
     for sheet in cached.iter().filter(|sheet| !sheet.cells.is_empty()) {
         let position = match parts.iter().position(|(name, _)| *name == sheet.part_name) {
             Some(position) => position,
@@ -581,7 +599,14 @@ pub fn write_edits_with_cached_values(
                 parts.len() - 1
             }
         };
-        parts[position].1 = refresh_sheet(&parts[position].1, &sheet.cells)?;
+        if rich_errors.is_none() && parts[position].1.contains("vm") {
+            rich_errors = Some(rich_error_cache::existing_errors(&package)?);
+        }
+        parts[position].1 = refresh::refresh_sheet_with_metadata(
+            &parts[position].1,
+            &sheet.cells,
+            rich_errors.as_ref().unwrap_or(&Default::default()),
+        )?;
         fresh
             .entry(sheet.part_name.clone())
             .or_default()
@@ -594,6 +619,7 @@ pub fn write_edits_with_cached_values(
     for (name, xml) in parts {
         package.replace(&name, xml.into_bytes());
     }
+    rich_error_cache::encode(&mut package, sheets, cached)?;
     if edited {
         let name = workbook_part_name(&package)?;
         if let Some(xml) = package.part_str(&name)? {

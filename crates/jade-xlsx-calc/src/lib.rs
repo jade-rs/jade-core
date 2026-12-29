@@ -233,6 +233,21 @@ pub fn reevaluate(
         };
         with_date_system(system, || {
             for (sheet, reference, value) in typed {
+                if value.is_empty() {
+                    // `set_literal` leaves a cell without a value unset, which
+                    // here still holds the value cleared.
+                    let cell = ironcalc_base::expressions::types::Area {
+                        sheet: *sheet as u32,
+                        row: reference.row as i32 + 1,
+                        column: reference.column as i32 + 1,
+                        width: 1,
+                        height: 1,
+                    };
+                    if session.model.range_clear_contents(&cell).is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 set_literal(
                     &mut session.model,
                     *sheet as u32,
@@ -950,6 +965,7 @@ fn project_with_epoch<'a>(
 fn project_structure<'a>(workbook: &Workbook, time_zone: &'a str) -> Result<Model<'a>> {
     let mut model =
         Model::new_empty("workbook", "en", time_zone, "en").map_err(CalcError::Engine)?;
+    model.set_text_compatibility_version(workbook.compatibility_version.unwrap_or(1));
 
     for (index, sheet) in workbook.sheets.iter().enumerate() {
         if index == 0 {
@@ -1333,7 +1349,11 @@ fn read_cell_value(model: &Model<'_>, sheet: u32, row: i32, column: i32) -> Resu
 fn to_cell_value(value: EngineValue, error: bool) -> CellValue {
     match value {
         EngineValue::None => CellValue::Empty,
-        EngineValue::Number(number) => CellValue::Number(number),
+        // Excel's sheet values and XLSX caches show zero for subnormals.
+        // Keep the original engine value for formulas that depend on it.
+        EngineValue::Number(number) => {
+            CellValue::Number(if number.is_subnormal() { 0.0 } else { number })
+        }
         EngineValue::Boolean(flag) => CellValue::Bool(flag),
         EngineValue::String(text) => {
             if error && is_excel_error(&text) {

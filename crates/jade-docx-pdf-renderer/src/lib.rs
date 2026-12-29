@@ -1988,11 +1988,34 @@ fn collect_table_render_grids(
 
     let mut tables = Vec::new();
     let mut paragraph_index = 0usize;
+    let mut vertical_tables = layout.vertical_tables().iter().peekable();
     if let Some(body) = context.document.body.as_ref() {
-        for element in &body.elements {
+        for (body_index, element) in body.elements.iter().enumerate() {
             match element {
                 BodyElement::Table(table) => {
-                    if let Some(&(page, y)) = positions_by_paragraph.get(&paragraph_index)
+                    if vertical_tables
+                        .peek()
+                        .is_some_and(|fragment| fragment.body_index == body_index)
+                    {
+                        let rectangular = is_simple_rectangular_table(table);
+                        while let Some(fragment) =
+                            vertical_tables.next_if(|fragment| fragment.body_index == body_index)
+                        {
+                            if rectangular {
+                                tables.push(RenderTable {
+                                    page: fragment.page,
+                                    x: fragment.x,
+                                    y: fragment.y,
+                                    column_widths: fragment.column_widths.clone(),
+                                    row_heights: fragment.row_heights.clone(),
+                                    borders: table
+                                        .borders
+                                        .as_ref()
+                                        .map(borders::RenderTableBorders::from_table_borders),
+                                });
+                            }
+                        }
+                    } else if let Some(&(page, y)) = positions_by_paragraph.get(&paragraph_index)
                         && let Some(render_table) = render_grid_for_top_level_table(
                             table,
                             page,

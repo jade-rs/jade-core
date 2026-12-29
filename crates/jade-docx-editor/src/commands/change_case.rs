@@ -91,7 +91,7 @@ impl Command for ChangeCaseCommand {
             .previous_runs
             .take()
             .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-        restore_paragraph_runs(ctx, &backups)?;
+        restore_paragraph_runs(ctx, backups)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

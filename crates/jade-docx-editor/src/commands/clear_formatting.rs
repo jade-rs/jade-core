@@ -1,7 +1,9 @@
 //! Clear direct character formatting from an exact text selection (Word's
 //! Ctrl+Space; highlighting stays).
 
-use super::run_backup::{capture_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup};
+use super::run_backup::{
+    capture_paragraph_runs, format_paragraph_runs, restore_paragraph_runs, ParagraphRunsBackup,
+};
 use super::text_edit::mutate_run_properties;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, ParagraphProperties, RunProperties};
@@ -51,68 +53,72 @@ impl Command for ClearFormattingCommand {
         self.previous_mark_properties.clear();
 
         let theme = ctx.document.loaded_theme_part();
-        for paragraph_index in start.paragraph..=end.paragraph {
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
-            let paragraph = ctx
-                .document
-                .paragraph_mut(paragraph_index)
-                .ok_or(CommandError::ParagraphUnavailable)?;
-            let paragraph_len = paragraph_len(paragraph);
-            let range_start = if paragraph_index == start.paragraph {
-                start.offset.min(paragraph_len)
-            } else {
-                0
-            };
-            let range_end = if paragraph_index == end.paragraph {
-                end.offset.min(paragraph_len)
-            } else {
-                paragraph_len
-            };
-            let selects_mark = paragraph_index < end.paragraph;
-            if selects_mark {
-                self.previous_mark_properties
-                    .push((paragraph_index, paragraph.properties.clone()));
-                if let Some(properties) = paragraph
-                    .properties
-                    .as_mut()
-                    .and_then(|p| p.mark_run_properties.as_mut())
-                {
-                    clear_visual_formatting(properties);
-                }
-            }
-            if range_start >= range_end {
+        format_paragraph_runs(
+            ctx.document,
+            start.paragraph..=end.paragraph,
+            |document, paragraph_index, notes| {
+                let zero_width = document.zero_width_runs(paragraph_index);
+                let paragraph = document
+                    .paragraph_mut(paragraph_index)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                let paragraph_len = paragraph_len(paragraph);
+                let range_start = if paragraph_index == start.paragraph {
+                    start.offset.min(paragraph_len)
+                } else {
+                    0
+                };
+                let range_end = if paragraph_index == end.paragraph {
+                    end.offset.min(paragraph_len)
+                } else {
+                    paragraph_len
+                };
+                let selects_mark = paragraph_index < end.paragraph;
                 if selects_mark {
-                    super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                        ctx.document,
-                        paragraph_index,
-                    );
+                    self.previous_mark_properties
+                        .push((paragraph_index, paragraph.properties.clone()));
+                    if let Some(properties) = paragraph
+                        .properties
+                        .as_mut()
+                        .and_then(|p| p.mark_run_properties.as_mut())
+                    {
+                        clear_visual_formatting(properties);
+                    }
                 }
-                continue;
-            }
+                if range_start >= range_end {
+                    document.flush_note_run_batch(notes.take());
+                    if selects_mark {
+                        super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+                            document,
+                            paragraph_index,
+                        );
+                    }
+                    return Ok(());
+                }
 
-            let restyled = mutate_run_properties(
-                &mut paragraph.runs,
-                range_start,
-                range_end,
-                &zero_width,
-                clear_visual_formatting,
-            );
-            ctx.document
-                .sync_paragraph_run_properties(paragraph_index, &restyled);
-            if selects_mark {
-                super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                    ctx.document,
-                    paragraph_index,
+                let restyled = mutate_run_properties(
+                    &mut paragraph.runs,
+                    range_start,
+                    range_end,
+                    &zero_width,
+                    clear_visual_formatting,
                 );
-            }
-            // Run properties hold the fonts the styles give as well, filled in
-            // at load; cleared, the text would draw in the renderer's fallback
-            // font until a reload fills them again.
-            ctx.document.apply_run_font_defaults_at(paragraph_index);
-            if let Some(theme) = theme.as_ref() {
-                ctx.document.apply_theme_fonts_at(paragraph_index, theme);
-            }
-        }
+                document.sync_batched_run_properties(
+                    paragraph_index,
+                    selects_mark.then(|| paragraph_index + 1),
+                    &restyled,
+                    selects_mark,
+                    notes,
+                );
+                // Run properties hold the fonts the styles give as well, filled in
+                // at load; cleared, the text would draw in the renderer's fallback
+                // font until a reload fills them again.
+                document.apply_run_font_defaults_at(paragraph_index);
+                if let Some(theme) = theme.as_ref() {
+                    document.apply_theme_fonts_at(paragraph_index, theme);
+                }
+                Ok(())
+            },
+        )?;
 
         *ctx.selection = Some(self.range);
         Ok(())
@@ -123,17 +129,9 @@ impl Command for ClearFormattingCommand {
             .previous_runs
             .take()
             .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-        restore_paragraph_runs(ctx, &backups)?;
-        for (index, properties) in self.previous_mark_properties.drain(..) {
-            ctx.document
-                .paragraph_mut(index)
-                .ok_or(CommandError::ParagraphUnavailable)?
-                .properties = properties;
-            super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
-                ctx.document,
-                index,
-            );
-        }
+        restore_paragraph_runs(ctx, backups)?;
+        ctx.document
+            .restore_paragraph_marks(self.previous_mark_properties.drain(..))?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

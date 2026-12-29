@@ -1915,7 +1915,9 @@ dependencies = [
 name = "jade-diff-align"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -2073,6 +2075,7 @@ dependencies = [
  "jade-xlsx-reader",
  "js-sys",
  "lopdf 0.47.0",
+ "memchr",
  "png 0.17.16",
  "proptest",
  "quick-xml 0.41.0",
@@ -2518,12 +2521,15 @@ dependencies = [
  "chrono-tz",
  "csv",
  "js-sys",
+ "libm",
  "rand 0.8.8",
  "regex",
  "regex-lite",
  "ryu",
  "serde",
  "statrs",
+ "unicode-normalization",
+ "unicode-script",
  "wasm-bindgen",
 ]
 
@@ -2537,6 +2543,7 @@ dependencies = [
  "criterion 0.7.0",
  "html-escape",
  "insta",
+ "jade-diff-align",
  "proptest",
  "quick-xml 0.39.2",
  "rust_xlsxwriter",

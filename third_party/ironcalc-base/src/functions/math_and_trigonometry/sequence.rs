@@ -1,6 +1,7 @@
+use super::array_size::check_array_element_count;
+use crate::constants::LAST_ROW;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
-use crate::functions::math_and_trigonometry::array_size::check_array_size;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -18,104 +19,51 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let rows = {
-            let v = self.evaluate_node_in_context(&args[0], cell);
-            if matches!(v, CalcResult::EmptyArg) {
-                1
-            } else {
-                match self.cast_to_number(v, cell) {
-                    Ok(n) => {
-                        let n = n.floor() as i64;
-                        if n < 1 {
-                            if n == 0 {
-                                return CalcResult::new_error(
-                                    Error::CALC,
-                                    cell,
-                                    "rows must be >= 1".to_string(),
-                                );
-                            }
-                            return CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "rows must be >= 1".to_string(),
-                            );
-                        }
-                        n as usize
-                    }
-                    Err(e) => return e,
-                }
+        let mut numbers = [1.0; 4];
+        for (number, arg) in numbers.iter_mut().zip(args) {
+            let value = self.evaluate_node_in_context(arg, cell);
+            if !matches!(value, CalcResult::EmptyArg) {
+                *number = match self.cast_to_number(value, cell) {
+                    Ok(number) => number,
+                    Err(error) => return error,
+                };
             }
-        };
+        }
+        let [rows, columns, start, step] = numbers;
+        let (rows, columns) = (rows.floor() as i64, columns.floor() as i64);
+        if rows < 0 || columns < 0 {
+            return CalcResult::new_error(Error::VALUE, cell, "Negative array dimensions".into());
+        }
+        if rows == 0 || columns == 0 {
+            return CalcResult::new_error(Error::CALC, cell, "Empty sequence".into());
+        }
 
-        let columns = if args.len() >= 2 {
-            let v = self.evaluate_node_in_context(&args[1], cell);
-            if matches!(v, CalcResult::EmptyArg) {
-                1
-            } else {
-                match self.cast_to_number(v, cell) {
-                    Ok(n) => {
-                        let n = n.floor() as i64;
-                        if n < 1 {
-                            if n == 0 {
-                                return CalcResult::new_error(
-                                    Error::CALC,
-                                    cell,
-                                    "columns must be >= 1".to_string(),
-                                );
-                            }
-                            return CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "columns must be >= 1".to_string(),
-                            );
-                        }
-                        n as usize
-                    }
-                    Err(e) => return e,
-                }
-            }
-        } else {
-            1
-        };
-
-        if let Some((error, message)) = check_array_size(rows, columns) {
+        // A nested sequence can be wider than a worksheet. Physical bounds
+        // are checked if the result is later written as a spill.
+        if rows > i64::from(LAST_ROW) || columns > i64::from(LAST_ROW) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Sequence dimensions out of range".into(),
+            );
+        }
+        let (rows, columns) = (rows as usize, columns as usize);
+        if let Some((error, message)) = check_array_element_count(rows, columns) {
             return CalcResult::new_error(error, cell, message);
         }
 
-        let start = if args.len() >= 3 {
-            let v = self.evaluate_node_in_context(&args[2], cell);
-            if matches!(v, CalcResult::EmptyArg) {
-                1.0
-            } else {
-                match self.cast_to_number(v, cell) {
-                    Ok(n) => n,
-                    Err(e) => return e,
-                }
-            }
-        } else {
-            1.0
-        };
-
-        let step = if args.len() >= 4 {
-            let v = self.evaluate_node_in_context(&args[3], cell);
-            if matches!(v, CalcResult::EmptyArg) {
-                1.0
-            } else {
-                match self.cast_to_number(v, cell) {
-                    Ok(n) => n,
-                    Err(e) => return e,
-                }
-            }
-        } else {
-            1.0
-        };
-
         let mut result = Vec::with_capacity(rows);
-        for r in 0..rows {
+        let mut number = start;
+        for _ in 0..rows {
             let mut row = Vec::with_capacity(columns);
-            for c in 0..columns {
-                let idx = (r * columns + c) as f64;
-                row.push(ArrayNode::Number(start + idx * step));
+            for _ in 0..columns {
+                row.push(if number.is_finite() {
+                    ArrayNode::Number(number)
+                } else {
+                    ArrayNode::Error(Error::NUM)
+                });
+                // Excel rounds after each addition, including between rows.
+                number += step;
             }
             result.push(row);
         }

@@ -364,9 +364,12 @@ where
     pub(super) fn restore_no_behind_text_objects(
         &mut self,
         document: &Rc<Document>,
-        paragraph: &Paragraph,
+        paragraphs: &[&Paragraph],
     ) {
-        if !paragraph_has_behind_text_object(paragraph) {
+        if !paragraphs
+            .iter()
+            .any(|paragraph| paragraph_has_behind_text_object(paragraph))
+        {
             let cache = &mut self.host.layers.behind_text_cache;
             cache.document = Rc::downgrade(document);
             cache.value = false;
@@ -392,6 +395,13 @@ where
     /// Whether drawing on the current page may be held back.
     fn page_layers_available(&self) -> bool {
         self.page_layers_supported() && self.should_draw_current_page_for_render()
+    }
+
+    /// Whether a drawing painted between two lines still ends up over, or
+    /// behind, the text of both.
+    pub(super) fn page_layers_hold_drawing(&self, behind_text: bool) -> bool {
+        !self.should_draw_current_page_for_render()
+            || self.page_layers_supported() && (!behind_text || self.host.layers.body_open.get())
     }
 
     /// Called once the header is on the page: on a page that may get objects
@@ -657,7 +667,7 @@ mod tests {
             renderer.invalidate_page_layers_document();
             Rc::make_mut(&mut document).body.as_mut().unwrap().elements[0] =
                 BodyElement::from_paragraph(edited.clone());
-            renderer.restore_no_behind_text_objects(&document, &edited);
+            renderer.restore_no_behind_text_objects(&document, &[&edited]);
             assert_eq!(
                 renderer.cached_no_behind_text_objects(&document),
                 !has_behind_object

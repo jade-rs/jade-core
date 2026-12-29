@@ -54,6 +54,11 @@ on base and head, into `perf/band/`, and appends that table, with the gated
 `run-callgrind.sh` default scenario list leaves it out; select it with
 `PERF_SCENARIOS=keystroke-band`.
 
+`enter` and `enter-undo` split a paragraph near the top of the document and
+undo the split, 20 times. Each measures its own edit without the repaint, so
+they show work that grows with the document, such as listing its paragraphs
+again. They run in the same diagnostic step as `keystroke-band`.
+
 The CI grafts the same harness onto the base and head commits. Instruction
 counts measure engine work; they do not measure browser rasterization,
 composition previews, frame latency, or native macOS IME latency. They

@@ -1,7 +1,8 @@
 //! `xl/worksheets/sheetN.xml` — the grid itself: column widths, rows, cells and
 //! merged ranges.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -65,8 +66,16 @@ pub fn parse_sheet_with_relationships(
     shared_strings: &[String],
     relationships: &Relationships,
 ) -> Result<Sheet> {
-    parse_sheet_noting_order(name, part_name, xml, shared_strings, relationships, None)
-        .map(|(sheet, _)| sheet)
+    parse_sheet_noting_order(
+        name,
+        part_name,
+        xml,
+        shared_strings,
+        relationships,
+        None,
+        &BTreeMap::new(),
+    )
+    .map(|(sheet, _)| sheet)
 }
 
 /// [`parse_sheet_with_relationships`], also saying whether the part's rows
@@ -78,6 +87,7 @@ pub(crate) fn parse_sheet_noting_order(
     shared_strings: &[String],
     relationships: &Relationships,
     array_flags: Option<&[Option<bool>]>,
+    rich_errors: &BTreeMap<usize, &'static str>,
 ) -> Result<(Sheet, bool)> {
     let (grid, in_order) = crate::cell_content::worksheet_noting_order(xml)?;
     let mut protection_seen = false;
@@ -134,6 +144,7 @@ pub(crate) fn parse_sheet_noting_order(
     let mut cell: Option<Cell> = None;
     let mut array_kind = ArrayFormulaKind::Unknown;
     let mut cell_type = CellType::Number;
+    let mut rich_error = None;
     let mut raw_value: Option<String> = None;
     let mut in_value = false;
     let mut in_formula = false;
@@ -153,10 +164,9 @@ pub(crate) fn parse_sheet_noting_order(
     let mut in_column_breaks = false;
     // A custom view keeps page settings of its own; the sheet's are outside.
     let mut in_custom_views = false;
-    let mut buf = Vec::new();
 
     loop {
-        let event = reader.read_event_into(&mut buf)?;
+        let event = reader.read_event()?;
         match event {
             Event::Start(ref element) | Event::Empty(ref element) => {
                 let empty = matches!(event, Event::Empty(_));
@@ -312,7 +322,9 @@ pub(crate) fn parse_sheet_noting_order(
                         }
                     }
                     b"c" => {
-                        array_kind = match attribute_value(element, b"cm")? {
+                        let [cm, r, t, vm, s] =
+                            attribute_values(element, [b"cm", b"r", b"t", b"vm", b"s"])?;
+                        array_kind = match cm {
                             None => ArrayFormulaKind::Legacy,
                             Some(index) => match index
                                 .trim_matches([' ', '\t', '\r', '\n'])
@@ -326,7 +338,7 @@ pub(crate) fn parse_sheet_noting_order(
                                 None => ArrayFormulaKind::Unknown,
                             },
                         };
-                        let reference = match attribute_value(element, b"r")? {
+                        let reference = match r {
                             Some(value) => CellRef::parse(&value)?,
                             // A cell may omit `r`, in which case it sits in the
                             // next column of the current row.
@@ -340,9 +352,15 @@ pub(crate) fn parse_sheet_noting_order(
                                 CellRef::new(column, row_index)
                             }
                         };
-                        cell_type = attribute_value(element, b"t")?
+                        cell_type = t
                             .map(|value| CellType::parse(&value))
                             .unwrap_or(CellType::Number);
+                        rich_error = if cell_type == CellType::Error && !rich_errors.is_empty() {
+                            vm.and_then(|value| value.trim().parse::<usize>().ok())
+                                .and_then(|index| rich_errors.get(&index).copied())
+                        } else {
+                            None
+                        };
                         raw_value = None;
                         formula.clear();
                         shared_formula_index = None;
@@ -350,8 +368,7 @@ pub(crate) fn parse_sheet_noting_order(
                         let parsed = Cell {
                             reference,
                             value: CellValue::Empty,
-                            style_index: attribute_value(element, b"s")?
-                                .and_then(|value| value.parse().ok()),
+                            style_index: s.and_then(|value| value.parse().ok()),
                             formula: None,
                         };
                         if empty {
@@ -362,8 +379,8 @@ pub(crate) fn parse_sheet_noting_order(
                             cell = Some(parsed);
                         }
                     }
-                    b"v" if !empty => {
-                        in_value = true;
+                    b"v" => {
+                        in_value = !empty;
                         raw_value = Some(String::new());
                     }
                     b"f" => {
@@ -433,7 +450,7 @@ pub(crate) fn parse_sheet_noting_order(
                 }
             }
             Event::Text(ref text) => {
-                let decoded = text.decode()?;
+                let decoded = text.xml10_content()?;
                 if in_value {
                     if let Some(value) = raw_value.as_mut() {
                         value.push_str(&decoded);
@@ -447,7 +464,7 @@ pub(crate) fn parse_sheet_noting_order(
                 }
             }
             Event::CData(ref text) => {
-                let decoded = text.decode()?;
+                let decoded = text.xml10_content()?;
                 if in_value {
                     if let Some(value) = raw_value.as_mut() {
                         value.push_str(&decoded);
@@ -508,12 +525,13 @@ pub(crate) fn parse_sheet_noting_order(
                 }
                 b"c" => {
                     if let Some(mut parsed) = cell.take() {
-                        parsed.value = resolve_value(
-                            cell_type,
-                            raw_value.as_deref(),
-                            &inline_text,
-                            shared_strings,
-                        );
+                        let value = if raw_value.as_deref() == Some("#VALUE!") {
+                            rich_error.or(raw_value.as_deref())
+                        } else {
+                            raw_value.as_deref()
+                        };
+                        parsed.value =
+                            resolve_value(cell_type, value, &inline_text, shared_strings);
                         if !formula.is_empty() {
                             parsed.formula = Some(formula.clone());
                         }
@@ -539,7 +557,6 @@ pub(crate) fn parse_sheet_noting_order(
             Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
 
     sheet.rows.sort_by_key(|row| row.index);
@@ -1051,6 +1068,28 @@ fn attribute_value(element: &BytesStart<'_>, key: &[u8]) -> Result<Option<String
     Ok(None)
 }
 
+/// [`attribute_value`] for several keys in one reading of the tag. Every cell
+/// of a sheet is asked for the same few.
+fn attribute_values<'b, const N: usize>(
+    element: &'b BytesStart<'_>,
+    keys: [&[u8]; N],
+) -> Result<[Option<Cow<'b, str>>; N]> {
+    let mut values = [const { None }; N];
+    for attribute in element.attributes() {
+        let attribute = attribute?;
+        let name = local_name(attribute.key.as_ref());
+        if let Some(index) = keys.iter().position(|key| *key == name) {
+            if values[index].is_none() {
+                values[index] = Some(match attribute.value {
+                    Cow::Borrowed(raw) if !raw.contains(&b'&') => String::from_utf8_lossy(raw),
+                    _ => Cow::Owned(attribute.unescape_value()?.into_owned()),
+                });
+            }
+        }
+    }
+    Ok(values)
+}
+
 /// The text an entity reference stands for.
 ///
 /// `quick-xml` reports `&amp;` as its own event rather than as text, so a
@@ -1126,6 +1165,7 @@ mod tests {
                 &[],
                 &Relationships::default(),
                 flags,
+                &std::collections::BTreeMap::new(),
             )
             .unwrap();
             assert_eq!(sheet.array_formulas[0].kind, expected, "{attribute}");
@@ -1133,6 +1173,31 @@ mod tests {
     }
     use super::translate_formula as translate_shared_formula;
     use crate::CellRef;
+
+    #[test]
+    fn empty_formula_text_cache_is_distinct_from_missing_cache() {
+        let xml = r#"<worksheet><sheetData><row r="1">
+            <c r="A1" t="str"><f>""</f><v/></c>
+            <c r="B1" t="str"><f>""</f><v></v></c>
+            <c r="C1" t="str"><f>""</f></c>
+            <c r="D1"><f>2</f><v/></c>
+        </row></sheetData></worksheet>"#;
+        let sheet = super::parse_sheet("Sheet1", "xl/worksheets/sheet1.xml", xml, &[]).unwrap();
+        let values: Vec<_> = sheet.rows[0]
+            .cells
+            .iter()
+            .map(|cell| cell.value.clone())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                crate::CellValue::Text(String::new()),
+                crate::CellValue::Text(String::new()),
+                crate::CellValue::Empty,
+                crate::CellValue::Empty,
+            ]
+        );
+    }
 
     #[test]
     fn rich_text_escapes_are_decoded_before_joining_runs() {

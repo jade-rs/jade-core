@@ -60,7 +60,7 @@ fn saved_worksheet_and_table_filter_bodies_affect_subtotals_without_reapplying_c
         );
         assert_eq!(display(&book, "B6"), "50");
         assert_eq!(display(&book, "C6"), "50");
-        assert_eq!(display(&book, "B10"), "90");
+        assert_eq!(display(&book, "B10"), "50");
         assert_eq!(display(&book, "C10"), "50");
         let before = book.bytes().to_vec();
         book.set("Operations", "A2", CellInput::Text("Beta".into()))
@@ -150,7 +150,7 @@ fn table_filter_range_inference_excludes_totals_and_filter_dropdowns_alone_do_no
             .as_deref(),
         Some("A1:C3")
     );
-    assert_eq!(display(&book, "C6"), "50");
+    assert_eq!(display(&book, "C6"), "20");
     assert_eq!(display(&book, "B6"), "20");
     let original_table = package.part_str("xl/tables/table1.xml").unwrap().unwrap();
     package.replace(

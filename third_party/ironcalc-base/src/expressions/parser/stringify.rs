@@ -2,6 +2,7 @@ use super::{super::utils::quote_name, Node, Reference};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::move_formula::to_string_array_node;
 use crate::expressions::parser::static_analysis::remove_redundant_implicit_intersection;
+use crate::expressions::token::DefinedNameQualifier;
 use crate::expressions::token::{OpSum, OpUnary};
 use crate::functions::Function;
 use crate::language::{get_language, Language};
@@ -171,6 +172,11 @@ fn prefix_bound_variables(node: &mut Node, bound: &mut Vec<String>) {
                 prefix_bound_variables(arg, bound);
             }
         }
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                prefix_bound_variables(area, bound);
+            }
+        }
         Node::OpRangeKind { left, right }
         | Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
@@ -193,7 +199,7 @@ fn prefix_bound_variables(node: &mut Node, bound: &mut Vec<String>) {
         | Node::WrongRangeKind { .. }
         | Node::Range3DKind { .. }
         | Node::ArrayKind(_)
-        | Node::DefinedNameKind(_)
+        | Node::DefinedNameKind(..)
         | Node::TableNameKind(_)
         | Node::ErrorKind(_)
         | Node::ParseErrorKind { .. }
@@ -687,6 +693,25 @@ fn stringify(
                 )
             )
         }
+        ReferenceUnion(areas) => format!(
+            "({})",
+            areas
+                .iter()
+                .map(|area| stringify(
+                    area,
+                    context,
+                    displace_data,
+                    export_to_excel,
+                    locale,
+                    language
+                ))
+                .collect::<Vec<_>>()
+                .join(if locale.numbers.symbols.decimal == "." {
+                    ","
+                } else {
+                    ";"
+                })
+        ),
         OpRangeKind { left, right } => format!(
             "{}:{}",
             stringify(
@@ -745,7 +770,12 @@ fn stringify(
                 language
             )
         ),
-        OpSumKind { kind, left, right } => {
+        OpSumKind {
+            kind,
+            left,
+            right,
+            parenthesized,
+        } => {
             // CompareKind has lower precedence than +/-, so wrap it to preserve semantics
             let left_str = if matches!(**left, CompareKind { .. }) {
                 format!(
@@ -795,7 +825,11 @@ fn stringify(
                 )
             };
 
-            format!("{left_str}{kind}{right_str}")
+            if *parenthesized {
+                format!("({left_str}{kind}{right_str})")
+            } else {
+                format!("{left_str}{kind}{right_str}")
+            }
         }
         OpProductKind { kind, left, right } => {
             let x = match **left {
@@ -851,10 +885,11 @@ fn stringify(
                 | ReferenceKind { .. }
                 | RangeKind { .. }
                 | WrongReferenceKind { .. }
-                | DefinedNameKind(_)
+                | DefinedNameKind(..)
                 | TableNameKind(_)
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
+                | ReferenceUnion(_)
                 | Range3DKind { .. } => stringify(
                     left,
                     context,
@@ -897,10 +932,11 @@ fn stringify(
                 | ReferenceKind { .. }
                 | RangeKind { .. }
                 | WrongReferenceKind { .. }
-                | DefinedNameKind(_)
+                | DefinedNameKind(..)
                 | TableNameKind(_)
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
+                | ReferenceUnion(_)
                 | Range3DKind { .. } => stringify(
                     right,
                     context,
@@ -995,10 +1031,10 @@ fn stringify(
             format!("{{{matrix_string}}}")
         }
         TableNameKind(value) => value.to_string(),
-        DefinedNameKind((name, ..)) => name.to_string(),
+        DefinedNameKind((name, ..), qualifier) => stringify_defined_name(name, qualifier.as_ref()),
         NamedVariableKind { name, id: _ } => name.to_string(),
         UnaryKind { kind, right } => match kind {
-            OpUnary::Minus => {
+            OpUnary::Plus | OpUnary::Minus => {
                 let needs_parentheses = match **right {
                     BooleanKind(_)
                     | NumberKind(_)
@@ -1008,6 +1044,7 @@ fn stringify(
                     | WrongReferenceKind { .. }
                     | WrongRangeKind { .. }
                     | Range3DKind { .. }
+                    | ReferenceUnion(_)
                     | OpRangeKind { .. }
                     | OpConcatenateKind { .. }
                     | OpProductKind { .. }
@@ -1016,7 +1053,7 @@ fn stringify(
                     | LambdaDefKind { .. }
                     | LambdaCallKind { .. }
                     | ArrayKind(_)
-                    | DefinedNameKind(_)
+                    | DefinedNameKind(..)
                     | TableNameKind(_)
                     | NamedVariableKind { .. }
                     | ImplicitIntersection { .. }
@@ -1030,7 +1067,7 @@ fn stringify(
                 };
                 if needs_parentheses {
                     format!(
-                        "-({})",
+                        "{kind}({})",
                         stringify(
                             right,
                             context,
@@ -1042,7 +1079,7 @@ fn stringify(
                     )
                 } else {
                     format!(
-                        "-{}",
+                        "{kind}{}",
                         stringify(
                             right,
                             context,
@@ -1244,7 +1281,9 @@ pub(crate) fn delete_sheet_in_3d_ranges(
             let left_changed = delete_sheet_in_3d_ranges(left, deleted, sheet_names);
             delete_sheet_in_3d_ranges(right, deleted, sheet_names) || left_changed
         }
-        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+        Node::ReferenceUnion(args)
+        | Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. } => {
             let mut changed = false;
             for arg in args {
                 changed |= delete_sheet_in_3d_ranges(arg, deleted, sheet_names);
@@ -1272,12 +1311,23 @@ pub(crate) fn delete_sheet_in_3d_ranges(
         | Node::WrongReferenceKind { .. }
         | Node::WrongRangeKind { .. }
         | Node::ArrayKind(_)
-        | Node::DefinedNameKind(_)
+        | Node::DefinedNameKind(..)
         | Node::TableNameKind(_)
         | Node::NamedVariableKind { .. }
         | Node::ErrorKind(_)
         | Node::ParseErrorKind { .. }
         | Node::EmptyArgKind => false,
+    }
+}
+
+pub(super) fn stringify_defined_name(
+    name: &str,
+    qualifier: Option<&DefinedNameQualifier>,
+) -> String {
+    match qualifier {
+        Some(DefinedNameQualifier::Workbook) => format!("[0]!{name}"),
+        Some(DefinedNameQualifier::Sheet(sheet)) => format!("{}!{name}", quote_name(sheet)),
+        None => name.to_owned(),
     }
 }
 
@@ -1330,6 +1380,11 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
         }
 
         // Go next level
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                rename_sheet_in_node(area, sheet_index, new_name);
+            }
+        }
         Node::OpRangeKind { left, right } => {
             rename_sheet_in_node(left, sheet_index, new_name);
             rename_sheet_in_node(right, sheet_index, new_name);
@@ -1342,6 +1397,7 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
             kind: _,
             left,
             right,
+            ..
         } => {
             rename_sheet_in_node(left, sheet_index, new_name);
             rename_sheet_in_node(right, sheet_index, new_name);
@@ -1400,7 +1456,12 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
         Node::ErrorKind(_) => {}
         Node::ParseErrorKind { .. } => {}
         Node::ArrayKind(_) => {}
-        Node::DefinedNameKind(_) => {}
+        Node::DefinedNameKind((_, scope, _), Some(DefinedNameQualifier::Sheet(sheet)))
+            if *scope == Some(sheet_index) =>
+        {
+            *sheet = new_name.to_owned();
+        }
+        Node::DefinedNameKind(..) => {}
         Node::TableNameKind(_) => {}
         Node::NamedVariableKind { .. } => {}
         Node::EmptyArgKind => {}
@@ -1427,12 +1488,17 @@ pub(crate) fn rename_defined_name_in_node(
 ) {
     match node {
         // Rename
-        Node::DefinedNameKind((n, s, _)) => {
+        Node::DefinedNameKind((n, s, _), _) => {
             if name.to_lowercase() == n.to_lowercase() && *s == scope {
                 *n = new_name.to_string();
             }
         }
         // Go next level
+        Node::ReferenceUnion(areas) => {
+            for area in areas {
+                rename_defined_name_in_node(area, name, scope, new_name);
+            }
+        }
         Node::OpRangeKind { left, right } => {
             rename_defined_name_in_node(left, name, scope, new_name);
             rename_defined_name_in_node(right, name, scope, new_name);
@@ -1445,6 +1511,7 @@ pub(crate) fn rename_defined_name_in_node(
             kind: _,
             left,
             right,
+            ..
         } => {
             rename_defined_name_in_node(left, name, scope, new_name);
             rename_defined_name_in_node(right, name, scope, new_name);

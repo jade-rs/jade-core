@@ -224,25 +224,29 @@ pub fn hyphenation_points(word: &str, language: Option<&str>) -> Vec<usize> {
     language.patterns().points(word)
 }
 
-/// Word for Mac's US English proofing dictionary differs from TeX at
-/// these breaks, as measured from the narrow-paragraph coordinate fixture.
+/// Word for Mac's US English proofing dictionary differs from TeX at these
+/// breaks, measured in Word: the points it lacks and those it adds.
+const WORD_MAC_US_ENGLISH: &[(&str, &[usize], &[usize])] = &[
+    ("deserunt", &[2], &[]),
+    ("incididunt", &[4], &[]),
+    ("internationalization", &[], &[14]),
+    ("interoperability", &[5], &[10]),
+    ("marker", &[], &[4]),
+    ("nostrud", &[3], &[]),
+    ("reproducibility", &[], &[8]),
+];
+
 pub(crate) fn word_mac_hyphenation_points(word: &str, language: Option<&str>) -> Vec<usize> {
     let mut points = hyphenation_points(word, language);
     if Language::of(language) == Some(Language::AmericanEnglish) {
-        let (skip, add) = if word.eq_ignore_ascii_case("interoperability") {
-            (Some(5), 10)
-        } else if word.eq_ignore_ascii_case("reproducibility") {
-            (None, 8)
-        } else if word.eq_ignore_ascii_case("internationalization") {
-            (None, 14)
-        } else if word.eq_ignore_ascii_case("marker") {
-            (None, 4)
-        } else {
-            return points;
-        };
-        points.retain(|&point| Some(point) != skip);
-        if let Err(index) = points.binary_search(&add) {
-            points.insert(index, add);
+        if let Some((_, lacks, adds)) = WORD_MAC_US_ENGLISH
+            .iter()
+            .find(|(entry, ..)| word.eq_ignore_ascii_case(entry))
+        {
+            points.retain(|point| !lacks.contains(point));
+            points.extend_from_slice(adds);
+            points.sort_unstable();
+            points.dedup();
         }
     }
     points
@@ -272,6 +276,16 @@ mod tests {
         // A hand-hyphenated exception wins over the patterns.
         assert_eq!(hyphenated("table", None), "ta-ble");
         assert_eq!(hyphenated("project", None), "project");
+    }
+
+    #[test]
+    fn word_for_mac_lacks_some_of_the_pattern_breaks() {
+        let points = |word| word_mac_hyphenation_points(word, Some("en-US"));
+        assert_eq!(points("tempor"), [3]);
+        assert_eq!(points("Incididunt"), [2]);
+        assert!(points("nostrud").is_empty());
+        assert!(points("deserunt").is_empty());
+        assert_eq!(hyphenation_points("incididunt", None), [2, 4]);
     }
 
     #[test]

@@ -191,12 +191,12 @@ fn quarter_names_wrap_only_with_recognized_words_and_case() {
     for (prefix, suffix, wraps) in [
         ("Q", "", true),
         ("q", "", true),
-        ("Qtr", "", true),
-        ("qtr", "", true),
-        ("QTR", "", true),
+        ("Qtr", "", false),
+        ("qtr", "", false),
+        ("QTR", "", false),
         ("QtR", "", false),
         ("xq", "", false),
-        ("q", " ", false),
+        ("q ", "", true),
     ] {
         let mut workbook = open();
         set(
@@ -211,7 +211,7 @@ fn quarter_names_wrap_only_with_recognized_words_and_case() {
 }
 
 #[test]
-fn text_runs_with_different_words_repeat_instead() {
+fn text_runs_with_different_words_continue_separately() {
     let mut workbook = open();
     set(
         &mut workbook,
@@ -223,9 +223,9 @@ fn text_runs_with_different_words_repeat_instead() {
 
     workbook.fill(SHEET, "F1:F2", "F1:F5").expect("fill");
 
-    assert_eq!(text(&workbook, "F3"), "a1");
-    assert_eq!(text(&workbook, "F4"), "b2");
-    assert_eq!(text(&workbook, "F5"), "a1");
+    assert_eq!(text(&workbook, "F3"), "a2");
+    assert_eq!(text(&workbook, "F4"), "b3");
+    assert_eq!(text(&workbook, "F5"), "a3");
 }
 
 #[test]
@@ -414,9 +414,9 @@ fn each_column_of_a_downward_fill_is_its_own_run() {
 }
 
 #[test]
-fn a_run_with_a_gap_repeats_rather_than_guessing() {
+fn a_numeric_series_continues_around_a_gap() {
     let sheet = sheet_with(vec![(CellRef::new(0, 0), CellValue::Number(1.0), None)]);
-    // A1:A2 with A2 empty: the pattern is "1, blank".
+    // The blank keeps its place while the numeric seed counts up.
     let writes = plan_fill(
         &sheet,
         &StyleTable::default(),
@@ -426,9 +426,9 @@ fn a_run_with_a_gap_repeats_rather_than_guessing() {
     assert_eq!(
         values(&writes),
         vec![
-            (CellRef::new(0, 2), CellInput::Number(1.0)),
+            (CellRef::new(0, 2), CellInput::Number(2.0)),
             (CellRef::new(0, 3), CellInput::Blank),
-            (CellRef::new(0, 4), CellInput::Number(1.0)),
+            (CellRef::new(0, 4), CellInput::Number(3.0)),
         ]
     );
 }
@@ -465,22 +465,22 @@ fn listed(source: &[&str], count: u32) -> Vec<String> {
 }
 
 #[test]
-fn list_names_step_wrap_and_keep_their_capitals() {
+fn list_names_step_wrap_and_use_the_lists_capitals() {
     assert_eq!(listed(&["Mon", "Wed"], 3), ["Fri", "Sun", "Tue"]);
     // The step is counted round the list.
     assert_eq!(listed(&["Sat", "Sun"], 2), ["Mon", "Tue"]);
-    assert_eq!(listed(&["JAN"], 2), ["FEB", "MAR"]);
-    assert_eq!(listed(&["dec"], 2), ["jan", "feb"]);
+    assert_eq!(listed(&["JAN"], 2), ["Feb", "Mar"]);
+    assert_eq!(listed(&["dec"], 2), ["Jan", "Feb"]);
     // May alone is a short month; with June, a long one.
     assert_eq!(listed(&["May"], 1), ["Jun"]);
     assert_eq!(listed(&["May", "June"], 1), ["July"]);
     assert_eq!(listed(&["月", "水"], 2), ["金", "日"]);
     assert_eq!(listed(&["師走"], 1), ["睦月"]);
     assert_eq!(listed(&["亥"], 1), ["子"]);
-    // Uneven steps, mixed capitals or a stranger in the run: a pattern.
+    // Uneven steps keep the source pattern. A literal alongside a list repeats.
     assert_eq!(listed(&["Mon", "Tue", "Thu"], 3), ["Mon", "Tue", "Thu"]);
-    assert_eq!(listed(&["Jan", "FEB"], 2), ["Jan", "FEB"]);
-    assert_eq!(listed(&["Mon", "Lunch"], 2), ["Mon", "Lunch"]);
+    assert_eq!(listed(&["Jan", "FEB"], 2), ["Mar", "Apr"]);
+    assert_eq!(listed(&["Mon", "Lunch"], 2), ["Tue", "Lunch"]);
     // A name that is not a list entry counts on as before.
     assert_eq!(listed(&["Week 52"], 1), ["Week 53"]);
 }
@@ -578,13 +578,8 @@ proptest! {
         let target = range(CellRef::new(0, 0), CellRef::new(count - 1 + above, 0));
         let writes = plan_fill(&sheet, &StyleTable::default(), source, target);
 
-        // Built-in quarter lists take precedence over generic numbered text.
-        // Keep this oracle independent of the production list recognizer.
-        let quarters = suffix.is_empty()
-            && ["Q", "q", "Qtr", "qtr", "QTR", "Qtr ", "qtr ", "QTR "].contains(&prefix.as_str())
+        let quarters = prefix.trim_matches(' ').eq_ignore_ascii_case("Q")
             && (0..count).all(|index| (1..=4).contains(&(first + step * i64::from(index))));
-        // Every source number wearing its own ordinal ending, with no letter
-        // running on after it: the ending changes with the number.
         let ending = |value: i64| match (value % 10, value % 100) {
             (_, 11..=13) => "th",
             (1, _) => "st",
@@ -592,22 +587,20 @@ proptest! {
             (3, _) => "rd",
             _ => "th",
         };
-        let ordinal = suffix.len() >= 2
-            && !suffix[2..].starts_with(|c: char| c.is_ascii_alphabetic())
-            && (0..count).all(|index| {
-                suffix[..2].eq_ignore_ascii_case(ending(first + step * i64::from(index)))
-            });
+        let is_ordinal = |value| prefix.is_empty()
+            && suffix.len() >= 2
+            && (suffix.len() == 2 || suffix[2..].starts_with(' '))
+            && suffix[..2].eq_ignore_ascii_case(ending(value));
+        let ordinal = is_ordinal(first);
+        prop_assume!((0..count).all(|index| is_ordinal(first + step * i64::from(index)) == ordinal));
         let suffix_for = |value: i64| {
-            if !ordinal {
-                return suffix.clone();
+            if quarters {
+                return suffix.trim_end_matches(' ').to_owned();
             }
-            let typed = &suffix[..2];
-            let new = if typed.chars().all(|c| c.is_ascii_uppercase()) {
-                ending(value).to_ascii_uppercase()
-            } else {
-                ending(value).to_string()
-            };
-            format!("{new}{}", &suffix[2..])
+            if ordinal {
+                return format!("{}{}", ending(value), &suffix[2..]);
+            }
+            suffix.trim_end_matches(' ').to_owned()
         };
         // One cell continues by one; a run continues by its step.
         let step = if count == 1 { 1 } else { step };
@@ -909,10 +902,10 @@ fn quarters_typed_with_full_width_digits_go_round_too() {
 #[test]
 fn quarters_go_round_four() {
     assert_eq!(fill_texts(&["Q3"], 3), ["Q4", "Q1", "Q2"]);
-    assert_eq!(fill_texts(&["Qtr 4"], 1), ["Qtr 1"]);
+    assert_eq!(fill_texts(&["Qtr 4"], 1), ["Qtr 5"]);
     assert_eq!(
         fill_texts(&["3rd Quarter"], 2),
-        ["4th Quarter", "1st Quarter"]
+        ["4th Quarter", "5th Quarter"]
     );
 }
 
@@ -920,7 +913,7 @@ fn quarters_go_round_four() {
 fn ordinals_count_with_their_endings() {
     assert_eq!(fill_texts(&["1st"], 4), ["2nd", "3rd", "4th", "5th"]);
     assert_eq!(fill_texts(&["10th"], 4), ["11th", "12th", "13th", "14th"]);
-    assert_eq!(fill_texts(&["21ST place"], 2), ["22ND place", "23RD place"]);
+    assert_eq!(fill_texts(&["21ST place"], 2), ["22nd place", "23rd place"]);
     // A word after the digits that is not an ending is kept as it is.
     assert_eq!(fill_texts(&["1stage"], 1), ["2stage"]);
 }

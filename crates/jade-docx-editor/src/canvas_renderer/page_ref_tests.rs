@@ -167,6 +167,68 @@ fn a_pageref_into_a_decimal_section_before_a_roman_one_is_decimal() {
     assert_eq!(text, "DF1TF2[2]Fi");
 }
 
+/// Word for Windows 16.0.19127.20936 refers to the page a bookmark is on,
+/// also when a page break in its own paragraph puts it there.
+#[test]
+fn windows_pageref_counts_the_page_breaks_before_its_bookmark() {
+    use jade_docx_layout::line_metrics::{
+        set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+    };
+    let default = word_layout_platform();
+    let shown = |platform, before: &str| {
+        set_word_layout_platform(platform);
+        let body = format!(
+            r#"<w:p><w:r><w:t>[</w:t></w:r><w:fldSimple w:instr=" PAGEREF target \h "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t>]</w:t></w:r></w:p><w:p>{before}<w:bookmarkStart w:id="0" w:name="target"/><w:r><w:t>T</w:t></w:r><w:bookmarkEnd w:id="0"/><w:r><w:br w:type="page"/></w:r></w:p><w:p/>"#
+        );
+        let text = render_twice(&package(&body, ""));
+        set_word_layout_platform(default);
+        text[text.find('[').unwrap()..=text.find(']').unwrap()].to_string()
+    };
+    let page = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    assert_eq!(shown(WordLayoutPlatform::Windows, ""), "[1]");
+    assert_eq!(shown(WordLayoutPlatform::Windows, page), "[2]");
+    assert_eq!(
+        shown(
+            WordLayoutPlatform::Windows,
+            &format!("{page}<w:r><w:t>Text</w:t></w:r>{page}")
+        ),
+        "[3]"
+    );
+    // Word for Mac 16 prints the saved result.
+    assert_eq!(shown(WordLayoutPlatform::Mac, page), "[9]");
+}
+
+/// Word for Windows 16.0.19127.20936 numbers the page a body PAGE field is
+/// on: a paragraph whose first line does not fit moves to the next page
+/// before its field is read, and so does the text after a page break.
+#[test]
+fn windows_page_field_shows_the_page_its_paragraph_moves_to() {
+    use jade_docx_layout::line_metrics::{
+        set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+    };
+    let default = word_layout_platform();
+    let field = r#"<w:r><w:t>[</w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t>]</w:t></w:r>"#;
+    let numbers = |platform, body: &str| {
+        set_word_layout_platform(platform);
+        let text = render_twice(&package(body, ""));
+        set_word_layout_platform(default);
+        text.split('[')
+            .skip(1)
+            .map(|part| part.split(']').next().unwrap().parse::<usize>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let filled = format!("<w:p>{field}</w:p>").repeat(200);
+    let windows = numbers(WordLayoutPlatform::Windows, &filled);
+    let first = |numbers: &[usize], page| numbers.iter().filter(|&&n| n == page).count();
+    // Full pages hold the same number of lines.
+    assert!(windows.contains(&3), "{windows:?}");
+    assert_eq!(first(&windows, 1), first(&windows, 2));
+    let mac = numbers(WordLayoutPlatform::Mac, &filled);
+    assert_eq!(first(&mac, 1), first(&mac, 2) + 1);
+    let broken = format!(r#"<w:p>{field}<w:r><w:br w:type="page"/></w:r>{field}</w:p>"#);
+    assert_eq!(numbers(WordLayoutPlatform::Windows, &broken), [1, 2]);
+}
+
 /// `\p` prints relative text, which Jade does not generate: the saved
 /// result stays.
 #[test]

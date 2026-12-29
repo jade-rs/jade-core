@@ -14,8 +14,15 @@ fn arguments_smoke_test() {
 
     assert_eq!(model._get_text("A1"), *"#ERROR!");
     assert_eq!(model._get_text("A2"), *"2");
-    assert_eq!(model._get_text("A3"), *"0");
-    assert_eq!(model._get_text("A4"), *"2");
+    assert_eq!(
+        model.get_cell_value_by_index(0, 3, 1).unwrap(),
+        crate::cell::CellValue::Number(0.5)
+    );
+    let crate::cell::CellValue::Number(result) = model.get_cell_value_by_index(0, 4, 1).unwrap()
+    else {
+        panic!("DEVSQ must return a number");
+    };
+    assert!((result - 4.666_666_666_666_667).abs() <= f64::EPSILON);
 }
 
 #[test]

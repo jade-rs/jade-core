@@ -399,6 +399,30 @@ fn even_and_odd_headers_follow_the_page_top_section() {
     );
 }
 
+/// The pages a table fills belong to its section, so the next section's
+/// first page still shows its own first-page header.
+#[test]
+fn mac_a_table_across_pages_keeps_its_section() {
+    let _restore = super::windows_layout_rule_tests::Platform;
+    jade_docx_layout::line_metrics::set_word_layout_platform(
+        jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
+    );
+    let row = format!("<w:tr><w:tc>{}</w:tc></w:tr>", paragraphs("a", 1));
+    let table = format!("<w:tbl>{}</w:tbl>", row.repeat(80));
+    let (renderer, pages) = render(&package(
+        &[
+            section("A", RED, "nextPage", table, ""),
+            section("B", BLUE, "nextPage", paragraphs("b", 3), "<w:titlePg/>"),
+        ],
+        "",
+    ));
+    let last = pages.len();
+    assert!(last >= 3, "{pages:?}");
+    assert_eq!(renderer.page_section_indices[..last - 1], vec![0; last - 1]);
+    assert!(renderer.is_first_page_of_section(last));
+    assert!(pages[last - 1].header.starts_with("HB-first"), "{pages:?}");
+}
+
 /// The renderer-level view of the shared page: chrome from A, numbering
 /// and body ownership from B.
 #[test]

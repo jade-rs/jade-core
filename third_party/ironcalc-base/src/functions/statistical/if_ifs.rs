@@ -3,486 +3,289 @@ use crate::expressions::types::CellReferenceIndex;
 use crate::functions::util::build_criteria;
 use crate::{
     calc_result::{CalcResult, Range},
-    expressions::parser::{ArrayNode, Node},
+    expressions::parser::Node,
     expressions::token::Error,
     model::Model,
 };
 
-/// A compiled criterion predicate, as returned by `build_criteria`.
-type Criterion<'c> = Box<dyn Fn(&CalcResult) -> bool + 'c>;
+#[derive(Clone, Copy)]
+enum Reduction {
+    Count,
+    Sum,
+    Average,
+    Min,
+    Max,
+}
 
-/// Converts a single array element into the equivalent scalar `CalcResult`,
-/// used to feed `build_criteria` from an inline-array criteria argument.
-fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> CalcResult {
-    match node {
-        ArrayNode::Number(n) => CalcResult::Number(*n),
-        ArrayNode::Boolean(b) => CalcResult::Boolean(*b),
-        ArrayNode::String(s) => CalcResult::String(s.clone()),
-        ArrayNode::Error(e) => CalcResult::Error {
-            error: e.clone(),
-            origin: cell,
-            message: "".to_string(),
-        },
-        ArrayNode::Empty => CalcResult::EmptyCell,
+fn dimensions(range: &Range) -> (i32, i32) {
+    (
+        range.right.row - range.left.row + 1,
+        range.right.column - range.left.column + 1,
+    )
+}
+
+fn cell_at(range: &Range, row: i32, column: i32) -> CellReferenceIndex {
+    CellReferenceIndex {
+        sheet: range.left.sheet,
+        row: range.left.row + row,
+        column: range.left.column + column,
     }
 }
 
-impl<'a> Model<'a> {
+impl Model<'_> {
     pub(crate) fn fn_countif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 2 {
-            let arguments = vec![args[0].clone(), args[1].clone()];
-            self.fn_countifs(&arguments, cell)
-        } else {
-            CalcResult::new_args_number_error(cell)
-        }
-    }
-
-    /// AVERAGEIF(criteria_range, criteria, [average_range])
-    /// if average_rage is missing then criteria_range will be used
-    pub(crate) fn fn_averageif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() == 2 {
-            let arguments = vec![args[0].clone(), args[0].clone(), args[1].clone()];
-            self.fn_averageifs(&arguments, cell)
-        } else if args.len() == 3 {
-            let arguments = vec![args[2].clone(), args[0].clone(), args[1].clone()];
-            self.fn_averageifs(&arguments, cell)
-        } else {
-            CalcResult::new_args_number_error(cell)
-        }
-    }
-
-    // FIXME: This function shares a lot of code with apply_ifs. Can we merge them?
-    pub(crate) fn fn_countifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let args_count = args.len();
-        if args_count < 2 || !args_count.is_multiple_of(2) {
+        if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-
-        let case_count = args_count / 2;
-        // NB: this is a beautiful example of the borrow checker
-        // The order of these two definitions cannot be swapped.
-        let mut criteria = Vec::new();
-        let mut fn_criteria = Vec::new();
-        let ranges = &mut Vec::new();
-        for case_index in 0..case_count {
-            let criterion = self.evaluate_node_in_context(&args[case_index * 2 + 1], cell);
-            criteria.push(criterion);
-            // NB: We cannot do:
-            // fn_criteria.push(build_criteria(&criterion));
-            // because criterion doesn't live long enough
-            let result = self.evaluate_node_in_context(&args[case_index * 2], cell);
-            if result.is_error() {
-                return result;
-            }
-            if let CalcResult::Range { left, right } = result {
-                if left.sheet != right.sheet {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Ranges are in different sheets".to_string(),
-                    );
-                }
-                // TODO test ranges are of the same size as sum_range
-                ranges.push(Range { left, right });
-            } else {
-                return CalcResult::new_error(Error::VALUE, cell, "Expected a range".to_string());
-            }
-        }
-        for criterion in criteria.iter() {
-            fn_criteria.push(build_criteria(criterion, self.locale));
-        }
-
-        let mut total = 0.0;
-        let first_range = &ranges[0];
-        let left_row = first_range.left.row;
-        let left_column = first_range.left.column;
-        let right_row = first_range.right.row;
-        let right_column = first_range.right.column;
-
-        let dimension = match self.workbook.worksheet(first_range.left.sheet) {
-            Ok(s) => s.dimension(),
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::ERROR,
-                    cell,
-                    format!("Invalid worksheet index: '{}'", first_range.left.sheet),
-                )
-            }
-        };
-        let max_row = dimension.max_row;
-        let max_column = dimension.max_column;
-
-        let open_row = left_row == 1 && right_row == LAST_ROW;
-        let open_column = left_column == 1 && right_column == LAST_COLUMN;
-
-        for row in left_row..right_row + 1 {
-            if open_row && row > max_row {
-                // If the row is larger than the max row in the sheet then all cells are empty.
-                // We compute it only once
-                let mut is_true = true;
-                for fn_criterion in fn_criteria.iter() {
-                    if !fn_criterion(&CalcResult::EmptyCell) {
-                        is_true = false;
-                        break;
-                    }
-                }
-                if is_true {
-                    total += ((LAST_ROW - max_row) * (right_column - left_column + 1)) as f64;
-                }
-                break;
-            }
-            for column in left_column..right_column + 1 {
-                if open_column && column > max_column {
-                    // If the column is larger than the max column in the sheet then all cells are empty.
-                    // We compute it only once
-                    let mut is_true = true;
-                    for fn_criterion in fn_criteria.iter() {
-                        if !fn_criterion(&CalcResult::EmptyCell) {
-                            is_true = false;
-                            break;
-                        }
-                    }
-                    if is_true {
-                        total += (LAST_COLUMN - max_column) as f64;
-                    }
-                    break;
-                }
-                let mut is_true = true;
-                for case_index in 0..case_count {
-                    // We check if value in range n meets criterion n
-                    let range = &ranges[case_index];
-                    let fn_criterion = &fn_criteria[case_index];
-                    let value = self.evaluate_cell(CellReferenceIndex {
-                        sheet: range.left.sheet,
-                        row: range.left.row + row - first_range.left.row,
-                        column: range.left.column + column - first_range.left.column,
-                    });
-                    if !fn_criterion(&value) {
-                        is_true = false;
-                        break;
-                    }
-                }
-                if is_true {
-                    total += 1.0;
-                }
-            }
-        }
-        CalcResult::Number(total)
+        self.fn_countifs(args, cell)
     }
 
-    pub(crate) fn apply_ifs<F>(
+    pub(crate) fn fn_sumif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.anchored_if(args, cell, Reduction::Sum)
+    }
+
+    pub(crate) fn fn_averageif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.anchored_if(args, cell, Reduction::Average)
+    }
+
+    pub(crate) fn fn_countifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.congruent_ifs(args, cell, Reduction::Count)
+    }
+
+    pub(crate) fn fn_sumifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.congruent_ifs(args, cell, Reduction::Sum)
+    }
+
+    pub(crate) fn fn_averageifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.congruent_ifs(args, cell, Reduction::Average)
+    }
+
+    pub(crate) fn fn_minifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.congruent_ifs(args, cell, Reduction::Min)
+    }
+
+    pub(crate) fn fn_maxifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.congruent_ifs(args, cell, Reduction::Max)
+    }
+
+    fn anchored_if(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        apply: F,
-    ) -> Result<(), CalcResult>
-    where
-        F: FnMut(f64),
-    {
-        let args_count = args.len();
-        if args_count < 3 || args_count.is_multiple_of(2) {
-            return Err(CalcResult::new_args_number_error(cell));
+        reduction: Reduction,
+    ) -> CalcResult {
+        if !(2..=3).contains(&args.len()) {
+            return CalcResult::new_args_number_error(cell);
         }
-        let arg_0 = self.evaluate_node_in_context(&args[0], cell);
-        if arg_0.is_error() {
-            return Err(arg_0);
-        }
-        let sum_range = if let CalcResult::Range { left, right } = arg_0 {
-            if left.sheet != right.sheet {
-                return Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Ranges are in different sheets".to_string(),
-                ));
-            }
-            Range { left, right }
-        } else {
-            return Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Expected a range".to_string(),
-            ));
+        let criteria_range = match self.node_to_range(&args[0], cell) {
+            Ok(range) => range,
+            Err(error) => return error,
         };
-
-        let case_count = (args_count - 1) / 2;
-        // NB: this is a beautiful example of the borrow checker
-        // The order of these two definitions cannot be swapped.
-        let mut criteria = Vec::new();
-        let mut fn_criteria = Vec::new();
-        let ranges = &mut Vec::new();
-        for case_index in 1..=case_count {
-            let criterion = self.evaluate_node_in_context(&args[case_index * 2], cell);
-            // NB: criterion might be an error. That's ok
-            criteria.push(criterion);
-            // NB: We cannot do:
-            // fn_criteria.push(build_criteria(&criterion));
-            // because criterion doesn't live long enough
-            let result = self.evaluate_node_in_context(&args[case_index * 2 - 1], cell);
-            if result.is_error() {
-                return Err(result);
-            }
-            if let CalcResult::Range { left, right } = result {
-                if left.sheet != right.sheet {
-                    return Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Ranges are in different sheets".to_string(),
-                    ));
-                }
-                // TODO test ranges are of the same size as sum_range
-                ranges.push(Range { left, right });
-            } else {
-                return Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Expected a range".to_string(),
-                ));
-            }
-        }
-        for criterion in criteria.iter() {
-            fn_criteria.push(build_criteria(criterion, self.locale));
-        }
-
-        self.run_ifs(&sum_range, ranges.as_slice(), &fn_criteria, cell, apply)
+        let value_range = if let Some(value) = args.get(2) {
+            let mut range = match self.node_to_range(value, cell) {
+                Ok(range) => range,
+                Err(error) => return error,
+            };
+            let (rows, columns) = dimensions(&criteria_range);
+            // SUMIF and AVERAGEIF take only the top-left cell of the
+            // optional value range and extend it by the criteria dimensions.
+            range.right.row = (range.left.row + rows - 1).min(LAST_ROW);
+            range.right.column = (range.left.column + columns - 1).min(LAST_COLUMN);
+            self.trace_range_result(
+                cell,
+                &CalcResult::Range {
+                    left: range.left,
+                    right: range.right,
+                },
+            );
+            range
+        } else {
+            criteria_range.clone()
+        };
+        self.criteria_results(
+            std::slice::from_ref(&args[1]),
+            &[criteria_range],
+            Some(&value_range),
+            cell,
+            reduction,
+        )
     }
 
-    /// Walks `sum_range` and applies `apply` to every numeric cell whose parallel
-    /// cell in each criteria range satisfies the matching criterion. `ranges` and
-    /// `fn_criteria` are parallel (one criteria range and one predicate per case).
-    ///
-    /// Shared by [`Model::apply_ifs`] and the array-criteria path of SUMIF.
-    pub(crate) fn run_ifs<F>(
+    fn congruent_ifs(
         &mut self,
-        sum_range: &Range,
-        ranges: &[Range],
-        fn_criteria: &[Criterion<'_>],
+        args: &[Node],
         cell: CellReferenceIndex,
-        mut apply: F,
-    ) -> Result<(), CalcResult>
-    where
-        F: FnMut(f64),
-    {
-        let left_row = sum_range.left.row;
-        let left_column = sum_range.left.column;
-        let mut right_row = sum_range.right.row;
-        let mut right_column = sum_range.right.column;
-
-        if left_row == 1 && right_row == LAST_ROW {
-            right_row = match self.workbook.worksheet(sum_range.left.sheet) {
-                Ok(s) => s.dimension().max_row,
-                Err(_) => {
-                    return Err(CalcResult::new_error(
-                        Error::ERROR,
-                        cell,
-                        format!("Invalid worksheet index: '{}'", sum_range.left.sheet),
-                    ));
-                }
-            };
-        }
-        if left_column == 1 && right_column == LAST_COLUMN {
-            right_column = match self.workbook.worksheet(sum_range.left.sheet) {
-                Ok(s) => s.dimension().max_column,
-                Err(_) => {
-                    return Err(CalcResult::new_error(
-                        Error::ERROR,
-                        cell,
-                        format!("Invalid worksheet index: '{}'", sum_range.left.sheet),
-                    ));
-                }
-            };
+        reduction: Reduction,
+    ) -> CalcResult {
+        let (value_arg, pairs) = if matches!(reduction, Reduction::Count) {
+            (None, args)
+        } else if let Some((value, pairs)) = args.split_first() {
+            (Some(value), pairs)
+        } else {
+            return CalcResult::new_args_number_error(cell);
+        };
+        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+            return CalcResult::new_args_number_error(cell);
         }
 
-        for row in left_row..right_row + 1 {
-            for column in left_column..right_column + 1 {
-                let mut is_true = true;
-                for (range, fn_criterion) in ranges.iter().zip(fn_criteria.iter()) {
-                    // We check if value in range n meets criterion n
-                    let value = self.evaluate_cell(CellReferenceIndex {
-                        sheet: range.left.sheet,
-                        row: range.left.row + row - sum_range.left.row,
-                        column: range.left.column + column - sum_range.left.column,
-                    });
-                    if !fn_criterion(&value) {
-                        is_true = false;
-                        break;
-                    }
-                }
-                if is_true {
-                    let v = self.evaluate_cell(CellReferenceIndex {
-                        sheet: sum_range.left.sheet,
-                        row,
-                        column,
-                    });
-                    match v {
-                        CalcResult::Number(n) => apply(n),
-                        CalcResult::Error { .. } => return Err(v),
-                        _ => {}
-                    }
-                }
+        let value_range = match value_arg
+            .map(|value| self.node_to_range(value, cell))
+            .transpose()
+        {
+            Ok(range) => range,
+            Err(error) => return error,
+        };
+        let mut criteria_ranges = Vec::with_capacity(pairs.len() / 2);
+        let mut criteria = Vec::with_capacity(pairs.len() / 2);
+        for pair in pairs.chunks_exact(2) {
+            match self.node_to_range(&pair[0], cell) {
+                Ok(range) => criteria_ranges.push(range),
+                Err(error) => return error,
             }
+            criteria.push(pair[1].clone());
         }
-        Ok(())
+        let shape = dimensions(value_range.as_ref().unwrap_or(&criteria_ranges[0]));
+        if criteria_ranges
+            .iter()
+            .any(|range| dimensions(range) != shape)
+        {
+            let error =
+                CalcResult::new_error(Error::VALUE, cell, "Ranges must have the same size".into());
+            return self.map_scalar_arguments(&criteria, cell, |_, _| error.clone());
+        }
+        self.criteria_results(
+            &criteria,
+            &criteria_ranges,
+            value_range.as_ref(),
+            cell,
+            reduction,
+        )
     }
 
-    /// Evaluates `node` and requires it to be a single-sheet range.
     fn node_to_range(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<Range, CalcResult> {
-        let value = self.evaluate_node_in_context(node, cell);
-        if value.is_error() {
-            return Err(value);
-        }
-        if let CalcResult::Range { left, right } = value {
-            if left.sheet != right.sheet {
-                return Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Ranges are in different sheets".to_string(),
-                ));
+        match self.evaluate_node_with_reference(node, cell) {
+            CalcResult::Range {
+                mut left,
+                mut right,
+            } if left.sheet == right.sheet => {
+                if left.row > right.row {
+                    std::mem::swap(&mut left.row, &mut right.row);
+                }
+                if left.column > right.column {
+                    std::mem::swap(&mut left.column, &mut right.column);
+                }
+                Ok(Range { left, right })
             }
-            Ok(Range { left, right })
-        } else {
-            Err(CalcResult::new_error(
+            error @ CalcResult::Error { .. } => Err(error),
+            _ => Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,
-                "Expected a range".to_string(),
-            ))
+                "Expected a single-sheet range".into(),
+            )),
         }
     }
 
-    /// SUMIF where the `criteria` argument may be a single value, a range or an
-    /// array. A scalar criterion yields a single sum; a range or array criterion
-    /// spills one sum per criterion element, preserving the criteria's shape.
-    pub(crate) fn sumif(
+    fn criteria_results(
         &mut self,
-        criteria_range: &Node,
-        criteria: &Node,
-        sum_range: &Node,
+        criteria: &[Node],
+        criteria_ranges: &[Range],
+        value_range: Option<&Range>,
         cell: CellReferenceIndex,
+        reduction: Reduction,
     ) -> CalcResult {
-        // Collect the criteria into a 2-D grid of scalar values. A scalar
-        // criterion takes the ordinary (non-spilling) SUMIFS path.
-        let criteria_grid: Vec<Vec<CalcResult>> = match self
-            .evaluate_node_in_context(criteria, cell)
-        {
-            CalcResult::Range { left, right } => {
-                if left.sheet != right.sheet {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Ranges are in different sheets".to_string(),
-                    );
-                }
-                let mut grid = Vec::new();
-                for r in left.row..=right.row {
-                    let mut row = Vec::new();
-                    for c in left.column..=right.column {
-                        row.push(self.evaluate_cell(CellReferenceIndex {
-                            sheet: left.sheet,
-                            row: r,
-                            column: c,
-                        }));
+        let relevant = value_range.map_or(criteria_ranges, std::slice::from_ref);
+        let (rows, columns) = dimensions(&relevant[0]);
+        let open_rows = relevant.iter().any(|range| range.right.row == LAST_ROW);
+        let open_columns = relevant
+            .iter()
+            .any(|range| range.right.column == LAST_COLUMN);
+        let (mut scan_rows, mut scan_columns) = (rows, columns);
+        if open_rows || open_columns {
+            // Aggregate values outside their used bounds are empty. For
+            // COUNTIFS the offset must be translated for every criteria range.
+            let (mut used_rows, mut used_columns) = (0, 0);
+            for range in relevant {
+                let dimension = match self.workbook.worksheet(range.left.sheet) {
+                    Ok(sheet) => sheet.dimension(),
+                    Err(_) => {
+                        return CalcResult::new_error(Error::REF, cell, "Invalid worksheet".into())
                     }
-                    grid.push(row);
-                }
-                grid
-            }
-            CalcResult::Array(array) => array
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|node| array_node_to_calc_result(node, cell))
-                        .collect()
-                })
-                .collect(),
-            _ => {
-                // Single criterion: delegate to SUMIFS, which returns a scalar.
-                let arguments = vec![sum_range.clone(), criteria_range.clone(), criteria.clone()];
-                return self.fn_sumifs(&arguments, cell);
-            }
-        };
-
-        // Range/array criteria: resolve the ranges once, then compute one sum
-        // per criterion and spill the results.
-        let sum_range = match self.node_to_range(sum_range, cell) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let criteria_range = match self.node_to_range(criteria_range, cell) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-
-        let mut output: Vec<Vec<ArrayNode>> = Vec::with_capacity(criteria_grid.len());
-        for criteria_row in &criteria_grid {
-            let mut out_row: Vec<ArrayNode> = Vec::with_capacity(criteria_row.len());
-            for criterion in criteria_row {
-                let fn_criteria = [build_criteria(criterion, self.locale)];
-                let mut total = 0.0;
-                let node = match self.run_ifs(
-                    &sum_range,
-                    std::slice::from_ref(&criteria_range),
-                    &fn_criteria,
-                    cell,
-                    |v| total += v,
-                ) {
-                    Ok(()) => ArrayNode::Number(total),
-                    Err(CalcResult::Error { error, .. }) => ArrayNode::Error(error),
-                    Err(_) => ArrayNode::Error(Error::ERROR),
                 };
-                out_row.push(node);
+                used_rows = used_rows.max(dimension.max_row - range.left.row + 1);
+                used_columns = used_columns.max(dimension.max_column - range.left.column + 1);
             }
-            output.push(out_row);
+            if open_rows {
+                scan_rows = rows.min(used_rows);
+            }
+            if open_columns {
+                scan_columns = columns.min(used_columns);
+            }
         }
-        CalcResult::Array(output)
-    }
-
-    pub(crate) fn fn_averageifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut total = 0.0;
-        let mut count = 0.0;
-
-        let average = |value: f64| {
-            total += value;
-            count += 1.0;
-        };
-        if let Err(e) = self.apply_ifs(args, cell, average) {
-            return e;
-        }
-
-        if count == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "division by 0".to_string(),
-            };
-        }
-        CalcResult::Number(total / count)
-    }
-
-    pub(crate) fn fn_minifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut min = f64::INFINITY;
-        let apply_min = |value: f64| min = value.min(min);
-        if let Err(e) = self.apply_ifs(args, cell, apply_min) {
-            return e;
-        }
-
-        if min.is_infinite() {
-            min = 0.0;
-        }
-        CalcResult::Number(min)
-    }
-
-    pub(crate) fn fn_maxifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut max = -f64::INFINITY;
-        let apply_max = |value: f64| max = value.max(max);
-        if let Err(e) = self.apply_ifs(args, cell, apply_max) {
-            return e;
-        }
-        if max.is_infinite() {
-            max = 0.0;
-        }
-        CalcResult::Number(max)
+        let omitted =
+            i64::from(rows) * i64::from(columns) - i64::from(scan_rows) * i64::from(scan_columns);
+        self.map_scalar_arguments(criteria, cell, |model, values| {
+            let predicates: Vec<_> = values
+                .iter()
+                .map(|value| build_criteria(value, model.locale))
+                .collect();
+            let mut count = 0_i64;
+            if value_range.is_none()
+                && omitted > 0
+                && predicates.iter().all(|test| test(&CalcResult::EmptyCell))
+            {
+                count = omitted;
+            }
+            let mut sum = 0.0;
+            let mut extreme: Option<f64> = None;
+            for row in 0..scan_rows {
+                for column in 0..scan_columns {
+                    if !criteria_ranges
+                        .iter()
+                        .zip(&predicates)
+                        .all(|(range, test)| {
+                            test(&model.evaluate_cell(cell_at(range, row, column)))
+                        })
+                    {
+                        continue;
+                    }
+                    let Some(values) = value_range else {
+                        count += 1;
+                        continue;
+                    };
+                    match model.evaluate_cell(cell_at(values, row, column)) {
+                        CalcResult::Number(value) => match reduction {
+                            Reduction::Sum | Reduction::Average => {
+                                sum += value;
+                                count += 1;
+                            }
+                            Reduction::Min => {
+                                extreme = Some(extreme.map_or(value, |old| old.min(value)))
+                            }
+                            Reduction::Max => {
+                                extreme = Some(extreme.map_or(value, |old| old.max(value)))
+                            }
+                            Reduction::Count => {
+                                unreachable!("COUNTIFS does not have a value range")
+                            }
+                        },
+                        error @ CalcResult::Error { .. } => return error,
+                        _ => {}
+                    }
+                }
+            }
+            match reduction {
+                Reduction::Count => CalcResult::Number(count as f64),
+                Reduction::Sum => CalcResult::from_number(sum, cell),
+                Reduction::Average if count == 0 => {
+                    CalcResult::new_error(Error::DIV, cell, "No matching values".into())
+                }
+                Reduction::Average => CalcResult::from_number(sum / count as f64, cell),
+                Reduction::Min | Reduction::Max => CalcResult::Number(extreme.unwrap_or(0.0)),
+            }
+        })
     }
 }

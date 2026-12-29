@@ -1,3 +1,4 @@
+use super::array_node_to_calc_result;
 use crate::{
     calc_result::CalcResult,
     expressions::{
@@ -9,109 +10,101 @@ use crate::{
 };
 
 impl<'a> Model<'a> {
-    // ── TOCOL ─────────────────────────────────────────────────────────────────
-
-    /// `=TOCOL(array, [ignore], [scan_by_col])`
-    ///
-    /// Flattens an array into a single column.
-    ///   * ignore: 0=keep all (default), 1=ignore blanks, 2=ignore errors, 3=ignore both
-    ///   * scan_by_col: FALSE=row-by-row (default), TRUE=column-by-column
     pub(crate) fn fn_tocol(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        match self.flatten_array_impl(args, cell) {
-            Ok(flat) => CalcResult::Array(flat.into_iter().map(|v| vec![v]).collect()),
-            Err(e) => e,
-        }
+        self.flatten_array(args, cell, true)
     }
 
-    // ── TOROW ─────────────────────────────────────────────────────────────────
-
-    /// `=TOROW(array, [ignore], [scan_by_col])`
-    ///
-    /// Flattens an array into a single row.
-    ///   * ignore: 0=keep all (default), 1=ignore blanks, 2=ignore errors, 3=ignore both
-    ///   * scan_by_col: FALSE=row-by-row (default), TRUE=column-by-column
     pub(crate) fn fn_torow(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        match self.flatten_array_impl(args, cell) {
-            Ok(flat) => CalcResult::Array(vec![flat]),
-            Err(e) => e,
-        }
+        self.flatten_array(args, cell, false)
     }
 
-    fn flatten_array_impl(
+    fn flatten_array(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-    ) -> Result<Vec<ArrayNode>, CalcResult> {
-        if args.is_empty() || args.len() > 3 {
-            return Err(CalcResult::new_args_number_error(cell));
+        into_column: bool,
+    ) -> CalcResult {
+        if !(1..=3).contains(&args.len()) {
+            return CalcResult::new_args_number_error(cell);
         }
-
-        let data = self.eval_to_array(&args[0], cell)?;
-
-        let ignore: u8 = if args.len() >= 2 {
-            {
-                let n = self.get_number(&args[1], cell)?;
-                let n = n as i64;
-                if !(0..=3).contains(&n) {
-                    return Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "ignore must be 0, 1, 2, or 3".to_string(),
-                    ));
-                }
-                n as u8
-            }
-        } else {
-            0
+        let data = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::EmptyCell => Ok(vec![vec![ArrayNode::Empty]]),
+            value => self.array_from_result(value, cell),
         };
 
-        let scan_by_col: bool = if args.len() >= 3 {
-            self.get_boolean(&args[2], cell)?
-        } else {
-            false
+        let mut scalar_options = None;
+        let first = self.map_scalar_arguments(&args[1..], cell, |model, values| {
+            let data = match &data {
+                Ok(data) => data,
+                Err(error) => return error.clone(),
+            };
+            let ignore = match values.first() {
+                Some(value) => match model.cast_to_number(value.clone(), cell) {
+                    Ok(ignore) => ignore as i64,
+                    Err(error) => return error,
+                },
+                None => 0,
+            };
+            if !(0..=3).contains(&ignore) {
+                return CalcResult::new_error(Error::VALUE, cell, "Invalid ignore option".into());
+            }
+            let scan_by_col = match values.get(1) {
+                Some(value) => match model.cast_to_bool(value.clone(), cell) {
+                    Ok(scan) => scan,
+                    Err(error) => return error,
+                },
+                None => false,
+            };
+            let keep = |node: &&ArrayNode| keep_flattened_value(node, ignore);
+            let first = if scan_by_col {
+                let columns = data.first().map_or(0, Vec::len);
+                (0..columns).find_map(|column| data.iter().map(|row| &row[column]).find(keep))
+            } else {
+                data.iter().flatten().find(keep)
+            };
+            let Some(first) = first else {
+                return CalcResult::new_error(
+                    Error::CALC,
+                    cell,
+                    "No retained array elements".into(),
+                );
+            };
+            scalar_options = Some((ignore, scan_by_col));
+            array_node_to_calc_result(first, cell)
+        });
+        if matches!(first, CalcResult::Array(_)) {
+            return first;
+        }
+        let (Ok(data), Some((ignore, scan_by_col))) = (data, scalar_options) else {
+            return first;
         };
 
-        let num_rows = data.len();
-        let num_cols = if num_rows > 0 { data[0].len() } else { 0 };
-
-        let mut flat: Vec<ArrayNode> = Vec::with_capacity(num_rows * num_cols);
-
-        if scan_by_col {
-            for j in 0..num_cols {
-                for row in &data {
-                    flat.push(row[j].clone());
-                }
-            }
+        let flat: Vec<_> = if scan_by_col {
+            let columns = data.first().map_or(0, Vec::len);
+            (0..columns)
+                .flat_map(|column| data.iter().map(move |row| &row[column]))
+                .filter(|node| keep_flattened_value(node, ignore))
+                .cloned()
+                .collect()
         } else {
-            for row in &data {
-                for val in row {
-                    flat.push(val.clone());
-                }
-            }
-        }
+            data.into_iter()
+                .flatten()
+                .filter(|node| keep_flattened_value(node, ignore))
+                .collect()
+        };
+        let output = if into_column {
+            flat.into_iter().map(|value| vec![value]).collect()
+        } else {
+            vec![flat]
+        };
+        CalcResult::Array(output)
+    }
+}
 
-        let result: Vec<ArrayNode> = flat
-            .into_iter()
-            .filter(|node| {
-                let is_blank = matches!(node, ArrayNode::Empty);
-                let is_error = matches!(node, ArrayNode::Error(_));
-                match ignore {
-                    1 => !is_blank,
-                    2 => !is_error,
-                    3 => !is_blank && !is_error,
-                    _ => true,
-                }
-            })
-            .collect();
-
-        if result.is_empty() {
-            return Err(CalcResult::new_error(
-                Error::CALC,
-                cell,
-                "TOCOL/TOROW returned empty array".to_string(),
-            ));
-        }
-
-        Ok(result)
+fn keep_flattened_value(value: &ArrayNode, ignore: i64) -> bool {
+    match value {
+        ArrayNode::Empty => ignore & 1 == 0,
+        ArrayNode::Error(_) => ignore & 2 == 0,
+        _ => true,
     }
 }

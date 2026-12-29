@@ -4,16 +4,16 @@ use crate::test::util::new_empty_model;
 fn test_datedif_yd_leap_year_edge_cases() {
     let mut model = new_empty_model();
 
-    // 29 Feb 2020 → 28 Feb 2021   (should be 0 days)
+    // 29 Feb 2020 → 28 Feb 2021   (365-day remainder)
     model._set("A1", "=DATEDIF(\"2020-02-29\", \"2021-02-28\", \"YD\")");
 
-    // 29 Feb 2020 → 1 Mar 2021    (should be 1 day)
+    // 29 Feb 2020 → 1 Mar 2021    (zero-day remainder)
     model._set("A2", "=DATEDIF(\"2020-02-29\", \"2021-03-01\", \"YD\")");
 
     model.evaluate();
 
-    assert_eq!(model._get_text("A1"), *"0");
-    assert_eq!(model._get_text("A2"), *"1");
+    assert_eq!(model._get_text("A1"), *"365");
+    assert_eq!(model._get_text("A2"), *"0");
 }
 
 #[test]

@@ -112,7 +112,7 @@ fn test_groupby_explicit_no_headers_preserves_the_first_text_row() {
 }
 
 #[test]
-fn test_groupby_auto_headers_are_shown_for_multiple_value_columns() {
+fn test_groupby_auto_headers_are_hidden_for_multiple_value_columns() {
     let mut model = new_empty_model();
     fill(&mut model);
     for (row, value) in ["Units", "1", "2", "3", "4", "5"].iter().enumerate() {
@@ -120,14 +120,11 @@ fn test_groupby_auto_headers_are_shown_for_multiple_value_columns() {
     }
     model._set("E1", "=GROUPBY(A1:A6,B1:C6,SUM)");
     model.evaluate();
-    assert_eq!(model._get_text("E1"), "Region");
-    assert_eq!(model._get_text("F1"), "Sales");
-    assert_eq!(model._get_text("G1"), "Units");
-    assert_eq!(model._get_text("E2"), "East");
-    assert_eq!(model._get_text("F2"), "6");
-    assert_eq!(model._get_text("G2"), "7");
-    assert_eq!(model._get_text("E5"), "Total");
-    assert_eq!(model._get_text("G5"), "15");
+    assert_eq!(model._get_text("E1"), "East");
+    assert_eq!(model._get_text("F1"), "6");
+    assert_eq!(model._get_text("G1"), "7");
+    assert_eq!(model._get_text("E4"), "Total");
+    assert_eq!(model._get_text("G4"), "15");
 }
 
 #[test]

@@ -63,7 +63,51 @@ fn signature(element: Option<&XmlElement>) -> String {
     result
 }
 
+/// Avoid building signatures for unchanged property trees. If the tree changed
+/// order, fall back to the signature's formatting-specific comparison.
+fn formatting_changed(before: Option<&XmlElement>, after: Option<&XmlElement>) -> bool {
+    fn equal(left: &XmlElement, right: &XmlElement) -> bool {
+        left.name == right.name
+            && left.attributes.len() == right.attributes.len()
+            && left
+                .attributes
+                .iter()
+                .zip(&right.attributes)
+                .all(|(left, right)| left.name == right.name && left.value == right.value)
+            && left.children.len() == right.children.len()
+            && left
+                .children
+                .iter()
+                .zip(&right.children)
+                .all(|(left, right)| match (left, right) {
+                    (XmlNode::Element(left), XmlNode::Element(right)) => equal(left, right),
+                    (XmlNode::Text(left), XmlNode::Text(right))
+                    | (XmlNode::CData(left), XmlNode::CData(right))
+                    | (XmlNode::Comment(left), XmlNode::Comment(right)) => left == right,
+                    _ => false,
+                })
+    }
+    match (before, after) {
+        (None, None) => false,
+        (Some(before), Some(after)) if equal(before, after) => false,
+        _ => signature(before) != signature(after),
+    }
+}
+
 type RunChanges = HashMap<XmlNodeId, (Box<crate::document::RunPropertiesChange>, XmlElement)>;
+
+/// The locations and note bindings before a tracked formatting command.
+pub(crate) struct FormattingBefore {
+    paragraphs: Vec<(usize, OriginalParagraph)>,
+    notes: NoteParts,
+}
+
+enum OriginalParagraph {
+    /// Body and text-box paragraphs already live in the command's undo snapshot.
+    Surface(ParagraphSurface),
+    /// Notes need a temporary model bound to the old notes part.
+    Note(NoteKind, Box<Paragraph>),
+}
 
 /// Note XML is reparsed on each edit. Bind only a temporary paragraph clone:
 /// storing these part-local IDs on the live model would alias body IDs.
@@ -72,14 +116,10 @@ pub(super) fn bind_note_paragraph(
     raw: &DocxXmlDocument,
     id: XmlNodeId,
 ) -> Paragraph {
-    let mut parent = raw.element(id).expect("note paragraph XML").clone();
-    parent.children = vec![XmlNode::Element(parent.clone())];
-    let mut blocks = vec![BodyElement::Paragraph(Box::new(paragraph.clone()))];
-    attach_block_xml_ids(&mut blocks, &parent, raw);
-    let BodyElement::Paragraph(paragraph) = blocks.remove(0) else {
-        unreachable!()
-    };
-    *paragraph
+    let xml = raw.element(id).expect("note paragraph XML");
+    let mut bound = paragraph.clone();
+    attach_paragraph_xml_ids(&mut bound, xml, raw);
+    bound
 }
 
 fn record_paragraph_changes(
@@ -99,7 +139,7 @@ fn record_paragraph_changes(
         .node_id
         .and_then(|id| old_raw.element(id))
         .and_then(|element| child(element, "w:pPr"));
-    if signature(old_ppr) != signature(child(parent, "w:pPr")) {
+    if formatting_changed(old_ppr, child(parent, "w:pPr")) {
         pending.push((parent.id, "w:pPr", "w:pPrChange", old_ppr.cloned(), None));
     }
     // Paragraph-mark character formatting has its own rPrChange, separate
@@ -108,7 +148,7 @@ fn record_paragraph_changes(
     if let Some(mark_parent) = mark_parent {
         let old_mark = old_ppr.and_then(|p| child(p, "w:rPr"));
         let current_mark = raw.element(mark_parent).and_then(|p| child(p, "w:rPr"));
-        if signature(old_mark) != signature(current_mark) {
+        if formatting_changed(old_mark, current_mark) {
             let mut original = old
                 .properties
                 .as_ref()
@@ -127,32 +167,26 @@ fn record_paragraph_changes(
         }
     }
     let mut offset = 0usize;
-    let mut empty_ordinal = 0usize;
+    let mut source_offset = 0usize;
+    let mut sources = old.runs.as_slice();
     for run in &current.runs {
         let start = offset;
         offset += run.text.len();
-        let mut old_offset = 0usize;
-        // Several references can occupy the same text offset. Match each
-        // zero-width run in order instead of reusing the first one's baseline.
-        let source = if run.text.is_empty() {
-            let source = old
-                .runs
-                .iter()
-                .filter(|source| {
-                    let from = old_offset;
-                    old_offset += source.text.len();
-                    source.text.is_empty() && from == start
-                })
-                .nth(empty_ordinal);
-            empty_ordinal += 1;
-            source
-        } else {
-            empty_ordinal = 0;
-            old.runs.iter().find(|source| {
-                let from = old_offset;
-                old_offset += source.text.len();
-                from <= start && start < old_offset
-            })
+        let source = loop {
+            let Some((source, remaining)) = sources.split_first() else {
+                break None;
+            };
+            let source_end = source_offset + source.text.len();
+            if start < source_end {
+                // Keep a text run available for any later split fragments.
+                break (!run.text.is_empty()).then_some(source);
+            }
+            sources = remaining;
+            // Each zero-width run at this offset uses the next old reference.
+            if run.text.is_empty() && source.text.is_empty() && source_offset == start {
+                break Some(source);
+            }
+            source_offset = source_end;
         };
         let Some(source) = source else {
             continue;
@@ -164,7 +198,7 @@ fn record_paragraph_changes(
             .node_id
             .and_then(|id| old_raw.element(id))
             .and_then(|element| child(element, "w:rPr"));
-        if signature(old_rpr) != signature(child(parent, "w:rPr")) {
+        if formatting_changed(old_rpr, child(parent, "w:rPr")) {
             let mut original = source.properties.clone().unwrap_or_default();
             if let Some(change) = original.change.take() {
                 original = change.previous;
@@ -249,8 +283,8 @@ fn record_paragraph_changes(
                 .children
                 .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == property_name));
             parent.children.insert(0, XmlNode::Element(properties));
+            raw.rebuild_index_for_subtree(parent_id);
         }
-        raw.rebuild_index();
     }
     // Splitting a previously formatted run copies its review stamp. Keep the
     // first identity stable and allocate a distinct identity for each fragment
@@ -260,44 +294,25 @@ fn record_paragraph_changes(
             mark_parent,
             "w:rPr",
             "w:rPrChange",
-            mark_parent
-                .and_then(|id| run_changes.get(&id))
-                .map(|(model, _)| model.clone())
-                .or_else(|| {
-                    current
-                        .properties
-                        .as_ref()
-                        .and_then(|p| p.mark_run_properties.as_ref())
-                        .and_then(|p| p.change.clone())
-                }),
+            current
+                .properties
+                .as_ref()
+                .and_then(|p| p.mark_run_properties.as_ref())
+                .and_then(|p| p.change.as_ref()),
         )))
         .chain(current.runs.iter().map(|run| {
-            let model = run
-                .node_id
-                .and_then(|id| run_changes.get(&id))
-                .map(|(model, _)| model.clone())
-                .or_else(|| run.properties.as_ref().and_then(|p| p.change.clone()));
+            let model = run.properties.as_ref().and_then(|p| p.change.as_ref());
             (run.node_id, "w:rPr", "w:rPrChange", model)
-        }))
-        .collect::<Vec<_>>();
+        }));
     for (parent_id, property_name, change_name, model) in targets {
         let Some(parent_id) = parent_id else {
             continue;
         };
-        let Some(mut properties) = raw
-            .element(parent_id)
-            .and_then(|p| child(p, property_name))
-            .cloned()
+        let Some(properties) = raw.element(parent_id).and_then(|p| child(p, property_name)) else {
+            continue;
+        };
+        let Some(id) = child(properties, change_name).and_then(|change| attr(change, "w:id"))
         else {
-            continue;
-        };
-        let Some(change) = properties.children.iter_mut().find_map(|node| match node {
-            XmlNode::Element(e) if e.name == change_name => Some(e),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let Some(id) = attr(change, "w:id") else {
             continue;
         };
         // Serializing a note part may already have assigned fresh IDs to
@@ -313,10 +328,24 @@ fn record_paragraph_changes(
         let id = next_revision_id.to_string();
         *next_revision_id = next_revision_id.saturating_add(1);
         seen_ids.insert(id.clone());
+        let mut properties = properties.clone();
+        let change = properties
+            .children
+            .iter_mut()
+            .find_map(|node| match node {
+                XmlNode::Element(e) if e.name == change_name => Some(e),
+                _ => None,
+            })
+            .expect("properties contain the duplicate change");
         if let Some(attribute) = change.attributes.iter_mut().find(|a| a.name == "w:id") {
             attribute.value = id.clone();
         }
-        if let Some(mut model) = model {
+        if let Some(mut model) = run_changes
+            .get(&parent_id)
+            .map(|(model, _)| model)
+            .or(model)
+            .cloned()
+        {
             model.id = Some(id);
             run_changes.insert(parent_id, (model, change.clone()));
         }
@@ -325,78 +354,106 @@ fn record_paragraph_changes(
                 .children
                 .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == property_name));
             parent.children.insert(0, XmlNode::Element(properties));
+            raw.rebuild_index_for_subtree(parent_id);
         }
-        raw.rebuild_index();
     }
     run_changes
 }
 
 impl WordDocument {
-    pub(crate) fn formatting_before(&self) -> Vec<(usize, Paragraph, Option<DocxXmlDocument>)> {
-        (0..self.paragraph_count())
-            .filter_map(|index| {
-                let paragraph = self.paragraph(index)?;
-                if self.is_note_paragraph_surface(index) {
-                    let (_, raw, id) = self.note_paragraph_xml(index)?;
-                    Some((index, bind_note_paragraph(paragraph, &raw, id), Some(raw)))
-                } else {
-                    Some((index, paragraph.clone(), None))
+    pub(crate) fn formatting_before(&self) -> FormattingBefore {
+        let mut notes = NoteParts::default();
+        let paragraphs = self
+            .paragraph_surfaces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, surface)| match surface {
+                ParagraphSurface::Note { kind, .. } => {
+                    let paragraph = self.paragraph(index)?;
+                    let (raw, id) = self.note_paragraph_xml_in(index, &mut notes)?;
+                    let bound = Box::new(bind_note_paragraph(paragraph, raw, id));
+                    Some((index, OriginalParagraph::Note(*kind, bound)))
                 }
+                ParagraphSurface::Math { .. } => None,
+                _ => Some((index, OriginalParagraph::Surface(surface.clone()))),
             })
-            .collect()
+            .collect();
+        FormattingBefore { paragraphs, notes }
     }
 
     pub(crate) fn record_formatting_changes(
         &mut self,
-        before: &[(usize, Paragraph, Option<DocxXmlDocument>)],
+        before: &FormattingBefore,
+        old_document: &Document,
         old_raw: &DocxXmlDocument,
     ) -> Result<(), String> {
         let Some(session) = self.recording_revision_session() else {
             return Ok(());
         };
         let mut seen_ids = std::collections::HashSet::new();
-        for (index, old, old_note_raw) in before {
-            let Some(mut current) = self.paragraph(*index).cloned() else {
+        let mut notes = NoteParts::default();
+        for (index, original) in &before.paragraphs {
+            let (old, kind) = match original {
+                OriginalParagraph::Surface(surface) => {
+                    let Some(old) = Self::paragraph_on_surface(old_document, surface) else {
+                        continue;
+                    };
+                    (old, None)
+                }
+                OriginalParagraph::Note(kind, bound) => (bound.as_ref(), Some(kind)),
+            };
+            let Some(current) = self.document.as_deref().and_then(|doc| {
+                Self::paragraph_on_surface(doc, self.paragraph_surfaces.get(*index)?)
+            }) else {
                 continue;
             };
-            let mut changes = if let Some(old_raw) = old_note_raw {
-                let (part, mut raw, id) = self
-                    .note_paragraph_xml(*index)
+            let (old_raw, raw, bound_note) = if let Some(kind) = kind {
+                let old_part = match kind {
+                    NoteKind::Footnote => &before.notes.footnotes,
+                    NoteKind::Endnote => &before.notes.endnotes,
+                };
+                let (_, old_raw) = old_part
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .ok_or("original note XML is missing")?;
+                let (raw, id) = self
+                    .note_paragraph_xml_mut_in(*index, &mut notes)
                     .ok_or("note paragraph XML is missing")?;
-                current = bind_note_paragraph(&current, &raw, id);
-                let changes = record_paragraph_changes(
-                    old,
-                    &current,
-                    old_raw,
-                    &mut raw,
-                    &session,
-                    &mut self.next_revision_id,
-                    &mut seen_ids,
-                );
-                self.upsert_xml_part_content(
-                    &part,
-                    raw.to_string().map_err(|error| error.to_string())?,
-                );
-                changes
+                let bound = bind_note_paragraph(current, raw, id);
+                (old_raw, raw, Some(bound))
             } else {
                 let Some(raw) = self.raw_document.as_mut() else {
                     continue;
                 };
-                record_paragraph_changes(
-                    old,
-                    &current,
-                    old_raw,
-                    raw,
-                    &session,
-                    &mut self.next_revision_id,
-                    &mut seen_ids,
-                )
+                (old_raw, raw, None)
             };
-            let mark_parent = self
-                .paragraph_xml_element(*index)
-                .and_then(|p| child(&p, "w:pPr").map(|p| p.id));
+            let current = bound_note.as_ref().unwrap_or(current);
+            let mut changes = record_paragraph_changes(
+                old,
+                current,
+                old_raw,
+                raw,
+                &session,
+                &mut self.next_revision_id,
+                &mut seen_ids,
+            );
+            let paragraph_properties = current
+                .node_id
+                .and_then(|id| raw.element(id))
+                .and_then(|paragraph| child(paragraph, "w:pPr"));
+            let mark_parent = paragraph_properties.map(|properties| properties.id);
+            let note_change = kind.map(|_| {
+                let change = paragraph_properties.and_then(|props| child(props, "w:pPrChange"));
+                (
+                    change.is_some(),
+                    change.and_then(|change| attr(change, "w:author")),
+                )
+            });
             // Preserve the stamp in the semantic model too: the next run
             // serialization must not erase a direct OOXML property revision.
+            if changes.is_empty() && note_change.is_none() {
+                continue;
+            }
             if let Some(paragraph) = self.paragraph_mut(*index) {
                 if let Some((change, raw_change)) = mark_parent.and_then(|id| changes.remove(&id)) {
                     let properties = paragraph
@@ -413,10 +470,16 @@ impl WordDocument {
                         .0
                         .push(XmlNode::Element(raw_change));
                 }
-                for (run, bound) in paragraph.runs.iter_mut().zip(&current.runs) {
-                    if let Some((change, raw_change)) =
-                        bound.node_id.and_then(|id| changes.remove(&id))
-                    {
+                for (ordinal, run) in paragraph.runs.iter_mut().enumerate() {
+                    if changes.is_empty() {
+                        break;
+                    }
+                    let id = if let Some(bound) = &bound_note {
+                        bound.runs.get(ordinal).and_then(|run| run.node_id)
+                    } else {
+                        run.node_id
+                    };
+                    if let Some((change, raw_change)) = id.and_then(|id| changes.remove(&id)) {
                         let properties = run.properties.get_or_insert_with(Default::default);
                         properties.change = Some(change);
                         properties.preserved_rpr.0.retain(
@@ -428,22 +491,26 @@ impl WordDocument {
                             .push(XmlNode::Element(raw_change));
                     }
                 }
-            }
-            if old_note_raw.is_some() {
-                let change = self.paragraph_xml_element(*index).and_then(|p| {
-                    child(&p, "w:pPr")
-                        .and_then(|p| child(p, "w:pPrChange"))
-                        .cloned()
-                });
-                if let Some(paragraph) = self.paragraph_mut(*index) {
+                if let Some((has_change, author)) = note_change {
                     let props = paragraph.properties.get_or_insert_with(Default::default);
-                    props.has_format_change = change.is_some();
-                    props.format_change_author = change
-                        .as_ref()
-                        .and_then(|c| attr(c, "w:author"))
-                        .map(Into::into);
+                    props.has_format_change = has_change;
+                    props.format_change_author = author.map(Into::into);
                 }
             }
+        }
+        self.write_formatting_note_parts(notes)
+    }
+
+    /// Serializes each note part once after the revision pass.
+    fn write_formatting_note_parts(&mut self, notes: NoteParts) -> Result<(), String> {
+        for (part, raw) in [notes.footnotes, notes.endnotes]
+            .into_iter()
+            .filter_map(Option::flatten)
+        {
+            self.upsert_xml_part_content(
+                &part,
+                raw.to_string().map_err(|error| error.to_string())?,
+            );
         }
         Ok(())
     }
@@ -560,97 +627,98 @@ impl WordDocument {
                     })
             })
             .collect::<Vec<_>>();
-        for revision in &selected {
+        let mut note_parts = NoteParts::default();
+        for revisions in selected.chunk_by(|a, b| a.paragraph == b.paragraph) {
+            let index = revisions[0].paragraph;
             let paragraph = self
-                .paragraph(revision.paragraph)
+                .paragraph(index)
                 .ok_or("formatting revision paragraph missing")?;
-            let mut note = self.note_paragraph_xml(revision.paragraph);
+            let mut note = self.note_paragraph_xml_mut_in(index, &mut note_parts);
             let bound = note
                 .as_ref()
-                .map(|(_, raw, id)| bind_note_paragraph(paragraph, raw, *id));
-            let paragraph = bound.as_ref().unwrap_or(paragraph);
-            let (parent, property, change) = if revision.kind == "paragraphFormat" {
-                (paragraph.node_id, "w:pPr", "w:pPrChange")
-            } else if revision.paragraph_mark {
+                .map(|(raw, id)| bind_note_paragraph(paragraph, raw, *id));
+            for revision in revisions {
+                let paragraph = bound
+                    .as_ref()
+                    .or_else(|| self.paragraph(index))
+                    .ok_or("formatting revision paragraph missing")?;
                 let raw = note
                     .as_ref()
-                    .map(|(_, raw, _)| raw)
+                    .map(|(raw, _)| &**raw)
                     .or(self.raw_document.as_ref());
-                (
-                    paragraph
-                        .node_id
-                        .and_then(|id| raw?.element(id))
-                        .and_then(|p| child(p, "w:pPr"))
-                        .map(|p| p.id),
-                    "w:rPr",
-                    "w:rPrChange",
-                )
-            } else {
-                let mut offset = 0;
-                let run = paragraph.runs.iter().find(|run| {
-                    let from = offset;
-                    offset += run.text.len();
-                    from == revision.start_offset
-                        && offset == revision.end_offset
-                        && run.node_id.and_then(|id| {
-                            let raw = note
-                                .as_ref()
-                                .map(|(_, raw, _)| raw)
-                                .or(self.raw_document.as_ref())?;
-                            let change = child(child(raw.element(id)?, "w:rPr")?, "w:rPrChange")?;
-                            attr(change, "w:id")
-                        }) == revision.id
-                });
-                (run.and_then(|run| run.node_id), "w:rPr", "w:rPrChange")
-            };
-            let raw = if let Some((_, raw, _)) = note.as_mut() {
-                raw
-            } else if let Some(raw) = self.raw_document.as_mut() {
-                raw
-            } else {
-                continue;
-            };
-            let props = parent
-                .and_then(|id| raw.element(id))
-                .and_then(|parent| child(parent, property))
-                .cloned()
-                .ok_or("formatting revision properties missing")?;
-            let mut replacement = if decision == RevisionDecision::Reject {
-                child(&props, change)
-                    .and_then(|change| child(change, property))
+                let (parent, property, change) = if revision.kind == "paragraphFormat" {
+                    (paragraph.node_id, "w:pPr", "w:pPrChange")
+                } else if revision.paragraph_mark {
+                    (
+                        paragraph
+                            .node_id
+                            .and_then(|id| raw?.element(id))
+                            .and_then(|p| child(p, "w:pPr"))
+                            .map(|p| p.id),
+                        "w:rPr",
+                        "w:rPrChange",
+                    )
+                } else {
+                    let mut offset = 0;
+                    let run = paragraph.runs.iter().find(|run| {
+                        let from = offset;
+                        offset += run.text.len();
+                        from == revision.start_offset
+                            && offset == revision.end_offset
+                            && run.node_id.and_then(|id| {
+                                let raw = raw?;
+                                let change =
+                                    child(child(raw.element(id)?, "w:rPr")?, "w:rPrChange")?;
+                                attr(change, "w:id")
+                            }) == revision.id
+                    });
+                    (run.and_then(|run| run.node_id), "w:rPr", "w:rPrChange")
+                };
+                let raw = if let Some((raw, _)) = note.as_mut() {
+                    &mut **raw
+                } else if let Some(raw) = self.raw_document.as_mut() {
+                    raw
+                } else {
+                    continue;
+                };
+                let props = parent
+                    .and_then(|id| raw.element(id))
+                    .and_then(|parent| child(parent, property))
                     .cloned()
-                    .unwrap_or_else(|| raw.create_element(property, Vec::new(), Vec::new()))
-            } else {
-                props.clone()
-            };
-            if decision == RevisionDecision::Reject && property == "w:pPr" {
-                // Reject paragraph formatting without deleting the independently
-                // tracked paragraph mark or the paragraph's section boundary.
-                replacement.children.extend(props.children.iter().filter(|node|
-                    matches!(node, XmlNode::Element(e) if e.name == "w:rPr" || e.name == "w:sectPr")
-                ).cloned());
-            }
-            replacement.id = props.id;
-            replacement
-                .children
-                .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == change));
-            if let Some(parent) = parent.and_then(|id| raw.element_mut(id)) {
-                if let Some(node) = parent
+                    .ok_or("formatting revision properties missing")?;
+                let mut replacement = if decision == RevisionDecision::Reject {
+                    child(&props, change)
+                        .and_then(|change| child(change, property))
+                        .cloned()
+                        .unwrap_or_else(|| raw.create_element(property, Vec::new(), Vec::new()))
+                } else {
+                    props.clone()
+                };
+                if decision == RevisionDecision::Reject && property == "w:pPr" {
+                    // Reject paragraph formatting without deleting the independently
+                    // tracked paragraph mark or the paragraph's section boundary.
+                    replacement.children.extend(props.children.iter().filter(|node|
+                        matches!(node, XmlNode::Element(e) if e.name == "w:rPr" || e.name == "w:sectPr")
+                    ).cloned());
+                }
+                replacement.id = props.id;
+                replacement
                     .children
-                    .iter_mut()
-                    .find(|node| matches!(node, XmlNode::Element(e) if e.name == property))
-                {
-                    *node = XmlNode::Element(replacement);
+                    .retain(|node| !matches!(node, XmlNode::Element(e) if e.name == change));
+                if let Some(parent_id) = parent {
+                    if let Some(node) = raw.element_mut(parent_id).and_then(|parent| {
+                        parent
+                            .children
+                            .iter_mut()
+                            .find(|node| matches!(node, XmlNode::Element(e) if e.name == property))
+                    }) {
+                        *node = XmlNode::Element(replacement);
+                        raw.rebuild_index_for_subtree(parent_id);
+                    }
                 }
             }
-            raw.rebuild_index();
-            if let Some((part, raw, _)) = note {
-                self.upsert_xml_part_content(
-                    &part,
-                    raw.to_string().map_err(|error| error.to_string())?,
-                );
-            }
         }
+        self.write_formatting_note_parts(note_parts)?;
         if !selected.is_empty() {
             self.refresh_formatting_from_xml()?;
             self.refresh_revision_counter();
@@ -798,16 +866,18 @@ impl WordDocument {
 mod signature_tests {
     use super::*;
 
-    fn from_xml(xml: &str) -> String {
-        signature(Some(DocxXmlDocument::parse(xml).unwrap().root()))
+    fn changed(before: &str, after: &str) -> bool {
+        let before = DocxXmlDocument::parse(before).unwrap();
+        let after = DocxXmlDocument::parse(after).unwrap();
+        formatting_changed(Some(before.root()), Some(after.root()))
     }
 
     #[test]
     fn property_signature_ignores_top_level_property_order() {
-        assert_eq!(
-            from_xml("<w:rPr><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"),
-            from_xml("<w:rPr><w:szCs w:val=\"24\"/><w:sz w:val=\"24\"/></w:rPr>"),
-        );
+        assert!(!changed(
+            "<w:rPr><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>",
+            "<w:rPr><w:szCs w:val=\"24\"/><w:sz w:val=\"24\"/></w:rPr>",
+        ));
     }
 
     #[test]
@@ -816,6 +886,151 @@ mod signature_tests {
         // selected formatting, even though the same child elements remain.
         let before = "<w:rPr><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:b/></mc:Choice><mc:Choice Requires=\"w14\"><w:i/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:rPr>";
         let after = "<w:rPr><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:i/></mc:Choice><mc:Choice Requires=\"w14\"><w:b/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:rPr>";
-        assert_ne!(from_xml(before), from_xml(after));
+        assert!(!changed(before, before));
+        assert!(changed(before, after));
+    }
+
+    #[test]
+    fn recording_format_changes_keeps_revision_paths_without_full_index_rebuilds() {
+        let paragraph = |changed| {
+            let (alignment, mark_size, run_properties) = if changed {
+                ("right", 28, "<w:rPr><w:b/></w:rPr>")
+            } else {
+                ("left", 20, "")
+            };
+            let runs = format!("<w:r>{run_properties}<w:t>日本語</w:t></w:r>").repeat(30);
+            let existing = r#"<w:r><w:rPr><w:i/><w:rPrChange w:id="7"><w:rPr/></w:rPrChange></w:rPr><w:t>copied</w:t></w:r>"#;
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:jc w:val="{alignment}"/><w:rPr><w:sz w:val="{mark_size}"/></w:rPr></w:pPr><w:hyperlink w:anchor="target">{existing}{existing}{runs}</w:hyperlink></w:p><w:p><w:r><w:t>untouched</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            let raw = DocxXmlDocument::parse(&xml).unwrap();
+            let mut document = DocumentParser::new().parse_document_xml(&xml).unwrap();
+            attach_document_xml_ids(&mut document, &raw).unwrap();
+            let BodyElement::Paragraph(paragraph) = document.body.unwrap().elements.remove(0)
+            else {
+                panic!("missing test paragraph");
+            };
+            (raw, paragraph)
+        };
+        let (old_raw, old) = paragraph(false);
+        let (mut raw, current) = paragraph(true);
+        let before_xml = raw.to_string().unwrap();
+        raw.begin_edit_journal();
+        let walks_before = DocxXmlDocument::full_index_rebuilds();
+        let mut next_id = 100;
+        let mut seen = std::collections::HashSet::new();
+        let changes = record_paragraph_changes(
+            &old,
+            &current,
+            &old_raw,
+            &mut raw,
+            &RevisionSession::default(),
+            &mut next_id,
+            &mut seen,
+        );
+
+        let current_xml = raw.element(current.node_id.unwrap()).unwrap();
+        let properties = child(current_xml, "w:pPr").unwrap();
+        let paragraph_change = child(properties, "w:pPrChange").unwrap();
+        let mark_properties = child(properties, "w:rPr").unwrap();
+        let mark_change = child(mark_properties, "w:rPrChange").unwrap();
+        assert_eq!(raw.parent_id(paragraph_change.id), Some(properties.id));
+        assert_eq!(raw.parent_id(mark_change.id), Some(mark_properties.id));
+        let link = child(current_xml, "w:hyperlink").unwrap();
+        let run_changes: Vec<_> = link
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XmlNode::Element(run) => child(child(run, "w:rPr")?, "w:rPrChange"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(run_changes.len(), 32);
+        assert_eq!(attr(run_changes[0], "w:id").as_deref(), Some("7"));
+        assert_ne!(attr(run_changes[1], "w:id").as_deref(), Some("7"));
+        for change in run_changes
+            .into_iter()
+            .chain([paragraph_change, mark_change])
+        {
+            assert_eq!(raw.element(change.id).unwrap().name, change.name);
+        }
+        assert_eq!(seen.len(), 34);
+        assert_eq!(changes.len(), 32);
+        assert_eq!(DocxXmlDocument::full_index_rebuilds(), walks_before);
+
+        let journal = raw.finish_edit_journal().unwrap();
+        raw.roll_back(journal).unwrap();
+        assert_eq!(raw.to_string().unwrap(), before_xml);
+        for run in current.runs {
+            assert_eq!(raw.element(run.node_id.unwrap()).unwrap().name, "w:r");
+        }
+    }
+
+    #[test]
+    fn split_text_and_note_marks_at_the_same_offset_keep_their_formatting_baselines() {
+        let paragraph = |runs: &str| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{runs}</w:p></w:body></w:document>"#
+            );
+            let raw = DocxXmlDocument::parse(&xml).unwrap();
+            let mut document = DocumentParser::new().parse_document_xml(&xml).unwrap();
+            attach_document_xml_ids(&mut document, &raw).unwrap();
+            let BodyElement::Paragraph(paragraph) = document.body.unwrap().elements.remove(0)
+            else {
+                panic!("missing test paragraph");
+            };
+            (raw, paragraph)
+        };
+        let (old_raw, old) = paragraph(concat!(
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>日本語</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#,
+            r#"<w:r><w:rPr><w:color w:val="008800"/></w:rPr><w:footnoteReference w:id="2"/></w:r>"#,
+            r#"<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>A</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>BC</w:t></w:r>"#,
+        ));
+        let (mut raw, current) = paragraph(concat!(
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>日</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:smallCaps/></w:rPr><w:footnoteReference w:id="3"/></w:r>"#,
+            r#"<w:r><w:rPr><w:strike/></w:rPr><w:t>本語</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:footnoteReference w:id="2"/></w:r>"#,
+            r#"<w:r><w:rPr><w:smallCaps/></w:rPr><w:footnoteReference w:id="4"/></w:r>"#,
+            r#"<w:r><w:rPr><w:strike/></w:rPr><w:t>ABC</w:t></w:r>"#,
+        ));
+        let mut next_revision_id = 10;
+        let mut seen_ids = std::collections::HashSet::new();
+        let changes = record_paragraph_changes(
+            &old,
+            &current,
+            &old_raw,
+            &mut raw,
+            &RevisionSession::default(),
+            &mut next_revision_id,
+            &mut seen_ids,
+        );
+        let previous: Vec<_> = current
+            .runs
+            .iter()
+            .map(|run| {
+                let (_, change) = changes.get(&run.node_id.unwrap())?;
+                let previous = child(change, "w:rPr")?;
+                previous.children.iter().find_map(|node| match node {
+                    XmlNode::Element(element) => Some(element.name.as_str()),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(
+            previous,
+            [
+                None,
+                None,
+                Some("w:b"),
+                Some("w:i"),
+                Some("w:color"),
+                None,
+                Some("w:u"),
+            ]
+        );
     }
 }

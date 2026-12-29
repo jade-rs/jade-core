@@ -136,7 +136,7 @@ fn test_time_function_precision_edge_cases() {
         ("B3", "=MINUTE(999.75)"),    // Multiple days, extract minute
         // Boundary conditions at rollover points
         ("C1", "=TIME(24,60,60)"), // Should normalize to next day (00:01:00)
-        ("C2", "=HOUR(0.999999999)"), // Almost 24 hours should be 23
+        ("C2", "=HOUR(0.999999999)"), // Rounds to midnight
         ("C3", "=MINUTE(0.999999999)"), // Almost 24 hours, extract minutes
         ("C4", "=SECOND(0.999999999)"), // Almost 24 hours, extract seconds
         // Precision at boundaries
@@ -152,7 +152,9 @@ fn test_time_function_precision_edge_cases() {
 
     // Boundary normalization
     assert_eq!(model._get_text("C1"), *"0.042361111"); // 24:60:60 = 01:01:00 (normalized)
-    assert_eq!(model._get_text("C2"), *"23"); // Almost 24 hours = 23:xx:xx
+    assert_eq!(model._get_text("C2"), *"0");
+    assert_eq!(model._get_text("C3"), *"0");
+    assert_eq!(model._get_text("C4"), *"0");
 
     // High precision should be handled correctly
     let result_d1 = model._get_text("D1").parse::<f64>().unwrap();
@@ -265,8 +267,8 @@ fn test_timevalue_function_errors() {
         ("A1", "=TIMEVALUE()"),                 // Wrong arg count
         ("A2", "=TIMEVALUE(\"14:30\", \"x\")"), // Wrong arg count
         ("B1", "=TIMEVALUE(\"invalid\")"),      // Invalid format
-        ("B2", "=TIMEVALUE(\"25:00\")"),        // Invalid hour
-        ("B3", "=TIMEVALUE(\"14:70\")"),        // Invalid minute
+        ("B2", "=TIMEVALUE(\"25:60\")"),        // Minutes overflow after a full day
+        ("B3", "=TIMEVALUE(\"14:70 PM\")"),     // Out of range AM/PM clock
         ("B4", "=TIMEVALUE(\"\")"),             // Empty string
         ("B5", "=TIMEVALUE(\"2PM\")"),          // Missing space (still unsupported)
     ]);
@@ -316,8 +318,8 @@ fn test_time_component_extraction_comprehensive() {
     );
 
     // Test precision at boundaries
-    let (hour, _, _) = test_component_extraction("0.041666666"); // Just under 1:00 AM
-    assert_eq!(hour, "0");
+    let (hour, _, _) = test_component_extraction("0.041666666"); // Rounds to 1:00 AM
+    assert_eq!(hour, "1");
 
     let (hour, _, _) = test_component_extraction("0.041666667"); // Exactly 1:00 AM
     assert_eq!(hour, "1");
@@ -444,18 +446,18 @@ fn test_time_function_extreme_values() {
     assert_eq!(model._get_text("C2"), *"0");
     assert_eq!(model._get_text("C3"), *"0");
 
-    // Very high precision should still extract valid components
-    let hour_d1 = model._get_text("D1").parse::<i32>().unwrap();
-    assert!((0..=23).contains(&hour_d1), "Hour should be 0-23");
+    // Rounding the time of day to the nearest second reaches midnight.
+    assert_eq!(model._get_text("D1"), *"0");
+    assert_eq!(model._get_text("D2"), *"0");
+    assert_eq!(model._get_text("D3"), *"0");
 }
 
 #[test]
-fn test_timevalue_malformed_but_parseable() {
-    // Test missing edge case: malformed but potentially parseable strings
+fn test_timevalue_fractional_and_boundary_clocks() {
     let model = test_time_expressions(&[
-        // Test various malformed but potentially parseable time strings
-        ("A1", "=TIMEVALUE(\"14:30:00.123\")"), // Milliseconds (might be truncated)
-        ("A2", "=TIMEVALUE(\"14:30:00.999\")"), // High precision milliseconds
+        // Fractional seconds and padded components.
+        ("A1", "=TIMEVALUE(\"14:30:00.123\")"), // Fractional seconds
+        ("A2", "=TIMEVALUE(\"14:30:00.999\")"), // Fractional seconds near the next second
         ("A3", "=TIMEVALUE(\"02:30:00\")"),     // Leading zero hours
         ("A4", "=TIMEVALUE(\"2:05:00\")"),      // Single digit hour, zero-padded minute
         // Boundary cases for AM/PM parsing
@@ -467,14 +469,19 @@ fn test_timevalue_malformed_but_parseable() {
         ("C1", "=TIMEVALUE(\"2023-12-31T23:59:59\")"), // ISO format at year end
         ("C2", "=TIMEVALUE(\"2023-01-01 00:00:01\")"), // New year, just after midnight
         // Test potential edge cases that might still be parseable
-        ("D1", "=TIMEVALUE(\"24:00:00\")"), // Should error (invalid hour)
-        ("D2", "=TIMEVALUE(\"23:60:00\")"), // Should error (invalid minute)
-        ("D3", "=TIMEVALUE(\"23:59:60\")"), // Should error (invalid second)
+        ("D1", "=TIMEVALUE(\"24:00:00\")"), // Midnight of the next day
+        ("D2", "=TIMEVALUE(\"23:60:00\")"), // Midnight after carrying minutes
+        ("D3", "=TIMEVALUE(\"23:59:60\")"), // Midnight after carrying seconds
     ]);
 
-    // Milliseconds are not supported, should return a #VALUE! error like Excel
-    assert_eq!(model._get_text("A1"), *"#VALUE!");
-    assert_eq!(model._get_text("A2"), *"#VALUE!");
+    for (row, expected) in [(1, 0.604_168_090_277_777_7), (2, 0.604_178_229_166_666_7)] {
+        let crate::cell::CellValue::Number(actual) =
+            model.get_cell_value_by_index(0, row, 1).unwrap()
+        else {
+            panic!("Expected a number for the clock in A{row}");
+        };
+        assert!((actual - expected).abs() <= f64::EPSILON);
+    }
 
     // Leading zeros should work fine
     assert_eq!(model._get_text("A3"), *TIME_2_30_AM); // 02:30:00 should parse as 2:30:00
@@ -743,8 +750,8 @@ fn test_performance_stress_with_extreme_values() {
         ("B2", "=MINUTE(1e15)"),
         ("B3", "=SECOND(1e15)"),
         // Edge of floating point precision
-        ("C1", "=HOUR(1.7976931348623157e+308)"), // Near max f64
-        ("C2", "=HOUR(2.2250738585072014e-308)"), // Near min positive f64
+        ("C1", "=HOUR(1e307)"),
+        ("C2", "=HOUR(1e-307)"),
         // Multiple TIME function calls with large values
         ("D1", "=TIME(32767, 32767, 32767)"), // Maximum valid components
         ("D2", "=HOUR(D1)"),                  // Extract from large TIME result
@@ -752,26 +759,12 @@ fn test_performance_stress_with_extreme_values() {
         ("D4", "=SECOND(D1)"),
     ]);
 
-    for cell in ["A1", "A2", "A3"] {
+    for cell in ["A1", "A2", "A3", "B1", "B2", "B3", "C1"] {
         assert_eq!(model._get_text(cell), "#NUM!");
     }
-    // Valid TIME limits and the existing component-extraction cases remain numeric.
-    for cell in ["B1", "B2", "B3", "D1", "D2", "D3", "D4"] {
-        let result = model._get_text(cell);
-        assert!(
-            result != *"#ERROR!" && result != *"#NUM!" && result != *"#VALUE!",
-            "Cell {cell} should not error with extreme values: {result}",
-        );
+    for (cell, expected) in [("C2", "0"), ("D2", "10"), ("D3", "13"), ("D4", "7")] {
+        assert_eq!(model._get_text(cell), expected);
     }
-
-    // Results should be mathematically valid
-    let hour_b1 = model._get_text("B1").parse::<i32>().unwrap();
-    let minute_b2 = model._get_text("B2").parse::<i32>().unwrap();
-    let second_b3 = model._get_text("B3").parse::<i32>().unwrap();
-
-    assert!((0..=23).contains(&hour_b1));
-    assert!((0..=59).contains(&minute_b2));
-    assert!((0..=59).contains(&second_b3));
 
     // TIME function results should be valid time fractions
     let time_d1 = model._get_text("D1").parse::<f64>().unwrap();

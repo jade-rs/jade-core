@@ -1,9 +1,15 @@
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use statrs::distribution::{Continuous, ContinuousCDF, Normal, StudentsT};
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
+
+pub(super) fn standard_normal_cdf(z: f64) -> f64 {
+    0.5 * libm::erfc(-z * FRAC_1_SQRT_2)
+}
 
 impl<'a> Model<'a> {
     // NORM.DIST(x, mean, standard_dev, cumulative)
@@ -12,15 +18,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number(&args[0], cell) {
+        let x = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let mean = match self.get_number(&args[1], cell) {
+        let mean = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let std_dev = match self.get_number(&args[2], cell) {
+        let std_dev = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -49,9 +55,13 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
-
-        if !result.is_finite() {
+        let z = (x - mean) / std_dev;
+        let result = if cumulative {
+            standard_normal_cdf(z)
+        } else {
+            dist.pdf(x)
+        };
+        if !z.is_finite() || (!cumulative && !(z * z).is_finite()) || !result.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -68,20 +78,20 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let mean = match self.get_number(&args[1], cell) {
+        let mean = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let std_dev = match self.get_number(&args[2], cell) {
+        let std_dev = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        if p <= 0.0 || p >= 1.0 || std_dev <= 0.0 {
+        if !(p > 0.0 && p < 1.0) || std_dev <= 0.0 {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -119,7 +129,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let z = match self.get_number(&args[0], cell) {
+        let z = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -139,9 +149,13 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(z) } else { dist.pdf(z) };
+        let result = if cumulative {
+            standard_normal_cdf(z)
+        } else {
+            dist.pdf(z)
+        };
 
-        if !result.is_finite() {
+        if !z.is_finite() || (!cumulative && !(z * z).is_finite()) || !result.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -158,12 +172,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number(&args[0], cell) {
+        let p = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        if p <= 0.0 || p >= 1.0 {
+        if !(p > 0.0 && p < 1.0) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -204,20 +218,20 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let alpha = match self.get_number(&args[0], cell) {
+        let alpha = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let std_dev = match self.get_number(&args[1], cell) {
+        let std_dev = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let size = match self.get_number(&args[2], cell) {
+        let size = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.floor(),
             Err(e) => return e,
         };
 
-        if alpha <= 0.0 || alpha >= 1.0 || std_dev <= 0.0 {
+        if !(alpha > 0.0 && alpha < 1.0) || std_dev <= 0.0 {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -265,21 +279,21 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let alpha = match self.get_number(&args[0], cell) {
+        let alpha = match self.get_localized_argument_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let std_dev = match self.get_number(&args[1], cell) {
+        let std_dev = match self.get_localized_argument_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let size = match self.get_number(&args[2], cell) {
+        let size = match self.get_localized_argument_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
         // Domain checks
-        if alpha <= 0.0 || alpha >= 1.0 || std_dev <= 0.0 || size <= 0.0 {
+        if !(alpha > 0.0 && alpha < 1.0) || std_dev <= 0.0 || size <= 0.0 {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,

@@ -23,6 +23,7 @@ fn sqrt_aa_bb() -> Node {
         kind: Function::Sqrt,
         args: vec![Node::OpSumKind {
             kind: token::OpSum::Add,
+            parenthesized: false,
             left: Box::new(Node::OpProductKind {
                 kind: token::OpProduct::Times,
                 left: Box::new(Node::NamedVariableKind {
@@ -247,6 +248,7 @@ fn lambda_optional_called_with_one_arg() {
             ],
             body: Box::new(Node::OpSumKind {
                 kind: token::OpSum::Add,
+                parenthesized: false,
                 left: Box::new(Node::NamedVariableKind {
                     name: "a".to_string(),
                     id: None,
@@ -280,6 +282,7 @@ fn lambda_r_and_c_parameters() {
         ],
         body: Box::new(Node::OpSumKind {
             kind: token::OpSum::Add,
+            parenthesized: false,
             left: Box::new(Node::NamedVariableKind {
                 name: "r".to_string(),
                 id: None,

@@ -25,11 +25,12 @@ impl<'a> Model<'a> {
         }
         self.map_scalar_arguments(args, cell, |model, values| {
             let mut numbers = [0.0; 2];
-            for (number, value) in numbers.iter_mut().zip(values) {
+            // Excel validates the optional right operand before the left operand.
+            for (number, value) in numbers.iter_mut().zip(values).rev() {
                 if matches!(value, CalcResult::Boolean(_)) {
                     return CalcResult::new_error(Error::VALUE, cell, "Expecting number".into());
                 }
-                *number = match model.cast_to_number(value.clone(), cell) {
+                *number = match model.cast_to_formatted_argument_number(value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };

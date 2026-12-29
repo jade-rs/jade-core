@@ -9,6 +9,8 @@ use quick_xml::{
     Reader, Writer,
 };
 
+mod text_alternates;
+
 const DRAWING_AFFINITY_NS: &[u8] = b"urn:jade:drawing-affinity:v1";
 const MC_NS: &[u8] = b"http://schemas.openxmlformats.org/markup-compatibility/2006";
 
@@ -248,6 +250,16 @@ fn may_have_mixed_objects(xml: &[u8]) -> bool {
 /// All existing bytes remain in order; new runs copy the source attributes
 /// and run properties. Already separated runs remain borrowed and unchanged.
 pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
+    match text_alternates::lift(xml)? {
+        Cow::Borrowed(xml) => normalize_mixed(xml),
+        Cow::Owned(xml) => Ok(match normalize_mixed(&xml)? {
+            Cow::Borrowed(_) => Cow::Owned(xml),
+            Cow::Owned(mixed) => Cow::Owned(mixed),
+        }),
+    }
+}
+
+fn normalize_mixed(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
     if !xml.contains("w:fldChar") && !may_have_mixed_objects(xml.as_bytes()) {
         return Ok(Cow::Borrowed(xml));
     }

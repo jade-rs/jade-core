@@ -58,7 +58,7 @@ pub struct NumberPart {
     pub is_scientific: bool,
     pub scientific_minus: bool,
     pub exponent_digit_count: i32,
-    pub currency: Option<char>,
+    pub currency_literal_only: bool,
 }
 
 pub struct DatePart {
@@ -85,6 +85,7 @@ pub struct Parser {
     pub parts: Vec<ParsePart>,
     lexer: Lexer,
     section_count: usize,
+    repeated_currency: bool,
 }
 
 #[derive(PartialEq, Copy, Clone)]
@@ -148,6 +149,7 @@ impl Parser {
             parts,
             lexer,
             section_count: split_sections(format).len(),
+            repeated_currency: false,
         }
     }
     pub fn parse(&mut self) {
@@ -162,6 +164,9 @@ impl Parser {
             let part = self.parse_part();
             self.parts.push(part);
         }
+        if self.repeated_currency {
+            self.parts = vec![ParsePart::Error(ErrorPart {})];
+        }
     }
 
     fn parse_part(&mut self) -> ParsePart {
@@ -171,6 +176,7 @@ impl Parser {
         let mut is_date = false;
         let mut use_ampm = false;
         let mut is_number = false;
+        let mut has_period = false;
         let mut found_decimal_dot = false;
         let mut use_thousands = false;
         let mut comma = 0;
@@ -184,7 +190,7 @@ impl Parser {
         let mut exponent_digit_count = 0;
         let mut number = NumberState::Integer;
         let mut index = 0;
-        let mut currency = None;
+        let mut has_currency = false;
         let mut is_time = false;
 
         while token != Token::EOF && token != Token::Separator {
@@ -250,6 +256,7 @@ impl Parser {
                     percent += 1;
                 }
                 Token::Period => {
+                    has_period = true;
                     if !found_decimal_dot
                         && (is_number
                             || next_token_is_digit
@@ -271,8 +278,12 @@ impl Parser {
                 Token::Condition(cmp, value) => {
                     condition = Some((cmp, value));
                 }
-                Token::Currency(c) => {
-                    currency = Some(c);
+                Token::Currency(symbol) => {
+                    self.repeated_currency |= has_currency;
+                    has_currency = true;
+                    if !symbol.is_empty() {
+                        tokens.push(TextToken::Text(symbol));
+                    }
                 }
                 Token::QuestionMark => {
                     tokens.push(TextToken::Digit(Digit {
@@ -408,7 +419,6 @@ impl Parser {
                     scientific_minus = true;
                 }
                 Token::Separator => {}
-                Token::Locale => {}
                 Token::Era(width) => {
                     is_date = true;
                     tokens.push(TextToken::Era(width));
@@ -522,6 +532,10 @@ impl Parser {
                 tokens,
             })
         } else {
+            let currency_literal_only = has_currency
+                && !is_number
+                && !has_period
+                && !tokens.iter().any(|token| matches!(token, TextToken::Raw));
             ParsePart::Number(NumberPart {
                 color,
                 condition,
@@ -534,7 +548,7 @@ impl Parser {
                 is_scientific,
                 scientific_minus,
                 exponent_digit_count,
-                currency,
+                currency_literal_only,
             })
         }
     }

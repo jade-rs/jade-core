@@ -817,3 +817,22 @@ fn a_failed_settle_leaves_the_kept_pages() {
     assert!(reported.contains(&0), "{reported:?}");
     assert!(shell.kept.is_empty());
 }
+
+/// An edit that repaints everything, as a dialog's does, reports every page,
+/// also those outside the range it laid out as visible: the pages on screen
+/// can be far from the first change.
+#[test]
+fn a_full_repaint_reports_every_page() {
+    let document = page_of_numpages(6);
+    let mut shell = Shell::new();
+    shell.open_lazily(&document, 4);
+    shell.renderer.clear_dirty_regions();
+    shell.renderer.set_visible_page_range(Some(2..=3));
+    shell.renderer.mark_full_repaint();
+    let pages = shell.renderer.page_count();
+    assert!(pages > 3, "{pages}");
+    assert_eq!(shell.lazy_payload(), (0..pages).collect());
+    assert!(shell.kept.is_empty());
+    assert!(!shell.renderer.needs_full_repaint());
+    assert!(shell.lazy_payload().is_empty());
+}

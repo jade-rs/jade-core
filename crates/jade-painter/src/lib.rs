@@ -260,8 +260,8 @@ pub trait Painter {
     /// that need the width of what is about to be drawn.
     fn measure_text_width(&self, text: &str) -> Result<f64, Self::Error>;
 
-    /// Source-face ASCII advances at a 1000-pixel GDI em for physical Windows text.
-    /// Backends without exact source-font metrics retain their existing drawing path.
+    /// Source-face ASCII advances at a 1000-pixel em for physical Windows text.
+    /// Backends can use GDI or the selected font's nominal advances when appropriate.
     fn measure_windows_pdf_ascii_widths(
         &self,
         _text: &str,
@@ -280,6 +280,12 @@ pub trait Painter {
     /// Returns `None` when vertical metrics or glyph coverage are unavailable.
     /// Backends may return `None` for clusters that require multiple glyphs.
     fn measure_upright_vertical_advance(&self, _text: &str) -> Result<Option<f64>, Self::Error> {
+        Ok(None)
+    }
+
+    /// How far below the top of its vertical advance the font puts the
+    /// horizontal baseline of one upright grapheme, in pixels, where it says so.
+    fn measure_upright_vertical_origin(&self, _text: &str) -> Result<Option<f64>, Self::Error> {
         Ok(None)
     }
 
@@ -425,6 +431,12 @@ pub trait Painter {
 
     /// Keep the searchable text of an outline already drawn by the caller.
     fn record_outline_text(&self, _text: &str, _metrics: OutlineText) {}
+
+    /// Both positioned glyph batch methods decline runs below this length.
+    #[inline]
+    fn min_glyph_run_batch_len(&self) -> usize {
+        0
+    }
 
     /// Draws a run of single-code-unit glyphs at explicit x positions in one
     /// call, using the font already set.

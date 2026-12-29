@@ -66,5 +66,5 @@ fn test_match_array_not_a_vector() {
     let mut model = new_empty_model();
     model._set("A1", "=MATCH(1,{1,2;3,4},0)");
     model.evaluate();
-    assert_eq!(model._get_text("A1"), "#ERROR!");
+    assert_eq!(model._get_text("A1"), "#N/A");
 }

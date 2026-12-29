@@ -4,33 +4,71 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
+enum FrequencyOperand {
+    Data,
+    Bins,
+}
+
 impl<'a> Model<'a> {
     fn collect_freq_values(
         &mut self,
         arg: &Node,
         cell: CellReferenceIndex,
+        operand: FrequencyOperand,
     ) -> Result<Vec<f64>, CalcResult> {
-        match self.evaluate_node_in_context(arg, cell) {
-            CalcResult::Range { left, right } => match self.values_from_range(left, right) {
-                Ok(v) => Ok(v.into_iter().flatten().collect()),
-                Err(e) => Err(e),
-            },
-            CalcResult::Array(arr) => match self.values_from_array(arr) {
-                Ok(v) => Ok(v.into_iter().flatten().collect()),
-                Err(e) => Err(CalcResult::new_error(
+        let bins = matches!(operand, FrequencyOperand::Bins);
+        let mut values = Vec::new();
+        match self.evaluate_node_with_reference(arg, cell) {
+            CalcResult::Range { left, right } => {
+                if left.sheet != right.sheet {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Ranges are in different sheets".into(),
+                    ));
+                }
+                for row in left.row..=right.row {
+                    for column in left.column..=right.column {
+                        match self.evaluate_cell(CellReferenceIndex {
+                            sheet: left.sheet,
+                            row,
+                            column,
+                        }) {
+                            CalcResult::Number(value) => values.push(value),
+                            error @ CalcResult::Error { .. } if !bins => return Err(error),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CalcResult::Array(array) => {
+                for value in array.into_iter().flatten() {
+                    match value {
+                        ArrayNode::Number(value) => values.push(value),
+                        ArrayNode::Error(error) if !bins => {
+                            return Err(CalcResult::new_error(
+                                error,
+                                cell,
+                                "Error in FREQUENCY data array".into(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            CalcResult::Number(value) => values.push(value),
+            error @ CalcResult::Error { .. } => return Err(error),
+            CalcResult::EmptyCell => {}
+            CalcResult::EmptyArg if !bins => {}
+            _ => {
+                return Err(CalcResult::new_error(
                     Error::VALUE,
                     cell,
-                    format!("{:?}", e),
-                )),
-            },
-            CalcResult::Number(n) => Ok(vec![n]),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![]),
-            _ => Err(CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "FREQUENCY: expected numeric range".to_string(),
-            )),
+                    "FREQUENCY: expected numeric range".into(),
+                ));
+            }
         }
+        Ok(values)
     }
 
     // FREQUENCY(data_array, bins_array)
@@ -41,18 +79,19 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.collect_freq_values(&args[0], cell) {
+        let data = match self.collect_freq_values(&args[0], cell, FrequencyOperand::Data) {
             Ok(v) => v,
             Err(e) => return e,
         };
 
-        let bins_raw = match self.collect_freq_values(&args[1], cell) {
+        let mut bins_raw = match self.collect_freq_values(&args[1], cell, FrequencyOperand::Bins) {
             Ok(v) => v,
             Err(e) => return e,
         };
 
         if bins_raw.is_empty() {
-            return CalcResult::Array(vec![vec![ArrayNode::Number(data.len() as f64)]]);
+            // A supplied collection without numeric bins uses a single zero threshold.
+            bins_raw.push(0.0);
         }
 
         let n_bins = bins_raw.len();

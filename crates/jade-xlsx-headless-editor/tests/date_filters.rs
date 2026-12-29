@@ -193,7 +193,7 @@ fn reapply_preserves_manual_hides_and_manual_calculation_through_save() {
     // Manual caches remain stale until F9.
     book.recalculate().unwrap();
     assert_eq!(text(&book, "B6"), "0");
-    assert_eq!(text(&book, "C6"), "20");
+    assert_eq!(text(&book, "C6"), "0");
     book.set("Operations", "A2", CellInput::Number(45323.0))
         .unwrap();
     assert!(hidden(&book)[0]);

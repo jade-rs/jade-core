@@ -29,13 +29,30 @@ pub(crate) fn compute_rate(
         return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
     }
     for _ in 1..=max_iterations {
-        let t = (1.0 + rate).powf(nper - 1.0);
-        let tt = t * (1.0 + rate);
-        let f = pv * tt + pmt * (1.0 + rate * annuity_type) * (tt - 1.0) / rate + fv;
-        let f_prime = pv * nper * t - pmt * (tt - 1.0) / (rate * rate)
-            + pmt * (1.0 + rate * annuity_type) * t * nper / rate;
-        let new_rate = rate - f / f_prime;
-        if new_rate <= -1.0 {
+        let previous_growth = (1.0 + rate).powf(nper - 1.0);
+        let growth = previous_growth * (1.0 + rate);
+        let growth_derivative = nper * previous_growth;
+        let (annuity_factor, annuity_derivative) = if rate.abs() * nper.abs().max(1.0) < 1e-3 {
+            // Binomial coefficients give (growth - 1) / rate and its
+            // derivative without subtracting nearly equal numbers.
+            let c2 = nper * (nper - 1.0) / 2.0;
+            let c3 = c2 * (nper - 2.0) / 3.0;
+            let c4 = c3 * (nper - 3.0) / 4.0;
+            let c5 = c4 * (nper - 4.0) / 5.0;
+            (
+                nper + rate * (c2 + rate * (c3 + rate * (c4 + rate * c5))),
+                c2 + rate * (2.0 * c3 + rate * (3.0 * c4 + rate * 4.0 * c5)),
+            )
+        } else {
+            let factor = (growth - 1.0) / rate;
+            (factor, (growth_derivative - factor) / rate)
+        };
+        let timing = 1.0 + rate * annuity_type;
+        let residual = pv * growth + pmt * timing * annuity_factor + fv;
+        let derivative = pv * growth_derivative
+            + pmt * (annuity_type * annuity_factor + timing * annuity_derivative);
+        let new_rate = rate - residual / derivative;
+        if !new_rate.is_finite() || new_rate <= -1.0 {
             return Err((Error::NUM, "Failed to converge".to_string()));
         }
         if (new_rate - rate).abs() < eps {
@@ -61,8 +78,9 @@ pub(crate) fn compute_npv(rate: f64, values: &[f64]) -> Result<f64, (Error, Stri
 // * If that fails (no root found of the interval) uses Newton-Raphson around the edges
 // Values for x1, x2 and the guess for N-R are fine tuned using heuristics
 pub(crate) fn compute_irr(values: &[f64], guess: f64) -> Result<f64, (Error, String)> {
-    if guess <= -1.0 {
-        return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
+    let growth = 1.0 + guess;
+    if growth <= 0.0 || !growth.is_finite() || growth == guess {
+        return Err((Error::VALUE, "Invalid initial guess".to_string()));
     }
     // The values cannot be all positive or all negative
     if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
@@ -71,42 +89,61 @@ pub(crate) fn compute_irr(values: &[f64], guess: f64) -> Result<f64, (Error, Str
     if let Ok(f) = compute_irr_newton_raphson(values, guess) {
         return Ok(f);
     };
-    // We try bisection
-    let max_iterations = 50;
-    let eps = 1e-10;
-    let x1 = -0.99999;
-    let x2 = 100.0;
-    let f1 = compute_npv(x1, values)?;
-    let f2 = compute_npv(x2, values)?;
-    if f1 * f2 > 0.0 {
-        // The root is not within the limits or there are two roots
-        // We try Newton-Raphson a bit above the upper limit and a bit below the lower limit
-        if let Ok(f) = compute_irr_newton_raphson(values, 200.0) {
-            return Ok(f);
-        };
-        if let Ok(f) = compute_irr_newton_raphson(values, -2.0) {
-            return Ok(f);
-        };
+    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    let first = values.iter().position(|&value| value != 0.0).unwrap_or(0);
+    let last = values
+        .iter()
+        .rposition(|&value| value != 0.0)
+        .unwrap_or(first);
+    let balance = |rate| irr_balance(rate, &values[first..=last], scale);
+    let mut lower = (-1.0_f64).next_up();
+    let mut upper = 100.0;
+    let low_balance = balance(lower);
+    let high_balance = balance(upper);
+    if low_balance == 0.0 {
+        return Ok(lower);
+    }
+    if high_balance == 0.0 {
+        return Ok(upper);
+    }
+    if low_balance.is_sign_negative() == high_balance.is_sign_negative() {
+        // There may be two roots, or the root may be above the upper bound.
+        if let Ok(rate) = compute_irr_newton_raphson(values, 200.0) {
+            return Ok(rate);
+        }
+        if let Ok(rate) = compute_irr_newton_raphson(values, -2.0) {
+            return Ok(rate);
+        }
         return Err((Error::NUM, "Failed to converge".to_string()));
     }
-    let (mut rtb, mut dx) = if f1 < 0.0 {
-        (x1, x2 - x1)
-    } else {
-        (x2, x1 - x2)
-    };
-    for _ in 1..max_iterations {
-        dx *= 0.5;
-        let x_mid = rtb + dx;
-        let f_mid = compute_npv(x_mid, values)?;
-        if f_mid <= 0.0 {
-            rtb = x_mid;
+    for _ in 0..100 {
+        let middle = (lower + upper) * 0.5;
+        let value = balance(middle);
+        if value == 0.0 || middle == lower || middle == upper {
+            return Ok(middle);
         }
-        if f_mid.abs() < eps || dx.abs() < eps {
-            return Ok(x_mid);
+        if value.is_sign_negative() == low_balance.is_sign_negative() {
+            lower = middle;
+        } else {
+            upper = middle;
         }
     }
-
     Err((Error::NUM, "Failed to converge".to_string()))
+}
+
+fn irr_balance(rate: f64, values: &[f64], scale: f64) -> f64 {
+    let growth = 1.0 + rate;
+    if growth < 1.0 {
+        // Evaluate the balance at the final period to keep the powers bounded.
+        values
+            .iter()
+            .fold(0.0, |balance, value| balance * growth + value / scale)
+    } else {
+        values
+            .iter()
+            .rev()
+            .fold(0.0, |balance, value| balance / growth + value / scale)
+    }
 }
 
 fn compute_npv_prime(rate: f64, values: &[f64]) -> Result<f64, (Error, String)> {
@@ -126,6 +163,10 @@ fn compute_irr_newton_raphson(values: &[f64], guess: f64) -> Result<f64, (Error,
     let eps = 1e-8;
     for _ in 1..=max_iterations {
         let f = compute_npv(irr, values)?;
+        if irr == 0.0 && f == 0.0 {
+            // At rate zero, every discount factor is exactly one.
+            return Ok(0.0);
+        }
         let f_prime = compute_npv_prime(irr, values)?;
         let new_irr = irr - f / f_prime;
         if (new_irr - irr).abs() < eps {
@@ -134,6 +175,9 @@ fn compute_irr_newton_raphson(values: &[f64], guess: f64) -> Result<f64, (Error,
             // to bisection, which finds the economically meaningful root.
             if new_irr <= -1.0 {
                 return Err((Error::NUM, "converged to invalid rate".to_string()));
+            }
+            if new_irr.abs() <= f64::EPSILON && values.iter().sum::<f64>() == 0.0 {
+                return Ok(0.0);
             }
             return Ok(new_irr);
         }
@@ -164,98 +208,90 @@ pub(crate) fn compute_xnpv(
     Ok(xnpv)
 }
 
-fn compute_xnpv_prime(rate: f64, values: &[f64], dates: &[f64]) -> Result<f64, (Error, String)> {
-    let mut xnpv = 0.0;
-    let d0 = dates[0];
-    let n = values.len();
-    for i in 1..n {
-        let vi = values[i];
-        let di = dates[i];
-        let ratio = (di - d0) / 365.0;
-        let power = (1.0 + rate).powf(ratio + 1.0);
-        xnpv -= vi * ratio / power;
-    }
-    if xnpv.is_infinite() || xnpv.is_nan() {
-        return Err((Error::NUM, "NaN".to_string()));
-    }
-    Ok(xnpv)
-}
-
-fn compute_xirr_newton_raphson(
-    values: &[f64],
-    dates: &[f64],
-    guess: f64,
-) -> Result<f64, (Error, String)> {
-    let mut xirr = guess;
-    let max_iterations = 100;
-    let eps = 1e-7;
-    for _ in 1..=max_iterations {
-        let f = compute_xnpv(xirr, values, dates)?;
-        let f_prime = compute_xnpv_prime(xirr, values, dates)?;
-        let new_xirr = xirr - f / f_prime;
-        if (new_xirr - xirr).abs() < eps {
-            return Ok(new_xirr);
-        }
-        xirr = new_xirr;
-    }
-    Err((Error::NUM, "Failed to converge".to_string()))
-}
-
-// NOTES:
-// 1. If the cash-flows (value[i] for i > 0) are always of the same sign, the function is monotonous
-// 3. Say (d_max, v_max) are the pair where d_max is the largest date,
-//    then if v_max and v_0 have different signs, it's guaranteed there is a zero
-// The algorithm needs to be improved but it works so far in all practical cases
 pub(crate) fn compute_xirr(
     values: &[f64],
     dates: &[f64],
     guess: f64,
 ) -> Result<f64, (Error, String)> {
-    if guess <= -1.0 {
-        return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
+    const MAX_ITERATIONS: usize = 100;
+    const TOLERANCE: f64 = 1e-8;
+
+    let failed = || (Error::NUM, "Failed to converge".to_string());
+    if values.iter().all(|&value| value >= 0.0) || values.iter().all(|&value| value <= 0.0) {
+        return Err(failed());
     }
-    // The values cannot be all positive or all negative
-    if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
-        return Err((Error::NUM, "Failed to converge".to_string()));
-    }
-    if let Ok(f) = compute_xirr_newton_raphson(values, dates, guess) {
-        return Ok(f);
-    };
-    // We try bisection
-    let max_iterations = 50;
-    let eps = 1e-8;
-    // This will miss 0's very close to -1
-    let x1 = -0.9999;
-    let x2 = 100.0;
-    let f1 = compute_xnpv(x1, values, dates)?;
-    let f2 = compute_xnpv(x2, values, dates)?;
-    if f1 * f2 > 0.0 {
-        // The root is not within the limits (or there are two roots)
-        // We try Newton-Raphson above the upper limit
-        // (we cannot go to the left of -1)
-        if let Ok(f) = compute_xirr_newton_raphson(values, dates, 200.0) {
-            return Ok(f);
-        };
-        return Err((Error::NUM, "Failed to converge".to_string()));
+    let first_value = values[0];
+    let first_date = dates[0];
+    if first_value != 0.0
+        && dates.iter().any(|&date| date < first_date)
+        && !dates.iter().any(|&date| date > first_date)
+    {
+        return Err(failed());
     }
 
-    let (mut rtb, mut dx) = if f1 < 0.0 {
-        (x1, x2 - x1)
+    // Orient the discounted balance so the initial outflow or inflow has negative sign.
+    let balance = |rate: f64| {
+        // A zero initial cash flow selects the zero end of the initial bracket.
+        if first_value == 0.0 {
+            return Ok(0.0);
+        }
+        let mut value = first_value;
+        for (&amount, &date) in values.iter().zip(dates).skip(1) {
+            let growth = (1.0 + rate).powf((date - first_date) / 365.0);
+            if growth == 0.0 || !growth.is_finite() {
+                return Err(failed());
+            }
+            value += amount / growth;
+        }
+        if !value.is_finite() {
+            return Err(failed());
+        }
+        Ok(if first_value < 0.0 { value } else { -value })
+    };
+
+    let guess = if guess == 0.0 { 1e-5 } else { guess };
+    let mut iterations = 0;
+    let (mut lower, mut upper, mut bracketed) = if balance(0.0)? < 0.0 {
+        let rate = -guess.abs();
+        if rate <= -1.0 {
+            return Err(failed());
+        }
+        if balance(rate)? > 0.0 {
+            (rate, 0.0, true)
+        } else {
+            (-1.0, rate, false)
+        }
     } else {
-        (x2, x1 - x2)
+        if guess < 0.0 {
+            return Err(failed());
+        }
+        let mut upper = guess;
+        while balance(upper)? > 0.0 {
+            iterations += 1;
+            if iterations == MAX_ITERATIONS {
+                return Err(failed());
+            }
+            upper *= 2.0;
+        }
+        (0.0, upper, true)
     };
 
-    for _ in 1..max_iterations {
-        dx *= 0.5;
-        let x_mid = rtb + dx;
-        let f_mid = compute_xnpv(x_mid, values, dates)?;
-        if f_mid <= 0.0 {
-            rtb = x_mid;
+    while upper - lower > TOLERANCE * (1.0 + lower.abs() + upper.abs()) {
+        iterations += 1;
+        if iterations == MAX_ITERATIONS {
+            return Err(failed());
         }
-        if f_mid.abs() < eps || dx.abs() < eps {
-            return Ok(x_mid);
+        let middle = (lower + upper) * 0.5;
+        if balance(middle)? > 0.0 {
+            lower = middle;
+            bracketed = true;
+        } else {
+            upper = middle;
         }
     }
-
-    Err((Error::NUM, "Failed to converge".to_string()))
+    if bracketed {
+        Ok((lower + upper) * 0.5)
+    } else {
+        Err(failed())
+    }
 }

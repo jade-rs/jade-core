@@ -237,18 +237,23 @@ fn hit_mismatches(a: &Doc, b: &Doc) -> usize {
 #[test]
 fn a_keystroke_in_a_paragraph_that_runs_past_the_bound_reflows_its_tail() {
     let mut document = open_fixture("public/fixtures/word-mac-probe-squeeze-comma.docx");
-    let paragraph = 30;
-    let length = document.paragraph_text(paragraph).unwrap().len();
-    let start = document.position_rect(paragraph, 0).unwrap();
-    let end = document.position_rect(paragraph, length).unwrap();
-    let (first_page, last_page) = (
-        document.page_and_offset(start.document_y).0,
-        document.page_and_offset(end.document_y).0,
-    );
-    assert!(
-        last_page > first_page,
-        "paragraph {paragraph} runs onto the next page"
-    );
+    // Which paragraph straddles a page break follows the line ends, so find
+    // one rather than name it.
+    let pages = |document: &mut Doc, paragraph: usize| {
+        let length = document.paragraph_text(paragraph)?.len();
+        let start = document.position_rect(paragraph, 0)?;
+        let end = document.position_rect(paragraph, length)?;
+        Some((
+            document.page_and_offset(start.document_y).0,
+            document.page_and_offset(end.document_y).0,
+        ))
+    };
+    let (paragraph, first_page) = (0..document.paragraph_count())
+        .find_map(|paragraph| {
+            let (first_page, last_page) = pages(&mut document, paragraph)?;
+            (last_page > first_page).then_some((paragraph, first_page))
+        })
+        .expect("a paragraph that runs onto the next page");
     for letters in 1..=3 {
         document
             .insert_text(paragraph, 0, "a", first_page + 1)
@@ -399,6 +404,44 @@ fn zip_docx(body: &str) -> Vec<u8> {
         zip.finish().expect("zip");
     }
     bytes
+}
+
+#[test]
+fn a_local_edit_does_not_repaint_pages_before_its_layout_window() {
+    let paragraph = format!("<w:p><w:r><w:t>{FILLER}</w:t></w:r></w:p>");
+    let mut document = open_bytes(&zip_docx(&paragraph.repeat(220)));
+    let page = 4;
+    let edited = paragraph_on_page(&mut document, page).expect("text on page 5") + 1;
+    let caret = document.place_caret(edited, 0).unwrap();
+    assert_eq!(document.page_and_offset(caret.document_y).0, page);
+    // The first edit prepares the round-trip XML and may repaint the whole document.
+    document.insert_text(edited, 0, "a", page + 1).unwrap();
+    document.replace_range(edited, 0, 1, "", page + 1).unwrap();
+    let wrapping_text = "あ".repeat(120);
+    for inserted in ["あ", wrapping_text.as_str(), ""] {
+        let end = document
+            .paragraph_text(edited)
+            .unwrap()
+            .find(FILLER)
+            .unwrap();
+        let first_generation = document.page_raster_generation(0).unwrap();
+        document
+            .replace_range(edited, 0, end, inserted, page + 1)
+            .unwrap();
+        assert_eq!(document.page_raster_generation(0), Some(first_generation));
+
+        let fresh = open_bytes(&document.export_docx().unwrap());
+        assert_eq!(document.page_pixels(page), fresh.page_pixels(page));
+        document.paint_stale_pages(0..usize::MAX).unwrap();
+        assert_eq!(document.page_count(), fresh.page_count());
+        for page in 0..document.page_count() {
+            assert_eq!(
+                document.page_pixels(page),
+                fresh.page_pixels(page),
+                "page {page}"
+            );
+        }
+    }
 }
 
 #[test]

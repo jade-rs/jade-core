@@ -72,7 +72,7 @@ pub fn sheet_runs(
     shared: &[Option<Vec<TextRun>>],
 ) -> Result<BTreeMap<CellRef, Vec<TextRun>>> {
     let mut found = BTreeMap::new();
-    if !xml.contains("inlineStr") && shared.iter().all(Option::is_none) {
+    if !(xml.contains("inlineStr") && has_run(xml)) && shared.iter().all(Option::is_none) {
         return Ok(found);
     }
     let content = crate::cell_content::worksheet(xml)?;
@@ -108,8 +108,8 @@ pub fn sheet_runs(
                     }
                 }
             },
-            Event::Text(text) if in_value => value.push_str(&text.decode()?),
-            Event::CData(text) if in_value => value.push_str(&text.decode()?),
+            Event::Text(text) if in_value => value.push_str(&text.xml10_content()?),
+            Event::CData(text) if in_value => value.push_str(&text.xml10_content()?),
             Event::GeneralRef(reference) if in_value => {
                 if let Some(character) = reference.resolve_char_ref()? {
                     value.push(character);
@@ -154,6 +154,19 @@ pub fn sheet_runs(
         buf.clear();
     }
     Ok(found)
+}
+
+/// Whether an `<r>` element, under any prefix, could be in `xml`.
+fn has_run(xml: &str) -> bool {
+    let named_r = |opening: &str| {
+        xml.match_indices(opening).any(|(at, _)| {
+            matches!(
+                xml.as_bytes().get(at + opening.len()),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        })
+    };
+    named_r("<r") || named_r(":r")
 }
 
 /// Reads `<r>` runs from the events inside an `<si>` or `<is>`.
@@ -223,12 +236,12 @@ impl RunParser {
             }
             Event::Text(text) if self.in_text => {
                 if let Some(run) = self.run.as_mut() {
-                    run.text.push_str(&text.decode()?);
+                    run.text.push_str(&text.xml10_content()?);
                 }
             }
             Event::CData(text) if self.in_text => {
                 if let Some(run) = self.run.as_mut() {
-                    run.text.push_str(&text.decode()?);
+                    run.text.push_str(&text.xml10_content()?);
                 }
             }
             Event::GeneralRef(reference) if self.in_text => {

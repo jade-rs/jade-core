@@ -14,6 +14,10 @@ pub fn column_to_number(column: &str) -> Result<i32, String> {
         return Err("Column identifier must be ASCII.".to_string());
     }
 
+    if column.len() > 3 {
+        return Err("Column is not valid.".to_string());
+    }
+
     let mut column_number = 0;
     for character in column.chars() {
         if !character.is_ascii_uppercase() {
@@ -225,7 +229,7 @@ pub fn is_valid_a1_identifier(name: &str) -> bool {
     };
 
     // The first character of a name must be a letter, an underscore character (_), or a backslash (\).
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '\\') {
+    if !(first.is_alphabetic() || first == '_' || first == '\\') {
         return false;
     }
     if upper == *"TRUE" || upper == *"FALSE" {

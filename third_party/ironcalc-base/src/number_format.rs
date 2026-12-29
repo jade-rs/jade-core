@@ -239,6 +239,45 @@ pub fn to_excel_precision(value: f64, precision: usize) -> f64 {
     s.parse::<f64>().unwrap_or(value)
 }
 
+/// Worksheet comparisons round exact decimal midpoint ties away from zero.
+pub(crate) fn comparison_precision(value: f64) -> f64 {
+    fn upper_at_midpoint(magnitude: f64) -> Option<f64> {
+        let scientific = format!("{magnitude:.15e}");
+        let (coefficient, exponent) = scientific.split_once('e')?;
+        let digits = coefficient.replace('.', "").parse::<u64>().ok()?;
+        if digits % 10 != 5 || scientific.parse::<f64>().ok()? != magnitude {
+            return None;
+        }
+        // The candidate must be exactly representable in binary64. Removing
+        // factors of five distinguishes a true tie from a nearby binary value
+        // whose 16-digit decimal representation happens to end in five.
+        let shift = exponent.parse::<i32>().ok()? - 15;
+        let power_of_five = 5_u64.checked_pow(shift.unsigned_abs())?;
+        let mantissa = if shift >= 0 {
+            digits.checked_mul(power_of_five)?
+        } else {
+            if digits % power_of_five != 0 {
+                return None;
+            }
+            digits / power_of_five
+        };
+        if mantissa >= 1 << 53 {
+            return None;
+        }
+        let upper = digits / 10 + 1;
+        format!("{upper}e{}", shift + 1).parse::<f64>().ok()
+    }
+
+    let magnitude = value.abs();
+    let rounded = to_excel_precision(magnitude, 15);
+    if rounded >= magnitude || !magnitude.is_finite() {
+        return rounded.copysign(value);
+    }
+    upper_at_midpoint(magnitude)
+        .unwrap_or(rounded)
+        .copysign(value)
+}
+
 pub fn to_precision_str(value: f64, precision: usize) -> String {
     if !value.is_finite() {
         if value.is_infinite() {

@@ -30,9 +30,13 @@ def _integer_reference_canvas(scale, canvas, frame, device, millimeters, page_po
         expected_float = struct.unpack('<f', struct.pack('<f', reference_scale))[0]
         if scale[axis] != expected_float:
             return False
-        dpi = round(device[axis] * 25.4 / millimeters[axis])
         twips = round(page_points[axis] * 20)
-        if dpi <= 0 or abs(page_points[axis] * 20 - twips) > 1e-6:
+        if twips <= 0 or abs(page_points[axis] * 20 - twips) > 1e-6:
+            return False
+        # Infer DPI from the logical pixel extent and exact Word twips.
+        # Rounding the reference millimetres can bias its DPI by one.
+        dpi = round(canvas[axis] * 1440 / twips)
+        if dpi <= 0 or abs(device[axis] * 25.4 / dpi - millimeters[axis]) > 0.5:
             return False
         if canvas[axis] != (twips * dpi + 720) // 1440:
             return False

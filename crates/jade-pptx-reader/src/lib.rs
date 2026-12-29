@@ -28,6 +28,9 @@ pub use notes_pages::{read_notes_pages, HeaderFooterFlags, NotesPages, NotesSlid
 pub use show::{read_show, CustomShow, ShowInfo, ShowRange, ShowSettings, ShowType, SlideAdvance};
 pub use view_props::{read_view_props, Guide, LastView, ViewProps};
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+
 use jade_opc::{local_name, OpcPackage};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -126,21 +129,46 @@ pub fn read_pptx(bytes: &[u8]) -> Result<Presentation> {
 /// package anyway does not inflate the archive twice. Parses only
 /// `presentation.xml` and its relationships, never a slide body.
 pub fn read_presentation(package: &OpcPackage) -> Result<Presentation> {
-    let presentation_part = match package.part_text("_rels/.rels")? {
-        Some(xml) => jade_opc::parse_relationships(xml)?
+    presentation_in(
+        |name| Ok(package.part_text(name)?.map(Cow::Borrowed)),
+        |name| package.part(name).is_some(),
+    )
+}
+
+/// The XML of slide `index`, in presentation order, inflating only the parts
+/// that name it; `None` when the deck has no such slide.
+pub fn read_slide_xml(bytes: &[u8], index: usize) -> Result<Option<String>> {
+    let parts = RefCell::new(jade_opc::PartReader::open(bytes)?);
+    let presentation = presentation_in(
+        |name| Ok(parts.borrow_mut().part_str(name)?.map(Cow::Owned)),
+        |name| parts.borrow().contains(name),
+    )?;
+    let Some(slide) = presentation.slides.get(index) else {
+        return Ok(None);
+    };
+    Ok(parts.into_inner().part_str(&slide.part_name)?)
+}
+
+fn presentation_in<'a>(
+    part: impl Fn(&str) -> Result<Option<Cow<'a, str>>>,
+    exists: impl Fn(&str) -> bool,
+) -> Result<Presentation> {
+    let presentation_part = match part("_rels/.rels")? {
+        Some(xml) => jade_opc::parse_relationships(&xml)?
             .target_by_type_suffix(OFFICE_DOCUMENT)
             .map(|target| jade_opc::resolve_target("", target))
             .unwrap_or_else(|| "ppt/presentation.xml".to_string()),
         None => "ppt/presentation.xml".to_string(),
     };
 
-    let presentation_xml = package.required_part_text(&presentation_part)?;
-    let relationships = match package.part_text(&jade_opc::rels_part_name(&presentation_part))? {
-        Some(xml) => jade_opc::parse_relationships(xml)?,
+    let presentation_xml = part(&presentation_part)?
+        .ok_or_else(|| jade_opc::OpcError::MissingPart(presentation_part.clone()))?;
+    let relationships = match part(&jade_opc::rels_part_name(&presentation_part))? {
+        Some(xml) => jade_opc::parse_relationships(&xml)?,
         None => Default::default(),
     };
 
-    let (slide_size, slide_ids) = parse_presentation(presentation_xml)?;
+    let (slide_size, slide_ids) = parse_presentation(&presentation_xml)?;
 
     let mut slides = Vec::new();
     for entry in slide_ids {
@@ -152,7 +180,7 @@ pub fn read_presentation(package: &OpcPackage) -> Result<Presentation> {
             continue;
         };
         let part_name = jade_opc::resolve_target(&presentation_part, target);
-        if package.part(&part_name).is_none() {
+        if !exists(&part_name) {
             continue;
         }
         slides.push(Slide {
@@ -167,7 +195,7 @@ pub fn read_presentation(package: &OpcPackage) -> Result<Presentation> {
     if slides.is_empty() {
         if let Some(target) = relationships.target_by_type_suffix(SLIDE) {
             let part_name = jade_opc::resolve_target(&presentation_part, target);
-            if package.part(&part_name).is_some() {
+            if exists(&part_name) {
                 slides.push(Slide {
                     id: None,
                     part_name,

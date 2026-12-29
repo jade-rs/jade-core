@@ -1,11 +1,27 @@
+#[cfg(target_arch = "wasm32")]
+use regex_lite as regex;
+
 use crate::{
     calc_result::CalcResult,
-    expressions::{parser::Node, token::Error, types::CellReferenceIndex},
+    expressions::{
+        parser::{stringify::to_english_string, Node},
+        token::{get_error_by_english_name, get_error_by_name, Error},
+        types::{CellReferenceIndex, CellReferenceRC},
+    },
     formatter::format::parse_formatted_number,
     Model,
 };
 
-use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex};
+use super::{
+    statistical::variance::Dispersion,
+    util::{compare_values, from_wildcard_to_regex, result_matches_regex},
+};
+
+struct DatabaseCriteria {
+    first: CellReferenceIndex,
+    last_row: i32,
+    columns: Vec<(i32, Option<i32>)>,
+}
 
 impl<'a> Model<'a> {
     // =DAVERAGE(database, field, criteria)
@@ -24,8 +40,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -43,12 +59,15 @@ impl<'a> Model<'a> {
 
         let mut row = db_left.row + 1; // skip header
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
                 let v = self.evaluate_cell(CellReferenceIndex {
                     sheet: db_left.sheet,
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         sum += n;
@@ -82,13 +101,17 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let field_col = match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
-            Ok(c) => c,
-            Err(e) => return e,
+        let field_col = if matches!(args[1], Node::EmptyArgKind) {
+            None
+        } else {
+            match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
+                Ok(c) => Some(c),
+                Err(e) => return e,
+            }
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -104,15 +127,19 @@ impl<'a> Model<'a> {
         let mut count = 0usize;
         let mut row = db_left.row + 1; // skip header
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
-                let v = self.evaluate_cell(CellReferenceIndex {
-                    sheet: db_left.sheet,
-                    row,
-                    column: field_col,
-                });
-                if matches!(v, CalcResult::Number(_)) {
-                    count += 1;
-                }
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell)
+                && field_col.is_none_or(|column| {
+                    matches!(
+                        self.evaluate_cell(CellReferenceIndex {
+                            sheet: db_left.sheet,
+                            row,
+                            column,
+                        }),
+                        CalcResult::Number(_)
+                    )
+                })
+            {
+                count += 1;
             }
             row += 1;
         }
@@ -137,8 +164,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -156,7 +183,7 @@ impl<'a> Model<'a> {
 
         let mut row = db_left.row + 1;
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
                 matches += 1;
                 if matches > 1 {
                     return CalcResult::Error {
@@ -174,13 +201,13 @@ impl<'a> Model<'a> {
             row += 1;
         }
 
-        match (matches, result) {
-            (0, _) | (_, None) => CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "No matching record".to_string(),
-            },
-            (_, Some(v)) => v,
+        match result {
+            None | Some(CalcResult::EmptyCell | CalcResult::EmptyArg) => CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected one matching record with data in the selected field".to_string(),
+            ),
+            Some(v) => v,
         }
     }
 
@@ -210,8 +237,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -229,12 +256,15 @@ impl<'a> Model<'a> {
         // skip header
         let mut row = db_left.row + 1;
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
                 let v = self.evaluate_cell(CellReferenceIndex {
                     sheet: db_left.sheet,
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         sum += n;
@@ -259,13 +289,17 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let field_col = match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
-            Ok(c) => c,
-            Err(e) => return e,
+        let field_col = if matches!(args[1], Node::EmptyArgKind) {
+            None
+        } else {
+            match self.resolve_db_field_column(db_left, db_right, &args[1], cell) {
+                Ok(c) => Some(c),
+                Err(e) => return e,
+            }
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -280,15 +314,19 @@ impl<'a> Model<'a> {
 
         let mut count = 0;
         for row in (db_left.row + 1)..=db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
-                let v = self.evaluate_cell(CellReferenceIndex {
-                    sheet: db_left.sheet,
-                    row,
-                    column: field_col,
-                });
-                if !matches!(v, CalcResult::EmptyCell | CalcResult::EmptyArg) {
-                    count += 1;
-                }
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell)
+                && field_col.is_none_or(|column| {
+                    !matches!(
+                        self.evaluate_cell(CellReferenceIndex {
+                            sheet: db_left.sheet,
+                            row,
+                            column,
+                        }),
+                        CalcResult::EmptyCell | CalcResult::EmptyArg
+                    )
+                })
+            {
+                count += 1;
             }
         }
 
@@ -311,8 +349,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -330,12 +368,15 @@ impl<'a> Model<'a> {
 
         let mut row = db_left.row + 1; // skip header
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
                 let v = self.evaluate_cell(CellReferenceIndex {
                     sheet: db_left.sheet,
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
                         product *= n;
@@ -354,14 +395,11 @@ impl<'a> Model<'a> {
         }
     }
 
-    // Small internal helper for DSTDEV / DVAR
-    // Collects sum, sum of squares, and count of numeric values in the field
-    // for rows that match the criteria.
     fn db_numeric_stats(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-    ) -> Result<(f64, f64, usize), CalcResult> {
+    ) -> Result<Dispersion, CalcResult> {
         if args.len() != 3 {
             return Err(CalcResult::new_args_number_error(cell));
         }
@@ -373,10 +411,7 @@ impl<'a> Model<'a> {
 
         let field_col = self.resolve_db_field_column(db_left, db_right, &args[1], cell)?;
 
-        let criteria = {
-            let r = self.get_reference(&args[2], cell)?;
-            (r.left, r.right)
-        };
+        let criteria = self.prepare_database_criteria(db_left, db_right, &args[2], cell)?;
 
         if db_right.row <= db_left.row {
             // no data rows
@@ -387,122 +422,57 @@ impl<'a> Model<'a> {
             });
         }
 
-        let mut sum = 0.0f64;
-        let mut sumsq = 0.0f64;
-        let mut count = 0usize;
+        let mut stats = Dispersion::default();
 
         let mut row = db_left.row + 1; // skip header
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
                 let v = self.evaluate_cell(CellReferenceIndex {
                     sheet: db_left.sheet,
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return Err(v);
+                }
                 if let CalcResult::Number(n) = v {
                     if n.is_finite() {
-                        sum += n;
-                        sumsq += n * n;
-                        count += 1;
+                        stats.add(n);
                     }
                 }
             }
             row += 1;
         }
 
-        Ok((sum, sumsq, count))
+        Ok(stats)
     }
 
-    // =DSTDEV(database, field, criteria)
-    // Sample standard deviation of matching numeric values
     pub(crate) fn fn_dstdev(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (sum, sumsq, count) = match self.db_numeric_stats(args, cell) {
-            Ok(stats) => stats,
-            Err(e) => return e,
-        };
-
-        // Excel behaviour: #DIV/0! if 0 or 1 numeric values match
-        if count < 2 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Not enough numeric values matched criteria".to_string(),
-            };
+        match self.db_numeric_stats(args, cell) {
+            Ok(stats) => stats.finish_database(true, cell, f64::sqrt),
+            Err(error) => error,
         }
-
-        let n = count as f64;
-        let var = (sumsq - (sum * sum) / n) / (n - 1.0);
-        let var = if var < 0.0 { 0.0 } else { var };
-        CalcResult::Number(var.sqrt())
     }
 
-    // =DVAR(database, field, criteria)
-    // Sample variance of matching numeric values
     pub(crate) fn fn_dvar(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (sum, sumsq, count) = match self.db_numeric_stats(args, cell) {
-            Ok(stats) => stats,
-            Err(e) => return e,
-        };
-
-        // Excel behaviour: #DIV/0! if 0 or 1 numeric values match
-        if count < 2 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Not enough numeric values matched criteria".to_string(),
-            };
+        match self.db_numeric_stats(args, cell) {
+            Ok(stats) => stats.finish_database(true, cell, |variance| variance),
+            Err(error) => error,
         }
-
-        let n = count as f64;
-        let var = (sumsq - (sum * sum) / n) / (n - 1.0);
-        let var = if var < 0.0 { 0.0 } else { var };
-        CalcResult::Number(var)
     }
 
-    // =DSTDEVP(database, field, criteria)
-    // Population standard deviation of matching numeric values
     pub(crate) fn fn_dstdevp(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (sum, sumsq, count) = match self.db_numeric_stats(args, cell) {
-            Ok(stats) => stats,
-            Err(e) => return e,
-        };
-
-        // Excel behaviour: #DIV/0! if no numeric values match
-        if count == 0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "No numeric values matched criteria".to_string(),
-            };
+        match self.db_numeric_stats(args, cell) {
+            Ok(stats) => stats.finish_database(false, cell, f64::sqrt),
+            Err(error) => error,
         }
-
-        let n = count as f64;
-        let var = (sumsq - (sum * sum) / n) / n;
-        let var = if var < 0.0 { 0.0 } else { var };
-        CalcResult::Number(var.sqrt())
     }
 
-    // =DVARP(database, field, criteria)
-    // Population variance of matching numeric values
     pub(crate) fn fn_dvarp(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let (sum, sumsq, count) = match self.db_numeric_stats(args, cell) {
-            Ok(stats) => stats,
-            Err(e) => return e,
-        };
-
-        // Excel behaviour: #DIV/0! if no numeric values match
-        if count == 0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "No numeric values matched criteria".to_string(),
-            };
+        match self.db_numeric_stats(args, cell) {
+            Ok(stats) => stats.finish_database(false, cell, |variance| variance),
+            Err(error) => error,
         }
-
-        let n = count as f64;
-        let var = (sumsq - (sum * sum) / n) / n;
-        let var = if var < 0.0 { 0.0 } else { var };
-        CalcResult::Number(var)
     }
 
     /// Resolve the "field" (2nd arg) to an absolute column index (i32) within the sheet.
@@ -519,7 +489,7 @@ impl<'a> Model<'a> {
             CalcResult::String(s) => s.to_lowercase(),
             CalcResult::Number(index) => {
                 let index = index.floor() as i32;
-                if index < 1 || db_left.column + index - 1 > db_right.column {
+                if index < 1 || index > db_right.column - db_left.column + 1 {
                     return Err(CalcResult::Error {
                         error: Error::VALUE,
                         origin: cell,
@@ -543,14 +513,16 @@ impl<'a> Model<'a> {
             error @ CalcResult::Error { .. } => {
                 return Err(error);
             }
-            CalcResult::Range { .. } => {
-                return Err(CalcResult::Error {
-                    error: Error::NIMPL,
-                    origin: cell,
-                    message: "Arrays not supported yet".to_string(),
-                })
+            CalcResult::Range { .. }
+            | CalcResult::ReferenceUnion(_)
+            | CalcResult::EmptyCell
+            | CalcResult::EmptyArg => {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a field number or header name".to_string(),
+                ));
             }
-            CalcResult::EmptyCell | CalcResult::EmptyArg => "".to_string(),
             CalcResult::Array(_) | CalcResult::Lambda(_) => {
                 return Err(CalcResult::Error {
                     error: Error::NIMPL,
@@ -585,6 +557,7 @@ impl<'a> Model<'a> {
                 }
                 CalcResult::Error { .. }
                 | CalcResult::Range { .. }
+                | CalcResult::ReferenceUnion(_)
                 | CalcResult::EmptyCell
                 | CalcResult::EmptyArg
                 | CalcResult::Array(_)
@@ -599,130 +572,143 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Check whether a database row matches the criteria range.
-    /// Criteria logic: OR across criteria rows; AND across columns within a row.
-    fn db_row_matches_criteria(
+    fn prepare_database_criteria(
         &mut self,
         db_left: CellReferenceIndex,
         db_right: CellReferenceIndex,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<DatabaseCriteria, CalcResult> {
+        let reference = self.get_reference(arg, cell)?;
+        if reference.right.row <= reference.left.row {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Criteria require a header and at least one row".to_string(),
+            ));
+        }
+
+        let mut database_columns = std::collections::HashMap::new();
+        for column in db_left.column..=db_right.column {
+            let header = CellReferenceIndex { column, ..db_left };
+            let value = self.evaluate_cell(header);
+            if let Ok(name) = self.cast_to_string(value, header) {
+                database_columns
+                    .entry(name.to_lowercase())
+                    .or_insert(column);
+            }
+        }
+
+        let first = reference.left;
+        let columns = (first.column..=reference.right.column)
+            .map(|column| {
+                let header = CellReferenceIndex { column, ..first };
+                let value = self.evaluate_cell(header);
+                let field = self.cast_to_string(value, header).ok().and_then(|name| {
+                    if name.is_empty() {
+                        None
+                    } else {
+                        database_columns.get(&name.to_lowercase()).copied()
+                    }
+                });
+                (column, field)
+            })
+            .collect();
+        Ok(DatabaseCriteria {
+            first,
+            last_row: reference.right.row,
+            columns,
+        })
+    }
+
+    fn db_row_matches_criteria(
+        &mut self,
+        db_left: CellReferenceIndex,
         row: i32,
-        criteria: (CellReferenceIndex, CellReferenceIndex),
+        criteria: &DatabaseCriteria,
+        caller: CellReferenceIndex,
     ) -> bool {
-        let (c_left, c_right) = criteria;
-
-        // Read criteria headers (first row of criteria range)
-        // Map header name (lowercased) -> db column (if exists)
-        let mut crit_cols: Vec<i32> = Vec::new();
-        let mut header_count = 0;
-        // We cover the criteria table:
-        //  headerA | headerB | ...
-        //  critA1  | critA2  | ...
-        //  critB1  | critB2  | ...
-        //  ...
-        for column in c_left.column..=c_right.column {
-            let cell = CellReferenceIndex {
-                sheet: c_left.sheet,
-                row: c_left.row,
-                column,
-            };
-            let criteria_header = self.evaluate_cell(cell);
-            if let Ok(s) = self.cast_to_string(criteria_header, cell) {
-                // Non-empty string header. If the header is non string we skip it
-                header_count += 1;
-                let wanted = s.to_lowercase();
-
-                // Find corresponding Database column
-                let mut found = false;
-                for db_column in db_left.column..=db_right.column {
-                    let db_header = self.evaluate_cell(CellReferenceIndex {
-                        sheet: db_left.sheet,
-                        row: db_left.row,
-                        column: db_column,
+        let row_offset = row - db_left.row - 1;
+        (criteria.first.row + 1..=criteria.last_row).any(|criteria_row| {
+            criteria.columns.iter().all(|&(column, database_column)| {
+                let source = CellReferenceIndex {
+                    row: criteria_row,
+                    column,
+                    ..criteria.first
+                };
+                if let Some(column) = database_column {
+                    let condition = self.evaluate_cell(source);
+                    if matches!(condition, CalcResult::EmptyCell | CalcResult::EmptyArg) {
+                        return true;
+                    }
+                    let value = self.evaluate_cell(CellReferenceIndex {
+                        row,
+                        column,
+                        ..db_left
                     });
-                    if let Ok(hs) = self.cast_to_string(db_header, cell) {
-                        if hs.to_lowercase() == wanted {
-                            crit_cols.push(db_column);
-                            found = true;
-                            break;
-                        }
+                    self.criteria_cell_matches(&value, &condition)
+                } else {
+                    let condition = self.evaluate_database_predicate(source, row_offset, caller);
+                    match condition {
+                        CalcResult::EmptyCell | CalcResult::EmptyArg => true,
+                        CalcResult::Boolean(value) => value,
+                        CalcResult::Number(value) => value != 0.0,
+                        CalcResult::String(value) => value.eq_ignore_ascii_case("TRUE"),
+                        _ => false,
                     }
                 }
-                if !found {
-                    // that means the criteria column has no matching DB column
-                    // If the criteria condition is empty then we remove this condition
-                    // otherwise this condition can never be satisfied
-                    // We evaluate all criteria rows to see if any is non-empty
-                    let mut has_non_empty = false;
-                    for r in (c_left.row + 1)..=c_right.row {
-                        let ccell = self.evaluate_cell(CellReferenceIndex {
-                            sheet: c_left.sheet,
-                            row: r,
-                            column,
-                        });
-                        if !matches!(ccell, CalcResult::EmptyCell | CalcResult::EmptyArg) {
-                            has_non_empty = true;
-                            break;
-                        }
-                    }
-                    if has_non_empty {
-                        // This criteria column can never be satisfied
-                        header_count -= 1;
-                    }
-                }
-            };
+            })
+        })
+    }
+
+    fn evaluate_database_predicate(
+        &mut self,
+        source: CellReferenceIndex,
+        row_offset: i32,
+        caller: CellReferenceIndex,
+    ) -> CalcResult {
+        if row_offset == 0 {
+            return self.evaluate_cell(source);
         }
-
-        if c_right.row <= c_left.row {
-            // If no criteria rows (only headers), everything matches
-            return true;
-        }
-
-        if header_count == 0 {
-            // If there are not "String" headers, nothing matches
-            // NB: There might be String headers that do not match any DB columns,
-            // in that case everything matches.
-            return false;
-        }
-
-        // Evaluate each criteria row (OR)
-        for r in (c_left.row + 1)..=c_right.row {
-            // AND across columns for this criteria row
-            let mut and_ok = true;
-
-            for (offset, db_col) in crit_cols.iter().enumerate() {
-                // Criteria cell
-                let ccell = self.evaluate_cell(CellReferenceIndex {
-                    sheet: c_left.sheet,
-                    row: r,
-                    column: c_left.column + offset as i32,
-                });
-
-                // Empty criteria cell -> ignored
-                if matches!(ccell, CalcResult::EmptyCell | CalcResult::EmptyArg) {
-                    continue;
-                }
-
-                // Database value for this row/column
-                let db_val = self.evaluate_cell(CellReferenceIndex {
-                    sheet: db_left.sheet,
-                    row,
-                    column: *db_col,
-                });
-
-                if !self.criteria_cell_matches(&db_val, &ccell) {
-                    and_ok = false;
-                    break;
-                }
-            }
-
-            if and_ok {
-                // This criteria row satisfied (OR)
-                return true;
+        let Ok(worksheet) = self.workbook.worksheet(source.sheet) else {
+            return CalcResult::EmptyCell;
+        };
+        let Some(index) = worksheet
+            .cell(source.row, source.column)
+            .and_then(|cell| cell.get_formula())
+        else {
+            return self.evaluate_cell(source);
+        };
+        let Some((node, _)) = self.parsed_formulas[source.sheet as usize].get(index as usize)
+        else {
+            return self.evaluate_cell(source);
+        };
+        let mut context = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row: source.row + row_offset,
+            column: source.column,
+        };
+        // Shift relative references while functions such as ROW still see the criteria cell.
+        let formula = to_english_string(node, &context);
+        context.row = source.row;
+        let node = self.parse_internal_formula(&formula, &context);
+        let support_start = self.support.get(&source).map_or(0, Vec::len);
+        let value = self.evaluate_node_in_context(&node, source);
+        if source != caller {
+            if let Some(shifted_reads) = self
+                .support
+                .get(&source)
+                .and_then(|support| support.get(support_start..))
+                .filter(|reads| !reads.is_empty())
+            {
+                let shifted_reads = shifted_reads.to_vec();
+                self.support
+                    .entry(caller)
+                    .or_default()
+                    .extend(shifted_reads);
             }
         }
-
-        // none matched
-        false
+        value
     }
 
     /// Implements Excel-like criteria matching for a single value.
@@ -731,14 +717,11 @@ impl<'a> Model<'a> {
         // Convert the criteria cell to a string for operator parsing if possible,
         // otherwise fall back to equality via compare_values.
 
-        let mut criteria = match crit_cell {
-            CalcResult::String(s) => s.trim().to_string(),
+        let criteria = match crit_cell {
+            CalcResult::String(s) => s.as_str(),
             CalcResult::Number(n) => {
                 // treat as equality with number
-                return match db_val {
-                    CalcResult::Number(v) => (*v - *n).abs() <= f64::EPSILON,
-                    _ => false,
-                };
+                return super::util::result_is_equal_to_number(db_val, *n, self.locale);
             }
             CalcResult::Boolean(b) => {
                 // check equality with boolean
@@ -747,25 +730,56 @@ impl<'a> Model<'a> {
                     _ => false,
                 };
             }
-            CalcResult::EmptyCell | CalcResult::EmptyArg => "".to_string(),
-            CalcResult::Error { .. } => return false,
-            CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                return false
+            CalcResult::EmptyCell | CalcResult::EmptyArg => "",
+            CalcResult::Error { error, .. } => {
+                return matches!(db_val, CalcResult::Error { error: value, .. } if value == error);
             }
+            CalcResult::Range { .. }
+            | CalcResult::ReferenceUnion(_)
+            | CalcResult::Array(_)
+            | CalcResult::Lambda(_) => return false,
         };
 
-        // Detect operator prefix
-        let mut op = "="; // default equality (with wildcard semantics for strings)
-        let prefixes = ["<>", ">=", "<=", ">", "<", "="];
-        for p in prefixes.iter() {
-            if criteria.starts_with(p) {
-                op = p;
-                criteria = criteria[p.len()..].trim().to_string();
-                break;
+        let (op, criteria) = ["<>", ">=", "<=", ">", "<", "="]
+            .iter()
+            .find_map(|&op| criteria.strip_prefix(op).map(|text| (op, text)))
+            .unwrap_or(("", criteria));
+        if criteria.is_empty() && matches!(op, "=" | "<>") {
+            let blank = matches!(db_val, CalcResult::EmptyCell | CalcResult::EmptyArg);
+            return blank == (op == "=");
+        }
+
+        let boolean = if criteria.eq_ignore_ascii_case("TRUE") {
+            Some(true)
+        } else if criteria.eq_ignore_ascii_case("FALSE") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(target) = boolean {
+            let CalcResult::Boolean(value) = db_val else {
+                return op == "<>";
+            };
+            return match op {
+                "<>" => *value != target,
+                ">" => *value && !target,
+                ">=" => *value || !target,
+                "<" => !*value && target,
+                "<=" => !*value || target,
+                _ => *value == target,
+            };
+        }
+        if criteria.starts_with('#') && matches!(op, "" | "=" | "<>") {
+            let name = criteria.to_uppercase();
+            if let Some(target) =
+                get_error_by_name(&name, self.language).or_else(|| get_error_by_english_name(&name))
+            {
+                let equal = matches!(db_val, CalcResult::Error { error, .. } if *error == target);
+                return equal != (op == "<>");
             }
         }
 
-        let formatted_number = parse_formatted_number(&criteria, &[], self.locale);
+        let formatted_number = parse_formatted_number(criteria, &[], self.locale);
 
         match op {
             ">" | ">=" | "<" | "<=" => {
@@ -785,10 +799,10 @@ impl<'a> Model<'a> {
                 } else {
                     // string comparison (case-insensitive) using compare_values semantics
                     let rhs = CalcResult::String(criteria.to_lowercase());
-                    let lhs = match db_val {
-                        CalcResult::String(s) => CalcResult::String(s.to_lowercase()),
-                        x => x.clone(),
+                    let CalcResult::String(text) = db_val else {
+                        return false;
                     };
+                    let lhs = CalcResult::String(text.to_lowercase());
                     let c = compare_values(&lhs, &rhs);
                     match op {
                         ">" => c > 0,
@@ -812,11 +826,10 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                let rhs = if let Ok((n, _)) = formatted_number {
-                    CalcResult::Number(n)
-                } else {
-                    CalcResult::String(criteria.to_lowercase())
-                };
+                if let Ok((number, _)) = formatted_number {
+                    return super::util::result_is_not_equal_to_number(db_val, number);
+                }
+                let rhs = CalcResult::String(criteria.to_lowercase());
                 let lhs = match db_val {
                     CalcResult::String(s) => CalcResult::String(s.to_lowercase()),
                     x => x.clone(),
@@ -827,27 +840,33 @@ impl<'a> Model<'a> {
                 // equality. For strings, support wildcards (*, ?)
                 if let Ok((n, _)) = formatted_number {
                     // numeric equals
-                    if let CalcResult::Number(m) = db_val {
-                        (*m - n).abs() <= f64::EPSILON
-                    } else {
-                        compare_values(db_val, &CalcResult::Number(n)) == 0
-                    }
+                    super::util::result_is_equal_to_number(db_val, n, self.locale)
                 } else {
-                    // textual/boolean equals (case-insensitive), wildcard-enabled for strings
-                    if let CalcResult::String(s) = db_val {
-                        if criteria.contains('*') || criteria.contains('?') {
-                            if let Ok(re) = from_wildcard_to_regex(&criteria.to_lowercase(), true) {
-                                return result_matches_regex(
-                                    &CalcResult::String(s.to_lowercase()),
-                                    &re,
-                                );
+                    match db_val {
+                        CalcResult::String(text) => {
+                            let text = text.to_lowercase();
+                            let criterion = criteria.to_lowercase();
+                            if criterion.contains('*') || criterion.contains('?') {
+                                let pattern = if op.is_empty() {
+                                    regex::Regex::new(&format!(
+                                        "^{}",
+                                        super::util::wildcard_regex_pattern(&criterion, false)
+                                    ))
+                                } else {
+                                    from_wildcard_to_regex(&criterion, true)
+                                };
+                                if let Ok(pattern) = pattern {
+                                    return pattern.is_match(&text);
+                                }
+                            }
+                            if op.is_empty() {
+                                text.starts_with(&criterion)
+                            } else {
+                                text == criterion
                             }
                         }
-                        // This is weird but we only need to check if "starts with" for equality
-                        return s.to_lowercase().starts_with(&criteria.to_lowercase());
+                        _ => false,
                     }
-                    // Fallback: compare_values equality
-                    compare_values(db_val, &CalcResult::String(criteria.to_lowercase())) == 0
                 }
             }
         }
@@ -874,8 +893,8 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
-            Ok(r) => (r.left, r.right),
+        let criteria = match self.prepare_database_criteria(db_left, db_right, &args[2], cell) {
+            Ok(criteria) => criteria,
             Err(e) => return e,
         };
 
@@ -892,12 +911,15 @@ impl<'a> Model<'a> {
 
         let mut row = db_left.row + 1;
         while row <= db_right.row {
-            if self.db_row_matches_criteria(db_left, db_right, row, criteria) {
+            if self.db_row_matches_criteria(db_left, row, &criteria, cell) {
                 let v = self.evaluate_cell(CellReferenceIndex {
                     sheet: db_left.sheet,
                     row,
                     column: field_col,
                 });
+                if v.is_error() {
+                    return v;
+                }
                 if let CalcResult::Number(value) = v {
                     if value.is_finite() {
                         best = Some(match best {

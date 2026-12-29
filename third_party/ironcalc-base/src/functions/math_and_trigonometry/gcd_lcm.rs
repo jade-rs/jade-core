@@ -52,6 +52,7 @@ impl<'a> Model<'a> {
         let mut acc: Option<i64> = None;
         let mut saw_number = false;
         let mut has_range = false;
+        let mut domain_error = None;
 
         let mut handle_number = |value: f64| -> Option<CalcResult> {
             if !value.is_finite() {
@@ -63,37 +64,28 @@ impl<'a> Model<'a> {
             }
             let n = value.trunc() as i64;
 
-            if value < 0.0 {
-                return Some(CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    format!("{} only accepts non-negative integers", fn_name),
-                ));
-            } else if n >= MAX_LCM_GCD {
-                return Some(CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Argument too large".to_string(),
-                ));
+            if value < 0.0 || n > MAX_LCM_GCD {
+                domain_error.get_or_insert_with(|| {
+                    let message = if value < 0.0 {
+                        format!("{fn_name} only accepts non-negative integers")
+                    } else {
+                        "Argument too large".into()
+                    };
+                    CalcResult::new_error(Error::NUM, cell, message)
+                });
+                return None;
             }
+            acc = match acc {
+                Some(current) => combine(current, n),
+                // Once an LCM exceeds the limit, only a zero can bring it back.
+                None if !saw_number || n == 0 => Some(n),
+                None => None,
+            };
             saw_number = true;
-            acc = Some(match acc {
-                Some(cur) => match combine(cur, n) {
-                    Some(v) => v,
-                    None => {
-                        return Some(CalcResult::new_error(
-                            Error::NUM,
-                            cell,
-                            format!("{} result too large", fn_name),
-                        ));
-                    }
-                },
-                None => n,
-            });
             None
         };
 
-        for arg in args {
+        for (index, arg) in args.iter().enumerate() {
             match self.evaluate_node_in_context(arg, cell) {
                 CalcResult::Number(value) => {
                     if let Some(res) = handle_number(value) {
@@ -101,7 +93,7 @@ impl<'a> Model<'a> {
                     }
                 }
                 CalcResult::String(s) => {
-                    if let Ok(value) = self.cast_to_number(CalcResult::String(s), cell) {
+                    if let Some(value) = self.formatted_scalar_number(&s) {
                         if let Some(res) = handle_number(value) {
                             return res;
                         }
@@ -120,7 +112,7 @@ impl<'a> Model<'a> {
                         message: "Booleans not allowed in GCD".to_string(),
                     };
                 }
-                CalcResult::EmptyArg => {
+                CalcResult::EmptyArg if index == 0 => {
                     return CalcResult::Error {
                         error: Error::NA,
                         origin: cell,
@@ -179,9 +171,7 @@ impl<'a> Model<'a> {
                                     }
                                 }
                                 CalcResult::String(s) => {
-                                    if let Ok(value) =
-                                        self.cast_to_number(CalcResult::String(s), cell)
-                                    {
+                                    if let Some(value) = self.formatted_scalar_number(&s) {
                                         if let Some(res) = handle_number(value) {
                                             return res;
                                         }
@@ -223,9 +213,7 @@ impl<'a> Model<'a> {
                                     }
                                 }
                                 ArrayNode::String(s) => {
-                                    if let Ok(value) =
-                                        self.cast_to_number(CalcResult::String(s), cell)
-                                    {
+                                    if let Some(value) = self.formatted_scalar_number(&s) {
                                         if let Some(res) = handle_number(value) {
                                             return res;
                                         }
@@ -266,6 +254,13 @@ impl<'a> Model<'a> {
                     // ignore strings / booleans
                 }
             }
+        }
+
+        if let Some(error) = domain_error {
+            return error;
+        }
+        if saw_number && acc.is_none() {
+            return CalcResult::new_error(Error::NUM, cell, format!("{fn_name} result too large"));
         }
 
         if !saw_number && !has_range {

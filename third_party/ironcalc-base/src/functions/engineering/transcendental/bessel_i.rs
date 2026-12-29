@@ -113,8 +113,8 @@ pub(crate) fn bessel_i(n: i32, x: f64) -> f64 {
     }
 
     if x.abs() > large_number {
-        return 0.0;
-    };
+        return f64::INFINITY;
+    }
 
     let tox = 2.0 / x.abs();
     let mut bip = 0.0;

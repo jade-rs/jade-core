@@ -167,7 +167,7 @@ fn manually_hidden_positions_survive_filter_record_movement_and_clear() {
         .unwrap();
     assert!(hidden(&book, 2));
     assert!(hidden(&book, 3));
-    assert_eq!(text(&book, "C6"), "50");
+    assert_eq!(text(&book, "C6"), "30");
     let saved = book.export_bytes().unwrap();
     let mut book = HeadlessWorkbook::open_for_editing(&saved).unwrap();
     book.change_auto_filter(
@@ -205,6 +205,14 @@ fn manual_calculation_preserves_cached_formula_results_and_absolute_references()
     book.undo().unwrap();
     assert_eq!(book.bytes(), before);
     assert_eq!(book.calculation_status().calculation_mode, "manual");
+}
+#[test]
+fn sorting_adds_no_namespace_declarations_to_the_cells_it_moves() {
+    let mut book = book();
+    let before = part(&book, SHEET).matches("xmlns").count();
+    book.sort_range("Operations", &sort("A1:C4", true, &[(1, true)]))
+        .unwrap();
+    assert_eq!(part(&book, SHEET).matches("xmlns").count(), before);
 }
 #[test]
 fn rich_text_notes_links_and_namespace_aliases_follow_the_record() {

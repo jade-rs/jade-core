@@ -35,12 +35,12 @@ pub fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
             },
             Event::Text(ref text) if in_text => {
                 if let Some(value) = current.as_mut() {
-                    value.push_str(&text.decode()?);
+                    value.push_str(&text.xml10_content()?);
                 }
             }
             Event::CData(ref text) if in_text => {
                 if let Some(value) = current.as_mut() {
-                    value.push_str(&text.decode()?);
+                    value.push_str(&text.xml10_content()?);
                 }
             }
             Event::GeneralRef(ref reference) if in_text => {

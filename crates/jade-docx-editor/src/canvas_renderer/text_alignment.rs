@@ -6,6 +6,7 @@ pub(super) struct FlexibleWordLine {
     pub(super) anchor: f64,
     pub(super) height: f64,
     pub(super) leading: f64,
+    pub(super) trailing_leading: f64,
 }
 
 pub(super) fn windows_baseline_offset(alignment: f64, ascent: f64, descent: f64) -> f64 {
@@ -151,6 +152,8 @@ mod tests {
             InlineCluster::grapheme(start, start + text.len(), 10.0, text, false, false, false);
         cluster.layout = Some(InlineClusterLayout {
             character_border_edges: 0,
+            width_note: jade_docx_layout::line_wrap::WidthNote::None,
+            space_average_width: 0.0,
             script: ScriptCategory::Latin,
             font_slot: ResolvedFontSlot::LatinAscii,
             leading_advance: 0.0,

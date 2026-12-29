@@ -1,5 +1,5 @@
 use super::paragraph_property_sync::sync_paragraph_style_xml;
-use super::{Command, CommandContext, CommandError, CommandResult};
+use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Numbering, ParagraphProperties, RunProperties};
 use crate::styles::{merge_paragraph_properties_override, merge_run_properties_override};
 use crate::word_document::{
@@ -35,6 +35,9 @@ pub struct SetParagraphStyleCommand {
     /// definition leaves with the style, and a note's part comes back as it
     /// was.
     package_before_style_creation: Option<WordDocumentSnapshot>,
+    /// Whether [`Self::package_before_style_creation`] was kept, for the
+    /// render after an undo that has taken it.
+    changed_package: bool,
 }
 
 impl SetParagraphStyleCommand {
@@ -48,6 +51,7 @@ impl SetParagraphStyleCommand {
             previous_run_xml: Vec::new(),
             previous_selection: None,
             package_before_style_creation: None,
+            changed_package: false,
         }
     }
 
@@ -73,6 +77,16 @@ impl Command for SetParagraphStyleCommand {
     }
     fn name(&self) -> &'static str {
         "set_paragraph_style"
+    }
+
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        if self.changed_package {
+            HistoryRenderFootprint::Structural
+        } else {
+            HistoryRenderFootprint::FromParagraph {
+                index: self.normalized_range().0,
+            }
+        }
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -110,6 +124,7 @@ impl Command for SetParagraphStyleCommand {
         if self.package_before_style_creation.is_none() {
             self.package_before_style_creation = note_snapshot;
         }
+        self.changed_package = self.package_before_style_creation.is_some();
         let style_id = requested_style_id.as_ref().map(|requested| {
             ctx.document
                 .styles_part

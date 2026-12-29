@@ -21,15 +21,16 @@ impl<'a> Model<'a> {
                 }
                 CalcResult::Array(arr) => match self.values_from_array(arr) {
                     Ok(v) => values.extend(v.into_iter().flatten()),
-                    Err(e) => {
+                    Err(error) => {
                         return Err(CalcResult::new_error(
-                            Error::VALUE,
+                            error,
                             cell,
-                            format!("{:?}", e),
+                            "Error in MODE data array".into(),
                         ))
                     }
                 },
                 CalcResult::Number(n) => values.push(n),
+                error @ CalcResult::Error { .. } => return Err(error),
                 CalcResult::EmptyCell | CalcResult::EmptyArg => {}
                 _ => {}
             }

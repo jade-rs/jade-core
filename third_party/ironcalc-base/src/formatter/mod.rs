@@ -5,6 +5,8 @@ mod japanese;
 pub mod lexer;
 pub mod parser;
 
+pub(crate) use japanese::ERAS as JAPANESE_ERAS;
+
 #[cfg(test)]
 mod test;
 

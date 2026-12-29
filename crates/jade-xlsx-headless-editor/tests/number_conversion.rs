@@ -1299,7 +1299,7 @@ fn percentile_and_quartile_ranges_follow_history_and_saved_caches() {
         book.set(name, at, input).unwrap();
     }
     for at in ["F2", "I2", "L2", "O2"] {
-        assert_eq!(book.cell(name, at).unwrap().number, Some(0.0));
+        assert_eq!(book.cell(name, at).unwrap().display, "#NUM!");
     }
     book.set(name, "B1", CellInput::Number(-8E307)).unwrap();
     assert!((book.cell(name, "F2").unwrap().number.unwrap() / 1E306 - 5.0).abs() < 1E-12);
@@ -1313,7 +1313,7 @@ fn percentile_and_quartile_ranges_follow_history_and_saved_caches() {
             assert_eq!(reopened.cell(name, at).unwrap().display, "#NUM!");
         }
         for at in ["F2", "I2", "L2", "O2"] {
-            assert_eq!(reopened.cell(name, at).unwrap().number, Some(0.0));
+            assert_eq!(reopened.cell(name, at).unwrap().display, "#NUM!");
         }
     }
 }
@@ -2227,13 +2227,13 @@ fn conditional_fraction_formats_follow_edits_history_and_saved_caches() {
     book.set(name, "C1", CellInput::Text("[>=0]0.00;[<0]0/0;0".into()))
         .unwrap();
     book.set(name, "B1", CellInput::Number(-1.5)).unwrap();
-    assert_eq!(book.cell(name, "A1").unwrap().display, "-3/2");
+    assert_eq!(book.cell(name, "A1").unwrap().display, "3/2");
     let saved = book.save_bytes().unwrap();
     for reopened in [
         HeadlessWorkbook::open(&saved).unwrap(),
         HeadlessWorkbook::open_for_editing(&saved).unwrap(),
     ] {
-        assert_eq!(reopened.cell(name, "A1").unwrap().display, "-3/2");
+        assert_eq!(reopened.cell(name, "A1").unwrap().display, "3/2");
     }
 }
 
@@ -2257,11 +2257,11 @@ fn conditional_text_formats_follow_edits_history_and_saved_caches() {
         .unwrap();
     assert_eq!(book.cell(name, "A1").unwrap().display, "101.0");
     book.set(name, "B1", CellInput::Number(-100.0)).unwrap();
-    assert_eq!(book.cell(name, "A1").unwrap().display, "-100.00");
+    assert_eq!(book.cell(name, "A1").unwrap().display, "100.00");
     book.set(name, "B1", CellInput::Number(100.0)).unwrap();
     assert_eq!(book.cell(name, "A1").unwrap().display, "100.000");
     book.undo().unwrap();
-    assert_eq!(book.cell(name, "A1").unwrap().display, "-100.00");
+    assert_eq!(book.cell(name, "A1").unwrap().display, "100.00");
     book.redo().unwrap();
     book.set(name, "C1", CellInput::Text("[>=100]0.00;0".into()))
         .unwrap();

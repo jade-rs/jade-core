@@ -7,6 +7,10 @@ use quick_xml::{name::ResolveResult, NsReader};
 use crate::error::Result;
 use crate::model::{CalculationMode, DateSystem, DefinedName, SheetVisibility};
 
+const COMPATIBILITY_EXTENSION: &str = "{D14903EA-33C4-47F7-8F05-3474C54BE107}";
+const COMPATIBILITY_NAMESPACE: &[u8] =
+    b"http://schemas.microsoft.com/office/spreadsheetml/2024/workbookCompatibilityVersion";
+
 /// A `<sheet>` entry, before its relationship is resolved to a part name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SheetEntry {
@@ -22,6 +26,7 @@ pub struct WorkbookPart {
     pub sheets: Vec<SheetEntry>,
     pub defined_names: Vec<DefinedName>,
     pub date_system: DateSystem,
+    pub compatibility_version: Option<u32>,
     /// The saved tab from the first workbook view, in workbook order.
     pub active_sheet_index: Option<usize>,
     /// Whether cached formula results must be recalculated when opened.
@@ -49,6 +54,8 @@ pub fn parse_workbook(xml: &str) -> Result<WorkbookPart> {
     let mut buf = Vec::new();
     let mut depth = 0usize;
     let mut root_namespace: Option<Vec<u8>> = None;
+    let mut in_workbook_extensions = false;
+    let mut in_compatibility_extension = false;
     loop {
         let event = reader.read_event_into(&mut buf)?;
         let event_depth = depth;
@@ -75,22 +82,60 @@ pub fn parse_workbook(xml: &str) -> Result<WorkbookPart> {
                 };
             }
         }
-        let owned_direct = event_depth == 1
-            && match &event {
-                Event::Start(element) | Event::Empty(element) => {
-                    root_namespace.as_ref().is_some_and(|root| {
-                        match reader.resolver().resolve_element(element.name()).0 {
-                            ResolveResult::Unbound => root.is_empty(),
-                            ResolveResult::Bound(namespace) => {
-                                namespace.as_ref() == root.as_slice()
-                            }
-                            _ => false,
-                        }
-                    })
-                }
-                _ => false,
-            };
+        let owned = match &event {
+            Event::Start(element) | Event::Empty(element) => {
+                root_namespace.as_ref().is_some_and(|root| {
+                    match reader.resolver().resolve_element(element.name()).0 {
+                        ResolveResult::Unbound => root.is_empty(),
+                        ResolveResult::Bound(namespace) => namespace.as_ref() == root.as_slice(),
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        };
+        let owned_direct = event_depth == 1 && owned;
         match event {
+            Event::Start(ref element)
+                if owned_direct && local_name(element.name().as_ref()) == b"extLst" =>
+            {
+                in_workbook_extensions = true;
+            }
+            Event::Start(ref element)
+                if event_depth == 2
+                    && in_workbook_extensions
+                    && owned
+                    && local_name(element.name().as_ref()) == b"ext" =>
+            {
+                if let Some(uri) = element.try_get_attribute("uri")? {
+                    in_compatibility_extension = uri
+                        .unescape_value()?
+                        .eq_ignore_ascii_case(COMPATIBILITY_EXTENSION);
+                }
+            }
+            Event::Start(ref element) | Event::Empty(ref element)
+                if event_depth == 3
+                    && in_compatibility_extension
+                    && local_name(element.name().as_ref()) == b"version"
+                    && matches!(
+                        reader.resolver().resolve_element(element.name()).0,
+                        ResolveResult::Bound(ns) if ns.as_ref() == COMPATIBILITY_NAMESPACE
+                    ) =>
+            {
+                if let Some(version) = element.try_get_attribute("setVersion")? {
+                    part.compatibility_version = version.unescape_value()?.trim().parse().ok();
+                }
+            }
+            Event::End(ref element)
+                if event_depth == 3 && local_name(element.name().as_ref()) == b"ext" =>
+            {
+                in_compatibility_extension = false;
+            }
+            Event::End(ref element)
+                if event_depth == 2 && local_name(element.name().as_ref()) == b"extLst" =>
+            {
+                in_workbook_extensions = false;
+            }
             Event::Start(ref element) | Event::Empty(ref element)
                 if owned_direct && local_name(element.name().as_ref()) == b"workbookProtection" =>
             {
@@ -271,6 +316,26 @@ fn decoded_reference(reference: &quick_xml::events::BytesRef<'_>) -> Option<Stri
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn compatibility_version_belongs_to_the_workbook_extension() {
+        for (uri, namespace, expected) in [
+            (COMPATIBILITY_EXTENSION, COMPATIBILITY_NAMESPACE, Some(2)),
+            ("{foreign}", COMPATIBILITY_NAMESPACE, None),
+            (COMPATIBILITY_EXTENSION, b"urn:foreign".as_slice(), None),
+        ] {
+            let namespace = std::str::from_utf8(namespace).unwrap();
+            let xml = format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <extLst><ext uri="{uri}"><wcv:version xmlns:wcv="{namespace}" setVersion="2"/></ext></extLst>
+                </workbook>"#
+            );
+            assert_eq!(
+                parse_workbook(&xml).unwrap().compatibility_version,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn defined_name_formulas_join_cdata_text_and_entities() {

@@ -67,6 +67,7 @@ fn simple_add() {
         t,
         Node::OpSumKind {
             kind: crate::expressions::token::OpSum::Add,
+            parenthesized: false,
             left: Box::new(Node::ImplicitIntersection {
                 automatic: false,
                 child: Box::new(child)

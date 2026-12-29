@@ -46,9 +46,11 @@ pub mod model;
 pub mod object_protection;
 pub mod phonetic;
 pub mod pivot;
+pub mod plain_grid;
 pub mod process_content;
 pub mod protected_ranges;
 pub mod rich_text;
+pub mod rich_value_error;
 pub mod scenarios;
 pub mod shared_strings;
 pub mod sheet;
@@ -80,6 +82,7 @@ pub use model::{
     TableColumn, TableStyleDefinition, TableStyleElement, VerticalAlignment, Workbook, EMU_PER_PX,
 };
 pub use sheet::{translate_formula, transpose_formula};
+pub use styles::read_changed_styles;
 pub use workbook_part::{SheetEntry, WorkbookPart};
 
 /// The relationship type of the package's main part, whose last segment is all
@@ -176,6 +179,8 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
         }
         None => Vec::new(),
     };
+    let rich_errors =
+        rich_value_error::rich_error_metadata(package, &workbook_part, &workbook_rels);
     let mut shared_runs = Vec::new();
     let shared_strings = match workbook_rels.target_by_type_suffix(SHARED_STRINGS) {
         Some(target) => {
@@ -247,6 +252,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
             &shared_strings,
             &relationships,
             Some(&array_flags),
+            &rich_errors,
         )?;
         if ordered {
             in_order.push(target.clone());
@@ -287,6 +293,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
                     &shared_strings,
                     &relationships,
                     Some(&array_flags),
+                    &rich_errors,
                 )?;
                 if ordered {
                     in_order.push(part.clone());
@@ -347,6 +354,7 @@ fn read_package_noting_order(package: &OpcPackage) -> Result<(Workbook, Vec<Stri
         structure_protected: part.structure_protected,
         defined_names: part.defined_names,
         date_system: part.date_system,
+        compatibility_version: part.compatibility_version,
         active_sheet_index: part.active_sheet_index,
         full_calculation_on_load: part.full_calculation_on_load,
         calculation_mode: part.calculation_mode,

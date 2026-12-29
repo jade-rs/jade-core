@@ -226,3 +226,76 @@ fn theme_colours_are_kept_as_theme_references() {
         );
     }
 }
+
+/// A format change alone is taken in place (these builds check it against
+/// reading the written package), names the cells a view lays out again, and
+/// undoes in place; no value moved, so no calculation is asked for.
+#[test]
+fn a_format_change_reports_its_cells_and_undoes_in_place() {
+    let mut workbook = open();
+    workbook.recalculate().expect("current values");
+    workbook.take_typed_changes();
+    let (bytes, model) = (workbook.bytes().to_vec(), workbook.workbook().clone());
+
+    // B4 holds a value; Z90 is neither a cell nor in a row the sheet has.
+    for reference in ["B4", "Z90"] {
+        workbook.set_format(SHEET, reference, &bold()).expect("set");
+        assert!(font_of(&workbook, reference).bold);
+        assert!(!workbook.workbook().full_calculation_on_load);
+        assert_eq!(
+            workbook.take_typed_changes(),
+            Some(vec![(0, CellRef::parse(reference).expect("reference"))])
+        );
+    }
+    for _ in 0..2 {
+        assert!(workbook.undo().expect("undo"));
+        assert!(workbook.take_typed_changes().is_some());
+    }
+    assert_eq!(workbook.bytes(), bytes);
+    assert_eq!(workbook.workbook(), &model);
+    assert!(workbook.redo().expect("redo"));
+    assert!(font_of(&workbook, "B4").bold);
+}
+
+/// A view lays out again only the rows a format change names, and gets what
+/// laying the whole sheet out gives.
+#[test]
+fn laying_out_the_formatted_rows_alone_gives_the_whole_layout() {
+    use jade_xlsx_layout::{layout_workbook_sheet, relayout_rows, LayoutOptions};
+    let options = LayoutOptions::default();
+    let mut workbook = open();
+    workbook.take_typed_changes();
+    let changes = [
+        bold(),
+        FormatChange {
+            fill_color: Some("FFE699".into()),
+            horizontal: Some(HorizontalAlignment::Center),
+            ..FormatChange::default()
+        },
+        FormatChange {
+            number_format: Some("0.000%".into()),
+            ..FormatChange::default()
+        },
+    ];
+    let mut kept = 0;
+    for change in &changes {
+        for range in ["B4", "B4:D6", "A9:H9"] {
+            let mut layout = layout_workbook_sheet(workbook.workbook(), 0, &options).unwrap();
+            workbook.set_format(SHEET, range, change).expect("set");
+            let rows = workbook
+                .take_typed_changes()
+                .expect("taken in place")
+                .into_iter()
+                .map(|(_, at)| at.row)
+                .collect();
+            if relayout_rows(&mut layout, workbook.workbook(), 0, &options, &rows) {
+                kept += 1;
+                assert!(
+                    layout == layout_workbook_sheet(workbook.workbook(), 0, &options).unwrap(),
+                    "{range} {change:?}"
+                );
+            }
+        }
+    }
+    assert!(kept > 0, "some change keeps the rest of the layout");
+}

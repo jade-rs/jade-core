@@ -28,8 +28,7 @@ fn timing(bytes: &[u8]) -> SlideTiming {
 }
 
 fn slide_xml(bytes: &[u8]) -> String {
-    let (_, _, xml) = crate::slide_xml(bytes, 0).unwrap();
-    xml
+    crate::read_slide_xml(bytes, 0).unwrap()
 }
 
 #[test]

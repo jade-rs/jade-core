@@ -41,65 +41,99 @@ fn font_probe_document() -> Vec<u8> {
     docx
 }
 
-#[test]
-fn package_font_wins_over_installed_face_and_keeps_missing_glyph_fallback() {
-    let embedded = ttf_parser::Face::parse(PROBE_FONT, 0).unwrap();
-    assert!(embedded.glyph_index('x').is_some());
-    assert!(embedded.glyph_index('Z').is_none());
-    let docx = font_probe_document();
-    let installed = FontFace {
-        family: FAMILY.to_owned(),
+/// Exports "xZ" with `faces` supplied by the host and returns the PDF's fonts
+/// and the advance of "x".
+fn draw(docx: &[u8], platform: WordLayoutPlatform, faces: &[FontFace]) -> (Vec<String>, f64) {
+    set_word_layout_platform(platform);
+    let mut document = NativeDocument::open_with_font_faces(docx, 816., 1056., faces).unwrap();
+    let pdf = lopdf::Document::load_mem(
+        &document
+            .export_pdf_with_options(PdfExportOptions {
+                rendering: PdfRenderingMode::Vector,
+                ..PdfExportOptions::default()
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let text = pdf.extract_text(&[1]).unwrap();
+    assert_eq!(text.split_whitespace().collect::<String>(), "xZ");
+    let names = pdf
+        .get_page_fonts(pdf.get_pages()[&1])
+        .unwrap()
+        .values()
+        .filter_map(|font| font.get(b"BaseFont").ok()?.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    let x = document.place_caret(0, 0).unwrap().x;
+    let z = document.place_caret(0, 1).unwrap().x;
+    (names, z - x)
+}
+
+fn host_face(family: &str) -> FontFace {
+    FontFace {
+        family: family.to_owned(),
         weight: 400,
         italic: false,
         path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fonts/Noto_Sans_JP/static/NotoSansJP-Regular.ttf"),
         index: 0,
-    };
-    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
-        set_word_layout_platform(platform);
-        let mut document = NativeDocument::open_with_font_faces(
-            &docx,
-            816.,
-            1056.,
-            std::slice::from_ref(&installed),
-        )
-        .unwrap();
-        let pdf = lopdf::Document::load_mem(
-            &document
-                .export_pdf_with_options(PdfExportOptions {
-                    rendering: PdfRenderingMode::Vector,
-                    ..PdfExportOptions::default()
-                })
-                .unwrap(),
-        )
-        .unwrap();
-        let text = pdf.extract_text(&[1]).unwrap();
-        assert_eq!(text.split_whitespace().collect::<String>(), "xZ");
-        let names: Vec<_> = pdf
-            .get_page_fonts(pdf.get_pages()[&1])
-            .unwrap()
-            .values()
-            .filter_map(|font| font.get(b"BaseFont").ok()?.as_name().ok())
-            .map(String::from_utf8_lossy)
-            .collect();
-        assert!(
-            names.iter().any(|name| name.contains("JadeMathTest")),
-            "{platform:?}: embedded font missing in {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name.contains("NotoSansJP")),
-            "{names:?}"
-        );
-        let glyph = embedded.glyph_index('x').unwrap();
-        let expected_px = f64::from(embedded.glyph_hor_advance(glyph).unwrap())
-            / f64::from(embedded.units_per_em())
-            * 16.;
-        let x = document.place_caret(0, 0).unwrap().x;
-        let z = document.place_caret(0, 1).unwrap().x;
-        assert!(
-            (z - x - expected_px).abs() < 0.1,
-            "{platform:?}: advance {} != {expected_px}",
-            z - x
-        );
     }
+}
+
+fn x_advance(font: &[u8]) -> f64 {
+    let face = ttf_parser::Face::parse(font, 0).unwrap();
+    let glyph = face.glyph_index('x').unwrap();
+    f64::from(face.glyph_hor_advance(glyph).unwrap()) / f64::from(face.units_per_em()) * 16.
+}
+
+fn assert_draws_the_embedded_font(names: &[String], advance: f64) {
+    assert!(
+        names.iter().any(|name| name.contains("JadeMathTest")),
+        "embedded font missing in {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.contains("NotoSansJP")),
+        "{names:?}"
+    );
+    let expected = x_advance(PROBE_FONT);
+    assert!((advance - expected).abs() < 0.1, "{advance} != {expected}");
+}
+
+#[test]
+fn package_font_wins_over_installed_face_on_windows_and_keeps_missing_glyph_fallback() {
+    let embedded = ttf_parser::Face::parse(PROBE_FONT, 0).unwrap();
+    assert!(embedded.glyph_index('x').is_some());
+    assert!(embedded.glyph_index('Z').is_none());
+    let (names, advance) = draw(
+        &font_probe_document(),
+        WordLayoutPlatform::Windows,
+        &[host_face(FAMILY)],
+    );
+    assert_draws_the_embedded_font(&names, advance);
+}
+
+#[test]
+fn installed_face_wins_over_the_package_font_on_mac() {
+    let installed = host_face(&FAMILY.to_uppercase());
+    let expected = x_advance(&std::fs::read(&installed.path).unwrap());
+    let (names, advance) = draw(
+        &font_probe_document(),
+        WordLayoutPlatform::Mac,
+        &[installed],
+    );
+    assert!(
+        !names.iter().any(|name| name.contains("JadeMathTest")),
+        "embedded font used in {names:?}"
+    );
+    assert!((advance - expected).abs() < 0.1, "{advance} != {expected}");
+}
+
+#[test]
+fn package_font_is_used_on_mac_when_its_family_is_not_installed() {
+    let (names, advance) = draw(
+        &font_probe_document(),
+        WordLayoutPlatform::Mac,
+        &[host_face("Noto Sans JP")],
+    );
+    assert_draws_the_embedded_font(&names, advance);
 }

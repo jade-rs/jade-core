@@ -682,6 +682,44 @@ fn a_decided_revision_in_a_hyperlink_lets_go_of_its_runs() {
 }
 
 #[test]
+fn accepting_a_picture_field_result_deletion_keeps_the_picture_removed() {
+    let picture = inline_picture(1, "rId10");
+    let field = format!(
+        r#"<w:fldSimple w:instr=" INCLUDEPICTURE &quot;inline.png&quot; ">{picture}</w:fldSimple>"#,
+    );
+    let tc = r#"<w:fldSimple w:instr=" TC &quot;Heading&quot; "><w:r><w:t/></w:r></w:fldSimple>"#;
+    for content in [
+        field.clone(),
+        format!(r#"<w:hyperlink w:anchor="Target">{field}</w:hyperlink>"#),
+        format!("<w:sdt><w:sdtPr/><w:sdtContent>{field}</w:sdtContent></w:sdt>"),
+    ] {
+        let input = format!("<w:p><w:r><w:t>Heading</w:t></w:r>{content}{tc}</w:p>");
+        let bytes = common::package(&input, &[("inline.png", common::png())]);
+        let mut session = common::Session::new(tracking(&bytes));
+        let [(target, was_deleted)] = objects(&session.document).try_into().unwrap();
+        assert!(!was_deleted, "{content}");
+        delete_object(&mut session, target);
+        let edited = export(&session.document);
+        assert!(objects(&common::load(&edited))[0].1, "{content}");
+
+        let accepted = export(&accepted(&edited));
+        let xml = document_xml(&accepted);
+        assert!(
+            !xml.contains("<w:drawing") && !xml.contains("<w:del "),
+            "{xml}"
+        );
+        assert!(objects(&common::load(&accepted)).is_empty(), "{xml}");
+        assert_eq!(xml.matches(" TC ").count(), 1, "{xml}");
+
+        let rejected = export(&rejected(&edited));
+        let xml = document_xml(&rejected);
+        assert_eq!(xml.matches("<w:drawing").count(), 1, "{xml}");
+        assert!(!objects(&common::load(&rejected))[0].1, "{xml}");
+        assert_eq!(xml.matches(" INCLUDEPICTURE ").count(), 1, "{xml}");
+    }
+}
+
+#[test]
 fn rejecting_a_multi_run_deletion_keeps_the_word_hyperlink() {
     let body = concat!(
         r#"<w:p><w:r><w:t>X</w:t></w:r><w:hyperlink w:anchor="Target"><w:del w:id="2" w:author="Me" w:date="2026-12-05T00:00:00Z">"#,

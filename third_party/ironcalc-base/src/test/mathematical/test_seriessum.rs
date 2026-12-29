@@ -59,13 +59,13 @@ fn test_seriessum_x1_n0_m1() {
 }
 
 #[test]
-fn test_seriessum_negative_base_fractional_exponent_num_error() {
-    // x=-2 with fractional exponent 0.5 → NaN → must return #NUM!, not NaN.
+fn test_seriessum_negative_base_fractional_exponent_is_skipped() {
+    // Excel skips the power of -2 with fractional exponent 0.5.
     let mut model = new_empty_model();
     model._set("A1", "1");
     model._set("B1", "=SERIESSUM(-2,0.5,1,A1)");
     model.evaluate();
-    assert_eq!(model._get_text("B1"), "#NUM!");
+    assert_eq!(model._get_text("B1"), "0");
 }
 
 #[test]

@@ -338,7 +338,14 @@ pub fn write_docx_preserving_archive(
             continue;
         }
         if let Some(data) = overrides.get(&key) {
-            writer.start_file(&key, options)?;
+            // The editor serializes the main story on each save. Level 4 keeps
+            // that compression fast while still shrinking its repetitive XML.
+            let part_options = if key == "word/document.xml" {
+                options.compression_level(Some(4))
+            } else {
+                options
+            };
+            writer.start_file(&key, part_options)?;
             write_part(&mut writer, &key, data)?;
             continue;
         }

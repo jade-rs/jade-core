@@ -35,6 +35,7 @@ fn level(seed: u32, mask: u16) -> NumberingLevel {
         indent: present(6).then_some(NumberingIndent {
             left: Some(f32::from_bits(seed)),
             hanging: Some(f32::from_bits(seed ^ 0x8000_0000)),
+            first_line: None,
         }),
         paragraph_style: text(7),
         paragraph_props: present(8).then(|| ParagraphProperties {

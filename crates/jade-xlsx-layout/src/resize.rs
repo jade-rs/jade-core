@@ -233,6 +233,35 @@ pub fn auto_fit_all_rows(
     )
 }
 
+/// [`auto_fit_all_rows`] of the given rows alone, measuring nothing else:
+/// their overrides and the sheet's default are what fitting every row gives.
+/// `None` when a cell's look can depend on other rows, so that only the whole
+/// sheet answers.
+pub fn auto_fit_listed_rows(
+    sheet: &Sheet,
+    styles: &StyleTable,
+    rows: &std::collections::BTreeSet<u32>,
+    options: &LayoutOptions,
+) -> Option<RowHeightFit> {
+    if !sheet.conditional_formats.is_empty() {
+        return None;
+    }
+    Some(auto_fit_all_rows(
+        &listed_rows(sheet, rows),
+        styles,
+        options,
+    ))
+}
+
+/// `sheet` holding only `rows`, with everything that decides their heights
+/// but its conditional formats.
+pub fn listed_rows(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
+    Sheet {
+        tables: sheet.tables.clone(),
+        ..super::rows_only(sheet, rows)
+    }
+}
+
 pub fn auto_fit_rows(
     sheet: &Sheet,
     styles: &StyleTable,

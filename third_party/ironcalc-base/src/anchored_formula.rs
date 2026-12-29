@@ -7,6 +7,7 @@ use crate::{
         parser::{ArrayNode, Node},
         types::{CellReferenceIndex, CellReferenceRC},
     },
+    functions::Function,
     implicit_intersection::implicit_intersection,
     model::Model,
 };
@@ -15,6 +16,128 @@ use crate::{
 /// rule's formula is: evaluated at another cell, its relative references
 /// move along by the same offset.
 pub struct AnchoredFormula(Node);
+
+/// What an [`AnchoredFormula`] reads, wherever it is evaluated.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AnchoredReads {
+    /// (sheet, column, last column) of each reference: 1-based, or offsets
+    /// from the evaluated cell's column where `relative`.
+    pub columns: Vec<AnchoredColumns>,
+}
+
+/// Some columns an [`AnchoredFormula`] reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchoredColumns {
+    pub sheet: u32,
+    pub first: i32,
+    pub first_relative: bool,
+    pub last: i32,
+    pub last_relative: bool,
+}
+
+impl AnchoredFormula {
+    /// The columns the formula reads, when its references say so outright:
+    /// `None` when it reaches cells some other way (names, tables, `OFFSET`),
+    /// or by a function not known to read just its arguments.
+    pub fn reads(&self) -> Option<AnchoredReads> {
+        let mut reads = AnchoredReads::default();
+        gather_reads(&self.0, &mut reads.columns).then_some(reads)
+    }
+}
+
+fn gather_reads(node: &Node, columns: &mut Vec<AnchoredColumns>) -> bool {
+    match node {
+        Node::BooleanKind(_) | Node::NumberKind(_) | Node::StringKind(_) | Node::EmptyArgKind => {
+            true
+        }
+        Node::ReferenceKind {
+            sheet_index,
+            absolute_column,
+            column,
+            ..
+        } => {
+            columns.push(AnchoredColumns {
+                sheet: *sheet_index,
+                first: *column,
+                first_relative: !absolute_column,
+                last: *column,
+                last_relative: !absolute_column,
+            });
+            true
+        }
+        Node::RangeKind {
+            sheet_index,
+            absolute_column1,
+            column1,
+            absolute_column2,
+            column2,
+            ..
+        } => {
+            columns.push(AnchoredColumns {
+                sheet: *sheet_index,
+                first: *column1,
+                first_relative: !absolute_column1,
+                last: *column2,
+                last_relative: !absolute_column2,
+            });
+            true
+        }
+        Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            gather_reads(left, columns) && gather_reads(right, columns)
+        }
+        Node::UnaryKind { right, .. } => gather_reads(right, columns),
+        Node::FunctionKind { kind, args } => {
+            matches!(
+                kind,
+                Function::And
+                    | Function::Or
+                    | Function::Not
+                    | Function::If
+                    | Function::Iferror
+                    | Function::Isblank
+                    | Function::Isnumber
+                    | Function::Istext
+                    | Function::Iserror
+                    | Function::Len
+                    | Function::Left
+                    | Function::Right
+                    | Function::Mid
+                    | Function::Find
+                    | Function::Search
+                    | Function::Exact
+                    | Function::Trim
+                    | Function::Upper
+                    | Function::Lower
+                    | Function::Abs
+                    | Function::Int
+                    | Function::Mod
+                    | Function::Round
+                    | Function::Rounddown
+                    | Function::Floor
+                    | Function::Today
+                    | Function::Year
+                    | Function::Month
+                    | Function::Day
+                    | Function::Weekday
+                    | Function::Edate
+                    | Function::Row
+                    | Function::Sum
+                    | Function::Average
+                    | Function::Min
+                    | Function::Max
+                    | Function::Count
+                    | Function::Counta
+                    | Function::Countif
+                    | Function::Countifs
+            ) && args.iter().all(|arg| gather_reads(arg, columns))
+        }
+        _ => false,
+    }
+}
 
 /// Public, typed result of a formula evaluated without adding a workbook cell.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +162,7 @@ fn public_value(result: CalcResult) -> AnchoredValue {
         CalcResult::EmptyCell | CalcResult::EmptyArg => AnchoredValue::Empty,
         CalcResult::Error { error, .. } => AnchoredValue::Error(error.to_string()),
         CalcResult::Range { left, right } => AnchoredValue::Range { left, right },
+        CalcResult::ReferenceUnion(_) => AnchoredValue::Error("#VALUE!".into()),
         CalcResult::Lambda(_) => AnchoredValue::Error("#CALC!".into()),
         CalcResult::Array(rows) => AnchoredValue::Array(
             rows.into_iter()

@@ -106,3 +106,55 @@ fn batched_reads_match_single_cell_reads_under_visual_and_ranked_rules() {
         assert_eq!(found, expected);
     }
 }
+
+#[test]
+fn conditional_reads_match_windows_excel() {
+    const DATA: &str = "Data";
+    let book = HeadlessWorkbook::open(include_bytes!(
+        "../../../public/fixtures/windows-excel-conditional-display.xlsx"
+    ))
+    .unwrap();
+    let expected = book.range("Excel", "A1:E8").unwrap();
+    let actual = book.range(DATA, "A1:E8").unwrap();
+    let sheet = book.sheet_text(DATA).unwrap();
+    assert_eq!(sheet.reference.as_deref(), Some("A1:E8"));
+    let mut mismatches = Vec::new();
+    for (row, (expected, actual)) in expected.rows.iter().zip(&actual.rows).enumerate() {
+        for (column, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+            let single = book.cell(DATA, &actual.reference).unwrap();
+            if single.display != expected.display
+                || actual.display != expected.display
+                || sheet.rows[row][column] != expected.display
+            {
+                mismatches.push(format!(
+                    "{}: Excel {:?}, cell {:?}, range {:?}, sheet_text {:?}",
+                    actual.reference,
+                    expected.display,
+                    single.display,
+                    actual.display,
+                    sheet.rows[row][column],
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    for (query, expected) in [
+        ("high", "B4 A5 C5 D5 E5 A6 D6 A7 D7 A8 B8 D8"),
+        ("low", "D1 D2 D3 D4"),
+        ("threshold", "C6 E6 C7 E7 C8 E8"),
+        ("#N/A", "B6"),
+    ] {
+        let hits: Vec<_> = book
+            .find(query, false)
+            .into_iter()
+            .filter(|hit| hit.sheet == DATA)
+            .map(|hit| hit.reference)
+            .collect();
+        assert_eq!(
+            hits,
+            expected.split_whitespace().collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+}

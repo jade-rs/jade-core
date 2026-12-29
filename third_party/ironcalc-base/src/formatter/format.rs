@@ -1,6 +1,6 @@
 use chrono::Datelike;
 
-use crate::{locale::Locale, number_format::format_decimal_abs};
+use crate::{constants::EXCEL_PRECISION, locale::Locale, number_format::format_decimal_abs};
 
 use super::{
     dates::{date_to_serial_number, from_excel_date},
@@ -38,6 +38,20 @@ pub(super) fn select_conditional_section(
         }
     }
     fallback
+}
+
+pub(super) fn conditional_number_value(value: f64, condition: Option<&(Compare, f64)>) -> f64 {
+    let matches_negative_only = match condition {
+        Some((Compare::LessThan, limit)) => *limit <= 0.0 && value < *limit,
+        Some((Compare::LessOrEqualThan, limit)) => *limit < 0.0 && value <= *limit,
+        Some((Compare::Equal, limit)) => *limit < 0.0 && value == *limit,
+        _ => false,
+    };
+    if matches_negative_only {
+        value.abs()
+    } else {
+        value
+    }
 }
 
 fn scientific_parts(value: f64, precision: usize, integer_digits: i32) -> Option<(f64, i32)> {
@@ -106,9 +120,7 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
     let part;
     let conditional = parts.iter().take(2).any(|part| part.condition().is_some());
     if conditional && (2..=4).contains(&parts.len()) {
-        // Explicit conditions replace the positive/negative/zero routing.
-        // Keep the signed value: the second section is no longer an implicit
-        // negative-number section whose magnitude should be formatted.
+        // Select using the signed input before formatting the chosen section.
         let conditions = parts.iter().map(ParsePart::condition).collect::<Vec<_>>();
         let Some(selected) = select_conditional_section(&conditions, value) else {
             return Formatted {
@@ -548,9 +560,10 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             }
         }
         ParsePart::Number(p) => {
+            value = conditional_number_value(value, p.condition.as_ref());
             let mut text = "".to_string();
-            if let Some(c) = p.currency {
-                text = format!("{c}");
+            if p.currency_literal_only && value < 0.0 {
+                text.push('-');
             }
             let tokens = &p.tokens;
             value = value * 100.0_f64.powi(p.percent) / (1000.0_f64.powi(p.comma));
@@ -882,6 +895,9 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
     };
 
     let parts: Vec<&str> = value.split(separator).collect();
+    if parts.iter().any(|part| part.starts_with(['+', '-'])) {
+        return Err("Not a valid date".to_string());
+    }
     let mut is_iso_date = false;
     let mut day_first = true;
     let (day_str, month_str, year_str) = if parts.len() == 3 {
@@ -949,10 +965,11 @@ pub(crate) fn parse_formatted_number(
     let symbols = &locale.numbers.symbols;
     let decimal_separator = symbols.decimal.chars().next().unwrap_or('.');
     let group_separator = symbols.group.chars().next().unwrap_or(',');
+    let parse_number = |text| parse_number(text, decimal_separator, group_separator, None, 0);
 
     // Check if it is a percentage
     if let Some(p) = value.strip_suffix('%') {
-        let (f, options) = parse_number(p.trim(), decimal_separator, group_separator)?;
+        let (f, options) = parse_number(p.trim())?;
         if options.is_scientific {
             return Ok((f / 100.0, Some(scientific_format.to_string())));
         }
@@ -968,7 +985,7 @@ pub(crate) fn parse_formatted_number(
     // check if it is a currency in currencies
     for currency in currencies {
         if let Some(p) = value.strip_prefix(&format!("-{currency}")) {
-            let (f, options) = parse_number(p.trim(), decimal_separator, group_separator)?;
+            let (f, options) = parse_number(p.trim())?;
             if options.is_scientific {
                 return Ok((f, Some(scientific_format.to_string())));
             }
@@ -977,7 +994,7 @@ pub(crate) fn parse_formatted_number(
             }
             return Ok((-f, Some(format!("{currency}#,##0"))));
         } else if let Some(p) = value.strip_prefix(currency) {
-            let (f, options) = parse_number(p.trim(), decimal_separator, group_separator)?;
+            let (f, options) = parse_number(p.trim())?;
             if options.is_scientific {
                 return Ok((f, Some(scientific_format.to_string())));
             }
@@ -986,7 +1003,7 @@ pub(crate) fn parse_formatted_number(
             }
             return Ok((f, Some(format!("{currency}#,##0"))));
         } else if let Some(p) = value.strip_suffix(currency) {
-            let (f, options) = parse_number(p.trim(), decimal_separator, group_separator)?;
+            let (f, options) = parse_number(p.trim())?;
             if options.is_scientific {
                 return Ok((f, Some(scientific_format.to_string())));
             }
@@ -1005,7 +1022,7 @@ pub(crate) fn parse_formatted_number(
     }
 
     // Lastly we check if it is a number
-    let (f, options) = parse_number(value, decimal_separator, group_separator)?;
+    let (f, options) = parse_number(value)?;
     if options.is_scientific {
         return Ok((f, Some(scientific_format.to_string())));
     }
@@ -1020,10 +1037,232 @@ pub(crate) fn parse_formatted_number(
     Ok((f, None))
 }
 
+fn strip_sign(text: &str) -> (Option<bool>, &str) {
+    match text.as_bytes().first() {
+        Some(b'+') => (Some(false), text[1..].trim_start_matches(' ')),
+        Some(b'-') => (Some(true), text[1..].trim_start_matches(' ')),
+        _ => (None, text),
+    }
+}
+
+fn strip_accounting(text: &str) -> (bool, &str) {
+    match text
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        Some(inner) => (true, inner.trim_matches(' ')),
+        None => (false, text),
+    }
+}
+
+pub(crate) fn parse_prefixed_percent_number_text(original: &str, locale: &Locale) -> Option<f64> {
+    let (outer_accounting, text) = strip_accounting(original.trim_matches(' '));
+    let (leading_sign, text) = strip_sign(text);
+    let text = text.strip_prefix(['%', '％'])?.trim_start_matches(' ');
+    let (inner_accounting, text) = strip_accounting(text);
+    let (inner_sign, text) = strip_sign(text);
+    let signs = [
+        outer_accounting,
+        inner_accounting,
+        leading_sign.is_some(),
+        inner_sign.is_some(),
+    ];
+    if signs.into_iter().filter(|signed| *signed).count() > 1 || text.starts_with(['+', '-']) {
+        return None;
+    }
+
+    let digits: String = text
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            _ => c,
+        })
+        .collect();
+    let group = locale.numbers.symbols.group.chars().next().unwrap_or(',');
+    let decimal = locale.numbers.symbols.decimal.chars().next().unwrap_or('.');
+    let number = parse_number(&digits, decimal, group, Some(EXCEL_PRECISION), -2)
+        .ok()
+        .map(|(number, _)| number)
+        .or_else(|| parse_percent_fraction(original, &digits))?;
+    if !number.is_finite() {
+        return None;
+    }
+    if number.is_subnormal() {
+        return Some(0.0);
+    }
+    let negative =
+        outer_accounting || inner_accounting || leading_sign.or(inner_sign) == Some(true);
+    Some(if negative { -number } else { number })
+}
+
+/// Parse the number text accepted by BASE, DECIMAL, and the bit functions.
+/// Cell input uses the general formatting parser above.
+pub(crate) fn parse_conversion_number_text(original: &str, locale: &Locale) -> Option<f64> {
+    if let Some(number) = parse_prefixed_percent_number_text(original, locale) {
+        return Some(number);
+    }
+
+    let group_separator = locale.numbers.symbols.group.chars().next().unwrap_or(',');
+    let decimal_separator = locale.numbers.symbols.decimal.chars().next().unwrap_or('.');
+    let bytes = original.as_bytes();
+    if original.char_indices().any(|(index, character)| {
+        character != ' '
+            && character.is_whitespace()
+            && !(character == group_separator
+                && index > 0
+                && bytes[index - 1].is_ascii_digit()
+                && bytes
+                    .get(index + character.len_utf8())
+                    .is_some_and(u8::is_ascii_digit))
+    }) {
+        return None;
+    }
+
+    let original = original.trim_matches(' ');
+    let (text, suffix_percent) = original
+        .strip_suffix('%')
+        .map_or((original, false), |text| (text.trim_end_matches(' '), true));
+    let (outer_accounting, text) = strip_accounting(text);
+    let (leading_sign, text) = strip_sign(text);
+    if outer_accounting && leading_sign.is_some() {
+        return None;
+    }
+    let locale_currency = locale.currency.symbol.as_str();
+    let currency = ["$", "＄", "€", "¥", "￥", locale_currency]
+        .into_iter()
+        .filter(|prefix| !prefix.is_empty())
+        .find_map(|prefix| text.strip_prefix(prefix));
+    let (inner_accounting, inner_sign, text, has_currency) = if let Some(text) = currency {
+        let (inner_accounting, text) = strip_accounting(text.trim_start_matches(' '));
+        let (inner_sign, text) = strip_sign(text);
+        let already_signed = outer_accounting || leading_sign.is_some();
+        if (already_signed && (inner_accounting || inner_sign.is_some()))
+            || (inner_accounting && inner_sign.is_some())
+        {
+            return None;
+        }
+        (inner_accounting, inner_sign, text, true)
+    } else {
+        let localized_suffix =
+            (!matches!(locale_currency, "" | "$" | "＄" | "¥" | "￥")).then_some(locale_currency);
+        let suffix = text
+            .strip_suffix('€')
+            .or_else(|| localized_suffix.and_then(|currency| text.strip_suffix(currency)));
+        (
+            false,
+            None,
+            suffix.unwrap_or(text).trim_end_matches(' '),
+            suffix.is_some(),
+        )
+    };
+    if text.starts_with(['+', '-']) {
+        return None;
+    }
+    let (text, percent) = match text.strip_suffix('%') {
+        Some(_) if suffix_percent => return None,
+        Some(text) => (text.trim_end_matches(' '), true),
+        None => (text, suffix_percent),
+    };
+    if percent && has_currency {
+        return None;
+    }
+
+    let number = parse_number(
+        text,
+        decimal_separator,
+        group_separator,
+        Some(EXCEL_PRECISION),
+        if percent { -2 } else { 0 },
+    )
+    .ok()
+    .map(|(number, _)| number)
+    .or_else(|| {
+        if percent {
+            parse_percent_fraction(original, text)
+        } else {
+            None
+        }
+    })?;
+    if number.is_subnormal() {
+        return Some(0.0);
+    }
+    let negative =
+        outer_accounting || inner_accounting || leading_sign.or(inner_sign) == Some(true);
+    Some(if negative { -number } else { number })
+}
+
+const MAX_FRACTION_TEXT_LENGTH: usize = 255;
+
+fn parse_percent_fraction(original: &str, fraction: &str) -> Option<f64> {
+    if original.len() > MAX_FRACTION_TEXT_LENGTH {
+        return None;
+    }
+    parse_fraction(fraction, true)
+}
+
+pub(crate) fn parse_mixed_fraction_text(text: &str) -> Option<f64> {
+    parse_fraction(text, false)
+}
+
+fn parse_fraction(text: &str, percent: bool) -> Option<f64> {
+    if text.len() > MAX_FRACTION_TEXT_LENGTH {
+        return None;
+    }
+    let (whole, fraction) = text.trim_matches(' ').split_once(' ')?;
+    let (numerator, denominator) = fraction.split_once('/')?;
+    let component = |part: &str| {
+        if part.len() > 5 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i16>().ok().map(f64::from)
+    };
+    let denominator = component(denominator)?;
+    if denominator == 0.0 {
+        return None;
+    }
+    let negative = whole.starts_with('-');
+    let whole = whole.strip_prefix(['+', '-']).unwrap_or(whole);
+    if !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (whole, _) = parse_number(
+        whole,
+        '.',
+        ',',
+        Some(EXCEL_PRECISION),
+        if percent { -2 } else { 0 },
+    )
+    .ok()?;
+    let fraction = component(numerator)? / denominator;
+    // Excel scales both parts before adding them, which can affect rounding.
+    let value = whole + if percent { fraction / 100.0 } else { fraction };
+    Some(if negative { -value } else { value })
+}
+
 struct NumberOptions {
     has_commas: bool,
     is_scientific: bool,
     decimal_digits: usize,
+}
+
+pub(crate) fn number_text_exponent_in_range(coefficient: &str, exponent: &str) -> bool {
+    exponent
+        .parse::<i32>()
+        .is_ok_and(|exponent| decimal_exponent_in_range(coefficient, exponent))
+}
+
+fn decimal_exponent_in_range(coefficient: &str, exponent: i32) -> bool {
+    let coefficient = coefficient.trim_start_matches(['+', '-']);
+    let point = coefficient.find('.').unwrap_or(coefficient.len()) as i32;
+    let leading_zeros = coefficient
+        .bytes()
+        .filter(|&digit| digit != b'.')
+        .take_while(|&digit| digit == b'0')
+        .count() as i32;
+    // Excel validates the decimal exponent after shifting the point
+    // past the first significant digit, even for a zero coefficient.
+    let adjustment = point - leading_zeros - 1;
+    (-309..=307).contains(&exponent.saturating_add(adjustment))
 }
 
 // tries to parse 'value' as a number.
@@ -1032,6 +1271,8 @@ fn parse_number(
     value: &str,
     decimal_separator: char,
     group_separator: char,
+    text_precision: Option<usize>,
+    exponent_adjustment: i32,
 ) -> Result<(f64, NumberOptions), String> {
     let mut position = 0;
     let characters: Vec<char> = value.chars().collect();
@@ -1060,17 +1301,43 @@ fn parse_number(
         return Err("Cannot parse number".to_string());
     }
 
+    // Count significant decimal digits before converting to binary64. A
+    // rounded float no longer identifies which digits were present in the text.
+    let mut significant_digits = 0;
+    let mut append_digit = |digits: &mut String, digit| {
+        if digit != '0' || significant_digits > 0 {
+            significant_digits += 1;
+        }
+        digits.push(
+            if text_precision.is_some_and(|limit| significant_digits > limit) {
+                '0'
+            } else {
+                digit
+            },
+        );
+    };
     // numbers before the decimal point
     while position < len {
         let x = characters[position];
         if x.is_ascii_digit() {
-            chars.push(x);
+            append_digit(&mut chars, x);
         } else if x == group_separator {
             group_separator_index.push(chars.len());
         } else {
             break;
         }
         position += 1;
+    }
+    if text_precision.is_some()
+        && (group_separator_index
+            .first()
+            .is_some_and(|&first| chars.as_bytes()[..first].iter().all(|&digit| digit == b'0'))
+            || group_separator_index.last() == Some(&chars.len())
+            || group_separator_index
+                .windows(2)
+                .any(|group| group[0] == group[1]))
+    {
+        return Err("Invalid grouping".to_string());
     }
     // Check the group separator is in multiples of three
     for index in &group_separator_index {
@@ -1087,7 +1354,7 @@ fn parse_number(
         while position < len {
             let x = characters[position];
             if x.is_ascii_digit() {
-                chars.push(x);
+                append_digit(&mut chars, x);
             } else {
                 break;
             }
@@ -1118,15 +1385,30 @@ fn parse_number(
     if position != len {
         return Err("Could not parse number".to_string());
     };
-    match chars.parse::<f64>() {
-        Err(_) => Err("Failed to parse to double".to_string()),
-        Ok(v) => Ok((
-            sign * v,
-            NumberOptions {
-                has_commas: !group_separator_index.is_empty(),
-                is_scientific,
-                decimal_digits,
-            },
-        )),
+    if text_precision.is_some() {
+        let (coefficient, exponent) = chars.split_once('e').unwrap_or((&chars, "0"));
+        // Formula text applies the percent shift before validating the range
+        // or converting to binary64, including values such as 1E309%.
+        let exponent = exponent
+            .parse::<i32>()
+            .map_err(|_| "Number is out of range".to_string())?
+            .saturating_add(exponent_adjustment);
+        if !decimal_exponent_in_range(coefficient, exponent) {
+            return Err("Number is out of range".to_string());
+        }
+        if exponent_adjustment != 0 {
+            chars = format!("{coefficient}e{exponent}");
+        }
     }
+    let number = chars
+        .parse::<f64>()
+        .map_err(|_| "Failed to parse to double".to_string())?;
+    Ok((
+        sign * number,
+        NumberOptions {
+            has_commas: !group_separator_index.is_empty(),
+            is_scientific,
+            decimal_digits,
+        },
+    ))
 }

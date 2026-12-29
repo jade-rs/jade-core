@@ -6,13 +6,14 @@
 //! formula itself — a shared master's `ref`, a follower's `si` — and any
 //! other child the cell carries survive byte for byte.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::patch::{
-    apply, cell_attribute as attribute, escape as xml_escape, number_text, qualified_name, Splice,
+    apply, cell_attribute as attribute, escape as xml_escape, number_text, preserve_text_space,
+    qualified_name, Splice,
 };
 use crate::{Result, WriteError};
 use jade_xlsx_reader::CellRef;
@@ -65,6 +66,14 @@ fn value_text(value: &CachedValue) -> String {
 /// not write) is ignored: there is no cached result there to refresh, and
 /// replacing a stored value is [`crate::patch_sheet`]'s job.
 pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
+    refresh_sheet_with_metadata(xml, edits, &BTreeMap::new())
+}
+
+pub(crate) fn refresh_sheet_with_metadata(
+    xml: &str,
+    edits: &[CachedValueEdit],
+    rich_errors: &BTreeMap<u32, &'static str>,
+) -> Result<String> {
     for edit in edits {
         if matches!(edit.value, CachedValue::Number(number) if !number.is_finite()) {
             return Err(WriteError::NonFiniteNumber {
@@ -102,11 +111,20 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
             continue;
         };
         let wanted = type_attribute(value);
-        if attribute(element, b"t")?.as_deref() != wanted {
+        let value_metadata = attribute(element, b"vm")?;
+        let existing_error = value_metadata
+            .as_deref()
+            .and_then(|index| index.parse().ok())
+            .and_then(|index| rich_errors.get(&index).copied());
+        let preserve_vm = matches!((existing_error, value), (Some(existing), CachedValue::Error(error)) if existing == error);
+        let new_rich_error = matches!(value, CachedValue::Error(error) if matches!(error.as_str(), "#SPILL!" | "#CALC!"));
+        let clear_vm = !preserve_vm
+            && (existing_error.is_some() || (value_metadata.is_some() && new_rich_error));
+        if attribute(element, b"t")?.as_deref() != wanted || clear_vm {
             let mut head = format!("<{}", qualified_name(element.name().as_ref()));
             for a in element.attributes() {
                 let a = a?;
-                if a.key.as_ref() != b"t" {
+                if a.key.as_ref() != b"t" && !(clear_vm && a.key.as_ref() == b"vm") {
                     head.push(' ');
                     head.push_str(&String::from_utf8_lossy(a.key.as_ref()));
                     head.push_str("=\"");
@@ -124,14 +142,33 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                 text: head,
             });
         }
-        let encoded = value_text(value);
+        let encoded = if preserve_vm {
+            "#VALUE!".to_owned()
+        } else {
+            value_text(value)
+        };
+        let preserve_space = matches!(value, CachedValue::Text(text) if preserve_text_space(text));
+        let space = if preserve_space {
+            " xml:space=\"preserve\""
+        } else {
+            ""
+        };
         let insertion = cell.missing_cache_insertion();
         for span in cell.values {
             let mut value_reader = Reader::from_str(&xml[span.clone()]);
             if let Event::Start(value_element) | Event::Empty(value_element) =
                 value_reader.read_event()?
             {
-                let head = crate::patch::element_head(&value_element)?;
+                let head = if preserve_space {
+                    crate::patch::element_head_with_attribute(
+                        &value_element,
+                        b"xml:space",
+                        "preserve",
+                        false,
+                    )?
+                } else {
+                    crate::patch::element_head(&value_element)?
+                };
                 let name = qualified_name(value_element.name().as_ref());
                 splices.push(Splice {
                     start: span.start,
@@ -148,7 +185,7 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                         formula_reader.read_event()?
                     {
                         let prefix = crate::patch::namespace_prefix(formula.name().as_ref());
-                        let value = format!("<{prefix}v>{encoded}</{prefix}v>");
+                        let value = format!("<{prefix}v{space}>{encoded}</{prefix}v>");
                         let value = crate::patch::preserve_namespaces(value, &formula)?;
                         splices.push(Splice {
                             start: span.end,
@@ -158,8 +195,10 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                     }
                 }
                 jade_xlsx_reader::cell_content::CacheInsertion::InBranch(at) => {
-                    let value =
-                        format!("<v xmlns=\"{}\">{encoded}</v>", xml_escape(&cell.namespace));
+                    let value = format!(
+                        "<v xmlns=\"{}\"{space}>{encoded}</v>",
+                        xml_escape(&cell.namespace)
+                    );
                     splices.push(Splice {
                         start: at,
                         end: at,
@@ -171,8 +210,10 @@ pub fn refresh_sheet(xml: &str, edits: &[CachedValueEdit]) -> Result<String> {
                     if let Event::Empty(branch) = branch_reader.read_event()? {
                         let head = crate::patch::element_head(&branch)?;
                         let close = qualified_name(branch.name().as_ref());
-                        let value =
-                            format!("<v xmlns=\"{}\">{encoded}</v>", xml_escape(&cell.namespace));
+                        let value = format!(
+                            "<v xmlns=\"{}\"{space}>{encoded}</v>",
+                            xml_escape(&cell.namespace)
+                        );
                         splices.push(Splice {
                             start: span.start,
                             end: span.end,

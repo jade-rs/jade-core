@@ -830,6 +830,14 @@ impl HeadlessWorkbook {
         sheet_name: &str,
         change: &AutoFilterChange,
     ) -> Result<AutoFilterSummary> {
+        self.packing_quickly(|book| book.change_auto_filter_packed(sheet_name, change))
+    }
+
+    fn change_auto_filter_packed(
+        &mut self,
+        sheet_name: &str,
+        change: &AutoFilterChange,
+    ) -> Result<AutoFilterSummary> {
         let index = self.sheet_index(sheet_name)?;
         let canonical_name = self.workbook.sheets[index].name.clone();
         let sheet_name = canonical_name.as_str();
@@ -1078,6 +1086,11 @@ impl HeadlessWorkbook {
         {
             return Err(error("table filters require a header row"));
         }
+        let existing_filter_mode = |state: &FilterRowState| {
+            sheet.filter_mode.unwrap_or_else(|| {
+                !state.filtered.is_empty() || !self.workbook.filtered_row_ranges(sheet).0.is_empty()
+            })
+        };
         // Empty dropdowns do not reapply saved predicates from other owners.
         if enable {
             let state = self
@@ -1095,7 +1108,7 @@ impl HeadlessWorkbook {
                     column: None,
                     criterion: None,
                     hidden: &BTreeMap::new(),
-                    filter_mode: sheet.filter_mode.unwrap_or(!state.filtered.is_empty()),
+                    filter_mode: existing_filter_mode(&state),
                 },
             )?;
             self.commit_filter_bytes(written, sheet_name, state)?;
@@ -1116,7 +1129,7 @@ impl HeadlessWorkbook {
                 sheet_name,
                 selected.table.map(|table| table.name.as_str()),
                 &BTreeMap::new(),
-                sheet.filter_mode.unwrap_or(!state.filtered.is_empty()),
+                existing_filter_mode(&state),
             )?;
             self.commit_filter_bytes(written, sheet_name, state)?;
             return Ok(AutoFilterSummary {
@@ -1390,11 +1403,11 @@ impl HeadlessWorkbook {
                 hidden.insert(index, desired);
             }
         }
-        let active = row_state.filtered.iter().any(|row| {
-            filters
+        // A criterion remains active even when every record passes it.
+        let active = (!disable || sheet.filter_mode != Some(false))
+            && filters
                 .iter()
-                .any(|(_, first, end, filter)| filter.has_criteria() && row >= first && row <= end)
-        });
+                .any(|(_, _, _, filter)| filter.has_criteria());
         let summary = AutoFilterSummary {
             changed_rows: hidden.len() as u32,
             active_columns: selected
@@ -1465,22 +1478,15 @@ impl HeadlessWorkbook {
     }
     pub(super) fn commit_filter_bytes(
         &mut self,
-        mut written: Vec<u8>,
+        written: Vec<u8>,
         sheet: &str,
         state: FilterRowState,
     ) -> Result<()> {
-        written = jade_xlsx_writer::mark_for_recalculation(&written)?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
-        written = jade_xlsx_writer::filter_state::write_filter_row_state(
-            &written,
-            &workbook,
-            sheet,
-            &state.manual,
-            &state.filtered,
-        )?;
-        let workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        let written = jade_xlsx_writer::mark_for_recalculation(&written)?;
+        let (written, workbook) =
+            crate::sort::with_filter_row_state(written, sheet, &state.manual, &state.filtered)?;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
-        self.workbook = workbook;
         self.remember(before);
         self.filter_row_state.insert(sheet.into(), state);
         self.recalculate_after_edit();

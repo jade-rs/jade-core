@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::vec::Vec;
 
 use crate::expressions::parser::static_analysis::{
-    add_implicit_intersection, run_static_analysis_on_node,
+    add_implicit_intersection, needs_excel_array_persistence, run_static_analysis_on_node,
 };
 use crate::{
+    arithmetic::bcast_idx,
     calc_result::{CalcResult, Range},
     cell::CellValue,
     constants::{self, LAST_COLUMN, LAST_ROW},
@@ -179,6 +180,7 @@ fn formula_value_to_spill_value(v: &FormulaValue) -> SpillValue {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum CellOrRange {
     // (sheet, row, column)
     Cell((u32, i32, i32)),
@@ -219,6 +221,7 @@ pub struct Model<'a> {
     // Anchors that produced actual arrays in this evaluation, including 1x1
     // arrays whose first element is an error. Failed spills are not included.
     pub(crate) evaluated_arrays: HashSet<(u32, i32, i32)>,
+    pub(crate) formula_query_array_caller: Option<CellReferenceIndex>,
     pub(crate) read_trace: Option<crate::dependencies::ReadTrace>,
     /// A Rust internal representation of an Excel workbook
     pub workbook: Workbook,
@@ -281,6 +284,11 @@ pub struct CellIndex {
 }
 
 impl<'a> Model<'a> {
+    /// Sets which Excel workbook compatibility version governs text positions.
+    pub fn set_text_compatibility_version(&mut self, version: u32) {
+        self.calculation.utf16_text_indices = version < 2;
+    }
+
     /// Sets original display formula text for information functions, including
     /// parsed formulas and values a host holds as literals. Clear on replacement.
     pub fn set_source_formula(
@@ -415,6 +423,24 @@ impl<'a> Model<'a> {
         self.trace_range_result(cell, &result);
         result
     }
+
+    pub(crate) fn evaluate_operand_with_reference_origin(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> (CalcResult, bool) {
+        if let Node::ImplicitIntersection {
+            automatic: true,
+            child,
+        } = node
+        {
+            return self.evaluate_intersection_with_reference_origin(child, cell, true);
+        }
+        let value = self.evaluate_node_with_reference(node, cell);
+        let is_reference = matches!(value, CalcResult::Range { .. });
+        (value, is_reference)
+    }
+
     fn evaluate_node_with_reference_inner(
         &mut self,
         node: &Node,
@@ -511,7 +537,7 @@ impl<'a> Model<'a> {
                     },
                 }
             }
-            Node::DefinedNameKind((name, scope, _)) => {
+            Node::DefinedNameKind((name, scope, _), _) => {
                 match self.get_parsed_defined_name(name, *scope) {
                     Ok(Some(ParsedDefinedName::CellReference(reference))) => CalcResult::Range {
                         left: reference,
@@ -539,18 +565,107 @@ impl<'a> Model<'a> {
                     _ => self.evaluate_node_in_context(node, cell),
                 }
             }
-            Node::ImplicitIntersection {
-                automatic: _,
-                child,
-            } => self.evaluate_intersection(child, cell),
+            Node::ImplicitIntersection { automatic, child } => {
+                self.evaluate_intersection(child, cell, *automatic)
+            }
+            Node::FunctionKind {
+                kind: crate::functions::Function::If,
+                args,
+            } if !args
+                .iter()
+                .any(|arg| matches!(arg, Node::Range3DKind { .. })) =>
+            {
+                self.evaluate_if(args, cell, true)
+            }
+            Node::FunctionKind {
+                kind: crate::functions::Function::Index,
+                args,
+            } => self.index(args, cell, true),
+            Node::FunctionKind {
+                kind: crate::functions::Function::Xlookup,
+                args,
+            } => self.xlookup(args, cell, true),
             _ => self.evaluate_node_in_context(node, cell),
         }
+    }
+
+    fn evaluate_reference_union(&mut self, nodes: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        let mut areas = Vec::new();
+        for node in nodes {
+            match self
+                .evaluate_node_with_reference(node, cell)
+                .into_reference_areas()
+            {
+                Ok(references) => areas.extend(references),
+                Err(error @ CalcResult::Error { .. }) => return error,
+                Err(_) => {
+                    return CalcResult::new_error(Error::VALUE, cell, "Expected a reference".into())
+                }
+            }
+        }
+        let sheet = areas[0].left.sheet;
+        if areas
+            .iter()
+            .any(|area| area.left.sheet != sheet || area.right.sheet != sheet)
+        {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "All reference areas must be on the same worksheet".into(),
+            );
+        }
+        CalcResult::ReferenceUnion(areas)
+    }
+
+    pub(crate) fn visit_reference_values(
+        &mut self,
+        areas: impl Iterator<Item = Range>,
+        cell: CellReferenceIndex,
+        mut visit: impl FnMut(CalcResult) -> Result<(), CalcResult>,
+    ) -> Result<(), CalcResult> {
+        for Range { left, right } in areas {
+            if left.sheet != right.sheet {
+                return Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Ranges are in different sheets".into(),
+                ));
+            }
+            let (mut last_row, mut last_column) = (right.row, right.column);
+            let whole_columns = left.row == 1 && right.row == LAST_ROW;
+            let whole_rows = left.column == 1 && right.column == LAST_COLUMN;
+            if whole_columns || whole_rows {
+                let dimension = self
+                    .workbook
+                    .worksheet(left.sheet)
+                    .map_err(|_| CalcResult::new_error(Error::REF, cell, "Invalid sheet".into()))?
+                    .dimension();
+                if whole_columns {
+                    last_row = dimension.max_row;
+                }
+                if whole_rows {
+                    last_column = dimension.max_column;
+                }
+            }
+            for row in left.row..=last_row {
+                for column in left.column..=last_column {
+                    visit(self.evaluate_cell(CellReferenceIndex {
+                        sheet: left.sheet,
+                        row,
+                        column,
+                    }))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn get_range(&mut self, left: &Node, right: &Node, cell: CellReferenceIndex) -> CalcResult {
         let left_result = self.evaluate_node_with_reference(left, cell);
         let right_result = self.evaluate_node_with_reference(right, cell);
         match (left_result, right_result) {
+            (error @ CalcResult::Error { .. }, _)
+            | (CalcResult::Range { .. }, error @ CalcResult::Error { .. }) => error,
             (
                 CalcResult::Range {
                     left: left1,
@@ -561,6 +676,18 @@ impl<'a> Model<'a> {
                     right: right2,
                 },
             ) => {
+                let corners = [left1, right1, left2, right2];
+                if corners.iter().all(|corner| corner.sheet == left1.sheet) {
+                    let mut left = left1;
+                    let mut right = left1;
+                    for corner in corners {
+                        left.row = left.row.min(corner.row);
+                        left.column = left.column.min(corner.column);
+                        right.row = right.row.max(corner.row);
+                        right.column = right.column.max(corner.column);
+                    }
+                    return CalcResult::Range { left, right };
+                }
                 if left1.row == right1.row
                     && left1.column == right1.column
                     && left2.row == right2.row
@@ -755,6 +882,20 @@ impl<'a> Model<'a> {
         self.trace_range_result(cell, &result);
         result
     }
+
+    pub(crate) fn with_formula_query_array_caller(
+        &mut self,
+        caller: Option<CellReferenceIndex>,
+        evaluate: impl FnOnce(&mut Self) -> CalcResult,
+    ) -> CalcResult {
+        // A referenced cell evaluates its own formula, independently of the
+        // consumer's array operand.
+        let previous = std::mem::replace(&mut self.formula_query_array_caller, caller);
+        let result = evaluate(self);
+        self.formula_query_array_caller = previous;
+        result
+    }
+
     fn evaluate_node_in_context_inner(
         &mut self,
         node: &Node,
@@ -762,7 +903,9 @@ impl<'a> Model<'a> {
     ) -> CalcResult {
         use Node::*;
         match node {
-            OpSumKind { kind, left, right } => match kind {
+            OpSumKind {
+                kind, left, right, ..
+            } => match kind {
                 OpSum::Add => self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1 + f2)),
                 OpSum::Minus => self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1 - f2)),
             },
@@ -798,6 +941,7 @@ impl<'a> Model<'a> {
             WrongReferenceKind { .. } => {
                 CalcResult::new_error(Error::REF, cell, "Wrong reference".to_string())
             }
+            ReferenceUnion(areas) => self.evaluate_reference_union(areas, cell),
             OpRangeKind { left, right } => self.get_range(left, right, cell),
             WrongRangeKind { .. } => {
                 CalcResult::new_error(Error::REF, cell, "Wrong range".to_string())
@@ -859,19 +1003,21 @@ impl<'a> Model<'a> {
             }
             OpConcatenateKind { left, right } => self.handle_concatenate(left, right, cell),
             OpProductKind { kind, left, right } => match kind {
-                OpProduct::Times => {
-                    self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1 * f2))
-                }
+                OpProduct::Times => self.handle_arithmetic(left, right, cell, &|f1, f2| {
+                    let value = f1 * f2;
+                    Ok(if value.is_subnormal() { 0.0 } else { value })
+                }),
                 OpProduct::Divide => self.handle_arithmetic(left, right, cell, &|f1, f2| {
-                    if f2 == 0.0 {
+                    if f2 == 0.0 || f2.is_subnormal() {
                         Err(Error::DIV)
                     } else {
-                        Ok(f1 / f2)
+                        let value = f1 / f2;
+                        Ok(if value.is_subnormal() { 0.0 } else { value })
                     }
                 }),
             },
             OpPowerKind { left, right } => {
-                self.handle_arithmetic(left, right, cell, &|f1, f2| Ok(f1.powf(f2)))
+                self.handle_arithmetic(left, right, cell, &crate::arithmetic::checked_power)
             }
             FunctionKind { kind, args } => {
                 if args
@@ -929,7 +1075,7 @@ impl<'a> Model<'a> {
                 self.call_lambda(lambda_result, args, cell)
             }
             ArrayKind(s) => CalcResult::Array(s.to_owned()),
-            DefinedNameKind((name, scope, _)) => {
+            DefinedNameKind((name, scope, _), _) => {
                 if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, *scope) {
                     match parsed_defined_name {
                         ParsedDefinedName::CellReference(reference) => {
@@ -994,14 +1140,21 @@ impl<'a> Model<'a> {
                 format!("Variable name \"{name}\" not found."),
             ),
             CompareKind { kind, left, right } => self.handle_comparison(left, right, cell, kind),
+            UnaryKind {
+                kind: OpUnary::Plus,
+                right,
+            } => self.map_scalar_values_with_singleton_references(right, cell, |_, value| value),
             UnaryKind { kind, right } => self.map_scalar_values(right, cell, |model, value| {
-                let number = match model.cast_to_number(value, cell) {
+                let number = match model.cast_to_localized_argument_number(&value, cell) {
                     Ok(number) => number,
                     Err(error) => return error,
                 };
-                CalcResult::Number(match kind {
-                    OpUnary::Minus => -number,
-                    OpUnary::Percentage => number / 100.0,
+                CalcResult::Number(if *kind == OpUnary::Percentage {
+                    number / 100.0
+                } else if crate::arithmetic::is_zero_for_sign(number) {
+                    number.abs()
+                } else {
+                    -number
                 })
             }),
             ErrorKind(kind) => CalcResult::new_error(kind.clone(), cell, "".to_string()),
@@ -1078,10 +1231,9 @@ impl<'a> Model<'a> {
                     format!("Error with Spill Range Operator in cell {cell:?}"),
                 ),
             },
-            ImplicitIntersection {
-                automatic: _,
-                child,
-            } => self.evaluate_intersection(child, cell),
+            ImplicitIntersection { automatic, child } => {
+                self.evaluate_intersection(child, cell, *automatic)
+            }
             LambdaDefKind { parameters, body } => {
                 let id = self.get_next_lambda_id();
                 self.lambdas.insert(id, (parameters.clone(), *body.clone()));
@@ -1096,8 +1248,37 @@ impl<'a> Model<'a> {
 
     // Implicit intersection returns one value, including when its operand
     // is a reference. Arrays use their top-left element.
-    fn evaluate_intersection(&mut self, child: &Node, cell: CellReferenceIndex) -> CalcResult {
-        match self.evaluate_node_with_reference(child, cell) {
+    fn evaluate_intersection(
+        &mut self,
+        child: &Node,
+        cell: CellReferenceIndex,
+        automatic: bool,
+    ) -> CalcResult {
+        self.evaluate_intersection_with_reference_origin(child, cell, automatic)
+            .0
+    }
+
+    fn evaluate_intersection_with_reference_origin(
+        &mut self,
+        child: &Node,
+        cell: CellReferenceIndex,
+        automatic: bool,
+    ) -> (CalcResult, bool) {
+        use crate::functions::Function;
+
+        if let Node::FunctionKind {
+            kind: kind @ (Function::Row | Function::Column),
+            args,
+        } = child
+        {
+            return (
+                self.reference_coordinates(args, cell, *kind == Function::Row, true),
+                false,
+            );
+        }
+        let value = self.evaluate_node_with_reference(child, cell);
+        let is_reference = matches!(value, CalcResult::Range { .. });
+        let result = match value {
             CalcResult::Range { left, right } => {
                 match implicit_intersection(&cell, &Range { left, right }) {
                     Some(at) => self.evaluate_cell(at),
@@ -1108,6 +1289,10 @@ impl<'a> Model<'a> {
                     ),
                 }
             }
+            // Legacy functions receive multi-area references without projecting
+            // them onto a single cell. An explicit @ still requires one value.
+            union @ CalcResult::ReferenceUnion(_) if automatic => union,
+            CalcResult::ReferenceUnion(_) => CalcResult::reference_union_value_error(cell),
             CalcResult::Array(values) => match values.first().and_then(|r| r.first()) {
                 Some(ArrayNode::Number(n)) => CalcResult::Number(*n),
                 Some(ArrayNode::String(s)) => CalcResult::String(s.clone()),
@@ -1121,7 +1306,8 @@ impl<'a> Model<'a> {
                 }
             },
             value => value,
-        }
+        };
+        (result, is_reference)
     }
 
     fn cell_reference_to_string(
@@ -1137,28 +1323,12 @@ impl<'a> Model<'a> {
         Ok(format!("{}!{}{}", sheet.name, column, cell_reference.row))
     }
 
-    fn get_value_from_array(
-        &self,
-        array: &[Vec<ArrayNode>],
-        row: i32,
-        column: i32,
-    ) -> Option<ArrayNode> {
-        let width = array[0].len() as i32;
-        let height = array.len() as i32;
-        if row < 1 || row > height || column < 1 || column > width {
-            return None;
-        }
-        let value = &array[(row - 1) as usize][(column - 1) as usize];
-        Some(value.clone())
-    }
-
     /// Sets `result` in the cell given by `sheet` sheet index, row and column
     /// Note that will panic if the cell does not exist
     /// It will do nothing if the cell does not have a formula
     /// If the result is an array it will spill over other cells
     /// If the formula is an array formula it will update the spill area.
-    ///    If the array is smaller than the spill area it will fill the remaining cells with #N/A error
-    ///    If the array is just one element it will fill the original range with that element
+    /// CSE output repeats singleton axes and fills other positions beyond the result with #N/A.
     fn set_cells_with_result(
         &mut self,
         cell_reference: CellReferenceIndex,
@@ -1328,13 +1498,15 @@ impl<'a> Model<'a> {
                     return Ok(());
                 }
                 Some((false, (original_width, original_height))) => {
-                    // CSE array formula: fill the declared range with the array values.
-                    // Use relative indices for get_value_from_array (1-based).
                     for r in row..row + original_height {
+                        let source_row = bcast_idx(array_height as usize, (r - row) as usize);
                         for c in column..column + original_width {
-                            let rel_row = r - row + 1;
-                            let rel_col = c - column + 1;
-                            let value = self.get_value_from_array(array, rel_row, rel_col);
+                            let source_column =
+                                bcast_idx(array_width as usize, (c - column) as usize);
+                            let value = source_row
+                                .zip(source_column)
+                                .and_then(|(r, c)| array[r].get(c))
+                                .cloned();
                             let new_cell = if r == row && c == column {
                                 let fv = match value {
                                     Some(node) => array_node_to_formula_value(node),
@@ -1386,14 +1558,7 @@ impl<'a> Model<'a> {
                     // available here; picking [0][0] could silently produce wrong results.
                     // Emit #VALUE! instead so the divergence is visible.
                     let coerced = if array_width == 1 && array_height == 1 {
-                        match self.get_value_from_array(array, 1, 1) {
-                            Some(node) => array_node_to_formula_value(node),
-                            None => FormulaValue::Error {
-                                ei: Error::VALUE,
-                                o: "".to_string(),
-                                m: "Unexpected array result".to_string(),
-                            },
-                        }
+                        array_node_to_formula_value(array[0][0].clone())
                     } else {
                         // Currently unreachable from normal user formulas: static
                         // analysis wraps array-returning subexpressions in scalar
@@ -1463,7 +1628,7 @@ impl<'a> Model<'a> {
                     m: message.to_string(),
                 }
             }
-            CalcResult::Range { .. } => {
+            CalcResult::Range { .. } | CalcResult::ReferenceUnion(_) => {
                 // This should never happen
                 debug_assert!(false, "Unexpected range result in non-array formula");
                 return Err("Cannot set a range as cell value".to_string());
@@ -1710,7 +1875,10 @@ impl<'a> Model<'a> {
                     CalcResult::String(s) => ArrayNode::String(s),
                     CalcResult::Error { error, .. } => ArrayNode::Error(error),
                     CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Empty,
-                    CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                    CalcResult::Range { .. }
+                    | CalcResult::ReferenceUnion(_)
+                    | CalcResult::Array(_)
+                    | CalcResult::Lambda(_) => {
                         // This should never happen, but we need to handle it anyway
                         debug_assert!(false, "Unexpected array result in non-array formula");
                         ArrayNode::Error(Error::NIMPL)
@@ -1729,6 +1897,16 @@ impl<'a> Model<'a> {
             .sheet_data
             .get(&cell_reference.row)?
             .get(&cell_reference.column)
+    }
+
+    pub(crate) fn is_legacy_array_formula(&self, cell: CellReferenceIndex) -> bool {
+        matches!(
+            self.fetch_cell(cell),
+            Some(Cell::ArrayFormula {
+                kind: ArrayKind::Cse,
+                ..
+            })
+        )
     }
 
     // Evaluates a cell and returns the value in the cell
@@ -1857,7 +2035,27 @@ impl<'a> Model<'a> {
                 self.cells.insert(key, CellState::Evaluating);
                 let (node, _static_result) =
                     &self.parsed_formulas[cell_reference.sheet as usize][f as usize];
-                let result = self.evaluate_node_in_context(&node.clone(), cell_reference);
+                let node = node.clone();
+                let result = match &node {
+                    Node::OpSumKind {
+                        kind,
+                        left,
+                        right,
+                        parenthesized: false,
+                    } => self.handle_arithmetic(left, right, cell_reference, &|left, right| {
+                        let right = if matches!(kind, OpSum::Minus) {
+                            -right
+                        } else {
+                            right
+                        };
+                        Ok(crate::arithmetic::correct_cancellation(
+                            left,
+                            right,
+                            left + right,
+                        ))
+                    }),
+                    _ => self.evaluate_node_in_context(&node, cell_reference),
+                };
 
                 // At this point a range needs to be transformed into an array
                 let result = if let CalcResult::Range { left, right } = result {
@@ -1883,6 +2081,8 @@ impl<'a> Model<'a> {
                             CalcResult::Array(array)
                         }
                     }
+                } else if matches!(result, CalcResult::ReferenceUnion(_)) {
+                    CalcResult::reference_union_value_error(cell_reference)
                 } else if matches!(result, CalcResult::Lambda(_)) {
                     CalcResult::new_error(
                         Error::CALC,
@@ -2064,6 +2264,7 @@ impl<'a> Model<'a> {
             source_formula_areas: Vec::new(),
             source_formula_exclusions: HashSet::new(),
             evaluated_arrays: HashSet::new(),
+            formula_query_array_caller: None,
             calculation: Default::default(),
             circular: false,
             read_trace: None,
@@ -2666,6 +2867,9 @@ impl<'a> Model<'a> {
         };
         let formula = self.formula_without_prefix(formula).unwrap_or(formula);
         let node = self.parser.parse(formula, &context);
+        if needs_excel_array_persistence(&node) {
+            return Ok(true);
+        }
         let mut intersected = node.clone();
         add_implicit_intersection(&mut intersected, true);
         if !matches!(
@@ -3255,7 +3459,7 @@ impl<'a> Model<'a> {
     }
 
     // Helper function that returns a defined name given the name and scope
-    fn get_parsed_defined_name(
+    pub(crate) fn get_parsed_defined_name(
         &self,
         name: &str,
         scope: Option<u32>,
@@ -4607,8 +4811,11 @@ impl Model<'_> {
     ) -> CalcResult {
         use crate::functions::Function::*;
         match kind {
-            // SHEETS counts the sheets, SHEET gives the first, ISREF is TRUE.
+            // These functions inspect the sheet span without visiting its cells.
             Sheets | Sheet | Isref => return self.evaluate_function(kind, args, cell),
+            Match if matches!(args.get(1), Some(Node::Range3DKind { .. })) => {
+                return self.evaluate_function(kind, args, cell);
+            }
             Sum | Average | Averagea | Count | Counta | Max | MaxA | Min | MinA | Product
             | Stdev | Stdeva | StDevP | StDevPCompat | Stdevpa | StDevS | VarCompat | VarA
             | VarPCompat | VarpA | VarS | VarP => {}

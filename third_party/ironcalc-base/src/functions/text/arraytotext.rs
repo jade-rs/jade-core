@@ -2,6 +2,7 @@
 
 use crate::{
     calc_result::CalcResult,
+    cast::{calc_result_to_array_node, number_to_formula_text},
     expressions::{parser::ArrayNode, parser::Node, token::Error, types::CellReferenceIndex},
     model::Model,
 };
@@ -27,7 +28,11 @@ impl<'a> Model<'a> {
         }
         let strict = format == 1.0;
 
-        let array = match self.evaluate_node_in_context(&args[0], cell) {
+        let value = match self.evaluate_node_in_context(&args[0], cell) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            value => value,
+        };
+        let array = match value {
             CalcResult::Range { left, right } => {
                 if left.sheet != right.sheet {
                     return CalcResult::new_error(
@@ -66,28 +71,22 @@ impl<'a> Model<'a> {
                 return output.finish(cell);
             }
             CalcResult::Array(a) => a,
-            CalcResult::Number(n) => {
-                return CalcResult::String(format_array_value(&ArrayNode::Number(n), strict));
-            }
-            CalcResult::String(s) => {
-                let text = if strict {
-                    format!("\"{}\"", s.replace('"', "\"\""))
-                } else {
-                    s
-                };
-                return checked_text(text, cell);
-            }
-            CalcResult::Boolean(b) => {
-                return CalcResult::String(if b {
-                    "TRUE".to_string()
-                } else {
-                    "FALSE".to_string()
-                });
+            value @ (CalcResult::Number(_) | CalcResult::String(_) | CalcResult::Boolean(_)) => {
+                let mut output = ArrayText::new(strict);
+                if !output.push(&calc_result_to_array_node(value), false) {
+                    return text_limit_error(cell);
+                }
+                return output.finish(cell);
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => {
-                return CalcResult::String(String::new());
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "ARRAYTOTEXT requires a value".into(),
+                );
             }
             error @ CalcResult::Error { .. } => return error,
+            CalcResult::ReferenceUnion(_) => return CalcResult::reference_union_value_error(cell),
             CalcResult::Lambda(_) => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -111,7 +110,7 @@ impl<'a> Model<'a> {
 
 fn text_limit_error(cell: CellReferenceIndex) -> CalcResult {
     CalcResult::new_error(
-        Error::VALUE,
+        Error::CALC,
         cell,
         "ARRAYTOTEXT exceeds the cell text limit".into(),
     )
@@ -175,13 +174,7 @@ impl ArrayText {
 
 fn format_array_value(node: &ArrayNode, strict: bool) -> String {
     match node {
-        ArrayNode::Number(n) => {
-            if *n == n.floor() && n.abs() < 1e15 {
-                format!("{}", *n as i64)
-            } else {
-                format!("{}", n)
-            }
-        }
+        ArrayNode::Number(n) => number_to_formula_text(*n),
         ArrayNode::Boolean(b) => {
             if *b {
                 "TRUE".to_string()
@@ -196,7 +189,8 @@ fn format_array_value(node: &ArrayNode, strict: bool) -> String {
                 s.clone()
             }
         }
-        ArrayNode::Error(e) => format!("{}", e),
+        ArrayNode::Error(e @ (Error::CALC | Error::SPILL)) if strict => format!("\"{e}\""),
+        ArrayNode::Error(e) => e.to_string(),
         ArrayNode::Empty => String::new(),
     }
 }

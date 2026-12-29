@@ -9,7 +9,9 @@
 //! it away. Both leave string literals, quoted sheet names and structured
 //! references alone, and keep the text otherwise exactly as it was.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
+
+const ETA_PREFIX: &str = "_xleta.";
 
 /// One lexical piece of a formula: an identifier (a function, name or
 /// reference) or anything else, copied through untouched.
@@ -161,6 +163,73 @@ fn bare(name: &str) -> &str {
     name
 }
 
+fn bare_reducer(name: &str) -> &str {
+    if name
+        .get(..ETA_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ETA_PREFIX))
+    {
+        &name[ETA_PREFIX.len()..]
+    } else {
+        name
+    }
+}
+
+/// Identifier positions occupied by a bare built-in reducer in a report call.
+fn report_reducers(pieces: &[Piece<'_>]) -> HashSet<usize> {
+    static BUILT_INS: LazyLock<Vec<String>> =
+        LazyLock::new(ironcalc_base::supported_function_names);
+    let mut reducers = HashSet::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let Piece::Identifier(function) = piece else {
+            continue;
+        };
+        let wanted = match bare(function).to_ascii_uppercase().as_str() {
+            "GROUPBY" => 2,
+            "PIVOTBY" => 3,
+            _ => continue,
+        };
+        if !is_call(pieces, index) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut argument = 0;
+        let mut candidate = None;
+        for (at, piece) in pieces.iter().enumerate().skip(index + 1) {
+            if depth == 1 && argument == wanted {
+                match piece {
+                    Piece::Identifier(name)
+                        if candidate.is_none()
+                            && BUILT_INS
+                                .binary_search(&bare_reducer(name).to_uppercase())
+                                .is_ok() =>
+                    {
+                        candidate = Some(at);
+                    }
+                    Piece::Other(text) if text.trim().is_empty() => {}
+                    Piece::Other("," | ")") => {
+                        reducers.extend(candidate);
+                        break;
+                    }
+                    _ => break,
+                }
+                continue;
+            }
+            match piece {
+                Piece::Other("(" | "{") => depth += 1,
+                Piece::Other(")" | "}") => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Piece::Other(",") if depth == 1 => argument += 1,
+                _ => {}
+            }
+        }
+    }
+    reducers
+}
+
 /// Identifier positions bound by LET and LAMBDA within their lexical scope.
 fn bound_names(pieces: &[Piece<'_>]) -> HashSet<usize> {
     let mut names = HashSet::new();
@@ -270,6 +339,7 @@ fn bound_names(pieces: &[Piece<'_>]) -> HashSet<usize> {
 pub fn to_file_formula(formula: &str) -> String {
     let pieces = pieces(formula);
     let bound = bound_names(&pieces);
+    let reducers = report_reducers(&pieces);
     let mut out = String::with_capacity(formula.len() + 16);
     for (index, piece) in pieces.iter().enumerate() {
         match piece {
@@ -287,6 +357,9 @@ pub fn to_file_formula(formula: &str) -> String {
                         }
                         None => out.push_str(name),
                     }
+                } else if reducers.contains(&index) {
+                    out.push_str(ETA_PREFIX);
+                    out.push_str(bare_reducer(name));
                 } else {
                     out.push_str(name);
                 }
@@ -297,7 +370,7 @@ pub fn to_file_formula(formula: &str) -> String {
 }
 
 /// `formula` as a file stores it, the way Excel shows it: without the
-/// `_xlfn.`, `_xlws.` and `_xlpm.` prefixes.
+/// `_xlfn.`, `_xlws.`, `_xlpm.` and report reducer prefixes.
 pub fn to_display_formula(formula: &str) -> String {
     if !formula
         .as_bytes()
@@ -306,13 +379,113 @@ pub fn to_display_formula(formula: &str) -> String {
     {
         return formula.to_string();
     }
-    pieces(formula)
+    let pieces = pieces(formula);
+    let reducers = report_reducers(&pieces);
+    pieces
         .into_iter()
-        .map(|piece| match piece {
+        .enumerate()
+        .map(|(index, piece)| match piece {
+            Piece::Identifier(name) if reducers.contains(&index) => bare_reducer(name),
             Piece::Identifier(name) => bare(name),
             Piece::Other(text) => text,
         })
         .collect()
+}
+
+/// `formula` — as typed, without its `=` — as Excel enters it, or `None` when
+/// Excel refuses it: [`closed_formula`], with the arguments its functions
+/// take. Stored as typed, a refused formula makes Excel repair the file by
+/// dropping it.
+pub fn entered_formula(formula: &str) -> Option<String> {
+    closed_formula(formula).filter(|entered| !wrong_argument_count(entered))
+}
+
+/// `formula` with the parentheses left open at its end closed, or `None` when
+/// it cannot be read as one at all: `1+`, `SUM(A1;B1)`, an unended string.
+/// Only what is surely wrong is refused.
+pub fn closed_formula(formula: &str) -> Option<String> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Last {
+        /// The start, an opening or a separator: an operand may follow.
+        Open,
+        /// A sign or operator: an operand has to follow.
+        Operator,
+        Operand,
+        Callee,
+    }
+    let ended = |text: &str, quote: char| {
+        text.chars().count() > 1 && text.matches(quote).count().is_multiple_of(2)
+    };
+    let mut last = Last::Open;
+    let mut open = Vec::new();
+    let mut previous = "";
+    for piece in pieces(formula) {
+        let text = match piece {
+            Piece::Identifier(name) => {
+                last = Last::Callee;
+                previous = name;
+                continue;
+            }
+            Piece::Other(text) => text,
+        };
+        if text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        last = match text.chars().next()? {
+            '(' => {
+                open.push(('(', last == Last::Callee || previous == ")"));
+                Last::Open
+            }
+            '{' => {
+                open.push(('{', false));
+                Last::Open
+            }
+            closing @ (')' | '}') => {
+                let (opening, call) = open.pop()?;
+                if (opening == '(') != (closing == ')')
+                    || last == Last::Operator
+                    || (last == Last::Open && !call)
+                {
+                    return None;
+                }
+                Last::Operand
+            }
+            separator @ (',' | ';') => {
+                if last == Last::Operator
+                    || (separator == ';' && !matches!(open.last(), Some(('{', _))))
+                {
+                    return None;
+                }
+                Last::Open
+            }
+            '+' | '-' => Last::Operator,
+            // The second half of `<=`, `>=` and `<>`.
+            '=' | '>' if matches!((previous, text), ("<", _) | (">", "=")) => Last::Operator,
+            '*' | '/' | '^' | '&' | '=' | '<' | '>' | ':' => {
+                if matches!(last, Last::Open | Last::Operator) {
+                    return None;
+                }
+                Last::Operator
+            }
+            '"' if !ended(text, '"') => return None,
+            '\'' if !ended(text, '\'') => return None,
+            '[' if !text.ends_with(']') => return None,
+            _ => Last::Operand,
+        };
+        previous = text;
+    }
+    if last == Last::Operator || open.iter().any(|(opening, _)| *opening == '{') {
+        return None;
+    }
+    let mut entered = formula.to_string();
+    for (_, call) in open.iter().rev() {
+        if last == Last::Open && !call {
+            return None;
+        }
+        last = Last::Operand;
+        entered.push(')');
+    }
+    (last != Last::Open).then_some(entered)
 }
 
 /// Whether `formula` — as typed, without its `=` — gives a function more or
@@ -356,6 +529,32 @@ pub fn wrong_argument_count(formula: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_report_reducers_round_trip_with_excel_eta_prefixes() {
+        for (shown, stored) in [
+            (
+                "GROUPBY(A1:A9,SUM(B1:B9),SUM,0,0)",
+                "_xlfn.GROUPBY(A1:A9,SUM(B1:B9),_xleta.SUM,0,0)",
+            ),
+            (
+                "SUM(PIVOTBY(A1:A9,B1:B9,C1:C9,STDEV.S,0,0,,0))",
+                "SUM(_xlfn.PIVOTBY(A1:A9,B1:B9,C1:C9,_xleta.STDEV.S,0,0,,0))",
+            ),
+            (
+                "GROUPBY(A1:A9,B1:B9,UnknownReducer)",
+                "_xlfn.GROUPBY(A1:A9,B1:B9,UnknownReducer)",
+            ),
+            (
+                "LET(sum,LAMBDA(x,MAX(x)),GROUPBY(A1:A9,B1:B9,sum))",
+                "_xlfn.LET(_xlpm.sum,_xlfn.LAMBDA(_xlpm.x,MAX(_xlpm.x)),_xlfn.GROUPBY(A1:A9,B1:B9,_xlpm.sum))",
+            ),
+        ] {
+            assert_eq!(to_file_formula(shown), stored);
+            assert_eq!(to_file_formula(stored), stored);
+            assert_eq!(to_display_formula(stored), shown);
+        }
+    }
 
     #[test]
     fn exponent_markers_are_numbers_rather_than_local_names() {

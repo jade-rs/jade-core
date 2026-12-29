@@ -69,7 +69,7 @@ fn sheet_sheets_and_isref_of_a_3d_reference() {
     assert_eq!(model._get_text("D1"), *"3");
     assert_eq!(model._get_text("D2"), *"2");
     assert_eq!(model._get_text("D3"), *"3");
-    assert_eq!(model._get_text("D4"), *"TRUE");
+    assert_eq!(model._get_text("D4"), *"FALSE");
 }
 
 #[test]

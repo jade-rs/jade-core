@@ -268,7 +268,7 @@ fn manually_hidden_numeric_rows_still_rank_but_stay_hidden() {
     assert_eq!(threshold(&book, false), "30");
     assert!(hidden(&book, 2));
     assert!(hidden(&book, 3));
-    assert_eq!(text(&book, "C6"), "30");
+    assert_eq!(text(&book, "C6"), "0");
     assert_eq!(text(&book, "B6"), "0");
     book.change_auto_filter(
         "Operations",

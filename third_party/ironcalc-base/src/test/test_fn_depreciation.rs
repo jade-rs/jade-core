@@ -103,17 +103,17 @@ fn fn_amorlinc_first_period() {
 #[test]
 fn fn_amorlinc_errors() {
     let mut model = new_empty_model();
-    // salvage >= cost
+    // salvage > cost
     model._set(
         "A1",
-        "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 2400, 1, 0.15, 1)",
+        "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 2500, 1, 0.15, 1)",
     );
     // basis 2 (Actual/360) is not allowed
     model._set(
         "A2",
         "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 300, 1, 0.15, 2)",
     );
-    // date_purchased >= first_period
+    // date_purchased > first_period
     model._set(
         "A3",
         "=AMORLINC(2400, DATE(2009,1,1), DATE(2008,12,31), 300, 1, 0.15, 1)",

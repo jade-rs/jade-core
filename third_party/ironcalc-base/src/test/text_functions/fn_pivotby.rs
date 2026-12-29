@@ -84,13 +84,14 @@ fn test_pivotby_wide_column_fields_and_multiple_value_headers() {
     model._set("I1", "=PIVOTBY(A1:A3,B1:E3,F1:G3,SUM,3,0,1,0,1)");
     model.evaluate();
     assert_eq!(
-        grid(&model, 7, &["I", "J", "K", "L", "M"]),
+        grid(&model, 8, &["I", "J", "K", "L", "M"]),
         [
-            ["", "y1", "", "y2", ""],
-            ["", "q1", "", "q2", ""],
-            ["", "m1", "", "m2", ""],
-            ["Region", "d1", "", "d2", ""],
-            ["", "Amount", "Count", "Amount", "Count"],
+            ["", "Year, Quarter, Month, Day", "", "", ""],
+            ["", "y1", "y1", "y2", "y2"],
+            ["", "q1", "q1", "q2", "q2"],
+            ["", "m1", "m1", "m2", "m2"],
+            ["", "d1", "d1", "d2", "d2"],
+            ["Region", "Amount", "Count", "Amount", "Count"],
             ["East", "", "", "20", "2"],
             ["West", "10", "1", "", ""],
         ]

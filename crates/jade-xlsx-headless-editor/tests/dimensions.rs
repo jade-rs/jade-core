@@ -423,3 +423,50 @@ fn scoped_font_refresh_preserves_caches_of_rows_using_other_fonts() {
     assert_eq!(model.sheets[0].rows[2].height_points, Some(18.0));
     assert_eq!(book.bytes(), before);
 }
+
+/// Typing measures only the rows it changed, and a format change only the
+/// rows that read differently; either way (the engine checks each against
+/// measuring the whole sheet in these builds) the heights are the ones the
+/// whole sheet would give.
+#[test]
+fn refreshing_the_changed_rows_alone_fits_them_as_the_whole_sheet_would() {
+    use jade_xlsx_headless_api::CellInput;
+    use jade_xlsx_headless_editor::FormatChange;
+    let mut book = wrapped_book();
+    let refresh = |book: &mut HeadlessWorkbook| {
+        book.refresh_automatic_row_heights(&Default::default())
+            .unwrap()
+    };
+    let set = |book: &mut HeadlessWorkbook, at: &str, value: CellInput| {
+        book.set_cells("Operations", &[(at.into(), value)]).unwrap();
+    };
+    set(&mut book, "A2", CellInput::Text("one\ntwo".into()));
+    assert!(refresh(&mut book));
+    assert_eq!(height(&book, 1), 30.0);
+    // A row the sheet did not have, and one no height of which moves.
+    set(&mut book, "A40", CellInput::Text("new".into()));
+    assert!(!refresh(&mut book));
+    // Several writes before one refresh.
+    set(&mut book, "A2", CellInput::Text("one".into()));
+    set(&mut book, "B3", CellInput::Number(4.0));
+    assert!(refresh(&mut book));
+    assert_eq!(height(&book, 1), 15.0);
+    // A clear, and its undo.
+    set(&mut book, "A2", CellInput::Blank);
+    refresh(&mut book);
+    book.undo().unwrap();
+    assert!(!refresh(&mut book));
+    // A format change grows the style table; only the row it is on differs.
+    book.set_format(
+        "Operations",
+        "A40",
+        &FormatChange {
+            font_size: Some(22.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(refresh(&mut book));
+    assert_eq!(height(&book, 39), 30.0);
+    assert_eq!(height(&book, 1), 15.0);
+}

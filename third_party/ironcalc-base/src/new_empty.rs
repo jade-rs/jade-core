@@ -726,6 +726,7 @@ impl<'a> Model<'a> {
             source_formula_areas: Vec::new(),
             source_formula_exclusions: std::collections::HashSet::new(),
             evaluated_arrays: std::collections::HashSet::new(),
+            formula_query_array_caller: None,
             calculation: Default::default(),
             circular: false,
             pivot_regions: Vec::new(),

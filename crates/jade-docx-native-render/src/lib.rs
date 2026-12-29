@@ -33,17 +33,23 @@
 pub mod document;
 pub mod system_fonts;
 mod tagging;
+pub mod word_hyphen_records;
 pub use document::{
     CaretAffinity, CaretRect, CharacterFormat, FaceSpec, FontFace, NativeDocument, ObjectHit,
     PdfExportOptions, PdfRenderingMode, SearchHit, TableCell,
 };
+pub use jade_skia_painter::{RasterBuffer, RasterUpdate};
 
-use jade_docx_editor::render_host::{ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping};
+use jade_docx_editor::render_host::{
+    ArabicClusterMeasurer, CanvasRenderHost, ImageCropMapping, SubstituteLineBoxMeasurer,
+    TextWidthMeasurer,
+};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_layout::font_measurer::RegisteredFontStyle;
+use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
 use jade_docx_layout::shaping_measurer::{ShapingFont, ShapingMeasurer, ShapingOptions};
 use jade_painter::{Painter, TextMetrics};
-use jade_skia_painter::SkiaPainter;
+use jade_skia_painter::{RasterBandCapture, SkiaPainter};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +70,9 @@ pub struct SkiaRenderHost {
     /// Whether each retained backing contains a complete page paint. A bounded
     /// layout may enter and clear its next page before stopping there.
     page_pixels_valid: Vec<bool>,
+    raster_band: Option<RasterBandCapture>,
+    #[cfg(target_os = "windows")]
+    band_retry_painting: bool,
     /// Index into `pages` that `painter()` currently hands out.
     current_page: Cell<usize>,
     /// How many pages the last render produced. Surfaces past that are a pool
@@ -217,6 +226,9 @@ impl SkiaRenderHost {
             pages: Rc::new(RefCell::new(vec![first])),
             page_sizes: vec![(page_width, page_height)],
             page_pixels_valid: vec![false],
+            raster_band: None,
+            #[cfg(target_os = "windows")]
+            band_retry_painting: false,
             current_page: Cell::new(0),
             rendered_pages: Rc::new(Cell::new(1)),
             pass_covers_whole_document: Rc::new(Cell::new(true)),
@@ -292,6 +304,9 @@ impl SkiaRenderHost {
             pages: Rc::new(RefCell::new(vec![first])),
             page_sizes: vec![(width, height)],
             page_pixels_valid: vec![false],
+            raster_band: None,
+            #[cfg(target_os = "windows")]
+            band_retry_painting: false,
             current_page: Cell::new(0),
             rendered_pages: Rc::new(Cell::new(1)),
             pass_covers_whole_document: Rc::new(Cell::new(true)),
@@ -367,8 +382,6 @@ impl SkiaRenderHost {
     }
 
     fn configure_word_vector_surface(surface: &SkiaPainter) {
-        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
-
         match word_layout_platform() {
             WordLayoutPlatform::Windows => {
                 surface.set_text_output_dpi(Some(600.0));
@@ -430,9 +443,23 @@ impl SkiaRenderHost {
     }
 
     /// Register the usable embedded fonts before laying out or drawing a document.
+    /// Call this after registering the installed faces: Word for Mac uses an
+    /// embedded font only for a family it has no face of.
     pub fn register_embedded_fonts(&mut self, document: &WordDocument) -> usize {
+        let installed: Vec<String> = if word_layout_platform() == WordLayoutPlatform::Mac {
+            let faces = self.faces.borrow();
+            faces
+                .iter()
+                .map(|face| face.family.to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut registered = 0;
         for font in document.embedded_fonts() {
+            if installed.contains(&font.family.to_lowercase()) {
+                continue;
+            }
             let weight = if font.style.is_bold() { 700 } else { 400 };
             let result = LoadedFont::from_bytes(font.data.into(), 0).and_then(|loaded| {
                 self.register_loaded_font(
@@ -527,7 +554,16 @@ impl CanvasRenderHost for SkiaRenderHost {
         // same pixels; the index is what makes it the *current* page.
         let pages = self.pages.borrow();
         let index = self.current_page.get().min(pages.len().saturating_sub(1));
-        pages[index].clone()
+        let painter = pages[index].clone();
+        #[cfg(target_os = "windows")]
+        let painter = painter.with_positioned_glyph_batch(
+            self.band_retry_painting
+                || self
+                    .raster_band
+                    .as_ref()
+                    .is_some_and(RasterBandCapture::is_active),
+        );
+        painter
     }
 
     // ---- measurement -------------------------------------------------------
@@ -542,6 +578,11 @@ impl CanvasRenderHost for SkiaRenderHost {
 
     fn requires_full_page_repaint_without_band(&self) -> bool {
         true
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_band_retry_painting(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.band_retry_painting, enabled && !self.recording)
     }
 
     fn page_has_rendered_pixels(&self, page_index: usize) -> bool {
@@ -560,6 +601,25 @@ impl CanvasRenderHost for SkiaRenderHost {
     fn forget_page_pixels(&mut self, page_index: usize) {
         if let Some(valid) = self.page_pixels_valid.get_mut(page_index) {
             *valid = false;
+        }
+    }
+
+    fn begin_page_raster_band(&mut self) {
+        self.raster_band = self.painter().capture_raster_band();
+    }
+
+    fn end_page_raster_band(&mut self) {
+        if let Some(band) = &mut self.raster_band {
+            band.end();
+        }
+    }
+
+    fn finish_page_raster_band(&mut self, valid: bool) {
+        let band = self.raster_band.take();
+        if valid && self.render_error.borrow().is_none() {
+            if let Some(band) = band {
+                band.publish();
+            }
         }
     }
 
@@ -635,10 +695,25 @@ impl CanvasRenderHost for SkiaRenderHost {
         Ok(width)
     }
 
+    fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
+        use jade_docx_layout::layout_cache::TextMeasurer;
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |text, font| {
+            measurer.measure_text(text, font).ok()
+        }))
+    }
+
     fn arabic_cluster_measurer(&self) -> Option<ArabicClusterMeasurer> {
         let measurer = Rc::clone(&self.measurer);
         Some(Rc::new(move |text, font| {
             measurer.measure_arabic_clusters(text, font)
+        }))
+    }
+
+    fn substitute_line_box_measurer(&self) -> Option<SubstituteLineBoxMeasurer> {
+        let measurer = Rc::clone(&self.measurer);
+        Some(Rc::new(move |grapheme, font| {
+            measurer.substitute_line_box(grapheme, font)
         }))
     }
 
