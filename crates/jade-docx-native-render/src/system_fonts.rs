@@ -257,6 +257,17 @@ impl FontLibrary {
             .min_by_key(|face| face.weight.abs_diff(weight))
     }
 
+    /// Initialize a dedicated renderer process with a private font inventory.
+    /// Resolving DOCX aliases and opening printer faces must consult the same
+    /// index. Never replace an existing inventory or install fonts on the host.
+    pub fn initialize_for_process(self) -> Result<&'static Self, &'static str> {
+        let inventory = Self::system_cache();
+        inventory
+            .set(self)
+            .map_err(|_| "font inventory already initialized for this layout platform")?;
+        inventory.get().ok_or("font inventory not initialized")
+    }
+
     /// The faces in `directories` only.
     pub fn in_directories(directories: &[PathBuf]) -> Self {
         let mut database = fontdb::Database::new();

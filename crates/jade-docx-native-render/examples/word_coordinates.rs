@@ -176,7 +176,16 @@ fn collect_coordinates() {
         // A replay can use only the fonts embedded in its original Word PDF,
         // independently of which Office fonts the CI host has installed.
         // Keep implicit Word fallbacks as well as DOCX-named aliases.
-        let library = system_fonts::FontLibrary::in_directories(&[directory]);
+        let inventory = system_fonts::FontLibrary::in_directories(&[directory]);
+        // This executable renders one document. Publish the same private
+        // inventory to the Windows printer's file fallback as to Skia.
+        let library = if windows {
+            inventory
+                .initialize_for_process()
+                .expect("initialize isolated printer fonts")
+        } else {
+            &inventory
+        };
         let families = system_fonts::word_families(&bytes);
         let (reference_faces, _) = library.reference_faces_for(families.iter().map(String::as_str));
         assert!(
