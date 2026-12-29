@@ -243,6 +243,11 @@ fn wingdings_pdf_text(text: &str, font: &Font) -> Option<&'static str> {
         .then_some(symbol)
 }
 
+// Windows Word exports one Unicode spelling per physical glyph.
+// Keep the map scoped to one PDF, even when two documents use the
+// same typeface. Glyph IDs, advances and the source text stay intact.
+type PdfGlyphs = Rc<RefCell<HashMap<(u32, u16), &'static str>>>;
+
 enum PdfInkClip {
     Outside,
     Sliver(Path),
@@ -421,6 +426,7 @@ struct SharedSurface {
     fonts: RefCell<Vec<RegisteredTypeface>>,
     font_choices: RefCell<HashMap<Rc<str>, FontChoice>>,
     outline_text_programs: RefCell<HashMap<u32, (FontProgram, bool)>>,
+    pdf_glyphs: std::cell::OnceCell<PdfGlyphs>,
     images: RefCell<HashMap<String, skia_safe::Image>>,
     fill_text_calls: std::cell::Cell<u64>,
     effect_text: RefCell<Vec<pdf_text::RecordedText>>,
@@ -677,6 +683,7 @@ impl SkiaPainter {
                 fonts: RefCell::new(Vec::new()),
                 font_choices: RefCell::new(HashMap::new()),
                 outline_text_programs: RefCell::new(HashMap::new()),
+                pdf_glyphs: std::cell::OnceCell::new(),
                 images: RefCell::new(HashMap::new()),
                 fill_text_calls: std::cell::Cell::new(0),
                 effect_text: RefCell::new(Vec::new()),
@@ -1207,6 +1214,29 @@ impl SkiaPainter {
         None
     }
 
+    /// Use the same PDF glyph mappings for another page of this document.
+    /// Call this before drawing the first glyph on the new page.
+    pub fn share_pdf_glyph_mappings(&self, first: &Self) {
+        self.shared
+            .pdf_glyphs
+            .get_or_init(|| Rc::clone(first.shared.pdf_glyphs.get_or_init(Default::default)));
+    }
+
+    fn pdf_wave_dash(&self, text: &str, glyphs: &[u16], font: &Font) -> Option<&'static str> {
+        let (source, other) = match text {
+            "〜" => ("〜", '～'),
+            "～" => ("～", '〜'),
+            _ => return None,
+        };
+        let &[glyph] = glyphs else { return None };
+        if glyph == 0 || font.unichar_to_glyph(other as i32) != glyph {
+            return None;
+        }
+        let map = self.shared.pdf_glyphs.get_or_init(Default::default);
+        let key = (font.typeface().unique_id(), glyph);
+        Some(*map.borrow_mut().entry(key).or_insert(source))
+    }
+
     fn draw_glyphs(
         &self,
         text: &str,
@@ -1268,10 +1298,14 @@ impl SkiaPainter {
                 .copy_from_slice(glyphs);
         } else {
             let text = if vector_pdf
-                && text.as_bytes().first() == Some(&0xef)
+                && matches!(text.as_bytes().first().copied(), Some(0xef | 0xe3))
                 && self.shared.text_output_dpi.get().is_some()
             {
-                wingdings_pdf_text(text, paint_font).unwrap_or(text)
+                match text {
+                    "〜" | "～" => self.pdf_wave_dash(text, glyphs, paint_font),
+                    _ => wingdings_pdf_text(text, paint_font),
+                }
+                .unwrap_or(text)
             } else {
                 text
             };

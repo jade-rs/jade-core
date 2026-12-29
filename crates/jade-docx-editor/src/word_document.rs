@@ -40577,6 +40577,18 @@ impl WordDocument {
     }
 
     pub fn remove_paragraph_at(&mut self, index: usize) -> bool {
+        self.remove_paragraph_at_impl(index, true)
+    }
+
+    /// Remove a split-off body paragraph while its edit journal still
+    /// owns the corresponding XML insertion. Rolling back that insertion
+    /// will remove the element and restore all the original node bindings.
+    pub(crate) fn remove_body_paragraph_before_xml_rollback(&mut self, index: usize) -> bool {
+        debug_assert!(self.is_body_paragraph_surface(index));
+        self.remove_paragraph_at_impl(index, false)
+    }
+
+    fn remove_paragraph_at_impl(&mut self, index: usize, update_body_xml: bool) -> bool {
         let surface = match self.paragraph_surfaces.get(index) {
             Some(surface) => surface,
             None => return false,
@@ -40632,7 +40644,7 @@ impl WordDocument {
                 {
                     Self::rebuild_section_ranges(doc);
                 }
-                if let Some(node_id) = removed_id {
+                if let Some(node_id) = removed_id.filter(|_| update_body_xml) {
                     if let Some(raw) = self.raw_document.as_mut() {
                         if let Some(node_path) = raw.path(node_id) {
                             // `remove_node` already rebuilds the node index

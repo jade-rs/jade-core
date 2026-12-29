@@ -710,10 +710,13 @@ const BAND_PAINT_EPS: f64 = 0.01;
 /// bottom is within this distance of the band top paints under the clip.
 const BAND_ABOVE_SLACK: f64 = 80.0;
 
-/// Paragraphs on each side of the edited one whose ink a band may reach and
-/// repaint under its clip; reaching more falls back to the dirty-page render.
-const BAND_MAX_REPAINTED_NEIGHBORS: usize = 2;
-const BAND_PARAGRAPH_WINDOW_RADIUS: usize = BAND_MAX_REPAINTED_NEIGHBORS + 1;
+/// A clip may cross two short empty spacers and reach the next line of
+/// text when Word gives each spacer a tenth of a 1 pt line. Inspect one
+/// more paragraph on either side to prove the clip stops there.
+const BAND_MAX_PRECEDING: usize = 2;
+const BAND_MAX_FOLLOWING: usize = 3;
+const BAND_WINDOW_BEFORE: usize = BAND_MAX_PRECEDING + 1;
+const BAND_WINDOW_LEN: usize = BAND_WINDOW_BEFORE + 1 + BAND_MAX_FOLLOWING + 1;
 
 /// Page-local vertical bounds `(top, bottom)` for a band redraw of a single
 /// paragraph, given its page-local start Y, advance-end Y, and last-line
@@ -17830,7 +17833,7 @@ where
             // glyph-ink checks would allow a clip. Exclude reviewed paragraphs
             // in the bounded preceding band check. Both joined paragraphs
             // are checked below, regardless of the review display mode.
-            let first_checked = edited.saturating_sub(BAND_MAX_REPAINTED_NEIGHBORS + 1);
+            let first_checked = edited.saturating_sub(BAND_WINDOW_BEFORE);
             if !unchanged_revision_prefix
                 || (first_checked..edited).any(|index| {
                     model
@@ -18260,7 +18263,7 @@ where
         }
         let cache = self.page_start_seek_cache_by_page.borrow();
         let snapshot = cache.get(&page)?;
-        let first = edited.saturating_sub(BAND_PARAGRAPH_WINDOW_RADIUS);
+        let first = edited.saturating_sub(BAND_WINDOW_BEFORE);
         if snapshot.spanning
             || snapshot.paragraph_index > first
             || snapshot.paragraph_index >= edited
@@ -18412,8 +18415,7 @@ where
         let is_terminal_target = |paragraph: &Paragraph| {
             terminal_target.is_none_or(|target| std::ptr::eq(target, paragraph))
         };
-        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
-        let first = edited.saturating_sub(RADIUS);
+        let first = edited.saturating_sub(BAND_WINDOW_BEFORE);
         let window = trailing_join
             .and_then(|candidate| candidate.window_anchor)
             .filter(|anchor| anchor.edited == edited)
@@ -18421,12 +18423,12 @@ where
                 let relative_first = first.checked_sub(anchor.paragraph_index)?;
                 let elements = body.elements.get(anchor.body_element_index..)?;
                 let window =
-                    top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(elements, relative_first);
+                    top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, relative_first);
                 let paragraph = window.paragraphs[edited - first]?;
                 is_terminal_target(paragraph).then_some(window)
             })
             .unwrap_or_else(|| {
-                top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(&body.elements, first)
+                top_level_paragraph_window::<BAND_WINDOW_LEN>(&body.elements, first)
             });
         let paragraph_at = |index: usize| {
             index
@@ -18869,7 +18871,7 @@ where
         }
         if self.band_clip_cuts_revision_marks(
             paragraph_at,
-            first..first + 2 * RADIUS + 1,
+            first..first + BAND_WINDOW_LEN,
             edited,
             &layout,
             clip_top,
@@ -19464,7 +19466,7 @@ where
     ) -> Option<(f64, usize)> {
         let mut paint_bottom = local_bottom;
         let mut last_paragraph = edited;
-        for index in edited + 1..=edited + BAND_MAX_REPAINTED_NEIGHBORS + 1 {
+        for index in edited + 1..=edited + BAND_MAX_FOLLOWING + 1 {
             // The walk reached every paragraph between the band and this
             // table, so the table may lie within the clip's reach. Its rows
             // and borders are culled by the row top, not by the lines of its
@@ -19494,7 +19496,7 @@ where
             if reached.is_empty() {
                 return Some((paint_bottom, last_paragraph));
             }
-            if index > edited + BAND_MAX_REPAINTED_NEIGHBORS
+            if index > edited + BAND_MAX_FOLLOWING
                 || !Self::band_neighbor_paints_in_line_pass(paragraph)
             {
                 return None;
@@ -19552,9 +19554,7 @@ where
             if reached.is_empty() {
                 return Some(first);
             }
-            if step >= BAND_MAX_REPAINTED_NEIGHBORS
-                || !Self::band_neighbor_paints_in_line_pass(paragraph)
-            {
+            if step >= BAND_MAX_PRECEDING || !Self::band_neighbor_paints_in_line_pass(paragraph) {
                 return None;
             }
             for line in reached {
@@ -28960,7 +28960,11 @@ where
                 };
                 self.note_fitted_text_box_height(run.node_id, text_box);
                 if matches!(text_box.layout.kind, RunImageKind::Floating) {
-                    floating_text_boxes.push((run_index, text_box, floating_anchor()));
+                    // Word resets the text matrix at the anchor even if the
+                    // drawing has zero layout width and the style is unchanged.
+                    let anchor = floating_anchor();
+                    paragraph_style.record_windows_print_boundary(anchor);
+                    floating_text_boxes.push((run_index, text_box, anchor));
                     if run.text.is_empty() {
                         continue;
                     }
@@ -29021,7 +29025,9 @@ where
                 }
             } else if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
                 if matches!(image.layout.kind, RunImageKind::Floating) {
-                    floating_images.push((run_index, image, floating_anchor()));
+                    let anchor = floating_anchor();
+                    paragraph_style.record_windows_print_boundary(anchor);
+                    floating_images.push((run_index, image, anchor));
                     if run.text.is_empty() {
                         continue;
                     }
@@ -40447,7 +40453,13 @@ where
                             PhysicalParagraphAlignment::Left
                                 if wrapped_line.tab_stops.is_empty() =>
                             {
-                                PrintAlignment::Left { right: right_limit }
+                                PrintAlignment::Left {
+                                    right: jade_docx_layout::windows_print::justified_right_edge_px(
+                                        column_origin_x,
+                                        right_limit,
+                                        paragraph_style.right_indent,
+                                    ),
+                                }
                             }
                             _ => PrintAlignment::Start,
                         }
@@ -64049,10 +64061,9 @@ mod tests {
             .unwrap()
             .elements;
         elements.pop();
-        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
-        let first = edited - RADIUS;
-        let full = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(elements, first);
-        let anchored = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(
+        let first = edited - BAND_WINDOW_BEFORE;
+        let full = top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, first);
+        let anchored = top_level_paragraph_window::<BAND_WINDOW_LEN>(
             &elements[anchor.body_element_index..],
             first - anchor.paragraph_index,
         );

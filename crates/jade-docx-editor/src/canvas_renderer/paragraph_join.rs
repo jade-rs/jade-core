@@ -605,6 +605,15 @@ where
         body_element_index: usize,
         section_index: usize,
     ) -> Option<Result<(), JsValue>> {
+        // Auxiliary stories restart their element indexes at zero. Their
+        // paragraphs cannot belong to a pending join in the main body,
+        // even if we draw the story in the middle of rendering the join.
+        if self.rendering_header_footer_story
+            || self.rendering_note_story
+            || self.rendering_page_furniture
+        {
+            return None;
+        }
         let head = self
             .paragraph_join
             .as_ref()
@@ -888,6 +897,24 @@ mod tests {
             selection.hit_test(click_at(0, 4), y),
             Some(TextPosition::new(0, 4))
         );
+    }
+
+    #[test]
+    fn a_join_at_the_end_of_the_body_does_not_hide_the_footer() {
+        let footer = load("<w:p><w:r><w:t>Footer</w:t></w:r></w:p>");
+        let footer_body = footer.document.as_ref().unwrap().body.clone().unwrap();
+        let doc = load(&format!(
+            "<w:p>{DELETED_MARK}<w:r><w:t>Left</w:t></w:r></w:p>\
+             <w:p><w:r><w:t>Right</w:t></w:r></w:p>"
+        ));
+        let mut renderer = recording_renderer();
+        renderer.footer_body = Some(Rc::new(footer_body));
+        renderer.set_auxiliary_story_capture_enabled(true);
+        render(&mut renderer, &doc, false);
+        assert!(renderer
+            .auxiliary_story_debug_lines()
+            .iter()
+            .any(|line| line.story == "footer" && line.line.text == "Footer"));
     }
 
     #[test]

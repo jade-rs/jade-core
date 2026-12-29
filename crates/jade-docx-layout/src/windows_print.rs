@@ -757,6 +757,7 @@ impl PrintPage {
         let mut visible_len = 0;
         let mut changed_space = false;
         let mut narrowed_space = false;
+        let mut ends_with_automatic_hyphen = false;
         let mut fixed_cells = true;
         let balanced_numbers = first.spacing.balanced && first.spacing.auto_digits;
         let mut has_number = false;
@@ -1119,6 +1120,7 @@ impl PrintPage {
             fitted_latin &= !fixed && native.is_some();
             if visible {
                 content_end = next;
+                ends_with_automatic_hyphen = spacing.automatic_hyphen;
                 // The layout measure ends before kerning with a
                 // trailing space. The printer still kerns the pair.
                 trailing_kern = if glyphs.peek().is_some_and(|next| next.text == " ") {
@@ -1641,7 +1643,10 @@ impl PrintPage {
                 && (hanging
                     || excess.abs() < 0.002
                     || changed_space && (excess - trailing_kern).abs() < 0.002
-                    || narrowed_space && excess > 0.0
+                    // A generated hyphen can overrun the measure even
+                    // when layout kept every space at its natural width.
+                    // Word charges that overrun to the printed spaces.
+                    || (narrowed_space || ends_with_automatic_hyphen) && excess > 0.0
                     || fill_characters)
             {
                 // A last line that just fits by compressing its spaces
@@ -2682,6 +2687,18 @@ fn fit_inner_blanks(
     }
     let total = overflow as usize;
     let mut parts = GapShares::new(legacy);
+    // In legacy layout the remainder is assigned to punctuation
+    // marks first. A centred mark splits that share between its
+    // two sides, leaving an odd layout unit on the trailing side.
+    let paired = legacy
+        && quarters
+        && blanks.is_multiple_of(2)
+        && advances[..inner_count].iter().enumerate().all(|(i, a)| {
+            (a.blank_sides[0] != 1 || (i > 0 && advances[i - 1].blank_sides[1] == 1))
+                && (a.blank_sides[1] != 1
+                    || (i + 1 < inner_count && advances[i + 1].blank_sides[0] == 1))
+        });
+    let mut centered_cut = 0;
     let mut space_carry = 0.0;
     for i in 0..inner_count {
         if advances[i].gap >= -1e-5 {
@@ -2701,7 +2718,18 @@ fn fit_inner_blanks(
             if weight == 0 {
                 continue;
             }
-            let take: usize = (0..shares(weight)).map(|_| parts.take(total, blanks)).sum();
+            let take: usize = if paired {
+                if weight == 2 {
+                    parts.take(total, blanks / 2)
+                } else if side == 1 {
+                    centered_cut = parts.take(total, blanks / 2);
+                    centered_cut / 2
+                } else {
+                    centered_cut.div_ceil(2)
+                }
+            } else {
+                (0..shares(weight)).map(|_| parts.take(total, blanks)).sum()
+            };
             let cut = take as f64 * unit;
             let a = &mut advances[i + side];
             a.design -= cut;

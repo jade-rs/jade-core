@@ -12605,6 +12605,88 @@ CAPTURES = {
             'print-tab-reflow-text',
         },
     ),
+    'feature-print-anchor-record': (
+        'feature-print-anchor-record',
+        '8f3eba1c3f954453e760ff91ad54bbec38108d891b12c9a00006e39c8e14133b',
+        {
+            'print-anchor-record-kana-leading',
+            'print-anchor-record-kana-plain',
+            'print-anchor-record-kana-plain-split',
+            'print-anchor-record-kana-separate',
+            'print-anchor-record-kana-single',
+            'print-anchor-record-kana-trailing',
+            'print-anchor-record-latin-leading',
+            'print-anchor-record-latin-plain',
+            'print-anchor-record-latin-plain-split',
+            'print-anchor-record-latin-separate',
+            'print-anchor-record-latin-single',
+            'print-anchor-record-latin-trailing',
+        },
+    ),
+    'feature-print-hyphen-space': (
+        'feature-print-hyphen-space',
+        'fae323a92303bff6ac1007494626dcd6261017dba03ac502b0e830c068d4b9cc',
+        {
+            'print-hyphen-space-deserunt-c19',
+            'print-hyphen-space-difference-c13',
+            'print-hyphen-space-ullamco-c11',
+        },
+    ),
+    'feature-print-centered-record': (
+        'feature-print-centered-record',
+        'd4ecd0309ef2e2ce0c61ca25e3acf422200aaeca47e219b184978b3595e9d64d',
+        {
+            'print-centered-record-v12-s20-first',
+            'print-centered-record-v12-s21-last',
+            'print-centered-record-v12-s24-adjacent',
+            'print-centered-record-v14-s20-first',
+            'print-centered-record-v14-s20-repeat',
+            'print-centered-record-v14-s21-middle',
+            'print-centered-record-v14-s24-last',
+            'print-centered-record-v14-s24-pair',
+            'print-centered-record-v15-s20-first',
+            'print-centered-record-v15-s21-repeat',
+            'print-centered-record-v15-s24-adjacent',
+        },
+    ),
+    'feature-print-wave-dash': (
+        'feature-print-wave-dash',
+        'af61f42836c90f1a1a46ac1a818b05b82681658e3c04fff5147e1990a833234b',
+        {
+            'print-wave-dash-gothic-tilde-size',
+            'print-wave-dash-gothic-wave-page',
+            'print-wave-dash-mincho-tilde-face',
+            'print-wave-dash-mincho-tilde-page',
+            'print-wave-dash-mincho-wave-face',
+            'print-wave-dash-mincho-wave-page',
+            'print-wave-dash-ms-tilde-page',
+            'print-wave-dash-ms-wave-run',
+        },
+    ),
+    'feature-print-join-footer': (
+        'feature-print-join-footer',
+        'd647c8a537f062a00d717d831e3cf9df96369a76bf7a3d2b13724c23d0ac8ef5',
+        {
+            'print-join-footer-after-many',
+            'print-join-footer-after-page',
+            'print-join-footer-after-plain',
+            'print-join-footer-break-many',
+            'print-join-footer-break-page',
+            'print-join-footer-break-plain',
+            'print-join-footer-empty-many',
+            'print-join-footer-empty-page',
+            'print-join-footer-empty-plain',
+            'print-join-footer-hidden-many',
+            'print-join-footer-hidden-page',
+            'print-join-footer-hidden-plain',
+            'print-join-footer-joined-many',
+            'print-join-footer-joined-page',
+            'print-join-footer-joined-plain',
+            'print-join-footer-normal-many',
+            'print-join-footer-normal-page',
+            'print-join-footer-normal-plain',
+        },
+    ),
 }
 
 
@@ -12630,12 +12712,17 @@ def check_inputs():
 # Cohorts Word captured with its revisions shown as Final or Original without
 # markup (capture.json `revisions_view`); the renderer shows the same view.
 REVISION_VIEWS = {
+    'feature-print-join-footer': '--final-view',
     'probe-w6-revisions-final': '--final-view',
     'probe-w6-revisions-original': '--original-view',
 }
 
 
 EXACT_PDF_COHORTS = {
+    'feature-print-wave-dash',
+    'feature-print-centered-record',
+    'feature-print-hyphen-space',
+    'feature-print-anchor-record',
     'feature-print-tab-reflow',
     'feature-print-cell-decimal',
     'feature-print-edit-session',

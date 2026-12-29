@@ -4807,6 +4807,133 @@ def print_tab_reflow_cases():
         yield label, package(body, final_section=page, settings=settings)
 
 
+def print_anchor_record_cases():
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+    # A floating object takes no width. Its position in the source still
+    # determines the origin of the next printed character, even within a run.
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    drawing = (f'<w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}">'
+               '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+               'relativeHeight="10" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
+               '<wp:simplePos x="0" y="0"/>'
+               '<wp:positionH relativeFrom="column"><wp:posOffset>3810000</wp:posOffset></wp:positionH>'
+               '<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+               '<wp:extent cx="1219200" cy="609600"/><wp:wrapNone/>'
+               '<wp:docPr id="1" name="Mark"/><wp:cNvGraphicFramePr/>'
+               f'{shape_graphic("shape")}</wp:anchor></w:drawing>')
+    for key, font, before, after in (('latin', 'Calibri', 'ivory', 'Tail'),
+                                     ('kana', 'ＭＳ 明朝', '漢字かな', '文字列')):
+        fmt = (f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}"/>'
+               '<w:sz w:val="22"/>')
+        first = f'<w:t>{before}</w:t>'
+        last = f'<w:t>{after}</w:t>'
+        for split, contents in (
+            ('single', (first + drawing + last,)),
+            ('leading', (first, drawing + last)),
+            ('trailing', (first + drawing, last)),
+            ('separate', (first, drawing, last)),
+            ('plain', (first + last,)),
+            ('plain-split', (first, last)),
+        ):
+            runs = ''.join(f'<w:r><w:rPr>{fmt}</w:rPr>{part}</w:r>' for part in contents)
+            yield f'{key}-{split}', package(para(runs))
+
+
+def print_hyphen_space_cases():
+    # Narrow the measure around the first hyphenation point. The last
+    # printed character occupies space even though it has no source run.
+    page = section('', size='<w:pgSz w:w="12240" w:h="31680"/>',
+                   margins='<w:pgMar w:top="360" w:right="1440" w:bottom="360" w:left="1440"/>')
+    settings = ('<w:autoHyphenation/><w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    style = ('<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'
+             '<w:sz w:val="21"/><w:lang w:val="en-US"/>')
+    for word, count in (('difference', 13), ('deserunt', 19), ('ullamco', 11)):
+        body = ''
+        # Arial advances for a and space in 2048 font units at 10.5 pt.
+        nominal = round((count * 1139 + (count - 1) * 1.5 * 569) * 210 / 2048)
+        for diff in range(-24, 40):
+            width = nominal + diff
+            props = (f'<w:ind w:right="{9360-width}"/><w:jc w:val="both"/>'
+                     '<w:spacing w:line="210" w:lineRule="exact" w:after="0"/>')
+            body += para(run('a ' * count + word + ' q.', style), props)
+        yield f'{word}-c{count}', package(body, page, settings=settings)
+
+
+def print_centered_record_cases():
+    # The border of the rounding interval is visible in the position
+    # of the closing mark, 10 or 30 device dots into the compression.
+    page = section('', size='<w:pgSz w:w="11906" w:h="30520"/>',
+                   margins='<w:pgMar w:top="720" w:right="1701" w:bottom="720" w:left="1701"/>')
+    for mode in (12, 14, 15):
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+                    '<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        for size in (20, 21, 24):
+            fmt = ('<w:rFonts w:ascii="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/>'
+                   f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+            for name, sample in (('first', '森・川と花と空（青）空、'),
+                                 ('middle', '海、空、光・花、山'),
+                                 ('last', '風、空、木、山、海・波'),
+                                 ('repeat', '天・地・海：山；森'),
+                                 ('adjacent', '春、・空・「花」'),
+                                 ('pair', '花（海：森）波、陸・谷、')):
+                text = sample.ljust(35, '山')
+                body = ''
+                for shift in (0, 6, 12, 18, 24, 30, 36, 48, 60, 72, 84, 96, 108):
+                    for delta in (-1, 0, 1):
+                        right = 8504 - size * 350 + shift + delta
+                        props = ('<w:jc w:val="left"/><w:adjustRightInd w:val="0"/>'
+                                 f'<w:ind w:right="{right}"/><w:snapToGrid w:val="0"/>'
+                                 '<w:spacing w:line="311" w:lineRule="exact" w:after="0"/>'
+                                 f'<w:rPr>{fmt}</w:rPr>')
+                        body += para(run(text, fmt), props)
+                yield f'v{mode}-s{size}-{name}', package(body, page, settings=settings)
+
+
+def print_wave_dash_cases():
+    # Some faces map U+301C and U+FF5E to the same glyph. Vary their
+    # first occurrence across runs, sizes, pages and physical typefaces.
+    settings = ('<w:compat><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    for key, face in (('mincho', '游明朝'), ('gothic', '游ゴシック'), ('ms', 'ＭＳ 明朝')):
+        for label, first, second in (('wave', '〜', '～'), ('tilde', '～', '〜')):
+            for change in ('run', 'size', 'page', 'face'):
+                body = ''
+                for row, letter in enumerate((first, second, first + second)):
+                    font = '游ゴシック' if change == 'face' and row == 1 else face
+                    size = 30 if change == 'size' and row == 1 else 21
+                    fmt = (f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}"/>'
+                           f'<w:sz w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                    br = '<w:pageBreakBefore/>' if change == 'page' and row == 1 else ''
+                    props = br + '<w:spacing w:line="600" w:lineRule="exact" w:after="0"/>'
+                    body += para(run('山' + letter + '海', fmt), props)
+                yield f'{key}-{label}-{change}', package(body, settings=settings)
+
+
+def print_join_footer_cases():
+    # The final paragraph mark can be joined to a paragraph whose mark
+    # was deleted. Footer indexes restart at zero, outside the body join.
+    mark = '<w:rPr><w:del w:id="1" w:author="A"/></w:rPr>'
+    removed = '<w:del w:id="2" w:author="A"><w:r><w:delText>Cut</w:delText></w:r></w:del>'
+    refs = reference('footer', 'footer1')
+    for label, footer in (('page', para(field('PAGE'), '<w:jc w:val="center"/>')),
+                          ('plain', para('Footer')),
+                          ('many', lines(4, 'Footer'))):
+        for tail, content in (
+                ('empty', para(removed, mark) + '<w:p/>'),
+                ('joined', para('Left', mark) + para('Right')),
+                ('normal', para('Left') + para('Right')),
+                ('after', para(removed, mark) + '<w:p/>' + para('Next')),
+                ('hidden', para('Left', '<w:rPr><w:vanish/></w:rPr>') + para('Right')),
+                ('break', para('<w:r><w:br w:type="page"/></w:r>') + para('Left', mark) + para('Right'))):
+            body = para('Body') + content
+            yield f'{tail}-{label}', package(body, section(references=refs),
+                                              stories={'footer1': ('footer', footer)})
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5052,6 +5179,11 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-join-footer': ('print-join-footer-', print_join_footer_cases),
+    'feature-print-wave-dash': ('print-wave-dash-', print_wave_dash_cases),
+    'feature-print-centered-record': ('print-centered-record-', print_centered_record_cases),
+    'feature-print-hyphen-space': ('print-hyphen-space-', print_hyphen_space_cases),
+    'feature-print-anchor-record': ('print-anchor-record-', print_anchor_record_cases),
     'feature-print-tab-reflow': ('print-tab-reflow-', print_tab_reflow_cases),
     'feature-print-cell-decimal': ('print-cell-decimal-', print_cell_decimal_cases),
     'feature-print-edit-session': ('print-edit-session-', space_revision_cases),

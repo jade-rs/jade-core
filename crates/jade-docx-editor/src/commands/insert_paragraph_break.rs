@@ -34,6 +34,7 @@ fn places_other_stories(paragraph: &Paragraph) -> bool {
 fn merge_paragraph_with_next(
     ctx: &mut CommandContext<'_>,
     paragraph_index: usize,
+    restore_body_xml: bool,
 ) -> CommandResult<()> {
     let before_count = ctx.document.paragraph_count();
     let next_index =
@@ -53,7 +54,13 @@ fn merge_paragraph_with_next(
     // A removal keeps the surfaces current, but it can report false for
     // paragraphs without node_id, and then leaves them alone. Rebuild them
     // there, and validate by paragraph-count delta instead.
-    if !ctx.document.remove_paragraph_at(next_index) {
+    let removed = if restore_body_xml {
+        ctx.document
+            .remove_body_paragraph_before_xml_rollback(next_index)
+    } else {
+        ctx.document.remove_paragraph_at(next_index)
+    };
+    if !removed {
         ctx.document.rebuild_paragraph_surfaces();
     }
     let after_count = ctx.document.paragraph_count();
@@ -71,7 +78,9 @@ fn merge_paragraph_with_next(
     if next_index != paragraph_index + 1 || places_other_stories(paragraph) {
         ctx.document.rebuild_paragraph_surfaces();
     }
-    ctx.document.sync_paragraph_text(paragraph_index);
+    if !restore_body_xml {
+        ctx.document.sync_paragraph_text(paragraph_index);
+    }
 
     Ok(())
 }
@@ -129,6 +138,12 @@ impl SplitUndo {
         // Without a merge this puts back a split that failed part-way, whose
         // surfaces are not known to match the body.
         let relist = count == 0 || places_other_stories(&paragraph);
+        // A plain body split already has the original model and XML.
+        // Rewriting either XML element during the merge would shift all
+        // following siblings, only to undo that shift before rollback.
+        let restore_body_xml = !relist
+            && self.raw_xml_undo.restores_xml()
+            && ctx.document.is_body_paragraph_surface(start);
         self.raw_xml_undo.undo(ctx, |ctx| {
             // Each split-off paragraph is the body paragraph after the one
             // before it; merging the last first leaves the earlier indices.
@@ -141,7 +156,7 @@ impl SplitUndo {
                 );
             }
             for &index in halves[..count].iter().rev() {
-                merge_paragraph_with_next(ctx, index)?;
+                merge_paragraph_with_next(ctx, index, restore_body_xml)?;
             }
             // The merge rebuilds the paragraph from its halves, bound to XML
             // the roll-back replaces with the original element; restore the

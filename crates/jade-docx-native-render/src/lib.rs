@@ -372,6 +372,11 @@ impl SkiaRenderHost {
         };
         if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
             Self::configure_word_vector_surface(&surface);
+            if word_layout_platform() == WordLayoutPlatform::Windows {
+                if let Some(first) = self.pages.borrow().first() {
+                    surface.share_pdf_glyph_mappings(first);
+                }
+            }
         }
         // Parsed faces, not bytes. A new Skia surface starts with none, and a
         // document that paginates mid-render creates surfaces on the hot path —
