@@ -23570,11 +23570,22 @@ where
             // The first pass may have proved the edited paragraph stable and
             // stopped at fast_replay_from. The escalation must repaint the
             // entire visible window, including its unchanged paragraph tail.
+            // The retry renders the same edit. A bounded caller still
+            // needs the lines and cells from before that edit. Keep a
+            // detached tail across the retry. If fast replay restored
+            // the old tail in place, let the retry set it aside again.
+            let downstream = self.edit_downstream.take();
+            if self.last_completed_pagination_edit_preserved {
+                self.edit_downstream_request = edit_downstream_request;
+            }
             self.clear_fast_replay();
             self.layout_page_limit = render_entry_layout_page_limit;
             self.band_retry_keep_next_once = rejected_band_keep_next;
             let was_painting_band_retry = self.host.set_band_retry_painting(true);
             let result = self.rerender_with_cached_state();
+            if let Some(saved) = downstream {
+                self.edit_downstream = Some(saved);
+            }
             self.band_retry_keep_next_once = None;
             self.host.set_band_retry_painting(was_painting_band_retry);
             self.record_escalated_edit_render(edited);
