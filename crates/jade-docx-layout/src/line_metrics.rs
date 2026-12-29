@@ -5950,7 +5950,9 @@ fn classify_font_slots(text: &str) -> FontSlots {
     for ch in text.chars() {
         match ch {
             '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' => east_asian = true,
-            '\u{3000}' => continue,
+            // A zero-width break in a taller font cannot enlarge the
+            // paragraph's single-line advance.
+            '\u{200b}' | '\u{3000}' => continue,
             ch if ch.is_ascii() => {
                 latin |= !ch.is_ascii_whitespace() && !ch.is_ascii_control();
             }
@@ -7265,6 +7267,7 @@ mod tests {
                 " ", "\t", "\u{2002}", "\u{2003}", "\u{2005}", "\u{200b}", "\u{3000}",
             ] {
                 assert!(blank_text_sizes_no_line(text, platform), "{text:?}");
+                assert_eq!(text_font_slots(text), (false, false));
             }
             for text in [
                 "\u{a0}", "\u{2007}", "\u{2009}", "\u{200a}", "\u{202f}", "\u{205f}",
@@ -7300,7 +7303,7 @@ mod tests {
                 continue;
             };
             let text = ch.encode_utf8(&mut buffer);
-            let expected = if ch.is_whitespace() || ch.is_control() {
+            let expected = if ch == '\u{200b}' || ch.is_whitespace() || ch.is_control() {
                 (false, false)
             } else if !ch.is_ascii()
                 && (matches!(value, 0x3040..=0x30ff | 0x4e00..=0x9fff)

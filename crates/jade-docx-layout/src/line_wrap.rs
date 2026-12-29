@@ -37635,7 +37635,8 @@ mod tests {
             None,
         );
         assert_eq!(leading, 0.0);
-        // `々` is an ideograph even though it lives in the punctuation block.
+        // In Word 16.0.19127, 人々2 has no space before the digit,
+        // even if the digit and the iteration mark are in separate runs.
         let after_iteration_mark = implicit_numeric_east_asian_gap_width(
             &paragraph,
             ImplicitNumericGapContext {
@@ -37649,7 +37650,22 @@ mod tests {
                 prev_auto_space: None,
             },
         );
-        assert!(after_iteration_mark > 0.0);
+        assert_eq!(after_iteration_mark, 0.0);
+        assert!(
+            implicit_numeric_east_asian_gap_width(
+                &paragraph,
+                ImplicitNumericGapContext {
+                    grapheme: "2",
+                    script: ScriptCategory::Latin,
+                    glyph_width: 7.0,
+                    prev_prev_grapheme: Some("人"),
+                    prev_grapheme: Some("火"),
+                    prev_glyph_width: Some(14.0),
+                    font_descriptor: None,
+                    prev_auto_space: None,
+                }
+            ) > 0.0
+        );
     }
 
     #[test]
@@ -41334,22 +41350,28 @@ mod tests {
         });
         style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
         style.alignment = "both".into();
+        // This boundary assumes full-width punctuation. A missing
+        // "Test" face can resolve to proportional punctuation on Windows.
+        // The 7.5pt MS Mincho captures change lines at exactly 2,325 twips.
+        let mut ctx = TestContext::new(10.0);
+        let font = "7.50pt 'MS Mincho', serif";
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
         let prefix = "山、川冬春".repeat(3);
         let text = format!("{prefix}（春北西");
-        assert_eq!(first_line(&text, &style, 155.1), format!("{prefix}（春"));
-        assert_eq!(first_line(&text, &style, 154.9), prefix);
+        let first = |width| {
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &style, 0, width)
+                    .expect("wrap");
+            collect_line_infos(&lines)[0].text.clone()
+        };
+        assert_eq!(first(155.1), format!("{prefix}（春"));
+        assert_eq!(first(155.0), format!("{prefix}（春"));
+        assert_eq!(first(155.0 - 1.0 / 15.0), prefix);
+        assert_eq!(first(154.9), prefix);
         style.east_asian_rules.alternative_kinsoku = true;
         let text = "春夏、秋冬、山）北西";
-        let lines = wrap_text_into_lines(
-            &TestContext::new(10.0),
-            text,
-            &[make_run(text)],
-            0.0,
-            &style,
-            0,
-            150.0,
-        )
-        .expect("wrap");
+        let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 150.0)
+            .expect("wrap");
         let line = &lines[0].clusters;
         let fits = |style: &ParagraphStyle| {
             let mut end = WindowsSqueezeMark::of(&line[7], true);

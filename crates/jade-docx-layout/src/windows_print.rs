@@ -1932,10 +1932,7 @@ impl PrintPage {
             None
         };
         if let Some((length, error)) = adjustment {
-            let count = (error.abs() as usize).min(length);
-            for (i, x) in result[..length].iter_mut().rev().take(count).enumerate() {
-                *x += (count - i - 1) as f64 * error.signum();
-            }
+            adjust_edge(&mut result[..length], error);
         }
         if let PrintAlignment::CellDecimal { stop, at } = alignment {
             // Round the stop separately from the device advances up to it.
@@ -1981,7 +1978,17 @@ impl PrintPage {
             // Dropping that space before place_glyphs changes how Word
             // shares a final odd dot with the preceding character.
             let edge = result.get(visible_len).copied().unwrap_or(end);
-            let free = right_dot - left_dot - (edge - anchor);
+            let mut free = right_dot - left_dot - (edge - anchor);
+            // An exact number of nominal cells can print a dot or two
+            // wider after rounding separate blocks. Word takes this
+            // from the last advances before it aligns the line.
+            if free < 0.0 && fixed_cells && visible_len == advances.len() {
+                let design: f64 = advances.iter().map(|a| a.design).sum();
+                if (design / DESIGN_UNIT).round() <= position_units(available) {
+                    adjust_edge(&mut result, free);
+                    free = 0.0;
+                }
+            }
             let extra = if matches!(alignment, PrintAlignment::Center { .. }) {
                 (free.max(0.0) * 0.5).floor()
             } else {
@@ -2857,6 +2864,14 @@ fn fit_inner_blanks(
         a.device -= (half * unit).round();
     }
     Some((edge, hangs))
+}
+
+// Apply one dot per advance from the right, leaving earlier origins fixed.
+fn adjust_edge(origins: &mut [f64], error: f64) {
+    let count = (error.abs() as usize).min(origins.len());
+    for (i, x) in origins.iter_mut().rev().take(count).enumerate() {
+        *x += (count - i - 1) as f64 * error.signum();
+    }
 }
 
 fn place_glyphs(mut advances: &[Advance], mut anchor: f64, mut emit: impl FnMut(f64)) -> f64 {
