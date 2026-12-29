@@ -1746,8 +1746,7 @@ fn layout_sheet_on_axes(
 }
 
 /// `sheet` holding only `rows`, and only what decides how those cells lay out
-/// on their own: nothing drawn over the grid, no tables, no conditional
-/// formats. Row heights and cells of the rows come out as the whole sheet's
+/// on their own: nothing drawn over the grid. Row heights and cells of the rows come out as the whole sheet's
 /// would where the caller has checked it needs none of those.
 fn rows_only(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
     let in_rows = |at: &CellRef| rows.contains(&at.row);
@@ -1783,7 +1782,7 @@ fn rows_only(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
         data_tables: Vec::new(),
         scenarios: None,
         data_validations: sheet.data_validations.clone(),
-        conditional_formats: Vec::new(),
+        conditional_formats: sheet.conditional_formats.clone(),
         default_column_width_chars: sheet.default_column_width_chars,
         default_row_height_points: sheet.default_row_height_points,
         default_row_custom_height: sheet.default_row_custom_height,
@@ -1797,7 +1796,7 @@ fn rows_only(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
         grid_color: sheet.grid_color,
         zoom_percent: sheet.zoom_percent,
         freeze_pane: sheet.freeze_pane.clone(),
-        tables: Vec::new(),
+        tables: sheet.tables.clone(),
         header_footer: None,
         row_breaks: Vec::new(),
         column_breaks: Vec::new(),
@@ -1821,7 +1820,7 @@ fn rows_only(sheet: &Sheet, rows: &std::collections::BTreeSet<u32>) -> Sheet {
 /// the place of theirs; the rest stays. `false`, leaving `layout` alone,
 /// when that would not give what a full layout gives — a row's height
 /// changing, or a sheet with what reads values across rows (conditional
-/// formats, sparklines, tables, pivots, drawings) or a merge through those
+/// formats that do, sparklines, pivots, drawings) or a merge through those
 /// rows — and the caller lays the sheet out in full.
 pub fn relayout_rows(
     layout: &mut SheetLayout,
@@ -1833,9 +1832,12 @@ pub fn relayout_rows(
     let Some(sheet) = workbook.sheets.get(index) else {
         return false;
     };
-    if !sheet.conditional_formats.is_empty()
+    if !sheet
+        .conditional_formats
+        .iter()
+        .flat_map(|format| &format.rules)
+        .all(conditional_format::reads_only_its_cell)
         || !sheet.sparkline_groups.is_empty()
-        || !sheet.tables.is_empty()
         || !sheet.shapes.is_empty()
         || !workbook.pivots.is_empty()
         || rows.iter().any(|row| *row as usize >= layout.rows.len())

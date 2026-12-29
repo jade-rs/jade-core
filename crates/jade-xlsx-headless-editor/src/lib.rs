@@ -274,6 +274,9 @@ pub struct HeadlessWorkbook {
     /// The formula values the last recalculation on its own replaced, with the
     /// package it found, for fitting only their rows again.
     recalculated: Option<(Vec<jade_opc::EntryFingerprint>, TypedReversal)>,
+    /// The model the last write replaced, with the package it was read from:
+    /// Undo and Redo go back to it rather than reading that package again.
+    displaced: Option<(Vec<jade_opc::EntryFingerprint>, Workbook)>,
     /// The package as it was when a view last asked for the typed changes,
     /// and so laid itself out.
     laid_out: Option<Vec<jade_opc::EntryFingerprint>>,
@@ -533,6 +536,7 @@ impl HeadlessWorkbook {
                 calc_session: None,
                 typed_changes: None,
                 recalculated: None,
+                displaced: None,
                 laid_out: None,
                 calculation_time_zone: self.calculation_time_zone.clone(),
                 document: self.document.clone(),
@@ -907,7 +911,7 @@ impl HeadlessWorkbook {
             written = jade_xlsx_writer::mark_for_recalculation(&written)?;
             workbook = jade_xlsx_reader::read_xlsx(&written)?;
         }
-        self.workbook = workbook;
+        self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         if let Some(state) = filter_state {
@@ -1040,13 +1044,23 @@ impl HeadlessWorkbook {
     /// subsequent edits and explicit recalculation.
     pub fn open_in_time_zone(bytes: &[u8], time_zone: &str) -> Result<Self> {
         jade_xlsx_calc::validate_time_zone(time_zone)?;
-        static ORIGINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         // Reading the sheets finds which are in order, so the first edit
         // need not read its sheet through to the end to find out.
         let (workbook, in_order) = jade_xlsx_reader::read_xlsx_noting_order(bytes)?;
         let ordered_sheets = jade_opc::entry_fingerprints(bytes, &in_order)?
             .into_iter()
             .collect();
+        Ok(Self::with_model(workbook, bytes, ordered_sheets, time_zone))
+    }
+
+    /// A workbook over `bytes`, already read as `workbook`.
+    fn with_model(
+        workbook: Workbook,
+        bytes: &[u8],
+        ordered_sheets: HashSet<jade_opc::EntryFingerprint>,
+        time_zone: &str,
+    ) -> Self {
+        static ORIGINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         let mut opened = Self {
             sheet_states: BTreeMap::new(),
             range_grants: Vec::new(),
@@ -1061,6 +1075,7 @@ impl HeadlessWorkbook {
             calc_session: None,
             typed_changes: None,
             recalculated: None,
+            displaced: None,
             laid_out: None,
             calculation_time_zone: time_zone.to_string(),
             document: Default::default(),
@@ -1071,7 +1086,26 @@ impl HeadlessWorkbook {
         };
         opened.initialize_filter_row_state();
         opened.refresh_sheet_states();
-        Ok(opened)
+        opened
+    }
+
+    /// Reads a written package as the model, noting which of its sheets are in
+    /// order: the next write to one need not find that out again.
+    fn adopt_written(&mut self, written: &[u8]) -> Result<()> {
+        let (workbook, in_order) = jade_xlsx_reader::read_xlsx_noting_order(written)?;
+        self.ordered_sheets
+            .extend(jade_opc::entry_fingerprints(written, &in_order)?);
+        self.adopt(workbook);
+        Ok(())
+    }
+
+    /// Makes `workbook` the model, keeping the one it replaces for Undo. To be
+    /// called while `source` is still the package the old model reads as.
+    fn adopt(&mut self, workbook: Workbook) {
+        let replaced = std::mem::replace(&mut self.workbook, workbook);
+        self.displaced = jade_opc::package_fingerprint(&self.source)
+            .ok()
+            .map(|print| (print, replaced));
     }
 
     pub fn calculation_time_zone(&self) -> &str {
@@ -1232,8 +1266,29 @@ impl HeadlessWorkbook {
         Ok(())
     }
 
-    fn restored_snapshot(&self, snapshot: &HistorySnapshot) -> Result<Self> {
-        let mut restored = Self::open_in_time_zone(&snapshot.bytes, &self.calculation_time_zone)?;
+    fn restored_snapshot(&mut self, snapshot: &HistorySnapshot) -> Result<Self> {
+        let known = match self.displaced.take() {
+            Some((print, workbook)) if print == jade_opc::package_fingerprint(&snapshot.bytes)? => {
+                Some(workbook)
+            }
+            _ => None,
+        };
+        let mut restored = match known {
+            Some(workbook) => {
+                debug_assert_eq!(
+                    Some(&workbook),
+                    jade_xlsx_reader::read_xlsx(&snapshot.bytes).ok().as_ref(),
+                    "the model kept for a package reads as the package does"
+                );
+                Self::with_model(
+                    workbook,
+                    &snapshot.bytes,
+                    HashSet::new(),
+                    &self.calculation_time_zone,
+                )
+            }
+            None => Self::open_in_time_zone(&snapshot.bytes, &self.calculation_time_zone)?,
+        };
         restored.document = self.document.clone();
         restored.filter_row_state = snapshot.filter_row_state.clone();
         restored.source_time_zone = snapshot.time_zone.clone();
@@ -1268,11 +1323,12 @@ impl HeadlessWorkbook {
         if self.undo_typing()? {
             return Ok(true);
         }
-        let Some(previous) = self.history.last() else {
+        let Some(previous) = self.history.last().cloned() else {
             return Ok(false);
         };
-        let restored = self.restored_snapshot(previous)?;
+        let restored = self.restored_snapshot(&previous)?;
         self.history.pop();
+        self.adopt(restored.workbook);
         let current = HistorySnapshot {
             bytes: std::mem::replace(&mut self.source, restored.source),
             time_zone: std::mem::replace(&mut self.source_time_zone, restored.source_time_zone),
@@ -1283,7 +1339,6 @@ impl HeadlessWorkbook {
             typed: None,
         };
         self.future.push(std::sync::Arc::new(current));
-        self.workbook = restored.workbook;
         self.sheet_states = restored.sheet_states;
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
@@ -1355,11 +1410,12 @@ impl HeadlessWorkbook {
 
     /// Reapplies the last undone write. Returns `false` when there is none.
     pub fn redo(&mut self) -> Result<bool> {
-        let Some(next) = self.future.last() else {
+        let Some(next) = self.future.last().cloned() else {
             return Ok(false);
         };
-        let restored = self.restored_snapshot(next)?;
+        let restored = self.restored_snapshot(&next)?;
         self.future.pop();
+        self.adopt(restored.workbook);
         let current = HistorySnapshot {
             bytes: std::mem::replace(&mut self.source, restored.source),
             time_zone: std::mem::replace(&mut self.source_time_zone, restored.source_time_zone),
@@ -1370,7 +1426,6 @@ impl HeadlessWorkbook {
             typed: None,
         };
         self.history.push(std::sync::Arc::new(current));
-        self.workbook = restored.workbook;
         self.sheet_states = restored.sheet_states;
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
@@ -1884,7 +1939,7 @@ impl HeadlessWorkbook {
                 written = jade_xlsx_writer::spills::write_spills(&written, &marks, false)?;
             }
         }
-        self.workbook = if plain {
+        if plain {
             let mut workbook = std::mem::take(&mut self.workbook);
             for edits in &sheets {
                 if let Some(sheet) = workbook
@@ -1907,10 +1962,10 @@ impl HeadlessWorkbook {
                 jade_xlsx_reader::read_xlsx(&written).ok().as_ref(),
                 "values taken in place read as the written package does"
             );
-            workbook
+            self.workbook = workbook;
         } else {
-            jade_xlsx_reader::read_xlsx(&written)?
-        };
+            self.adopt_written(&written)?;
+        }
         let before = std::mem::replace(&mut self.source, written);
         // One undo step per write; the recalculation below folds into it.
         self.remember(before);
@@ -2351,7 +2406,7 @@ impl HeadlessWorkbook {
     /// cell changed.
     fn replace_parts(&mut self, parts: Vec<(String, String)>) -> Result<()> {
         let written = jade_xlsx_writer::write_xlsx_with_parts(&self.source, None, &[], &parts)?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -2779,7 +2834,7 @@ impl HeadlessWorkbook {
     /// recalculation, since no cell changed.
     fn replace_package(&mut self, package: jade_opc::OpcPackage) -> Result<()> {
         let written = package.write()?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         Ok(())
@@ -3048,7 +3103,7 @@ impl HeadlessWorkbook {
                 change,
             )?;
             let cells = result.cells.into_iter().map(format_reference).collect();
-            self.workbook = jade_xlsx_reader::read_xlsx(&result.bytes)?;
+            self.adopt_written(&result.bytes)?;
             let before_bytes = std::mem::replace(&mut self.source, result.bytes);
             self.remember(before_bytes);
             return Ok(SetFormatSummary {
@@ -3208,7 +3263,7 @@ impl HeadlessWorkbook {
             error => HeadlessError::Write(error),
         })?;
         let written = jade_xlsx_writer::restructure(&self.source, &self.workbook, &change)?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         if axis == Axis::Rows {
@@ -3378,6 +3433,16 @@ impl HeadlessWorkbook {
             if request {
                 written = jade_xlsx_writer::mark_for_recalculation(&written)?;
             }
+            // New values in the cells there are leave a sheet in order.
+            let refreshed: Vec<String> =
+                sheets.iter().map(|sheet| sheet.part_name.clone()).collect();
+            let in_order: Vec<String> = jade_opc::entry_fingerprints(&self.source, &refreshed)?
+                .into_iter()
+                .filter(|entry| self.ordered_sheets.contains(entry))
+                .map(|(name, _, _)| name)
+                .collect();
+            self.ordered_sheets
+                .extend(jade_opc::entry_fingerprints(&written, &in_order)?);
             let workbook = if in_place {
                 let before = jade_opc::package_fingerprint(&self.source)?;
                 let mut reversal = TypedReversal {
@@ -4270,7 +4335,7 @@ impl HeadlessWorkbook {
         };
         let (written, range) =
             jade_xlsx_writer::clipboard::paste_snapshot(&self.source, &clipboard.bytes, &request)?;
-        self.workbook = jade_xlsx_reader::read_xlsx(&written)?;
+        self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         self.recalculate_after_edit();
@@ -4296,6 +4361,8 @@ fn plain_value(value: &NewValue) -> Option<CellValue> {
         NewValue::Number(number) if number.is_finite() => Some(CellValue::Number(*number)),
         NewValue::Text(text) if !text.is_empty() => Some(CellValue::Text(text.clone())),
         NewValue::Bool(flag) => Some(CellValue::Bool(*flag)),
+        // The writer leaves the cell, with its style and nothing in it.
+        NewValue::Blank => Some(CellValue::Empty),
         _ => None,
     }
 }
