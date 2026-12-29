@@ -205,6 +205,12 @@ fn read_back(_: &Sheet, _: &str) -> Option<Sheet> {
     None
 }
 
+/// Where the first `<f` of a cell's text is. Cells are too short to repay
+/// setting up a string search for each.
+pub(crate) fn formula_at(cell: &str) -> Option<usize> {
+    cell.as_bytes().windows(2).position(|pair| pair == b"<f")
+}
+
 /// The rows of a sheet as [`shift_whole`] would leave them, when one scan
 /// finds them and no shared formula has to be written out in full. `None`
 /// otherwise.
@@ -220,6 +226,7 @@ fn shift_plain_rows(
     let mut out = String::with_capacity(grid.range.len() + grid.range.len() / 16);
     let mut copied = grid.range.start;
     let mut cells = grid.cells.iter().peekable();
+    let mut reference = String::new();
     for (position, &(start, index)) in grid.rows.iter().enumerate() {
         let end = grid
             .rows
@@ -242,7 +249,7 @@ fn shift_plain_rows(
                 push_head(
                     &mut out,
                     &xml[start..head_end],
-                    &mut [(" r=\"", &(mapped + 1).to_string())],
+                    [(" r=\"", &(mapped + 1).to_string())],
                 );
                 copied = head_end;
             }
@@ -271,15 +278,17 @@ fn shift_plain_rows(
             };
             if mapped != cell.at {
                 out.push_str(&xml[copied..cell.start]);
+                reference.clear();
+                push_reference(&mut reference, mapped);
                 push_head(
                     &mut out,
                     &xml[cell.start..cell_head],
-                    &mut [(" r=\"", &reference_text(mapped))],
+                    [(" r=\"", &reference)],
                 );
                 copied = cell_head;
             }
             let content = &xml[cell_head..cell.end];
-            let Some(formula) = content.find("<f").map(|at| cell_head + at) else {
+            let Some(formula) = formula_at(content).map(|at| cell_head + at) else {
                 continue;
             };
             // One formula to a cell, with nothing of its own to follow.
@@ -287,7 +296,7 @@ fn shift_plain_rows(
             else {
                 return Ok(None);
             };
-            if xml[formula_head..cell.end].contains("<f") {
+            if formula_at(&xml[formula_head..cell.end]).is_some() {
                 return Ok(None);
             }
             let head = &xml[formula..formula_head];
@@ -302,7 +311,7 @@ fn shift_plain_rows(
                     return Ok(None);
                 };
                 out.push_str(&xml[copied..formula]);
-                push_head(&mut out, head, &mut [(" ref=\"", &range_text(moved))]);
+                push_head(&mut out, head, [(" ref=\"", &range_text(moved))]);
                 copied = formula_head;
             }
             if head.ends_with("/>") {
@@ -1445,9 +1454,29 @@ fn namespace_prefix(name: &[u8]) -> String {
 }
 
 pub(crate) fn reference_text(at: CellRef) -> String {
-    let mut text = column_label(at.column);
-    text.push_str(&(at.row + 1).to_string());
+    let mut text = String::new();
+    push_reference(&mut text, at);
     text
+}
+
+/// Adds [`reference_text`] of `at` to `out`.
+pub(crate) fn push_reference(out: &mut String, at: CellRef) {
+    // Filled from its end: seven letters and ten digits at the most.
+    let mut text = [0u8; 17];
+    let mut start = text.len();
+    let mut row = u64::from(at.row) + 1;
+    while row > 0 {
+        start -= 1;
+        text[start] = b'0' + (row % 10) as u8;
+        row /= 10;
+    }
+    let mut column = u64::from(at.column) + 1;
+    while column > 0 {
+        start -= 1;
+        text[start] = b'A' + ((column - 1) % 26) as u8;
+        column = (column - 1) / 26;
+    }
+    out.extend(text[start..].iter().map(|byte| char::from(*byte)));
 }
 
 pub(crate) fn range_text(range: CellRange) -> String {
@@ -1462,20 +1491,19 @@ pub(crate) fn range_text(range: CellRange) -> String {
     }
 }
 
-fn column_label(index: u32) -> String {
-    let mut label = String::new();
-    let mut value = index + 1;
-    while value > 0 {
-        let remainder = (value - 1) % 26;
-        label.insert(0, (b'A' + remainder as u8) as char);
-        value = (value - 1) / 26;
-    }
-    label
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_are_written_as_they_are_read() {
+        for text in ["A1", "Z9", "AA10", "AZ99", "BA100", "ZZ1000", "XFD1048576"] {
+            assert_eq!(reference_text(CellRef::parse(text).unwrap()), text);
+        }
+        // The largest a `CellRef` holds still fits.
+        let largest = reference_text(CellRef::new(u32::MAX, u32::MAX));
+        assert!(largest.ends_with("4294967296"), "{largest}");
+    }
 
     const SHEET: &str = concat!(
         "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",

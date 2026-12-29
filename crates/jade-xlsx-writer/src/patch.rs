@@ -126,7 +126,7 @@ fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>
         };
         let head = &xml[cell.start..cell.start + length];
         patched.push_str(&xml[copied..cell.start]);
-        push_head(&mut patched, head, &mut [(" s=\"", &style.to_string())]);
+        push_head(&mut patched, head, [(" s=\"", &style.to_string())]);
         copied = cell.start + head.len();
     }
     patched.push_str(&xml[copied..]);
@@ -137,13 +137,19 @@ fn patch_styles_in_place(xml: &str, edits: &[CellEdit]) -> Result<Option<String>
 /// attributes set: each given as the text up to its value (` r="`), which in
 /// such a tag stands nowhere else, and a value that needs no escaping. An
 /// attribute the tag lacks goes at its end.
-pub(crate) fn push_head(out: &mut String, head: &str, updates: &mut [(&str, &str)]) {
+pub(crate) fn push_head<const N: usize>(out: &mut String, head: &str, updates: [(&str, &str); N]) {
     let close = head.len() - if head.ends_with("/>") { 2 } else { 1 };
-    let place = |key: &str| head.find(key).map_or(close, |at| at + key.len());
-    updates.sort_by_key(|(key, _)| place(key));
+    let bytes = head.as_bytes();
+    // Every key starts with the space before its attribute.
+    let mut placed = updates.map(|(key, value)| {
+        let at = (0..close)
+            .find(|&at| bytes[at] == b' ' && bytes[at..].starts_with(key.as_bytes()))
+            .map_or(close, |at| at + key.len());
+        (at, key, value)
+    });
+    placed.sort_by_key(|(at, ..)| *at);
     let mut copied = 0;
-    for (key, value) in updates {
-        let at = place(key);
+    for (at, key, value) in placed {
         out.push_str(&head[copied..at]);
         copied = at;
         if at == close {
@@ -152,7 +158,10 @@ pub(crate) fn push_head(out: &mut String, head: &str, updates: &mut [(&str, &str
             out.push('"');
         } else {
             out.push_str(value);
-            copied += head[at..].find('"').unwrap_or(0);
+            copied += bytes[at..]
+                .iter()
+                .position(|byte| *byte == b'"')
+                .unwrap_or(0);
         }
     }
     out.push_str(&head[copied..]);

@@ -410,11 +410,11 @@ impl HeadlessWorkbook {
             .enumerate()
             .filter(|(offset, row)| body.start.row + *offset as u32 != **row)
             .count() as u32;
-        let mut written = jade_xlsx_writer::sort::permute_rows(&self.source, sheet, body, &order)?;
         // The sort state says how to sort again by value; one by colour
         // would need a differential style for each colour, so it says none.
-        if request.keys.iter().all(|key| key.color.is_none()) {
-            let keys: Vec<_> = request
+        let by_value = request.keys.iter().all(|key| key.color.is_none());
+        let sort_state = by_value.then(|| jade_xlsx_writer::sort::SortState {
+            keys: request
                 .keys
                 .iter()
                 .map(|key| {
@@ -424,18 +424,18 @@ impl HeadlessWorkbook {
                         key.custom_list.as_ref().map(|list| list.join(",")),
                     )
                 })
-                .collect();
-            written = jade_xlsx_writer::sort::write_sort_state(
-                &written,
-                sheet,
-                table,
-                body,
-                &keys,
-                request.case_sensitive,
-            )?;
-        } else {
-            written = jade_xlsx_writer::sort::clear_sort_state(&written, sheet, table, body)?;
-        }
+                .collect(),
+            case_sensitive: request.case_sensitive,
+        });
+        let mut written = jade_xlsx_writer::sort::sort(
+            &self.source,
+            sheet,
+            table,
+            body,
+            Axis::Rows,
+            &order,
+            sort_state.as_ref(),
+        )?;
         let mut state = self
             .filter_row_state
             .get(sheet_name)
@@ -694,16 +694,17 @@ impl HeadlessWorkbook {
             .enumerate()
             .filter(|(offset, column)| body.start.column + *offset as u32 != **column)
             .count() as u32;
-        let written = jade_xlsx_writer::sort::permute(
-            &self.source,
-            sheet,
-            body,
-            jade_xlsx_reader::Axis::Columns,
-            &order,
-        )?;
         // A saved row sort no longer describes these columns. Until column
         // sort state is written, remove the previous state.
-        let written = jade_xlsx_writer::sort::clear_sort_state(&written, sheet, None, body)?;
+        let written = jade_xlsx_writer::sort::sort(
+            &self.source,
+            sheet,
+            None,
+            body,
+            Axis::Columns,
+            &order,
+            None,
+        )?;
         let summary = SortSummary {
             reference: format!(
                 "{}:{}",
