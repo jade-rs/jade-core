@@ -19687,6 +19687,35 @@ where
         }
     }
 
+    /// Reuse feature scans when an edit changed only the `count` consecutive
+    /// body paragraphs from `first` on, counted after the edit: an Enter that
+    /// split one paragraph, a join that left one, formatting inside a range.
+    /// The caller must know that every other paragraph and story is unchanged;
+    /// other body paragraphs may have moved. Surface counts and the note maps
+    /// are not carried, since a split or join shifts them.
+    pub(crate) fn restore_body_paragraphs_edit_cache(
+        &mut self,
+        cache: LocalTextEditCache,
+        model: &WordDocument,
+        first: usize,
+        count: usize,
+    ) {
+        let Some(document) = model.document.as_ref() else {
+            return;
+        };
+        let paragraphs = (first..first.saturating_add(count))
+            .map(|index| {
+                model
+                    .is_body_paragraph_surface(index)
+                    .then(|| model.paragraph(index))
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(paragraphs) = paragraphs {
+            self.restore_edit_feature_cache(cache, document, &paragraphs);
+        }
+    }
+
     fn restore_edit_feature_cache(
         &mut self,
         cache: LocalTextEditCache,
@@ -19718,12 +19747,18 @@ where
             self.last_document_deleted_runs_witness = deleted_runs_witness;
             self.last_document = Some(Rc::clone(document));
         }
-        let witness = cache.horizontal_float_wrap_witness.filter(|&index| {
-            document
-                .body
-                .as_ref()
-                .and_then(|body| body.elements.get(index))
-                .is_some_and(body_element_has_horizontal_float_wrap)
+        // Any element that wraps now is a witness, so also look where a split
+        // or a join of an earlier paragraph moved the old one.
+        let witness = cache.horizontal_float_wrap_witness.and_then(|index| {
+            let elements = &document.body.as_ref()?.elements;
+            [Some(index), index.checked_add(1), index.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .find(|&index| {
+                    elements
+                        .get(index)
+                        .is_some_and(body_element_has_horizontal_float_wrap)
+                })
         });
         if witness.is_some()
             || (cache.no_horizontal_float_wrap
