@@ -81,6 +81,10 @@ pub trait CanvasRenderHost {
 
     /// Returns the current device pixel ratio used for canvas scaling.
     fn device_pixel_ratio(&self) -> f64;
+    /// Supply section orientation and two-up layout when selecting a
+    /// printer device for vector export.
+    fn set_windows_print_sheet(&mut self, _sheet: jade_docx_layout::windows_print::PrintSheet) {}
+
     /// Optional Windows reference printer. Unlike raster density this is
     /// fixed for a document, including when zooming or replaying a page.
     /// Hosts without a reference device work entirely in logical pixels.

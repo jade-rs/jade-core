@@ -190,6 +190,73 @@ pub struct DeviceGlyph {
 /// The optional second scalar selects the font's pair adjustment.
 pub type DeviceMetrics = fn(&str, bool, bool, u32, char, Option<char>) -> Option<DeviceGlyph>;
 
+/// How a Word section maps logical pages onto printer paper. Two-up
+/// printing doubles the sheet along the page stacking direction. It
+/// never changes the logical coordinates used by the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrintSheet {
+    pub landscape: bool,
+    pub two_up: bool,
+}
+
+impl PrintSheet {
+    // Device dimensions in printer dots and millimetres. Match forms
+    // in portrait order, then rotate the selected device.
+    fn device(self, page_width: i32, page_height: i32) -> (f64, f64, f64, f64) {
+        let (width, height) = if self.landscape {
+            (page_height, page_width)
+        } else {
+            (page_width, page_height)
+        };
+        let height = if self.two_up {
+            height.saturating_mul(2)
+        } else {
+            height
+        };
+        let sheet = (width, height);
+        // A smaller custom sheet can use the A4 surface. Letter and Legal
+        // require both edges to be near the device form. In particular a
+        // Letter-width, A4-height document is laid out on the A3 surface.
+        // The 12pt tolerance is tested in document twips, before the
+        // dimensions are rounded to 600dpi. Both 240 and 241 twips can
+        // round to 100 dots but only the former selects the stock form.
+        let forms = [
+            ((12240, 15840), (5100.0, 6600.0, 216.0, 279.0)), // Letter
+            ((12240, 20160), (5100.0, 8400.0, 216.0, 356.0)), // Legal
+            ((12246, 15704), (5102.0, 6543.0, 216.0, 277.0)),
+            ((12189, 19559), (5079.0, 8150.0, 215.0, 345.0)),
+            ((7920, 12240), (3300.0, 5100.0, 140.0, 216.0)), // Statement
+            ((15840, 24480), (6600.0, 10200.0, 279.0, 432.0)), // Tabloid
+            ((20160, 24480), (8400.0, 10200.0, 356.0, 432.0)),
+            ((7200, 7200), (3000.0, 3000.0, 127.0, 127.0)), // 5 x 5 inches
+        ];
+        let nearest = forms
+            .into_iter()
+            .filter_map(|((x, y), device)| {
+                let dx = sheet.0.abs_diff(x);
+                let dy = sheet.1.abs_diff(y);
+                (dx <= 240 && dy <= 240).then_some((dx + dy, device))
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, device)| device);
+        let (dx, dy, mm_x, mm_y) = if let Some(form) = nearest {
+            form
+        } else if width <= 11906 + 240 && height <= 16838 + 240 {
+            (4961.0, 7016.0, 210.0, 297.0) // A4
+        } else if width <= 16838 + 240 && height <= 23811 + 240 {
+            (7016.0, 9921.0, 297.0, 420.0) // A3
+        } else {
+            // A custom sheet beyond A3 uses the device's default form.
+            forms[0].1
+        };
+        if self.landscape {
+            (dy, dx, mm_y, mm_x)
+        } else {
+            (dx, dy, mm_x, mm_y)
+        }
+    }
+}
+
 /// The whole-page device canvas, mapped back to the document's paper size.
 #[derive(Clone, Copy, Debug)]
 pub struct PrintPage {
@@ -239,6 +306,7 @@ struct Advance {
     kerned_space: bool,
     ideographic_space: bool,
     script_boundary: bool,
+    proportional_cjk: bool,
     legacy_kern: i8,
     auto_space: bool,
     starts_run: bool,
@@ -490,49 +558,16 @@ impl PrintPage {
             )
     }
 
-    /// Microsoft Print to PDF reference paper for the vector output path.
-    /// The requested canvas can be smaller than the device's paper.
-    pub fn for_pdf(mut self) -> Self {
-        let (w, h) = (self.x.dots, self.y.dots);
-        // A smaller custom sheet can use the A4 surface. Letter and Legal
-        // require both edges to be near the device form. In particular a
-        // Letter-width, A4-height document is laid out on the A3 surface.
-        // The 12pt tolerance is tested in document twips, before the
-        // dimensions are rounded to 600dpi. Both 240 and 241 twips can
-        // round to 100 dots but only the former selects the stock form.
-        let sheet = (
-            (self.x.points_per_dot * w * 20.0).round() as i32,
-            (self.y.points_per_dot * h * 20.0).round() as i32,
-        );
-        let forms = [
-            ((12240, 15840), (5100.0, 6600.0, 216.0, 279.0)), // Letter
-            ((12240, 20160), (5100.0, 8400.0, 216.0, 356.0)), // Legal
-            ((12246, 15704), (5102.0, 6543.0, 216.0, 277.0)),
-            ((12189, 19559), (5079.0, 8150.0, 215.0, 345.0)),
-            ((7200, 7200), (3000.0, 3000.0, 127.0, 127.0)), // 5 x 5 inches
-        ];
-        let nearest = forms
-            .into_iter()
-            .filter_map(|((x, y), device)| {
-                let dx = sheet.0.abs_diff(x);
-                let dy = sheet.1.abs_diff(y);
-                (dx <= 240 && dy <= 240).then_some((dx + dy, device))
-            })
-            .min_by_key(|(distance, _)| *distance)
-            .map(|(_, device)| device);
-        let (dx, dy, mm_x, mm_y) = if let Some(form) = nearest {
-            form
-        } else if w <= 5061.0 && h <= 7116.0 {
-            (4961.0, 7016.0, 210.0, 297.0) // A4
-        } else if (w > 7116.0 || h > 10021.0) && (w > 10021.0 || h > 7116.0) {
-            // When neither A3 orientation can contain the page within
-            // the driver's form tolerance it uses the default device.
-            forms[0].1
-        } else if w > 7016.0 && h <= 7017.0 {
-            (9921.0, 7016.0, 420.0, 297.0) // landscape A3
-        } else {
-            (7016.0, 9921.0, 297.0, 420.0) // A3
-        };
+    /// Microsoft Print to PDF reference paper for a single portrait page.
+    pub fn for_pdf(self) -> Self {
+        self.for_pdf_on(PrintSheet::default())
+    }
+
+    /// Select paper for the physical sheet while keeping the logical
+    /// page's own frame, as in Word's page metafiles.
+    pub fn for_pdf_on(mut self, sheet: PrintSheet) -> Self {
+        let twips = |axis: Axis| (axis.points_per_dot * axis.dots * 20.0).round() as i32;
+        let (dx, dy, mm_x, mm_y) = sheet.device(twips(self.x), twips(self.y));
         self.x.for_pdf(dx, mm_x);
         self.y.for_pdf(dy, mm_y);
         self
@@ -706,6 +741,7 @@ impl PrintPage {
                 kerned_space: false,
                 ideographic_space: false,
                 script_boundary: false,
+                proportional_cjk: false,
                 legacy_kern: 0,
                 auto_space: false,
                 starts_run: false,
@@ -873,10 +909,13 @@ impl PrintPage {
             } else if fixed
                 && text.len() == 3
                 && (text == "‖"
-                    || text.starts_with(|c: char| ('\u{2474}'..='\u{24b5}').contains(&c)))
+                    || text.starts_with(
+                        |c: char| matches!(c,'\u{2160}'..='\u{217f}'|'\u{2474}'..='\u{24b5}'),
+                    ))
             {
                 // In addition to CP932, the Windows printer uses full cells
-                // for parenthesized numbers and letters and numbers with a
+                // for Roman numerals, parenthesized numbers and letters,
+                // and numbers with a
                 // full stop (U+2474 through U+24B5).
                 Some(1.0)
             } else {
@@ -946,7 +985,26 @@ impl PrintPage {
                 && full
                 && native.is_some()
                 && crate::line_metrics::is_proportional_japanese_face(glyph.descriptor);
-            proportional_cell &= proportional_cjk && visible && spacing.tracking_px == 0.0;
+            proportional_cell = proportional_cell
+                && visible
+                && spacing.tracking_px == 0.0
+                && (proportional_cjk
+                    || !fixed
+                        && text.is_ascii()
+                        && native.is_some()
+                        && crate::line_metrics::is_proportional_japanese_face(glyph.descriptor));
+            // In proportional text the line offset can already include
+            // the gap on either side of a Latin run. Keep the outline
+            // separate from this gap for expansion and PDF font widths.
+            let cell_auto = proportional_cell
+                && !spacing.omit_auto_after
+                && glyphs.peek().is_some_and(|next| {
+                    text.is_ascii() != next.text.is_ascii()
+                        && matches!(
+                            crate::line_wrap::east_asian_justification_gap(text, next.text),
+                            Some(crate::line_wrap::EastAsianJustificationGap::AutoSpace { .. })
+                        )
+                });
             let double_grid = full
                 && text.starts_with(|c| c > '\u{ff}')
                 && (!symbol || spacing.east_asian_hint)
@@ -1197,10 +1255,11 @@ impl PrintPage {
                 && glyphs.peek().is_some_and(|next| {
                     next.starts_run
                         && next.text.chars().next().is_some_and(|ch| {
-                            matches!(
-                                ch.script(),
-                                Script::Han | Script::Hiragana | Script::Katakana
-                            )
+                            ('\u{3300}'..='\u{33ff}').contains(&ch)
+                                || matches!(
+                                    ch.script(),
+                                    Script::Han | Script::Hiragana | Script::Katakana
+                                )
                         })
                 });
             let scalar = native.map(|m| m.width_em * em_px).filter(|&width| {
@@ -1211,7 +1270,7 @@ impl PrintPage {
                     || (terminal_tracking != 0.0 && (difference + terminal_tracking).abs() <= 0.02)
                     || (space && (fitted_latin || mixed_cells))
                     || balanced_blank
-                    || (before_cjk
+                    || ((before_cjk || cell_auto)
                         && (0.0..=em_px * 0.5).contains(&difference))
                     || (mixed_cells && before_cjk && (spacing.auto_latin || spacing.auto_digits) && difference > 0.0)
                     || (mixed_cells && symbol && difference > 0.0)
@@ -1352,13 +1411,15 @@ impl PrintPage {
                 0.0
             } else if balanced_blank {
                 delta * DOTS_PER_PX - blank_padding
-            } else if !space
-                && glyphs.peek().is_some_and(|g| g.starts_run)
-                && delta > 1e-5
-                && (delta <= (em_px + spacing.grid_px.max(0.0)) * 0.5 + 1e-5
-                    || mixed_cells && before_cjk && (spacing.auto_latin || spacing.auto_digits)
-                    || fixed
-                        && (mixed_cells || matches!(alignment, PrintAlignment::Justified { .. })))
+            } else if cell_auto && delta > 0.02
+                || !space
+                    && glyphs.peek().is_some_and(|g| g.starts_run)
+                    && delta > 1e-5
+                    && (delta <= (em_px + spacing.grid_px.max(0.0)) * 0.5 + 1e-5
+                        || mixed_cells && before_cjk && (spacing.auto_latin || spacing.auto_digits)
+                        || fixed
+                            && (mixed_cells
+                                || matches!(alignment, PrintAlignment::Justified { .. })))
             {
                 delta * DOTS_PER_PX
             } else {
@@ -1635,6 +1696,7 @@ impl PrintPage {
                 kerned_space: kerned && text == " ",
                 ideographic_space: text == "　",
                 script_boundary: script_change,
+                proportional_cjk,
                 legacy_kern,
                 auto_space: mixed_cells
                     && !spacing.omit_auto_after
@@ -1821,7 +1883,12 @@ impl PrintPage {
                 let expanded = if proportional_cell {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    fit_proportional_cell(&mut advances, left, limit)
+                    fit_proportional_cell(
+                        &mut advances,
+                        left,
+                        limit,
+                        units(em_px + first.spacing.grid_px),
+                    )
                 } else if fit_number && overhang >= -0.002 {
                     fit_mixed(&mut advances, right)
                 } else if fixed_cells && (fill_cell || overhang >= -0.002) && overhang < em_px * 0.5
@@ -2196,29 +2263,57 @@ impl GapShares {
     }
 }
 
-// A table cell supplies the unexpanded advances even for a soft wrap.
-// For a line entirely set in proportional Japanese type the final
-// glyph need not be an em wide. Each character boundary shares the
-// remaining measure, including those between two narrow kana.
-fn fit_proportional_cell(advances: &mut [Advance], left: f64, limit: f64) -> Option<(f64, bool)> {
-    if advances.len() < 2
-        || advances
-            .iter()
-            .any(|a| a.script_gap != 0.0 || a.gap < -1e-5)
-    {
+// Table cells supply unexpanded advances even on soft wraps. A proportional
+// Japanese face gives each automatic gap up to twice its normal width
+// before sharing any remaining space across Japanese boundaries. A word
+// or number keeps its internal positions. Narrow kana still get a share.
+fn fit_proportional_cell(
+    advances: &mut [Advance],
+    left: f64,
+    limit: f64,
+    pitch: f64,
+) -> Option<(f64, bool)> {
+    let (last, rest) = advances.split_last()?;
+    if rest.is_empty() || last.script_gap != 0.0 || last.gap < -1e-5 {
         return None;
     }
-    let natural: f64 = advances.iter().map(|a| a.design).sum();
-    let extra = limit - left - (natural / DESIGN_UNIT).round();
-    if extra < 0.0 {
+    let mut natural = last.design;
+    let mut auto = 0;
+    let mut ordinary = 0;
+    for (i, a) in rest.iter().enumerate() {
+        if a.gap < -1e-5 {
+            return None;
+        }
+        natural += a.design - a.script_gap * DESIGN_SCALE;
+        if a.script_gap > 0.0 {
+            auto += 1;
+        } else if a.proportional_cjk || advances[i + 1].proportional_cjk {
+            ordinary += 1;
+        }
+    }
+    let space = limit - left - (natural / DESIGN_UNIT).round();
+    if space < 0.0 || auto + ordinary == 0 {
         return None;
     }
-    let count = advances.len() - 1;
-    let mut parts = GapShares::new(false);
-    for advance in &mut advances[..count] {
-        let gap = parts.take(extra as usize, count) as f64 * DESIGN_UNIT;
-        advance.design += gap;
-        advance.device += gap.round();
+    let space = space as usize;
+    let widened = space.min(auto * (pitch as usize / 4) * 2);
+    if ordinary == 0 && space > widened {
+        return None;
+    }
+    let mut script = GapShares::new(false);
+    let mut other = GapShares::new(false);
+    for i in 0..advances.len() - 1 {
+        let a = advances[i];
+        let amount = if a.script_gap > 0.0 {
+            script.take(widened, auto)
+        } else if a.proportional_cjk || advances[i + 1].proportional_cjk {
+            other.take(space - widened, ordinary)
+        } else {
+            continue;
+        };
+        let gap = amount as f64 * DESIGN_UNIT;
+        advances[i].design += gap - a.script_gap * DESIGN_SCALE;
+        advances[i].device += gap.round() - a.script_gap.round();
     }
     Some((dots(limit) - dots(left), false))
 }
@@ -2904,6 +2999,38 @@ fn place_glyphs(mut advances: &[Advance], mut anchor: f64, mut emit: impl FnMut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_chooses_the_device_for_the_whole_sheet_in_the_section_orientation() {
+        let portrait = PrintSheet::default();
+        let landscape = PrintSheet {
+            landscape: true,
+            two_up: false,
+        };
+        let folded = PrintSheet {
+            landscape: true,
+            two_up: true,
+        };
+        let stacked = PrintSheet {
+            two_up: true,
+            ..portrait
+        };
+        let a4 = (11907, 16839);
+        let device = |s: PrintSheet| s.device(a4.0, a4.1);
+        assert_eq!(device(portrait), (4961.0, 7016.0, 210.0, 297.0));
+        assert_eq!(device(landscape), (9921.0, 7016.0, 420.0, 297.0));
+        assert_eq!(device(folded), device(landscape));
+        assert_eq!(device(stacked), (5100.0, 6600.0, 216.0, 279.0));
+        assert_eq!(folded.device(12240, 15840), (10200.0, 6600.0, 432.0, 279.0));
+        assert_eq!(
+            landscape.device(15840, 12240),
+            (6600.0, 5100.0, 279.0, 216.0)
+        );
+        assert_eq!(
+            portrait.device(15840, 12240),
+            (7016.0, 9921.0, 297.0, 420.0)
+        );
+    }
 
     #[test]
     fn consecutive_inline_shapes_discard_each_fractional_dot() {

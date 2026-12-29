@@ -24961,6 +24961,7 @@ where
         let mut footer_distance_pt = 36.0_f32;
         let mut gutter_pt = 0.0_f32;
 
+        self.set_windows_print_sheet(document.page_settings.as_ref(), document);
         if let Some(settings) = &document.page_settings {
             if let Some(w) = settings.width {
                 width_pt = w;
@@ -25242,6 +25243,7 @@ where
         // The columns of the section ending get their rules.
         self.finish_column_separators();
         let resolved = Self::resolve_section_page_settings(section_props, document);
+        self.set_windows_print_sheet(resolved, document);
         let resolved_direction = Self::resolve_section_text_direction(section_props, document);
 
         let mut width_pt = DEFAULT_PAGE_WIDTH_PT;
@@ -25600,6 +25602,16 @@ where
                     .and_then(|s| s.page_settings.as_ref())
             })
             .or(document.page_settings.as_ref())
+    }
+
+    fn set_windows_print_sheet(&mut self, settings: Option<&PageSettings>, document: &Document) {
+        if let Some(host) = self.host.value.as_mut() {
+            host.set_windows_print_sheet(jade_docx_layout::windows_print::PrintSheet {
+                landscape: settings.and_then(|page| page.orientation.as_deref())
+                    == Some("landscape"),
+                two_up: document.print_two_on_one || document.book_fold_printing,
+            });
+        }
     }
 
     /// The left and right margins of an odd page, and whether even pages swap

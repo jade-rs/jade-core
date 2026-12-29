@@ -90,6 +90,7 @@ pub struct SkiaRenderHost {
     measurer: Rc<ShapingMeasurer>,
     recording: bool,
     pdf_options: PdfExportOptions,
+    print_sheet: jade_docx_layout::windows_print::PrintSheet,
     /// Page count already used by the live host to resolve early NUMPAGES fields.
     page_count_hint: usize,
     render_error: RefCell<Option<String>>,
@@ -240,6 +241,7 @@ impl SkiaRenderHost {
             )),
             recording: false,
             pdf_options: PdfExportOptions::default(),
+            print_sheet: Default::default(),
             page_count_hint: 0,
             render_error: RefCell::new(None),
             faces: RefCell::new(Vec::new()),
@@ -315,6 +317,7 @@ impl SkiaRenderHost {
             measurer: Rc::clone(&fonts.measurer),
             recording: true,
             pdf_options: options,
+            print_sheet: Default::default(),
             page_count_hint,
             render_error: RefCell::new(None),
             faces: RefCell::new(fonts.faces.clone()),
@@ -556,6 +559,10 @@ impl SkiaRenderHost {
 impl CanvasRenderHost for SkiaRenderHost {
     type Painter = SkiaPainter;
 
+    fn set_windows_print_sheet(&mut self, sheet: jade_docx_layout::windows_print::PrintSheet) {
+        self.print_sheet = sheet;
+    }
+
     fn windows_print_page(
         &self,
         width_px: f64,
@@ -566,7 +573,7 @@ impl CanvasRenderHost for SkiaRenderHost {
         let page = page.with_device_metrics(windows_text::advance);
         Some(
             if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
-                page.for_pdf()
+                page.for_pdf_on(self.print_sheet)
             } else {
                 page
             },
