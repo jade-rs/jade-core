@@ -5775,6 +5775,89 @@ def print_gothic_spacing_cases():
                 yield f'{key}-{kind}-{size}', document(east, True, True, size, text)
 
 
+def print_cell_vertical_cases():
+    yield from _cell_vertical_samples(margins=False)
+
+
+def _cell_vertical_samples(*, margins):
+    """Vary line height and top margin at both sides of a 600 dpi rounding boundary."""
+    if margins:
+        faces = (('cm', 'Cambria', 18, 'Ab'), ('ms', 'ＭＳ 明朝', 20, '春風'), ('cm', 'Cambria', 20, 'Hi'))
+        spacing = [(0, top) for top in range(1416, 1421)] + [(21, 1418), (21, 1419)]
+        heights, count = (277, 483), 28
+        pitches = ((265, 'auto'),)
+    else:
+        faces = (('cm', 'Cambria', 20, 'Ab'), ('ms', 'ＭＳ 明朝', 20, '春風'), ('ms', 'ＭＳ 明朝', 21, '山桜'))
+        spacing = [(0, 1418), (21, 1418)]
+        heights, count = (297, 522), 24
+        pitches = ((240, 'auto'), (265, 'auto'), (208, 'exact'))
+    for key, name, size, text in faces:
+        fmt = (f'<w:rFonts w:ascii="{name}" w:eastAsia="{name}" w:hAnsi="{name}" w:cs="{name}"/>'
+               f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>')
+        for pitch, line_rule in pitches:
+            for repeat, height in enumerate(heights, 1):
+                for row_rule in ('exact', 'atLeast'):
+                    for space, top in spacing:
+                        pr = (f'<w:spacing w:before="{space}" w:after="0" w:line="{pitch}" w:lineRule="{line_rule}"/>'
+                              f'<w:textAlignment w:val="baseline"/><w:rPr>{fmt}</w:rPr>')
+                        label = run(text, fmt)
+                        if repeat == 2:
+                            label += f'<w:r><w:rPr>{fmt}</w:rPr><w:br/></w:r>' + run(text, fmt)
+                        cells = ''
+                        for align in ('top', 'center', 'bottom'):
+                            cells += ('<w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/>'
+                                      f'<w:vAlign w:val="{align}"/></w:tcPr>{para(label, pr)}</w:tc>')
+                        rows = ''.join(
+                            f'<w:tr><w:trPr><w:trHeight w:val="{height + n}" w:hRule="{row_rule}"/></w:trPr>'
+                            f'{cells}</w:tr>' for n in range(count))
+                        table = ('<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                                 '</w:tblPr><w:tblGrid>' + '<w:gridCol w:w="2400"/>' * 3
+                                 + '</w:tblGrid>' + rows + '</w:tbl>')
+                        page = section(size='<w:pgSz w:w="11906" w:h="21000"/>',
+                                       margins=f'<w:pgMar w:top="{top}" w:right="1701" w:bottom="1134" w:left="1701"/>')
+                        keyname = f'{key}-{size}-{pitch}-{repeat}-{row_rule.lower()}-{space}'
+                        if margins:
+                            keyname += f'-{top}'
+                        yield keyname, package(table + para(run(text, fmt), pr), page)
+
+
+def print_cell_inset_cases():
+    yield from _cell_vertical_samples(margins=True)
+
+
+def print_after_table_cases():
+    """Check the paragraph following rows whose fractional heights accumulate."""
+    fmt = ('<w:rFonts w:ascii="Cambria" w:eastAsia="Cambria" w:hAnsi="Cambria" w:cs="Cambria"/>'
+           '<w:sz w:val="20"/><w:szCs w:val="20"/><w:lang w:val="en-US"/>')
+    pr = ('<w:spacing w:before="0" w:after="0" w:line="265" w:lineRule="auto"/>'
+          f'<w:textAlignment w:val="baseline"/><w:rPr>{fmt}</w:rPr>')
+    cells = ''.join('<w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/>'
+                    f'<w:vAlign w:val="{align}"/></w:tcPr>{para(run("Q", fmt), pr)}</w:tc>'
+                    for align in ('top', 'center', 'bottom'))
+    borders = ''.join(f'<w:{side} w:val="single" w:sz="{size}"/>'
+                      for side, size in (('top', 8), ('bottom', 8), ('insideH', 4)))
+
+    def table(heights, rule, margin):
+        rows = ''.join(f'<w:tr><w:trPr><w:trHeight w:val="{ht}" w:hRule="{rule}"/></w:trPr>{cells}</w:tr>'
+                       for ht in heights)
+        return ('<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                f'<w:tblBorders>{borders}</w:tblBorders>'
+                f'<w:tblCellMar><w:top w:w="{margin}" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tblCellMar>'
+                '</w:tblPr><w:tblGrid>' + '<w:gridCol w:w="2400"/>' * 3 + '</w:tblGrid>' + rows + '</w:tbl>'
+                + para(run('W', fmt), pr))
+
+    for top in (664, 1418):
+        page = section(size='<w:pgSz w:w="11906" w:h="16841"/>',
+                       margins=f'<w:pgMar w:top="{top}" w:right="510" w:bottom="664" w:left="396"/>')
+        for margin in (0, 63, 84):
+            for height in (0, 301, 302, 303, 304, 305):
+                first = [height] * 10 if height else [303] * 3 + [523, 743, 303, 303, 743, 303, 488]
+                second = [height] * 14 if height else [303] * 4 + [523, 303, 743, 303, 488]
+                for rule in ('atLeast', 'exact'):
+                    body = table(first, rule, margin) + table(second, rule, margin)
+                    yield f'{top}-{margin}-{height}-{rule.lower()}', package(body, page)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -6020,6 +6103,9 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-after-table': ('print-after-table-', print_after_table_cases),
+    'feature-print-cell-inset': ('print-cell-inset-', print_cell_inset_cases),
+    'feature-print-cell-vertical': ('print-cell-vertical-', print_cell_vertical_cases),
     'feature-print-gothic-spacing': ('print-gothic-spacing-', print_gothic_spacing_cases),
     'feature-print-cell-punctuation': ('print-cell-punctuation-', print_cell_punctuation_cases),
     'feature-print-kinsoku-ending': ('print-kinsoku-ending-', print_kinsoku_ending_cases),
