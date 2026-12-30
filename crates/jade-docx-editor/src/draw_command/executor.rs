@@ -1030,19 +1030,35 @@ fn simple_bmp_run(command: &DrawCommand) -> bool {
         return false;
     };
     let stride = text.bmp_stride();
-    if stride == 0
-        || fonts.len() != 1
+    if fonts.len() != 1
         || glyphs.is_empty()
-        || glyphs.len().checked_mul(stride) != Some(text.len())
         || u32::try_from(text.len()).is_err()
         || text.has_arabic()
-        || text.requires_windows_control_paint()
+        || text.has_soft_hyphen()
+        || text.has_zero_width_controls()
         || style.literal_soft_hyphen
         || jade_painter::font_features::has_features(&fonts[0])
     {
         return false;
     }
     let mut start = 0;
+    if stride == 0 {
+        // A mixed Latin and CJK line can still use a single UTF-16 unit
+        // per glyph. Check the immutable ranges once, including coverage.
+        for glyph in glyphs {
+            if glyph.font_index != 0
+                || glyph.text_start != start
+                || !is_single_bmp_glyph_range(text, start as usize, glyph.text_end as usize)
+            {
+                return false;
+            }
+            start = glyph.text_end;
+        }
+        return start as usize == text.len();
+    }
+    if glyphs.len().checked_mul(stride) != Some(text.len()) {
+        return false;
+    }
     let mut mismatch = 0;
     for glyph in glyphs {
         let end = start + stride as u32;
@@ -3085,18 +3101,37 @@ mod tests {
         if let DrawCommand::TextRun { glyphs, .. } = &mut invalid_font {
             glyphs[1].font_index = 1;
         }
+        let mixed = run("文字aé2", "12pt serif");
+        let mut invalid_mixed = mixed.clone();
+        if let DrawCommand::TextRun { glyphs, .. } = &mut invalid_mixed {
+            glyphs[0].text_end = 2;
+            glyphs[1].text_start = 2;
+        }
+        let mut short = mixed.clone();
+        if let DrawCommand::TextRun { glyphs, .. } = &mut short {
+            glyphs.pop();
+        }
+        let mut two_fonts = mixed.clone();
+        if let DrawCommand::TextRun { fonts, glyphs, .. } = &mut two_fonts {
+            fonts.push(Rc::from("12pt sans-serif"));
+            glyphs[1].font_index = 1;
+        }
         let mut commands = vec![
             simple,
             reordered,
             invalid_font,
             run("abcdef", "ot:kern 12pt serif"),
-            run("ab日", "12pt serif"),
+            mixed,
             run("a😀b", "12pt serif"),
+            invalid_mixed,
+            short,
+            two_fonts,
+            run("日\u{200b}本a", "12pt serif"),
             run("abc", "12pt serif"),
         ];
         commands.resize(35, run("abcdef", "12pt serif"));
         let saved = CachedDrawCommands::from(commands);
-        assert_eq!(saved.simple_runs, u32::MAX << 6 | 1);
+        assert_eq!(saved.simple_runs, u32::MAX << 10 | (1 << 4) | 1);
         let cached = RecordingPainter::new();
         let direct = RecordingPainter::new();
         saved
