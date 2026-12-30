@@ -57049,10 +57049,41 @@ where
         let box_top = center_y - reach(top, half_height, wrap_height / 2.0);
         let box_right = center_x + reach(right, half_width, wrap_width / 2.0);
         let box_bottom = center_y + reach(bottom, half_height, wrap_height / 2.0);
+        // Word imports each signed position and extent as whole twips.
+        // Recover the integer EMUs before truncating, including for negative
+        // offsets. The space around the frame rounds to the nearest twip.
+        let twip_frame = windows_layout
+            && matches!(layout.wrap, WrapMode::TopAndBottom | WrapMode::Square)
+            && transform.rotation_deg == 0.0
+            && layout.simple_position.is_none();
+        let bounds =
+            |offset: Option<f64>, size: f64, start: f64, end: f64, before: f64, after: f64| {
+                if let Some(offset) = offset.filter(|_| twip_frame) {
+                    let whole = |px: f64| ((px * 9525.0).round() / 635.0).trunc() / 15.0;
+                    let shift = whole(offset) - offset;
+                    (
+                        start + shift - (before * 15.0).round() / 15.0,
+                        end + shift + (whole(size) - size) + (after * 15.0).round() / 15.0,
+                    )
+                } else {
+                    (start - before, end + after)
+                }
+            };
+        let vertical = |start, end, before, after| {
+            bounds(
+                layout.position_v.as_ref().and_then(|pos| pos.offset_px),
+                transform.height,
+                start,
+                end,
+                before,
+                after,
+            )
+        };
         if layout.wrap == WrapMode::TopAndBottom {
-            // Word for Mac 16.118 moves no text for a drawing beside the column.
-            if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+            // A frame wholly beside the text column does not displace it.
+            if (windows_layout
+                || jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
                 && self.column_layout.count() <= 1
             {
                 let (left, width) = anchor_column
@@ -57065,9 +57096,10 @@ where
                     return None;
                 }
             }
+            let (top, bottom) = vertical(box_top, box_bottom, distance_top, distance_bottom);
             return Some(FloatExclusion {
-                top: box_top - distance_top,
-                bottom: box_bottom + distance_bottom,
+                top,
+                bottom,
                 left: f64::NEG_INFINITY,
                 right: f64::INFINITY,
                 wrap_text: WrapTextSide::BothSides,
@@ -57172,28 +57204,15 @@ where
             .map_or((distance_top, distance_bottom), |polygon| {
                 (polygon.distance_top, polygon.distance_bottom)
             });
-        let offset = layout.position_h.as_ref().and_then(|pos| pos.offset_px);
-        let (left, right) = if let Some(offset) = offset.filter(|_| {
-            windows_layout
-                && layout.wrap == WrapMode::Square
-                && transform.rotation_deg == 0.0
-                && layout.simple_position.is_none()
-        }) {
-            // Word imports the signed offset and width as whole twips
-            // independently. Wrap clearances round to the nearest twip.
-            // Recover whole EMUs before truncation at an exact boundary.
-            let whole = |px: f64| ((px * 9525.0).round() / 635.0).trunc() / 15.0;
-            let shift = whole(offset) - offset;
-            (
-                object_left + shift - (distance_left * 15.0).round() / 15.0,
-                object_right
-                    + shift
-                    + (whole(transform.width) - transform.width)
-                    + (distance_right * 15.0).round() / 15.0,
-            )
-        } else {
-            (object_left - distance_left, object_right + distance_right)
-        };
+        let (left, right) = bounds(
+            layout.position_h.as_ref().and_then(|pos| pos.offset_px),
+            transform.width,
+            object_left,
+            object_right,
+            distance_left,
+            distance_right,
+        );
+        let (top, bottom) = vertical(object_top, object_bottom, distance_top, distance_bottom);
         let wrap_text = if windows_picture
             && !legacy_contour
             && polygon.is_some()
@@ -57220,8 +57239,8 @@ where
             }
         }
         Some(FloatExclusion {
-            top: object_top - distance_top,
-            bottom: object_bottom + distance_bottom,
+            top,
+            bottom,
             left,
             right,
             wrap_text,
