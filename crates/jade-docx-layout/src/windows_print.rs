@@ -420,6 +420,7 @@ pub struct PrintSpacing {
     latin_east_asia: bool,
     word_spaces_only: bool,
     omit_auto_after: bool,
+    justify_grid: bool,
 }
 
 /// Grid rules shared by every run in a paragraph. Table layout caches
@@ -427,6 +428,7 @@ pub struct PrintSpacing {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrintGridRules {
     balanced: bool,
+    justify_grid: bool,
     legacy: bool,
     auto_latin: bool,
     auto_digits: bool,
@@ -437,6 +439,7 @@ impl PrintGridRules {
     pub fn spacing(self, grid_px: f64) -> PrintSpacing {
         PrintSpacing {
             grid_px,
+            justify_grid: self.justify_grid && grid_px < 0.0,
             balanced: self.balanced,
             legacy: self.legacy,
             auto_latin: self.auto_latin,
@@ -526,6 +529,7 @@ impl PrintSpacing {
         };
         let rules = PrintGridRules {
             balanced: paragraph.balances_half_width_cells() && !paragraph.doc_grid_snap_to_chars,
+            justify_grid: pitch < 0.0 && matches!(paragraph.alignment.as_str(), "both" | "justify"),
             auto_latin: paragraph.east_asian_rules.auto_space_de != Some(false),
             auto_digits: paragraph.east_asian_rules.auto_space_dn != Some(false),
             legacy: paragraph
@@ -2070,15 +2074,29 @@ impl PrintPage {
                 // The final stop can occupy zero, half or one cell.
                 // A half-width digit stays at its design advance even
                 // when it abuts an ideograph from another font slot.
+                // On a condensed character grid Word fits the terminal
+                // mark before distributing space. A single half-width blank
+                // between cells shares the ordinary gaps. Consecutive blanks
+                // receive the first part of the available width.
+                let grid_line = first.spacing.justify_grid
+                    && !bracket_first
+                    && advances
+                        .iter()
+                        .all(|a| a.script_gap == 0.0 && (a.pdf_width == 1000.0 || a.word_space));
                 let expanded = if fixed_cells
                     && !legacy
                     && first.spacing.balanced
-                    && !first.spacing.auto_digits
-                    && !advances.iter().any(|a| a.word_space)
+                    && (grid_line
+                        || !first.spacing.auto_digits && !advances.iter().any(|a| a.word_space))
                 {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    fit_expanded_cells(&mut advances, left, limit, first.spacing, true)
+                    let end = if grid_line && soft_wrap {
+                        CellEnd::WrappedStop
+                    } else {
+                        CellEnd::Stop
+                    };
+                    fit_expanded_cells(&mut advances, left, limit, first.spacing, end)
                 } else if fit_number || mixed_cells && !balanced_numbers && !fixed_cells {
                     fit_mixed(&mut advances, right)
                 } else {
@@ -2110,7 +2128,7 @@ impl PrintPage {
                 {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    fit_expanded_cells(&mut advances, left, limit, first.spacing, false)
+                    fit_expanded_cells(&mut advances, left, limit, first.spacing, CellEnd::Ordinary)
                 } else if mixed_cells
                     && !balanced_numbers
                     && !fitted_latin
@@ -2965,6 +2983,13 @@ fn fit_latin_gaps(line: &mut [Advance], spaces: usize, extra: f64) -> Option<()>
     Some(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellEnd {
+    Ordinary,
+    Stop,
+    WrappedStop,
+}
+
 /// A justified line of fixed cells expands on the 1/4096pt text grid.
 /// A word of half-width digits keeps its internal spacing. When automatic
 /// spacing is enabled, the script boundaries receive their share first.
@@ -2975,8 +3000,9 @@ fn fit_expanded_cells(
     left: f64,
     limit: f64,
     spacing: PrintSpacing,
-    terminal: bool,
+    end: CellEnd,
 ) -> Option<(f64, bool)> {
+    let terminal = end != CellEnd::Ordinary;
     let legacy = spacing.legacy;
     // In balanced Japanese text a widened proportional blank or a
     // single half-width space between full cells has the same priority
@@ -3051,7 +3077,7 @@ fn fit_expanded_cells(
     let hangs = narrow && -extra > (half / unit).round();
     if narrow {
         extra += (if hangs { pitch } else { half } / unit).round();
-    } else if terminal && extra > advances.len() as f64 {
+    } else if end == CellEnd::Stop && extra > advances.len() as f64 {
         // A full cell contains two independently rounded tracking
         // intervals. Their accumulated error is at most one design
         // unit per cell. A shorter paragraph needs no expansion.
@@ -3614,6 +3640,63 @@ mod tests {
                 .unwrap();
             assert_eq!((origins[41] * DOTS_PER_PX).round() as i32, 3416);
             assert_eq!((origins[42] * DOTS_PER_PX).round() as i32, expected);
+        }
+    }
+
+    #[test]
+    fn balanced_grid_gives_adjacent_spaces_priority_before_a_terminal_stop() {
+        // Word 16.0.19127.20936, 10.5 pt MS Mincho with a -4251 grid.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        let em = 10.5 / 0.75;
+        let pitch = em - 4252.0 / UNITS_PER_PX;
+        let spacing = PrintSpacing {
+            grid_px: -4251.0 / UNITS_PER_PX,
+            balanced: true,
+            justify_grid: true,
+            auto_latin: true,
+            auto_digits: true,
+            ..PrintSpacing::default()
+        };
+        for soft_wrap in [false, true] {
+            let mut offset = 0.0;
+            let glyphs = (0..52).map(|i| {
+                let start = offset;
+                offset += if matches!(i, 1 | 2) {
+                    pitch / 2.0
+                } else {
+                    pitch
+                };
+                PrintGlyph {
+                    spacing,
+                    text: match i {
+                        0 => "２",
+                        1 | 2 => " ",
+                        51 => "。",
+                        _ => "春",
+                    },
+                    starts_run: matches!(i, 0 | 1 | 3),
+                    offset_px: start,
+                    descriptor: "10.5pt 'MS Mincho', serif",
+                }
+            });
+            let v = page
+                .glyph_origins(
+                    0.0,
+                    51.0 * pitch,
+                    PrintAlignment::TerminalStop {
+                        right: 9639.0 / 15.0,
+                        compress: true,
+                        bracket_first: false,
+                        legacy: false,
+                        soft_wrap,
+                    },
+                    glyphs,
+                )
+                .unwrap();
+            assert_eq!(
+                [3, 4, 5, 51].map(|i: usize| (v[i] * DOTS_PER_PX).round() as i32),
+                [192, 271, 350, 3977]
+            );
         }
     }
 
