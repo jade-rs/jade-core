@@ -1045,6 +1045,11 @@ pub struct ParagraphLayoutResult {
     pub start_last_line_baseline: f64,
     /// Absolute baseline of the last rendered line after this paragraph ends.
     pub end_last_line_baseline: f64,
+    /// The page-local cursor and baseline at the time of layout. Adding
+    /// the document offset to a fractional drawing position can lose
+    /// low bits that subtraction cannot recover during prefix replay.
+    pub local_end_y: f64,
+    pub local_end_baseline: f64,
     /// Spacing-after already included in end_y, consumed by the next paragraph.
     pub trailing_spacing_after: Option<f64>,
     /// How much of `trailing_spacing_after` the paragraph actually took (a
@@ -1107,6 +1112,8 @@ impl ParagraphLayoutResult {
             end_column,
             start_last_line_baseline,
             end_last_line_baseline,
+            local_end_y: end_y - end_page_offset_y,
+            local_end_baseline: end_last_line_baseline - end_page_offset_y,
             trailing_spacing_after: None,
             trailing_spacing_after_consumed: f64::NAN,
             height: end_y - start_y,
@@ -1124,6 +1131,8 @@ impl ParagraphLayoutResult {
         self.end_y += offset;
         self.start_last_line_baseline += offset;
         self.end_last_line_baseline += offset;
+        self.local_end_y += offset;
+        self.local_end_baseline += offset;
     }
 
     fn within_page_bounds_after_offset(

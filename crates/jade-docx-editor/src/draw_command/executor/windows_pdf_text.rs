@@ -8,10 +8,70 @@ use crate::draw_command::GlyphRunStep;
 use jade_painter::Painter;
 use std::rc::Rc;
 
+// Windows Word uses the regular Cambria face's Latin ccmp lookup
+// when it shapes a kerned Western run. The lookup splits several
+// accented scalars into a base and a positioned mark. Shape only
+// the print command. Layout has already decided the cluster origins.
+const LATIN_COMPOSITION: &str = "ot:ccmp,-liga,-clig,-kern ";
+
+pub(crate) fn prepare_latin_composition(
+    style: &mut TextStyle,
+    text: &str,
+    family: &str,
+    language: Option<&str>,
+    dpi: f64,
+) {
+    let first = family
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(['\'', '"']);
+    if !first.eq_ignore_ascii_case("Cambria")
+        || !style.enable_pair_kerning
+        || style.letter_spacing_px != 0.0
+        || style.text_scale_x != 1.0
+        || style.outline
+        || style.shadow
+        || style.emboss
+        || style.imprint
+        || style.effects.is_some()
+        || jade_docx_layout::line_metrics::word_layout_platform()
+            != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        || !jade_docx_layout::font_resolver::document_opentype_features_enabled()
+        || language.is_some_and(|lang| matches!(lang.split('-').next(), Some("ja" | "zh" | "ko")))
+        || !text.chars().any(|c| matches!(c, '\u{c0}'..='\u{24f}'))
+        || !text
+            .chars()
+            .all(|c| matches!(c, ' '..='~' | '\u{a0}'..='\u{24f}'))
+    {
+        return;
+    }
+    let font = &style.font_descriptor_latin_hansi;
+    if !font.starts_with(|c: char| c.is_ascii_digit()) {
+        return;
+    }
+    let physical = |font: &Rc<str>| -> Rc<str> {
+        if let Some((prefix, tail, em)) = realized_print_parts(font, dpi) {
+            Rc::from(format!("{prefix}{em:.6}px{tail}"))
+        } else {
+            Rc::clone(font)
+        }
+    };
+    style.font_descriptor_latin_hansi = Rc::from(format!("{LATIN_COMPOSITION}{}", physical(font)));
+    style.font_descriptor_latin_ascii = physical(&style.font_descriptor_latin_ascii);
+}
+
 pub(crate) fn eligible<P: Painter>(context: &P, text: &str, style: &TextStyle) -> bool {
     let Some(dpi) = context.text_output_dpi() else {
         return false;
     };
+    if style
+        .font_descriptor_latin_hansi
+        .starts_with(LATIN_COMPOSITION)
+    {
+        return true;
+    }
     jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         && (style.text_scale_x - 1.0).abs() < f64::EPSILON
@@ -22,6 +82,7 @@ pub(crate) fn eligible<P: Painter>(context: &P, text: &str, style: &TextStyle) -
         && style.effects.is_none()
         && !text.is_empty()
         && (supported_print_text(text)
+            || (text.contains(['\u{3099}', '\u{309a}']) && voiced_kana_text(text))
             || (latin_join_control_text(text)
                 && regular_arial_print_realization(&style.font_descriptor_latin_ascii, dpi)))
         && ((style.letter_spacing_px != 0.0
@@ -46,6 +107,40 @@ fn supported_print_text(text: &str) -> bool {
                 | 0xff01..=0xff60 | 0xffe0..=0xffe6 | 0x20000..=0x2ffff)
                     && !matches!(value, 0x302a..=0x302f | 0x3099..=0x309a))
         })
+}
+
+// Allow only canonical kana clusters. A leading mark, a second mark or
+// an unrelated base retains the normal shaping path.
+#[cold]
+fn voiced_kana_text(text: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true)
+        .all(|part| supported_print_text(part) || jade_painter::kana::spellings(part).is_some())
+}
+
+#[cold]
+fn voiced_kana_steps(text: &str, glyphs: &[GlyphRunStep], fonts: &[Rc<str>]) -> bool {
+    let mut cursor = 0;
+    let mut combined = false;
+    for glyph in glyphs {
+        let Some(font) = fonts.get(glyph.font_index as usize) else {
+            return false;
+        };
+        let Some(part) = glyph.text(text) else {
+            return false;
+        };
+        if glyph.text_start as usize != cursor || part.is_empty() || !glyph.x_offset.is_finite() {
+            return false;
+        }
+        if part.chars().nth(1).is_some() {
+            if jade_docx_layout::windows_print::composed_kana(part, font).is_none() {
+                return false;
+            }
+            combined = true;
+        }
+        cursor = glyph.text_end as usize;
+    }
+    combined && cursor == text.len()
 }
 
 // Print-only candidate: ASCII letters may carry unpainted join controls.
@@ -305,6 +400,7 @@ pub(super) fn try_draw<P: Painter>(
     if eligible(context, text, style)
         && !fonts.is_empty()
         && (single_scalar_steps(text, glyphs, fonts.len())
+            || (text.contains(['\u{3099}', '\u{309a}']) && voiced_kana_steps(text, glyphs, fonts))
             || (fonts.len() == 1
                 && regular_arial_print_realization(&fonts[0], dpi)
                 && latin_join_control_steps(text, glyphs, fonts.len())))
@@ -498,6 +594,21 @@ mod tests {
         ));
         for (source, physical) in [(0.0, 0.0), (f64::NAN, 32.0), (32.0, f64::NAN)] {
             assert!(!super::print_em_matches_source(source, physical));
+        }
+    }
+
+    #[test]
+    fn voicing_marks_require_a_canonical_pair() {
+        for text in ["か\u{3099}", "ハ\u{309a}山パ", "ガか\u{3099}"] {
+            assert!(super::voiced_kana_text(text));
+        }
+        for text in [
+            "\u{3099}か",
+            "か\u{309a}",
+            "ハ\u{309a}\u{3099}",
+            "漢\u{3099}",
+        ] {
+            assert!(!super::voiced_kana_text(text));
         }
     }
 

@@ -53,9 +53,10 @@ fn a_continued_row_keeps_its_least_height() {
         assert!(found[0].1 > 600.0 && found[1].1 < 100.0, "{found:?}");
         found[2].1 - found[1].1
     };
-    let mac = below(Mac);
-    assert!((mac - 60.0).abs() < 0.2, "{mac}");
-    assert!(below(Windows) < 50.0);
+    for platform in [Mac, Windows] {
+        let height = below(platform);
+        assert!((height - 60.0).abs() < 0.2, "{platform:?}: {height}");
+    }
 }
 
 /// So does one whose other cell runs on into the rows below.

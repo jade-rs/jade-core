@@ -858,13 +858,25 @@ impl DocxXmlDocument {
         index: usize,
         node: XmlNode,
     ) -> Result<Option<XmlNodeId>, DocxXmlError> {
+        self.insert_node_with_ids(parent_id, index, node, |_, _| {})
+    }
+
+    /// Insert a detached tree as in [`Self::insert_node`]. Report each
+    /// element's original and new ID in preorder as the IDs are allocated.
+    /// A caller retaining bindings should use them only on success.
+    pub fn insert_node_with_ids(
+        &mut self,
+        parent_id: XmlNodeId,
+        index: usize,
+        mut node: XmlNode,
+        mut record: impl FnMut(XmlNodeId, XmlNodeId),
+    ) -> Result<Option<XmlNodeId>, DocxXmlError> {
         let parent_path = self
             .path(parent_id)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
 
-        let mut node = node;
         let inserted_id = if let XmlNode::Element(element) = &mut node {
-            self.reassign_ids(element);
+            self.reassign_ids(element, &mut record);
             Some(element.id)
         } else {
             None
@@ -981,16 +993,13 @@ impl DocxXmlDocument {
             ));
         }
 
-        let parent_path = path
-            .parent()
-            .ok_or_else(|| DocxXmlError::InvalidInsertion("invalid path".into()))?;
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
-            .ok_or(DocxXmlError::Malformed("parent not found".into()))?;
-        let parent_id = parent.id;
-        let index = *path
+        let (&index, parent_path) = path
             .as_slice()
-            .last()
+            .split_last()
             .ok_or_else(|| DocxXmlError::InvalidInsertion("empty path".into()))?;
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path)
+            .ok_or_else(|| DocxXmlError::Malformed("parent not found".into()))?;
+        let parent_id = parent.id;
 
         if index >= parent.children.len() {
             return Err(DocxXmlError::InvalidInsertion(
@@ -1012,7 +1021,7 @@ impl DocxXmlDocument {
         }
         // 2) 同じ親の下で、削除位置より後ろにあった兄弟の位置を 1 つ前へ詰める
         //    （子孫は親からの相対位置で持つので触らない）。
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path, index);
         self.record(|| JournalEntry::Removed {
             parent: parent_id,
             index,
@@ -1327,16 +1336,22 @@ impl DocxXmlDocument {
     fn assign_new_ids_for_children(&mut self, children: &mut [XmlNode]) {
         for child in children.iter_mut() {
             if let XmlNode::Element(element) = child {
-                self.reassign_ids(element);
+                self.reassign_ids(element, &mut |_, _| {});
             }
         }
     }
 
-    fn reassign_ids(&mut self, element: &mut XmlElement) {
+    fn reassign_ids(
+        &mut self,
+        element: &mut XmlElement,
+        record: &mut impl FnMut(XmlNodeId, XmlNodeId),
+    ) {
+        let old = element.id;
         element.id = self.allocate_id();
+        record(old, element.id);
         for child in &mut element.children {
             if let XmlNode::Element(child_element) = child {
-                self.reassign_ids(child_element);
+                self.reassign_ids(child_element, record);
             }
         }
     }
@@ -4086,6 +4101,27 @@ pub(crate) mod tests {
                 };
                 assert_eq!(assigned.id.raw(), expected_next - 1);
             }
+        }
+    }
+
+    #[test]
+    fn inserting_a_copy_reports_the_corresponding_element_ids_in_order() {
+        let mut doc = DocxXmlDocument::parse("<body><p><r>text<t/></r><a/></p></body>").unwrap();
+        let root = doc.root().id;
+        let node = doc.root().children[0].clone();
+        let mut pairs = Vec::new();
+        let copy = doc
+            .insert_node_with_ids(root, 1, node, |old, new| pairs.push((old, new)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pairs[0].1, copy);
+        assert_eq!(pairs.len(), 4);
+        for ((old, new), name) in pairs.into_iter().zip(["p", "r", "t", "a"]) {
+            assert_ne!(old, new);
+            assert_eq!(doc.element(old).unwrap().name, name);
+            assert_eq!(doc.element(new).unwrap().name, name);
+            assert_eq!(doc.path(old).unwrap().as_slice()[0], 0);
+            assert_eq!(doc.path(new).unwrap().as_slice()[0], 1);
         }
     }
 

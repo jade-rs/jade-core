@@ -30,6 +30,7 @@ thread_local! {
     static HOST_FACE_LINE_BOXES: RefCell<Rc<FaceLineBoxes>> = RefCell::default();
     /// See [`set_document_opentype_features_enabled`].
     static DOCUMENT_OPENTYPE_FEATURES: Cell<bool> = const { Cell::new(true) };
+    static DOCUMENT_LATIN_USES_EAST_ASIA: Cell<bool> = const { Cell::new(false) };
     static FONT_ENVIRONMENT_VERSION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -89,6 +90,19 @@ pub fn set_document_opentype_features_enabled(enabled: bool) -> bool {
 /// See [`set_document_opentype_features_enabled`].
 pub fn document_opentype_features_enabled() -> bool {
     DOCUMENT_OPENTYPE_FEATURES.with(Cell::get)
+}
+
+/// Windows Word selects the East Asian font for Western text when the
+/// document's primary default language is East Asian. Changing the run's
+/// language alone does not switch it back to the ASCII or hAnsi font.
+pub fn set_document_latin_uses_east_asia(enabled: bool) -> bool {
+    if DOCUMENT_LATIN_USES_EAST_ASIA.replace(enabled) == enabled {
+        return false;
+    }
+    RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
+    RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
+    bump_font_environment_version();
+    true
 }
 
 /// Faces a host registered under its own family name to stand in for Word
@@ -314,7 +328,9 @@ pub const DEFAULT_LATIN_FONT_STACK: &str = "'Times New Roman', serif";
 pub const DEFAULT_EAST_ASIA_FONT_STACK: &str = "'MS Mincho', 'Yu Mincho', 'Hiragino Mincho ProN', 'Hiragino Mincho Pro', 'Noto Serif CJK JP', serif";
 // Windows Word also uses these implicit faces when the requested Latin face
 // lacks Simplified Chinese or Hangul glyphs. Keep the Mac family list intact.
-const WINDOWS_EAST_ASIA_FONT_STACK: &str = "'MS Mincho', SimSun, 'Malgun Gothic', 'Yu Mincho', 'Hiragino Mincho ProN', 'Hiragino Mincho Pro', 'Noto Serif CJK JP', serif";
+// In a Japanese run Word draws enclosed Hangul in Noto Sans JP before
+// falling through to the Korean family for uncovered syllables.
+const WINDOWS_EAST_ASIA_FONT_STACK: &str = "'MS Mincho', SimSun, 'Noto Sans JP', 'Malgun Gothic', 'Yu Mincho', 'Hiragino Mincho ProN', 'Hiragino Mincho Pro', 'Noto Serif CJK JP', serif";
 /// Capture fallback stack for complex scripts with limited document hints.
 pub const DEFAULT_COMPLEX_FONT_STACK: &str = "'Times New Roman', serif";
 
@@ -471,6 +487,70 @@ impl ResolvedFontFamilies {
     }
 }
 
+/// Word for Windows resolves a Latin-only East Asian document default
+/// to Yu Mincho. A character or paragraph style naming the very same
+/// face takes the ordinary explicit-font fallback path. Use the original
+/// declarations because loading may already have filled in missing slots.
+/// This only changes the copy used for layout.
+pub fn apply_windows_default_east_asia(
+    styles: &jade_docx_reader::styles::StylesPart,
+    paragraph_style: Option<&str>,
+    direct: Option<&RunProperties>,
+    effective: &mut RunProperties,
+) {
+    use crate::line_metrics::{word_layout_platform, WordLayoutPlatform};
+    if word_layout_platform() != WordLayoutPlatform::Windows {
+        return;
+    }
+    let Some(fonts) = effective.fonts.as_mut() else {
+        return;
+    };
+    let Some(family) = fonts.east_asia.as_deref() else {
+        return;
+    };
+    if fonts.east_asia_theme.is_some()
+        || !matches!(
+            family,
+            "Times New Roman" | "Arial" | "Calibri" | "Arial Unicode MS"
+        )
+        || styles
+            .doc_default_run_properties()
+            .and_then(|p| p.fonts.as_ref()?.east_asia.as_deref())
+            != Some(family)
+    {
+        return;
+    }
+    let declares = |fonts: &jade_docx_reader::document::RunFonts| {
+        fonts.east_asia.is_some() || fonts.east_asia_theme.is_some()
+    };
+    if direct.is_some_and(|p| {
+        if p.direct_font_properties.known {
+            p.direct_font_properties
+                .fonts
+                .as_ref()
+                .is_some_and(declares)
+        } else {
+            p.authored_east_asia_font_name
+                .unwrap_or_else(|| p.fonts.as_ref().is_some_and(declares))
+        }
+    }) {
+        return;
+    }
+    let style_declares = |p: RunProperties| p.fonts.as_ref().is_some_and(declares);
+    if paragraph_style
+        .or_else(|| styles.default_paragraph_style_id())
+        .and_then(|id| styles.resolve_run_properties(id))
+        .is_some_and(style_declares)
+        || direct
+            .and_then(|p| p.style.as_deref())
+            .and_then(|id| styles.resolve_character_run_properties(id))
+            .is_some_and(style_declares)
+    {
+        return;
+    }
+    fonts.east_asia = Some("Yu Mincho".into());
+}
+
 fn windows_latin_east_asia_fallback_face(name: &str) -> bool {
     ["Arial", "Calibri"]
         .iter()
@@ -507,13 +587,16 @@ pub fn neutral_rule_east_asia_descriptor<'a>(
                 })
                 .or(p.font_family.as_deref())
         });
-        if let Some(name) = named.filter(|name| windows_latin_east_asia_fallback_face(name)) {
-            if descriptor.contains("'MS Mincho'") {
-                let family = if name.trim().eq_ignore_ascii_case("Arial") {
-                    "Arial"
-                } else {
-                    "Calibri"
-                };
+        if let Some(family) = named.and_then(|name| {
+            ["Arial", "Calibri", "Century"]
+                .into_iter()
+                .find(|family| name.trim().eq_ignore_ascii_case(family))
+        }) {
+            // Only undo a primary fallback, not a later entry in a
+            // Chinese or Korean stack that kept the authored face.
+            if crate::line_metrics::split_font_descriptor(descriptor)
+                .is_some_and(|(_, face)| face == "'MS Mincho'")
+            {
                 return std::borrow::Cow::Owned(descriptor.replacen("'MS Mincho'", family, 1));
             }
         }
@@ -657,10 +740,14 @@ fn normalize_font_stack_for_script(value: Option<&str>, fallback: &str, latin: b
                         })
                     });
                     if !compatible {
-                        if let Some(first) = parts
-                            .iter()
-                            .position(|part| registered.contains(&normalize_font_identifier(part)))
-                        {
+                        if let Some(first) = parts.iter().position(|part| {
+                            let id = normalize_font_identifier(part);
+                            // The host can resolve CSS generics, but Word
+                            // uses the font table's actual alternate face
+                            // to size and paint a run named sans-serif.
+                            !matches!(id.as_str(), "serif" | "sans-serif" | "monospace")
+                                && registered.contains(&id)
+                        }) {
                             // Both Word metrics and painting must start at the
                             // actual available family, not an absent request.
                             parts.drain(..first);
@@ -987,8 +1074,16 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         hansi_candidate = ascii_candidate;
     }
 
+    let platform = crate::line_metrics::word_layout_platform();
     let substitute = |name: Option<&str>, east_asia| {
-        name.and_then(|name| word_mac_substitute_family(name, east_asia))
+        name.and_then(|name| match platform {
+            crate::line_metrics::WordLayoutPlatform::Mac => {
+                word_mac_substitute_family(name, east_asia)
+            }
+            crate::line_metrics::WordLayoutPlatform::Windows => {
+                word_windows_substitute_family(name, east_asia)
+            }
+        })
     };
     let ascii_substitute = substitute(ascii_candidate, false);
     let hansi_substitute = substitute(hansi_candidate, false);
@@ -1036,7 +1131,6 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
     };
     let east_substitute = substitute(east_candidate, true);
     let east_candidate = east_substitute.as_deref().or(east_candidate);
-    let platform = crate::line_metrics::word_layout_platform();
     // Arial/Calibri's Japanese fallback is independent of the direct language
     // tag in the captured Windows controls. Other scripts can use the later
     // fallback faces when MS Mincho does not cover their glyphs.
@@ -1056,11 +1150,16 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
             && east_candidate.is_some_and(|family| {
                 windows_latin_east_asia_fallback_face(family)
                     || windows_ms_font_alias_for_east_asia(family)
-                    || (family.trim().eq_ignore_ascii_case("Times New Roman")
+                    || (family.trim().eq_ignore_ascii_case("Century")
+                        && !language_is("zh")
+                        && !language_is("ko"))
+                    || ((family.trim().eq_ignore_ascii_case("Times New Roman")
+                        || family.trim().eq_ignore_ascii_case("Arial Unicode MS"))
                         && fonts_ref
                             .and_then(|fonts| fonts.preferred_east_asia())
                             .is_some()
-                        && !language_is("zh")
+                        && (!language_is("zh")
+                            || family.trim().eq_ignore_ascii_case("Times New Roman"))
                         && !language_is("ko"))
             })) {
         Some("MS Mincho")
@@ -1073,6 +1172,17 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         DEFAULT_EAST_ASIA_FONT_STACK
     };
     let east_stack = normalize_font_stack(east_candidate, east_defaults);
+    let (latin_ascii_stack, latin_hansi_stack) = if platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && DOCUMENT_LATIN_USES_EAST_ASIA.get()
+        && fonts_ref
+            .and_then(|fonts| fonts.preferred_east_asia())
+            .is_some()
+    {
+        (east_stack.clone(), east_stack.clone())
+    } else {
+        (latin_ascii_stack, latin_hansi_stack)
+    };
 
     let complex_candidate = fonts_ref
         .and_then(|fonts| fonts.preferred_complex())
@@ -1089,6 +1199,91 @@ fn resolve_font_families_uncached(properties: Option<&RunProperties>) -> Resolve
         east_asia: east_stack,
         complex: complex_stack,
     }
+}
+
+/// Fallback when neither the host nor the document can supply the requested
+/// family. Word treats a semicolon list as one name. Legacy Latin prefixes
+/// retain their metric-compatible family, even in these lists.
+pub fn windows_implicit_font_substitute(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.starts_with('+')
+        || (crate::line_metrics::word_font_family_is_known(name)
+            && !name.eq_ignore_ascii_case("Liberation Serif"))
+    {
+        return None;
+    }
+    if name.chars().any(|c| matches!(c, '\u{3041}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff01}'..='\u{ff9f}')) {
+        return Some("Yu Gothic");
+    }
+    let first = name.split_once(';').map_or(name, |(first, _)| first);
+    Some(match first.trim().to_ascii_lowercase().as_str() {
+        "times" | "times new roman" | "liberation serif" => "Times New Roman",
+        "arial" | "arialmt" | "arial unicode ms" | "helvetica" | "liberation sans" => "Arial",
+        "courier" | "courier new" => "Courier New",
+        _ => "Cambria",
+    })
+}
+
+/// A missing Japanese family is resolved before measuring the paragraph
+/// mark, the East Asian runs and the Latin runs. A fallback used only for
+/// paint would leave these lines on the wrong number of grid pitches.
+fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String> {
+    if crate::line_metrics::word_font_family_is_known(name)
+        && !name.eq_ignore_ascii_case("Liberation Serif")
+    {
+        return None;
+    }
+    let key = normalize_font_identifier(name);
+    let declaration = DOCUMENT_FONT_FALLBACK_NAMES.with(|map| {
+        map.borrow()
+            .get(&key)
+            .and_then(|faces| faces.first())
+            .cloned()
+    });
+    let substitute = declaration
+        .as_deref()
+        .or_else(|| windows_implicit_font_substitute(name))?;
+    // Declared Latin substitutes are ordered by normalize_font_stack_for_script.
+    if !east_asia && substitute != "Yu Gothic" && declaration.is_some() {
+        return None;
+    }
+    HOST_FONT_FAMILIES.with(|registry| {
+        let registered = registry.borrow();
+        let available = registered.as_ref()?;
+        // Native renderers register browser generics under synthesized
+        // aliases. An authored DOCX family with that name is still missing.
+        let generic = matches!(key.as_str(), "serif" | "sans-serif" | "monospace");
+        // ArialMT is Arial's PostScript name, not a separate CJK face.
+        if !generic && key != "arialmt" && available.contains(&key) {
+            return None;
+        }
+        let compatible = HOST_FONT_FALLBACKS.with(|fallbacks| {
+            fallbacks.borrow().iter().any(|fallback| {
+                fallback.substitutes.contains(&key)
+                    && available.contains(&normalize_font_identifier(&fallback.family))
+            })
+        });
+        if compatible {
+            return None;
+        }
+        for alternate in document_font_alt_names(name)
+            .into_iter()
+            .chain(font_aliases(name).iter().map(|alias| alias.to_string()))
+        {
+            if available.contains(&normalize_font_identifier(&alternate)) {
+                return Some(alternate);
+            }
+        }
+        let face = if east_asia && substitute != "Yu Gothic" {
+            "MS Mincho"
+        } else {
+            substitute
+        };
+        available
+            .contains(&normalize_font_identifier(face))
+            .then(|| face.to_owned())
+    })
 }
 
 /// The family Word for Mac 16.118 sets a missing face in, when it is not
@@ -1424,12 +1619,12 @@ struct CachedMonospaceMetrics {
 #[derive(Clone, Debug)]
 struct CachedCjkMetrics {
     descriptors: [Rc<str>; 4],
+    proportional_japanese: [std::cell::OnceCell<bool>; 4],
     observed_em_px: [Option<f64>; 4],
     compatible_em_px: [Option<f64>; 4],
-    // Only the East Asian slot is hot for printer realization. Retain its
-    // allocation with the facts so replaced public slots cannot inherit them,
-    // without growing the shared CJK metric allocation for every painted run.
-    windows_cjk_extra_px: std::cell::OnceCell<(Rc<str>, WindowsCjkAdvances)>,
+    // Auto-spacing at Latin and numeric boundaries needs the printer pitch
+    // of those slots too. Keep each fact with its retained descriptor.
+    windows_cjk_extra_px: [std::cell::OnceCell<WindowsCjkAdvances>; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1536,6 +1731,9 @@ pub struct ResolvedRunStyle {
     requested_east_asia_font_is_distinct: bool,
     requested_east_asia_uses_latin_fallback: bool,
     requested_same_times_east_asia: bool,
+    /// On first opening a document, Word hints a missing Latin
+    /// family's replacement before applying the pair adjustment.
+    pub windows_substituted_ascii: bool,
     /// `text_scale_x` fits the run to a `w:fitText` width: it is applied as
     /// it is, where a `w:w` scale selects a face of a whole average width.
     pub fits_text_width: bool,
@@ -1573,6 +1771,38 @@ impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
         self.fits_text_width = properties.is_some_and(|props| props.fit_text.is_some());
+        self.windows_substituted_ascii = crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Windows
+            && self.enable_pair_kerning
+            && properties.is_some_and(|props| {
+                let fonts = props.fonts.as_ref();
+                let Some(requested) = fonts
+                    .and_then(|f| f.ascii.as_deref())
+                    .or(props.font_family.as_deref())
+                    .or_else(|| fonts.and_then(|f| f.h_ansi.as_deref()))
+                else {
+                    return false;
+                };
+                let Some((_, primary)) =
+                    crate::line_metrics::split_font_descriptor(&self.font_descriptor_latin_ascii)
+                else {
+                    return false;
+                };
+                if primary
+                    .trim_matches(['\'', '"'])
+                    .eq_ignore_ascii_case(requested.trim())
+                {
+                    return false;
+                }
+                let key = normalize_font_identifier(requested);
+                matches!(key.as_str(), "serif" | "sans-serif" | "monospace")
+                    || HOST_FONT_FAMILIES.with(|registry| {
+                        registry
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|available| !available.contains(&key))
+                    })
+            });
         self.requested_east_asia_font_is_distinct = properties.is_some_and(|props| {
             let Some(fonts) = props.fonts.as_ref() else {
                 return false;
@@ -1740,6 +1970,7 @@ impl ResolvedRunStyle {
             requested_east_asia_font_is_distinct: false,
             requested_east_asia_uses_latin_fallback: false,
             requested_same_times_east_asia: false,
+            windows_substituted_ascii: false,
             fits_text_width: false,
             windows_hangul_font: None,
             joins_characters,
@@ -1808,9 +2039,10 @@ impl ResolvedRunStyle {
             });
             Rc::new(CachedCjkMetrics {
                 descriptors,
+                proportional_japanese: Default::default(),
                 observed_em_px,
                 compatible_em_px,
-                windows_cjk_extra_px: std::cell::OnceCell::new(),
+                windows_cjk_extra_px: Default::default(),
             })
         })
     }
@@ -1820,6 +2052,27 @@ impl ResolvedRunStyle {
         self.windows_cjk_advances(descriptor).cell(cell)
     }
 
+    #[inline]
+    pub(crate) fn windows_cjk_bold_extra_px(&self, descriptor: &str) -> f64 {
+        match self.windows_cjk_advances(descriptor) {
+            WindowsCjkAdvances::SyntheticBold(weight) => weight,
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_proportional_japanese_face(&self, descriptor: &str) -> bool {
+        let cached = self.cjk_metrics();
+        for (key, value) in cached.descriptors.iter().zip(&cached.proportional_japanese) {
+            if std::ptr::eq(key.as_ref(), descriptor) {
+                return *value.get_or_init(|| {
+                    crate::line_metrics::is_proportional_japanese_face(descriptor)
+                });
+            }
+        }
+        crate::line_metrics::is_proportional_japanese_face(descriptor)
+    }
+
     #[inline(always)]
     pub(crate) fn windows_cjk_realized_advance_px(
         &self,
@@ -1827,27 +2080,32 @@ impl ResolvedRunStyle {
         text: &str,
         known_cell: Option<f64>,
     ) -> (f64, f64) {
-        self.windows_cjk_advances(descriptor)
-            .realize(text, known_cell)
+        let advances = self.windows_cjk_advances(descriptor);
+        // The full-width space in MS Mincho and MS Gothic retains the
+        // same synthetic weight as the surrounding ideographs.
+        if text == "　" && self.monospace_em_px(descriptor).is_some() {
+            if let WindowsCjkAdvances::SyntheticBold(weight) = advances {
+                return (weight, 0.0);
+            }
+        }
+        advances.realize(text, known_cell)
     }
 
     #[inline(always)]
     fn windows_cjk_advances(&self, descriptor: &str) -> WindowsCjkAdvances {
         let cached = self.cjk_metrics();
-        let (key, extra) = cached.windows_cjk_extra_px.get_or_init(|| {
-            let descriptor = Rc::clone(&cached.descriptors[0]);
-            let extra = WindowsCjkAdvances::from_cells(
-                crate::line_metrics::word_windows_cjk_extra_advances_px(&descriptor),
-            );
-            (descriptor, extra)
-        });
-        if std::ptr::eq(key.as_ref(), descriptor) {
-            return *extra;
+        let measure = || {
+            WindowsCjkAdvances::from_cells(crate::line_metrics::word_windows_cjk_extra_advances_px(
+                descriptor,
+            ))
+        };
+        for (key, extra) in cached.descriptors.iter().zip(&cached.windows_cjk_extra_px) {
+            if std::ptr::eq(key.as_ref(), descriptor) {
+                return *extra.get_or_init(measure);
+            }
         }
         // Public slot replacement must not reuse facts for the old allocation.
-        WindowsCjkAdvances::from_cells(crate::line_metrics::word_windows_cjk_extra_advances_px(
-            descriptor,
-        ))
+        measure()
     }
 
     #[inline]
@@ -2241,6 +2499,15 @@ mod tests {
                 neutral_rule_east_asia_descriptor(&resolved, None),
                 &*resolved.font_descriptor_east_asia
             );
+            let mut century = properties.clone();
+            century.fonts.as_mut().unwrap().east_asia = Some("Century".into());
+            let resolved = resolve_run_style_for_wrap(Some(&century), None);
+            let rule = neutral_rule_east_asia_descriptor(&resolved, Some(&century));
+            if platform == WordLayoutPlatform::Windows {
+                assert!(rule.starts_with("10.50pt Century"), "{rule}");
+            } else {
+                assert_eq!(rule, &*resolved.font_descriptor_east_asia);
+            }
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }
@@ -2278,6 +2545,13 @@ mod tests {
         assert!(resolve_font_families(Some(&props))
             .latin_ascii_stack()
             .starts_with("'Unavailable Fixture'"));
+        set_host_font_families(Some(vec!["sans-serif".into(), "Arial".into()]));
+        set_document_font_table(Some(&jade_docx_reader::FontTablePart::from_xml(
+            "<w:fonts xmlns:w='w'><w:font w:name='sans-serif'><w:altName w:val='Arial'/><w:family w:val='auto'/></w:font></w:fonts>",
+        ).unwrap()));
+        assert!(resolve_font_families(Some(&ascii_font("sans-serif")))
+            .latin_ascii_stack()
+            .starts_with("Arial"));
         set_host_font_families(None);
         set_document_font_table(None);
         assert!(!resolve_font_families(Some(&props))
@@ -2422,11 +2696,39 @@ mod tests {
     }
 
     #[test]
+    fn japanese_face_facts_follow_the_current_descriptor_after_cloning() {
+        let mut style = ResolvedRunStyle::new(
+            "12pt Arial",
+            "12pt Arial",
+            "12pt 'MS PMincho'",
+            "12pt Arial",
+            0.0,
+            1.0,
+            false,
+            None,
+        );
+        assert!(style.is_proportional_japanese_face(&style.font_descriptor_east_asia));
+        let original = style.clone();
+        style.font_descriptor_east_asia = Rc::from("bold 12pt 'MS Mincho'");
+        for run in [&original, &style] {
+            let face = &run.font_descriptor_east_asia;
+            assert_eq!(
+                run.is_proportional_japanese_face(face),
+                crate::line_metrics::is_proportional_japanese_face(face)
+            );
+            assert_eq!(
+                run.windows_cjk_bold_extra_px(face),
+                crate::line_metrics::word_windows_cjk_synthetic_bold_extra_advance_px(face)
+            );
+        }
+    }
+
+    #[test]
     fn fixed_cjk_slot_cache_preserves_negative_results_and_slot_replacement() {
         let mut style = ResolvedRunStyle::new(
             "12pt Arial",
             "12pt Arial",
-            "12pt 'Yu Gothic'",
+            "12pt 'MS PMincho'",
             "12pt Arial",
             0.0,
             1.0,
@@ -2450,6 +2752,13 @@ mod tests {
         assert_eq!(
             style.fixed_cjk_em_px(&style.font_descriptor_east_asia),
             Some(80.0 / 3.0)
+        );
+        style.font_descriptor_east_asia = Rc::from("12pt 'Yu Gothic'");
+        assert_eq!(
+            style.fixed_cjk_em_px(&style.font_descriptor_east_asia),
+            (crate::line_metrics::word_layout_platform()
+                == crate::line_metrics::WordLayoutPlatform::Windows)
+                .then_some(16.0)
         );
     }
     use super::*;

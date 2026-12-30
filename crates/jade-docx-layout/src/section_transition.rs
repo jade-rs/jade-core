@@ -70,33 +70,19 @@ pub fn resolve_page_margins(
     ResolvedPageMargins { left, right, top }
 }
 
-/// The page a sheet carries when it is printed two pages to a sheet
-/// (`w:printTwoOnOne`, Word's 袋とじ) or folded into a booklet
-/// (`w:bookFoldPrinting`, 本 (縦方向に谷折り)): half the sheet. A book fold
-/// halves the long side, the way the sheet folds; two pages to a sheet halve
-/// the sheet along its longer side too, so an upright sheet carries two pages
-/// one above the other.
-/// Word for Mac 16.118 takes `w:pgSz` as the page itself, one half of the
-/// sheet, when it prints two pages to a sheet.
+/// Resolve the logical page used for layout, independently of imposition.
+/// In Windows Word 16.0.19127.20936 the PDF page and the print-layout
+/// metafile retain the authored `w:pgSz` for both two-up and book folds.
+/// The larger size reported by PageSetup is the physical sheet.
 pub fn folded_page_size(
     width_pt: f32,
     height_pt: f32,
-    print_two_on_one: bool,
+    _print_two_on_one: bool,
     book_fold: bool,
 ) -> (f32, f32) {
-    if book_fold {
+    if book_fold && word_layout_platform() == WordLayoutPlatform::Mac {
         let (short, long) = (width_pt.min(height_pt), width_pt.max(height_pt));
         return (long / 2.0, short);
-    }
-    if print_two_on_one
-        && jade_docx_reader::word_platform::word_layout_platform()
-            != jade_docx_reader::word_platform::WordLayoutPlatform::Mac
-    {
-        return if width_pt > height_pt {
-            (width_pt / 2.0, height_pt)
-        } else {
-            (width_pt, height_pt / 2.0)
-        };
     }
     (width_pt, height_pt)
 }
@@ -245,14 +231,15 @@ mod tests {
     use jade_docx_reader::word_platform::set_word_layout_platform;
 
     #[test]
-    fn a_folded_sheet_carries_half_pages() {
-        // A4 landscape folded into a booklet: A5 upright pages.
-        assert_eq!(folded_page_size(842.0, 595.0, false, true), (421.0, 595.0));
-        // A4 upright, two pages to a sheet: two A5 landscape halves.
-        assert_eq!(folded_page_size(595.0, 842.0, true, false), (595.0, 421.0));
-        assert_eq!(folded_page_size(595.0, 842.0, false, false), (595.0, 842.0));
+    fn page_size_is_resolved_before_imposition() {
+        for (width, height) in [(595.0, 842.0), (842.0, 595.0)] {
+            for (two, book) in [(true, false), (false, true), (false, false)] {
+                assert_eq!(folded_page_size(width, height, two, book), (width, height));
+            }
+        }
         // Word for Mac 16.118 sets `w:pgSz` as one of the two pages.
         set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(folded_page_size(842.0, 595.0, false, true), (421.0, 595.0));
         assert_eq!(folded_page_size(595.0, 842.0, true, false), (595.0, 842.0));
         set_word_layout_platform(WordLayoutPlatform::Windows);
     }

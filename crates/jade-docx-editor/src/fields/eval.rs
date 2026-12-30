@@ -793,11 +793,7 @@ impl<'a> Evaluation<'a> {
                     return Evaluated::Keep;
                 };
                 let Some(bookmark) = self.story.bookmarks.get(&name.to_lowercase()) else {
-                    return Evaluated::Final(error_text(
-                        japanese,
-                        "Error! Bookmark not defined.",
-                        "エラー! ブックマークが定義されていません。",
-                    ));
+                    return Evaluated::Final(super::undefined_bookmark_message(japanese).into());
                 };
                 if code.has_switch("p") {
                     let here = self.field(index).paragraph;
@@ -827,11 +823,7 @@ impl<'a> Evaluation<'a> {
                     return Evaluated::Keep;
                 };
                 let Some(bookmark) = self.story.bookmarks.get(&name.to_lowercase()) else {
-                    return Evaluated::Final(error_text(
-                        japanese,
-                        "Error! Bookmark not defined.",
-                        "エラー! ブックマークが定義されていません。",
-                    ));
+                    return Evaluated::Final(super::undefined_bookmark_message(japanese).into());
                 };
                 if code.has_switch("p") {
                     let here = self.field(index).paragraph;
@@ -951,11 +943,7 @@ impl<'a> Evaluation<'a> {
                         .unwrap_or_else(|| name.to_string());
                     self.reference(index, code, &original)
                 } else {
-                    Evaluated::Final(error_text(
-                        japanese,
-                        "Error! Bookmark not defined.",
-                        "エラー! ブックマークが定義されていません。",
-                    ))
+                    Evaluated::Final(super::undefined_bookmark_message(japanese).into())
                 }
             }
         }

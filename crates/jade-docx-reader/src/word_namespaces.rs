@@ -123,15 +123,44 @@ fn canonical_attribute(
     )
 }
 
-/// Whether a tag names, or holds in its attributes, one of the `alias:` markers.
-fn uses_alias(aliases: &[Vec<u8>], name: &[u8], attributes: &[u8]) -> bool {
-    aliases.iter().any(|alias| name.starts_with(alias))
-        || attributes.iter().enumerate().any(|(at, &byte)| {
-            byte == b':'
-                && aliases
-                    .iter()
-                    .any(|alias| attributes[..=at].ends_with(alias))
-        })
+/// Drawing prefixes are fixed for this pass. Most tags have only Word
+/// names and attributes. Filter on the first byte of an element name and
+/// the last prefix byte of an attribute before comparing entire aliases.
+struct DrawingAliases<'a> {
+    markers: &'a [Vec<u8>],
+    starts: [bool; 256],
+    ends: [bool; 256],
+}
+
+impl<'a> DrawingAliases<'a> {
+    fn new(markers: &'a [Vec<u8>]) -> Self {
+        let mut aliases = Self {
+            markers,
+            starts: [false; 256],
+            ends: [false; 256],
+        };
+        for marker in markers {
+            aliases.starts[marker[0] as usize] = true;
+            // A marker ends with the namespace separator.
+            aliases.ends[marker[marker.len().saturating_sub(2)] as usize] = true;
+        }
+        aliases
+    }
+
+    fn used_in(&self, name: &[u8], attributes: &[u8]) -> bool {
+        name.first()
+            .is_some_and(|&first| self.starts[first as usize])
+            && self.markers.iter().any(|alias| name.starts_with(alias))
+            || !attributes.is_empty()
+                && memchr::memchr_iter(b':', attributes).any(|at| {
+                    at > 0
+                        && self.ends[attributes[at - 1] as usize]
+                        && self
+                            .markers
+                            .iter()
+                            .any(|alias| attributes[..=at].ends_with(alias))
+                })
+    }
 }
 
 /// Collects the renames after the root's start tag when the root holds every
@@ -147,6 +176,7 @@ fn rename_drawing_aliases(
     changes: &mut Vec<NameChange>,
     declarations: &mut HashSet<&'static str>,
 ) -> Result<(), Error> {
+    let aliases = DrawingAliases::new(aliases);
     let mut depth = 1usize;
     if root_is_empty {
         depth = 0;
@@ -162,7 +192,7 @@ fn rename_drawing_aliases(
             Event::Eof => return Ok(()),
             _ => continue,
         };
-        if uses_alias(aliases, name.as_ref(), attributes) {
+        if aliases.used_in(name.as_ref(), attributes) {
             let (resolved, local) = resolver.resolve_element(name);
             let resolved = namespace(resolved)?;
             changes.extend(canonical_name(

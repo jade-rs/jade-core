@@ -12,10 +12,14 @@
 //! paragraph is either in `displaced` or still in its slot, and putting the
 //! tail back touches only the slots the pass registered over.
 
-use super::ParagraphLayout;
+use super::{LineLayout, ParagraphLayout};
 use std::ops::{Deref, DerefMut};
 
-const MAX_REUSABLE_PARAGRAPHS: usize = 32;
+// A window of short paragraphs (such as a table of contents) needs
+// more slots than a page of body text. Bound both the slot count and
+// the total storage retained by the cleared strings and line arrays.
+const MAX_REUSABLE_PARAGRAPHS: usize = 256;
+const MAX_REUSABLE_BYTES: usize = 192 * 1024;
 const MAX_REUSABLE_TEXT_CAPACITY: usize = 1024;
 const MAX_REUSABLE_LINE_CAPACITY: usize = 8;
 
@@ -32,7 +36,7 @@ pub(super) struct ParagraphRegistry {
     /// keystroke's park does not allocate it again.
     spare: Vec<ParagraphLayout>,
     /// Cleared layouts whose text and line allocations can serve the next pass.
-    reusable: Vec<ParagraphLayout>,
+    reusable: Vec<(String, Vec<LineLayout>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,16 +117,31 @@ impl ParagraphRegistry {
             .saturating_add(MAX_REUSABLE_PARAGRAPHS - self.reusable.len())
             .min(self.len);
         if len < end {
-            for paragraph in &mut self.items[len..end] {
-                let text = paragraph.text.capacity();
-                let lines = paragraph.lines.capacity();
-                if (text != 0 || lines != 0)
-                    && text <= MAX_REUSABLE_TEXT_CAPACITY
-                    && lines <= MAX_REUSABLE_LINE_CAPACITY
+            let storage =
+                |bytes: usize, lines: usize| bytes + lines * std::mem::size_of::<LineLayout>();
+            let retained = self
+                .reusable
+                .iter()
+                .map(|(text, lines)| storage(text.capacity(), lines.capacity()))
+                .sum::<usize>();
+            let mut remaining = MAX_REUSABLE_BYTES.saturating_sub(retained);
+            // Registration normally walks the same range in document
+            // order. Pop the corresponding buffers first, so a long
+            // paragraph doesn't get a short neighbour's allocation.
+            for paragraph in self.items[len..end].iter_mut().rev() {
+                let bytes = storage(paragraph.text.capacity(), paragraph.lines.capacity());
+                if bytes != 0
+                    && bytes <= remaining
+                    && paragraph.text.capacity() <= MAX_REUSABLE_TEXT_CAPACITY
+                    && paragraph.lines.capacity() <= MAX_REUSABLE_LINE_CAPACITY
                 {
+                    remaining -= bytes;
                     paragraph.text.clear();
                     paragraph.lines.clear();
-                    self.reusable.push(std::mem::take(paragraph));
+                    self.reusable.push((
+                        std::mem::take(&mut paragraph.text),
+                        std::mem::take(&mut paragraph.lines),
+                    ));
                 }
             }
         }
@@ -222,9 +241,9 @@ impl ParagraphRegistry {
                 self.resize_with(index, &mut fill);
             }
             let mut paragraph = fill();
-            if let Some(reused) = self.reusable.pop() {
-                paragraph.text = reused.text;
-                paragraph.lines = reused.lines;
+            if let Some((text, lines)) = self.reusable.pop() {
+                paragraph.text = text;
+                paragraph.lines = lines;
             }
             self.push(paragraph);
         }
@@ -355,6 +374,56 @@ impl ParagraphRegistry {
     pub(super) fn drop_parked(&mut self) {
         if self.parked.take().is_some() {
             self.items.truncate(self.len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_short_paragraph_buffers_in_order_without_touching_the_parked_tail() {
+        let mut registry = ParagraphRegistry::default();
+        let mut allocations = Vec::new();
+        for i in 0..96 {
+            let p = registry.grow_to(i, ParagraphLayout::default);
+            p.text = "a".repeat(1 + i);
+            p.lines.reserve_exact(1 + i % 3);
+            allocations.push((p.text.as_ptr(), p.lines.as_ptr()));
+        }
+        let parked = registry.park(92).unwrap();
+        registry.recycle_and_truncate(2);
+        assert_eq!(registry.len(), 2);
+        for (i, &(text, lines)) in allocations[2..92].iter().enumerate() {
+            let p = registry.grow_to(i + 2, ParagraphLayout::default);
+            assert!(p.text.is_empty() && p.lines.is_empty());
+            assert_eq!((p.text.as_ptr(), p.lines.as_ptr()), (text, lines));
+        }
+        assert!(registry.restore_parked(parked, 92));
+        assert_eq!(registry[1].text, "aa");
+        assert_eq!(registry[95].text, "a".repeat(96));
+    }
+
+    #[test]
+    fn recycling_a_partial_pass_respects_the_total_storage_limit() {
+        let mut registry = ParagraphRegistry::default();
+        for count in [400, 80, 210, 1] {
+            for i in 0..count {
+                let p = registry.grow_to(i, ParagraphLayout::default);
+                p.text = String::with_capacity(MAX_REUSABLE_TEXT_CAPACITY);
+                p.lines = Vec::with_capacity(MAX_REUSABLE_LINE_CAPACITY);
+            }
+            registry.recycle_and_truncate(0);
+            let bytes = registry
+                .reusable
+                .iter()
+                .map(|(text, lines)| {
+                    text.capacity() + lines.capacity() * std::mem::size_of::<LineLayout>()
+                })
+                .sum::<usize>();
+            assert!(bytes > 0 && bytes <= MAX_REUSABLE_BYTES);
+            assert!(registry.reusable.len() <= MAX_REUSABLE_PARAGRAPHS);
         }
     }
 }

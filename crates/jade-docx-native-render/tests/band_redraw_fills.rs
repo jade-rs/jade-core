@@ -535,7 +535,7 @@ fn typing_above_short_empty_spacers_matches_a_full_repaint() {
             text_paragraph("", "and the last paragraph"),
         );
         let taken = check_edits("short spacers", &package(&body, ""), 1, &TYPING);
-        assert!(taken > 0, "the spacers' marks keep the band");
+        assert!(taken > 0, "the spacers' marks keep the band for {ppr}");
     }
 }
 

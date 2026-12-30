@@ -124,6 +124,7 @@ where
                 paragraph_style.word_grid_line_sizing.is_none(),
                 None,
                 line_bottom_leading,
+                paragraph_style.line_indent(0),
             );
         }
         Ok(())

@@ -52,6 +52,22 @@ use crate::canvas_view::OffscreenDocumentView;
 use crate::shortcuts::{ShortcutBinding, ShortcutConfig};
 use word_document::WordDocument;
 
+// Only the visual editor has a font resolver. The shared TOC writer also
+// runs in the renderer-independent document core.
+pub(crate) fn windows_toc_label_width_twips(
+    style: Option<&document::RunProperties>,
+    east_asia: Option<&str>,
+    label: &str,
+) -> i64 {
+    let resolved = jade_docx_layout::font_resolver::resolve_run_style_for_wrap(style, None);
+    jade_docx_layout::line_metrics::windows_toc_label_width_twips(
+        &resolved.font_descriptor_latin_ascii,
+        east_asia,
+        label,
+    )
+    .unwrap_or_default()
+}
+
 #[cfg(feature = "opentype-math")]
 #[wasm_bindgen(js_name = validateMathFont)]
 pub fn validate_math_font(bytes: &[u8]) -> Result<(), JsValue> {

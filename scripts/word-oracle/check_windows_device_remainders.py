@@ -10,7 +10,7 @@ from zipfile import ZipFile
 import fitz
 
 from check_platform_coordinates import ROOT, checked_file, pdf_origins, read_json, require
-from check_windows_aptos_sizes import assert_outputs, assert_screen_outputs
+from check_windows_aptos_sizes import assert_emf_device_origins, assert_exact_pdf_origins, assert_outputs
 from check_windows_font_coordinates import has_visible_vector_ink, require_original_font_programs_registered
 from check_windows_word_boundaries import assert_pending_pdf_text
 from check_windows_xps import assert_model
@@ -134,15 +134,17 @@ def assert_models(case, drawing, visible, full, xps, native, screen, painted, pa
     name = case['name']
     require(native['input_sha256'] == screen['input_sha256'] == case['source']['sha256'],
             'Wrong device-remainder rendered input')
-    assert_screen_outputs(drawing, native, screen, name)
+    assert_emf_device_origins(drawing, native, name)
     require(native['glyphs'] == screen['glyphs'] and native['page_count'] == screen['page_count'],
             'PDF export changed device-remainder live origins')
     for label, model in (('native', native), ('screen', screen)):
         assert_model(xps, model, name + '/XPS/' + label, True)
     assert_pending_pdf_text(visible, painted, name + '/PDF-visible')
     assert_pending_pdf_text(full, painted_full, name + '/PDF-unclipped')
-    if case['coordinate_gate_promotion'] == 'device-remainder-print':
-        assert_outputs(drawing, visible, full, native, screen, painted, painted_full, name)
+    # The archived manifest records 31 promoted cases. All 36 now reproduce
+    # the original print coordinates, including the five longer sequences.
+    assert_outputs(drawing, visible, full, native, screen, painted, painted_full, name, pdf_layout=True)
+    assert_exact_pdf_origins(visible, full, native, screen, painted, painted_full, name)
 
 
 def check(executable, output, root=ROOT):
@@ -157,7 +159,8 @@ def check(executable, output, root=ROOT):
         for model, extra in ((native, [str(painted), '--unclipped-tables']), (screen, [])):
             with model.with_suffix('.log').open('x', encoding='utf-8') as log:
                 subprocess.run([str(executable), str(source), str(model), 'windows', *extra,
-                                '--fonts-directory', str(fonts)], check=True, stdout=log, stderr=subprocess.STDOUT)
+                                '--fonts-directory', str(fonts), '--include-pdf-layout'],
+                               check=True, stdout=log, stderr=subprocess.STDOUT)
         n, s = read_json(native), read_json(screen)
         for model in (n, s): require_original_font_programs_registered(fonts, model)
         require(native.with_suffix('.png').read_bytes() == screen.with_suffix('.png').read_bytes(),
@@ -167,10 +170,10 @@ def check(executable, output, root=ROOT):
         physical = pdf_origins(painted); physical_full = pdf_origins(painted, True)
         assert_models(case, drawing, visible, full, xps_model, n, s, physical, physical_full)
         results.append(dict(name=case['name'], source_sha256=case['source']['sha256'], required_screen=True,
-                            required_xps=True, required_pdf=case['name'] not in pending,
+                            required_xps=True, required_pdf=True, originally_pending=case['name'] in pending,
                             strict_pdf_text_pages_order_finite=True, original_fonts=font_facts,
                             physical_pdf_max_x=max(abs(a[2] - b[2]) for a, b in zip(visible['glyphs'], physical['glyphs']))))
-        print(case['name'], 'EMF/XPS PASS;', 'PDF pending' if case['name'] in pending else 'PDF PASS', flush=True)
+        print(case['name'], 'EMF/XPS and exact PDF origins PASS', flush=True)
     (output / 'results.json').write_text(json.dumps(dict(renderer_sha256=renderer_hash,
         index_sha256=INDEX_SHA256, cases=results), indent=2) + '\n', encoding='utf-8')
     return results
