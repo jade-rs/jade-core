@@ -888,6 +888,7 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
             text,
             has_arabic: text.has_arabic(),
             bmp_stride: text.bmp_stride(),
+            simple_bmp: false,
         },
         x,
         y,
@@ -975,6 +976,7 @@ fn execute_windows_control_text<P: Painter>(
             text,
             has_arabic,
             bmp_stride: 0,
+            simple_bmp: false,
         },
         x,
         y,
@@ -985,11 +987,145 @@ fn execute_windows_control_text<P: Painter>(
     )
 }
 
+/// The mask belongs to this immutable command slice. A public DrawCommand
+/// can be edited or deserialized with arbitrary ranges, so the proof must
+/// never travel with the text alone.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedDrawCommands {
+    commands: Rc<[DrawCommand]>,
+    simple_runs: u32,
+    contains_selection_highlights: bool,
+}
+
+impl From<Vec<DrawCommand>> for CachedDrawCommands {
+    fn from(commands: Vec<DrawCommand>) -> Self {
+        let mut contains_selection_highlights = false;
+        let mut simple_runs = 0;
+        for (index, command) in commands.iter().enumerate() {
+            contains_selection_highlights |=
+                matches!(command, DrawCommand::SelectionHighlight { .. });
+            // One word fits beside the existing flag. Longer paragraphs
+            // use the regular executor after the last bit.
+            if index < u32::BITS as usize && simple_bmp_run(command) {
+                simple_runs |= 1 << index;
+            }
+        }
+        Self {
+            commands: commands.into(),
+            simple_runs,
+            contains_selection_highlights,
+        }
+    }
+}
+
+fn simple_bmp_run(command: &DrawCommand) -> bool {
+    let DrawCommand::TextRun {
+        text,
+        fonts,
+        glyphs,
+        style,
+        ..
+    } = command
+    else {
+        return false;
+    };
+    let stride = text.bmp_stride();
+    if stride == 0
+        || fonts.len() != 1
+        || glyphs.is_empty()
+        || glyphs.len().checked_mul(stride) != Some(text.len())
+        || u32::try_from(text.len()).is_err()
+        || text.has_arabic()
+        || text.requires_windows_control_paint()
+        || style.literal_soft_hyphen
+        || jade_painter::font_features::has_features(&fonts[0])
+    {
+        return false;
+    }
+    let mut start = 0;
+    let mut mismatch = 0;
+    for glyph in glyphs {
+        let end = start + stride as u32;
+        mismatch |=
+            (glyph.text_start ^ start) | (glyph.text_end ^ end) | u32::from(glyph.font_index);
+        start = end;
+    }
+    mismatch == 0
+}
+
+impl CachedDrawCommands {
+    pub(crate) fn unfiltered(&self) -> &Rc<[DrawCommand]> {
+        &self.commands
+    }
+
+    pub(crate) fn for_replay(
+        &self,
+        skip_selection_highlights: bool,
+    ) -> std::borrow::Cow<'_, [DrawCommand]> {
+        if !skip_selection_highlights || !self.contains_selection_highlights {
+            return std::borrow::Cow::Borrowed(&self.commands);
+        }
+        std::borrow::Cow::Owned(
+            self.commands
+                .iter()
+                .filter(|command| !matches!(command, DrawCommand::SelectionHighlight { .. }))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn replay<P: Painter>(
+        &self,
+        context: &P,
+        font_state: &mut FontStateTracker,
+        skip_selection_highlights: bool,
+    ) -> Result<(), P::Error> {
+        let commands = self.for_replay(skip_selection_highlights);
+        if self.simple_runs == 0 || matches!(commands, std::borrow::Cow::Owned(_)) {
+            return execute_commands_with_font_state(context, &commands, font_state);
+        }
+        let mut mask = self.simple_runs;
+        for command in commands.iter() {
+            let simple = mask & 1 != 0;
+            mask >>= 1;
+            match command {
+                DrawCommand::TextRun {
+                    text,
+                    x,
+                    y,
+                    style,
+                    fonts,
+                    glyphs,
+                } if simple => {
+                    execute_text_run_with_font_state(
+                        context,
+                        RunText {
+                            text,
+                            has_arabic: false,
+                            bmp_stride: text.bmp_stride(),
+                            simple_bmp: true,
+                        },
+                        *x,
+                        *y,
+                        style,
+                        fonts,
+                        glyphs,
+                        font_state,
+                    )?;
+                }
+                _ => execute_command_with_font_state(context, command, font_state)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RunText<'a> {
     text: &'a str,
     has_arabic: bool,
     bmp_stride: usize,
+    simple_bmp: bool,
 }
 
 #[inline(always)]
@@ -1661,7 +1797,8 @@ fn paint_text_run_glyphs<P: Painter>(
     // individually measured glyphs used during layout. This mismatch causes
     // visible paragraph expansion/contraction when cache-replayed commands are
     // drawn at positions computed from individual glyph measurements.
-    if (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
+    if !run_text.simple_bmp
+        && (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
         && try_fill_featured_glyph_run(
             context,
             (text, has_arabic),
@@ -1711,6 +1848,7 @@ fn draw_text_run_glyphs<P: Painter>(
             text,
             has_arabic: text_has_arabic(text),
             bmp_stride: CommandText::from(text).bmp_stride(),
+            simple_bmp: false,
         },
         x,
         y,
@@ -2030,7 +2168,12 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     };
     let mut suffix_start = glyphs.len();
     let stride = source.bmp_stride;
-    if stride != 0
+    if source.simple_bmp {
+        for (glyph, position) in glyphs.iter().zip(x_positions.iter_mut()) {
+            position.write(x + glyph.x_offset);
+        }
+        text_end = run_text.len();
+    } else if stride != 0
         && fonts.len() == 1
         && text_start == 0
         && glyphs.len() * stride == run_text.len()
@@ -2909,6 +3052,58 @@ mod tests {
         assert!(!text_has_arabic("abcdefg\u{0800}日本￥"));
         assert!(text_has_arabic("abcdefg\u{0800}日本￥ع"));
         assert!(text_has_arabic("￥abc\u{fb50}"));
+    }
+
+    #[test]
+    fn cached_draw_batches_validate_the_complete_command_and_preserve_fallbacks() {
+        use crate::draw_command::GlyphRunStep;
+        use jade_painter::recording::RecordingPainter;
+
+        let run = |s: &str, font: &str| DrawCommand::TextRun {
+            text: s.into(),
+            x: 23.0,
+            y: 14.0,
+            style: TextStyle::default(),
+            fonts: vec![Rc::from(font)].into(),
+            glyphs: s
+                .char_indices()
+                .enumerate()
+                .map(|(i, (start, c))| GlyphRunStep {
+                    text_start: start as u32,
+                    text_end: (start + c.len_utf8()) as u32,
+                    font_index: 0,
+                    x_offset: 5.25 * i as f64,
+                })
+                .collect(),
+        };
+        let simple = run("日本語の文章", "12pt serif");
+        let mut reordered = simple.clone();
+        let mut invalid_font = simple.clone();
+        if let DrawCommand::TextRun { glyphs, .. } = &mut reordered {
+            glyphs.swap(0, 2);
+        }
+        if let DrawCommand::TextRun { glyphs, .. } = &mut invalid_font {
+            glyphs[1].font_index = 1;
+        }
+        let mut commands = vec![
+            simple,
+            reordered,
+            invalid_font,
+            run("abcdef", "ot:kern 12pt serif"),
+            run("ab日", "12pt serif"),
+            run("a😀b", "12pt serif"),
+            run("abc", "12pt serif"),
+        ];
+        commands.resize(35, run("abcdef", "12pt serif"));
+        let saved = CachedDrawCommands::from(commands);
+        assert_eq!(saved.simple_runs, u32::MAX << 6 | 1);
+        let cached = RecordingPainter::new();
+        let direct = RecordingPainter::new();
+        saved
+            .replay(&cached, &mut FontStateTracker::new(), false)
+            .unwrap();
+        execute_commands(&direct, saved.unfiltered()).unwrap();
+        assert_eq!(cached.ops(), direct.ops());
     }
 
     #[test]

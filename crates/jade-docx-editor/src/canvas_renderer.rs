@@ -1,6 +1,8 @@
 use crate::document::*;
 use crate::docx_xml::XmlNodeId;
-use crate::draw_command::executor::{execute_commands_with_font_state, FontStateTracker};
+use crate::draw_command::executor::{
+    execute_commands_with_font_state, CachedDrawCommands, FontStateTracker,
+};
 use crate::draw_command::{
     paragraph_mark_font_descriptor, DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle,
     TextRunFonts, TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
@@ -5178,24 +5180,6 @@ struct LineNumberState {
     counter: u32,
     page: usize,
     section: usize,
-}
-
-#[derive(Clone, Debug)]
-struct CachedDrawCommands {
-    unfiltered: Rc<[DrawCommand]>,
-    contains_selection_highlights: bool,
-}
-
-impl From<Vec<DrawCommand>> for CachedDrawCommands {
-    fn from(commands: Vec<DrawCommand>) -> Self {
-        let contains_selection_highlights = commands
-            .iter()
-            .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. }));
-        Self {
-            unfiltered: commands.into(),
-            contains_selection_highlights,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -15406,38 +15390,16 @@ where
         font_state: &mut FontStateTracker,
         skip_selection_highlights: bool,
     ) -> Result<(), P::Error> {
-        let commands = Self::cached_commands_for_replay(commands, skip_selection_highlights);
-        let commands = commands.as_ref();
-        // The executor paints through `Painter`; the canvas backend forwards
-        // every call unchanged, so replay behaviour is identical.
         if y_offset.abs() < f64::EPSILON {
-            execute_commands_with_font_state(context, commands, font_state)?;
+            commands.replay(context, font_state, skip_selection_highlights)
         } else {
             context.save();
             context.translate(0.0, y_offset)?;
-            execute_commands_with_font_state(context, commands, font_state)?;
+            let result = commands.replay(context, font_state, skip_selection_highlights);
             context.restore();
             font_state.invalidate();
+            result
         }
-        Ok(())
-    }
-
-    fn cached_commands_for_replay(
-        commands: &CachedDrawCommands,
-        skip_selection_highlights: bool,
-    ) -> Cow<'_, [DrawCommand]> {
-        if !skip_selection_highlights || !commands.contains_selection_highlights {
-            return Cow::Borrowed(&commands.unfiltered);
-        }
-
-        Cow::Owned(
-            commands
-                .unfiltered
-                .iter()
-                .filter(|command| !matches!(command, DrawCommand::SelectionHighlight { .. }))
-                .cloned()
-                .collect(),
-        )
     }
 
     /// Paints every deferred paragraph, carrying `font_state` across all of them.
@@ -18999,7 +18961,7 @@ where
                 entry.start_page == page + 1
                     && (own.start_y - own.start_page_offset_y - entry.start_y).abs() < EPS
             })
-            .map(|entry| Rc::clone(&entry.commands.unfiltered))
+            .map(|entry| Rc::clone(entry.commands.unfiltered()))
     }
 
     /// Page-local vertical extent on the band's page of the fills paragraph
@@ -67377,7 +67339,7 @@ mod tests {
 
     #[test]
     fn cached_command_replay_filters_selection_highlights_for_js_overlay() {
-        let commands = vec![
+        let commands: CachedDrawCommands = vec![
             DrawCommand::FillRect {
                 x: 0.0,
                 y: 0.0,
@@ -67400,17 +67362,17 @@ mod tests {
         ]
         .into();
 
-        let filtered = <CanvasRenderer>::cached_commands_for_replay(&commands, true);
+        let filtered = commands.for_replay(true);
         assert_eq!(filtered.len(), 2);
         assert!(!filtered
             .iter()
             .any(|command| matches!(command, DrawCommand::SelectionHighlight { .. })));
 
-        let unfiltered = <CanvasRenderer>::cached_commands_for_replay(&commands, false);
+        let unfiltered = commands.for_replay(false);
         assert_eq!(unfiltered.len(), 3);
 
-        let without_highlights = filtered.into_owned().into();
-        let replay = <CanvasRenderer>::cached_commands_for_replay(&without_highlights, true);
+        let without_highlights: CachedDrawCommands = filtered.into_owned().into();
+        let replay = without_highlights.for_replay(true);
         assert!(matches!(replay, Cow::Borrowed(_)));
         assert_eq!(replay.len(), 2);
     }
@@ -74138,7 +74100,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for command in cached.commands.unfiltered.iter() {
+        for command in cached.commands.unfiltered().iter() {
             if let DrawCommand::ClipRect {
                 x,
                 y,
@@ -103328,7 +103290,7 @@ mod tests {
                 let entry = cache.entries[0].as_ref().unwrap();
                 let clips = entry
                     .commands
-                    .unfiltered
+                    .unfiltered()
                     .iter()
                     .filter_map(|cmd| match cmd {
                         DrawCommand::ClipRect {
