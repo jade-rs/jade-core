@@ -1168,7 +1168,11 @@ pub fn windows_implicit_font_substitute(name: &str) -> Option<&'static str> {
 /// mark, the East Asian runs and the Latin runs. A fallback used only for
 /// paint would leave these lines on the wrong number of grid pitches.
 fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String> {
-    if crate::line_metrics::word_font_family_is_known(name)
+    // The half-width alias has known vertical metrics but still needs
+    // the host face for widths and for the printer's glyph advances.
+    let gothic_alias = east_asia && matches!(name.trim(), "ｺﾞｼｯｸ" | "ゴシック");
+    if !gothic_alias
+        && crate::line_metrics::word_font_family_is_known(name)
         && !name.eq_ignore_ascii_case("Liberation Serif")
     {
         return None;
@@ -1182,6 +1186,7 @@ fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String>
     });
     let substitute = declaration
         .as_deref()
+        .or_else(|| gothic_alias.then_some("Yu Gothic"))
         .or_else(|| windows_implicit_font_substitute(name))?;
     // Declared Latin substitutes are ordered by normalize_font_stack_for_script.
     if !east_asia && substitute != "Yu Gothic" && declaration.is_some() {
@@ -1217,10 +1222,7 @@ fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String>
         // Both legacy Japanese Gothic names resolve to the MS Gothic
         // face in Windows Word. Yu Gothic gives the ideographic space a
         // different advance when single and double byte widths balance.
-        let face = if east_asia
-            && matches!(name.trim(), "ｺﾞｼｯｸ" | "ゴシック")
-            && available.contains("ms gothic")
-        {
+        let face = if gothic_alias && available.contains("ms gothic") {
             "MS Gothic"
         } else if east_asia && substitute != "Yu Gothic" {
             "MS Mincho"
@@ -3201,7 +3203,16 @@ mod tests {
                 ..RunProperties::default()
             };
             let family = || resolve_font_families(Some(&props));
-            assert!(family().east_asia_stack().starts_with("'MS Gothic'"));
+            assert_eq!(
+                word_windows_substitute_family(name, true).as_deref(),
+                Some("MS Gothic"),
+                "{name}"
+            );
+            assert!(
+                family().east_asia_stack().starts_with("'MS Gothic'"),
+                "{name}: {}",
+                family().east_asia_stack()
+            );
             set_document_font_alt_names([(name.to_owned(), vec!["MS Mincho".into()])]);
             assert!(family().east_asia_stack().starts_with("'MS Mincho'"));
             set_document_font_alt_names(std::iter::empty());
