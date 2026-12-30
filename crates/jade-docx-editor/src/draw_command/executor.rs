@@ -1597,6 +1597,17 @@ fn paint_text_run_glyphs<P: Painter>(
 
     if needs_scale {
         record_replay_fallback_run(glyphs.len() as u64);
+        if windows_pdf_text::try_draw_scaled_cells(
+            context,
+            text,
+            (x, y),
+            style,
+            fonts,
+            glyphs,
+            font_state,
+        )? {
+            return Ok(());
+        }
         // For scaled text, apply transform once for the entire run.
         context.save();
         context.translate(0.0, y)?;

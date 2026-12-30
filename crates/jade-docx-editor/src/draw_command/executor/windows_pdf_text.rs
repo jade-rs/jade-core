@@ -211,6 +211,70 @@ fn latin_join_control_steps(text: &str, glyphs: &[GlyphRunStep], font_count: usi
     cursor == text.len()
 }
 
+/// Word selects an integer average width for a scaled Japanese fixed
+/// face. Apply that ratio to the ink, keeping the printer's origins.
+pub(super) fn try_draw_scaled_cells<P: Painter>(
+    context: &P,
+    text: &str,
+    origin: (f64, f64),
+    style: &TextStyle,
+    fonts: &[Rc<str>],
+    glyphs: &[GlyphRunStep],
+    font_state: &mut FontStateTracker,
+) -> Result<bool, P::Error> {
+    use jade_docx_layout::{line_metrics, windows_print};
+    let Some(dpi) = context.text_output_dpi() else {
+        return Ok(false);
+    };
+    let percentage = style.text_scale_x * 100.0;
+    if line_metrics::word_layout_platform() != line_metrics::WordLayoutPlatform::Windows
+        || !dpi.is_finite()
+        || dpi <= 0.0
+        || (percentage.round() - percentage).abs() > 1e-4
+        || style.outline
+        || style.shadow
+        || style.emboss
+        || style.imprint
+        || style.effects.is_some()
+        || !supported_print_text(text)
+        || !single_scalar_steps(text, glyphs, fonts.len())
+    {
+        return Ok(false);
+    }
+    let mut faces = smallvec::SmallVec::<[(Rc<str>, f64); 1]>::new();
+    for font in fonts {
+        if !line_metrics::uses_windows_fixed_cell_scale(font)
+            || jade_painter::font_features::has_features(font)
+        {
+            return Ok(false);
+        }
+        let Some(height) = line_metrics::font_em_px(font) else {
+            return Ok(false);
+        };
+        let Some(ratio) = windows_print::fixed_face_scale(
+            (height * dpi / 96.0).round(),
+            percentage.round() as u16,
+        ) else {
+            return Ok(false);
+        };
+        let realized = if let Some((prefix, suffix, em)) = realized_print_parts(font, dpi) {
+            Rc::from(format!("{prefix}{em:.6}px{suffix}"))
+        } else {
+            Rc::clone(font)
+        };
+        faces.push((
+            realized,
+            f64::from(windows_print::pdf_horizontal_factor(ratio as f32)),
+        ));
+    }
+    for (glyph, ch) in glyphs.iter().zip(text.chars()) {
+        let (font, scale) = &faces[glyph.font_index as usize];
+        font_state.set_font_rc_if_changed(context, font);
+        context.fill_scaled_scalar(ch, origin.0 + glyph.x_offset, origin.1, *scale)?;
+    }
+    Ok(true)
+}
+
 fn single_scalar_steps(text: &str, glyphs: &[GlyphRunStep], font_count: usize) -> bool {
     glyphs.len() == text.chars().count()
         && glyphs
