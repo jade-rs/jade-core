@@ -4763,7 +4763,7 @@ CAPTURES = {
     ),
     'feature-consecutive-page-marks': (
         'feature-consecutive-page-marks',
-        'cf77c132ce80979ffb61f9b8c91ff22010d757407cafa06df85eca91ee19b0ae',
+        '133546d18203f682402fa716bf60c6a4e939db552eb4f199a7c6a185ff213d5c',
         {
             'consecutive-page-marks-adjacent-0',
             'consecutive-page-marks-adjacent-16',
@@ -13212,6 +13212,7 @@ REVISION_VIEWS = {
 
 
 EXACT_PDF_COHORTS = {
+    'feature-consecutive-page-marks',
     'feature-print-automatic-before',
     'feature-print-hanging-space',
     'feature-print-hanging-mark',
