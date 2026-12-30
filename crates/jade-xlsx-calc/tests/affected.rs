@@ -122,6 +122,89 @@ impl Typist {
     }
 }
 
+impl Typist {
+    /// Puts back the workbook `before` typing in `cells`, as Undo does,
+    /// `stale` being a cached value it holds for one of its formulas. Not
+    /// where a formula was typed over: the editor leaves the model then.
+    fn put_back(
+        &mut self,
+        before: Workbook,
+        cells: &[(usize, CellRef)],
+        stale: Option<(usize, CellRef)>,
+    ) -> bool {
+        let holds_formula = |(sheet, at): &(usize, CellRef)| {
+            before.sheets[*sheet]
+                .cell_at(*at)
+                .is_some_and(|cell| cell.formula.is_some())
+        };
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|_| !cells.iter().any(holds_formula))
+        else {
+            return false;
+        };
+        let formulas = |book: &Workbook| -> Vec<(usize, CellRef, CellValue)> {
+            let sheets = book.sheets.iter().enumerate();
+            sheets
+                .flat_map(|(index, sheet)| {
+                    let cells = sheet.rows.iter().flat_map(|row| &row.cells);
+                    cells
+                        .filter(|cell| cell.formula.is_some())
+                        .map(move |cell| (index, cell.reference, cell.value.clone()))
+                })
+                .collect()
+        };
+        let after = std::mem::replace(&mut self.book, before);
+        if let Some((sheet, at)) = stale {
+            self.book.sheets[sheet].cell_at_mut(at).unwrap().value = CellValue::Number(-987.0);
+        }
+        let replaced: Vec<_> = formulas(&self.book)
+            .into_iter()
+            .zip(formulas(&after))
+            .filter(|(now, then)| now.2 != then.2)
+            .map(|(now, _)| (now.0, now.1))
+            .collect();
+        session.put_back(
+            cells.iter().map(|(sheet, at)| {
+                let cell = self.book.sheets[*sheet].cell_at(*at);
+                let value = cell.map_or(CellValue::Empty, |cell| cell.value.clone());
+                (*sheet, *at, value)
+            }),
+            replaced,
+        );
+        true
+    }
+}
+
+/// Undo puts back what a file had cached, right or wrong; the next typing
+/// answers for it as an evaluation of the whole workbook would.
+#[test]
+fn a_stale_value_put_back_is_answered_again() {
+    let mut book = empty_book();
+    put(&mut book, 0, at("A1"), CellValue::Number(1.0), None);
+    put(&mut book, 0, at("B1"), CellValue::Number(2.0), None);
+    for (cell, formula) in [("C1", "A1+1"), ("D1", "B1+1"), ("E1", "F1+1"), ("G1", "H1")] {
+        put(
+            &mut book,
+            0,
+            at(cell),
+            CellValue::Empty,
+            Some(formula.into()),
+        );
+    }
+    let mut typist = Typist::new(book);
+    typist.type_values(&[(0, at("B1"), CellValue::Number(3.0))]);
+    let before = typist.book.clone();
+    typist.type_values(&[(0, at("A1"), CellValue::Number(5.0))]);
+    assert!(typist.put_back(before, &[(0, at("A1"))], Some((0, at("D1")))));
+    let outcome = typist
+        .type_values(&[(0, at("F1"), CellValue::Number(7.0))])
+        .unwrap();
+    let cells: Vec<_> = outcome.cells.iter().map(|cell| cell.reference).collect();
+    assert_eq!(cells, [at("C1"), at("D1"), at("E1")]);
+}
+
 /// The formulas evaluated for a value typed in `Data!A1`, after a first value
 /// typed there.
 fn evaluated(formulas: &[(&str, &str)]) -> Option<Vec<CellRef>> {
@@ -669,10 +752,15 @@ fn type_at_random(seed: u64, rounds: usize) -> (usize, usize) {
                 (sheet, cell, random_value(&mut random))
             })
             .collect();
+        let before = typist.book.clone();
         match typist.type_values(&typed) {
             Some(outcome) if outcome.every => all += 1,
             Some(_) => some += 1,
             None => typist = Typist::new(typist.book),
+        }
+        if random.below(3) == 0 {
+            let cells: Vec<_> = typed.iter().map(|(sheet, at, _)| (*sheet, *at)).collect();
+            typist.put_back(before, &cells, None);
         }
     }
     (some, all)
