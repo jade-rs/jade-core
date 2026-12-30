@@ -7,9 +7,13 @@ use std::path::PathBuf;
 const FAMILY: &str = "Line Box Probe";
 const SIZE_PX: f64 = 20.0 * 96.0 / 72.0;
 
-/// A copy of the probe font with an `hhea` box of its own: 1.25em above the
-/// baseline, 0.5em below it and a gap of 0.25em.
-fn probe_font(name: &str) -> PathBuf {
+/// An `hhea` box in quarters of an em: ascent, descent and line gap.
+type HheaBox = [i32; 3];
+const TWO_EM: HheaBox = [5, -2, 1];
+const THREE_EM: HheaBox = [7, -3, 2];
+
+/// A copy of the probe font with the given `hhea` box.
+fn probe_font(name: &str, [ascent, descent, gap]: HheaBox) -> PathBuf {
     let source = include_bytes!("../../../jade-docx-layout/tests/fixtures/math-font.ttf");
     let face = ttf_parser::Face::parse(source, 0).unwrap();
     let em = i32::from(face.units_per_em());
@@ -20,17 +24,19 @@ fn probe_font(name: &str) -> PathBuf {
         .find(|&at| &font[at..at + 4] == b"hhea")
         .unwrap();
     let hhea = u32::from_be_bytes(font[record + 8..record + 12].try_into().unwrap()) as usize;
-    for (offset, units) in [(4, em * 5 / 4), (6, -em / 2), (8, em / 4)] {
-        let units = i16::try_from(units).unwrap().to_be_bytes();
+    for (offset, units) in [(4, ascent), (6, descent), (8, gap)] {
+        let units = i16::try_from(em * units / 4).unwrap().to_be_bytes();
         font[hhea + offset..hhea + offset + 2].copy_from_slice(&units);
     }
-    let path = std::env::temp_dir().join(format!("jade-line-box-{}-{name}.ttf", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("jade-line-box-{}-{name}.ttf", std::process::id()));
     std::fs::write(&path, font).unwrap();
     path
 }
 
-/// The distance in px between two 20pt lines of `family`.
-fn line_pitch(platform: WordLayoutPlatform, family: &str, line: u32) -> f64 {
+/// The distance in px between two 20pt lines of `family`, drawn with a face of
+/// the given `hhea` box.
+fn line_pitch(platform: WordLayoutPlatform, family: &str, line: u32, hhea: HheaBox) -> f64 {
     set_word_layout_platform(platform);
     let mut package = OpcPackage::open(&blank_document(Blank::English)).unwrap();
     let paragraph = format!(
@@ -44,7 +50,7 @@ fn line_pitch(platform: WordLayoutPlatform, family: &str, line: u32) -> f64 {
         )
         .into_bytes(),
     );
-    let path = probe_font(&format!("{platform:?}-{family}-{line}"));
+    let path = probe_font(&format!("{platform:?}-{family}-{line}-{}", hhea[0]), hhea);
     let faces = [FontFace {
         family: family.to_owned(),
         weight: 400,
@@ -63,9 +69,11 @@ fn line_pitch(platform: WordLayoutPlatform, family: &str, line: u32) -> f64 {
 
 #[test]
 fn a_line_is_as_tall_as_its_own_face_says_on_mac() {
-    let single = line_pitch(WordLayoutPlatform::Mac, FAMILY, 240);
+    let single = line_pitch(WordLayoutPlatform::Mac, FAMILY, 240, TWO_EM);
     assert!((single - 2.0 * SIZE_PX).abs() < 0.1, "{single}");
-    let one_and_a_half = line_pitch(WordLayoutPlatform::Mac, FAMILY, 360);
+    let taller = line_pitch(WordLayoutPlatform::Mac, FAMILY, 240, THREE_EM);
+    assert!((taller - 3.0 * SIZE_PX).abs() < 0.1, "{taller}");
+    let one_and_a_half = line_pitch(WordLayoutPlatform::Mac, FAMILY, 360, TWO_EM);
     assert!(
         (one_and_a_half - 3.0 * SIZE_PX).abs() < 0.1,
         "{one_and_a_half}"
@@ -74,13 +82,15 @@ fn a_line_is_as_tall_as_its_own_face_says_on_mac() {
 
 #[test]
 fn a_face_does_not_change_the_line_of_an_unknown_family_on_windows() {
-    let single = line_pitch(WordLayoutPlatform::Windows, FAMILY, 240);
-    assert!(single < 1.5 * SIZE_PX, "{single}");
+    let [two, three] =
+        [TWO_EM, THREE_EM].map(|hhea| line_pitch(WordLayoutPlatform::Windows, FAMILY, 240, hhea));
+    assert_eq!(two, three);
 }
 
 /// Word has no face named `sans-serif`, so the host's does not size the line.
 #[test]
 fn a_face_standing_for_a_generic_name_does_not_size_the_line_on_mac() {
-    let single = line_pitch(WordLayoutPlatform::Mac, "sans-serif", 240);
-    assert!(single < 1.5 * SIZE_PX, "{single}");
+    let [two, three] =
+        [TWO_EM, THREE_EM].map(|hhea| line_pitch(WordLayoutPlatform::Mac, "sans-serif", 240, hhea));
+    assert_eq!(two, three);
 }
