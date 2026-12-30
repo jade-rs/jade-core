@@ -10000,10 +10000,7 @@ impl OffscreenDocumentView {
                 if let Some(document) = word_doc.document.as_ref() {
                     let mut renderer = self.renderer.borrow_mut();
                     if refresh_styles {
-                        renderer.set_style_context(
-                            word_doc.styles_part.clone().map(Rc::new),
-                            word_doc.loaded_theme_part().map(Rc::new),
-                        );
+                        renderer.refresh_style_context(word_doc);
                     }
                     if refresh_header_footer_stories {
                         sync_renderer_header_footer_stories(&mut renderer, word_doc);
@@ -10307,10 +10304,7 @@ impl OffscreenDocumentView {
             // Package replacement can import new style IDs. Refresh the
             // renderer cascade before drawing, including history restores.
             if refresh_styles {
-                renderer.set_style_context(
-                    word_doc.styles_part.clone().map(Rc::new),
-                    word_doc.loaded_theme_part().map(Rc::new),
-                );
+                renderer.refresh_style_context(word_doc);
             }
             renderer.set_document_bookmarks(word_doc, word_doc.bookmark_render_map());
             renderer.set_bookmark_note_targets(word_doc.bookmark_note_targets());
@@ -11556,10 +11550,7 @@ impl OffscreenDocumentView {
                     let mut renderer_mut = renderer.borrow_mut();
                     renderer_mut.clear_selection();
                     renderer_mut.reset_page_totals();
-                    renderer_mut.set_style_context(
-                        word_doc.styles_part.clone().map(Rc::new),
-                        word_doc.loaded_theme_part().map(Rc::new),
-                    );
+                    renderer_mut.install_style_context(&word_doc);
 
                     if let Some(document) = word_doc.document.as_ref() {
                         // Install first/even variants before the render so
@@ -11699,10 +11690,7 @@ impl OffscreenDocumentView {
                     let mut renderer_mut = renderer.borrow_mut();
                     renderer_mut.clear_selection();
                     renderer_mut.reset_page_totals();
-                    renderer_mut.set_style_context(
-                        word_doc.styles_part.clone().map(Rc::new),
-                        word_doc.loaded_theme_part().map(Rc::new),
-                    );
+                    renderer_mut.install_style_context(&word_doc);
 
                     if let Some(document) = word_doc.document.as_ref() {
                         renderer_mut.set_header_footer_variants(
@@ -11923,10 +11911,7 @@ impl OffscreenDocumentView {
                     let mut renderer_mut = renderer.borrow_mut();
                     renderer_mut.clear_selection();
                     renderer_mut.reset_page_totals();
-                    renderer_mut.set_style_context(
-                        word_doc.styles_part.clone().map(Rc::new),
-                        word_doc.loaded_theme_part().map(Rc::new),
-                    );
+                    renderer_mut.install_style_context(&word_doc);
                     renderer_mut.set_layout_page_limit(Some(end_page));
                     // In lazy layout mode, we only need pixels for the laid-out pages.
                     renderer_mut.set_visible_page_range(Some(1..=end_page));
@@ -13896,10 +13881,7 @@ impl OffscreenDocumentView {
         let mut renderer = self.renderer.borrow_mut();
         if refresh_styles {
             if let Some(word_doc) = self.state.borrow().word_doc.as_ref() {
-                renderer.set_style_context(
-                    word_doc.styles_part.clone().map(Rc::new),
-                    word_doc.loaded_theme_part().map(Rc::new),
-                );
+                renderer.refresh_style_context(word_doc);
             }
         }
         let lazy_mode = self.state.borrow().lazy_mode;
