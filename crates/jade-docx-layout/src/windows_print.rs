@@ -1554,10 +1554,20 @@ impl PrintPage {
                     .is_some_and(|g| crate::line_wrap::punctuation_blank_before(g.text));
             // A kerned pair already used one half-cell. Only the remaining
             // blank participates in the line's compression.
-            let squeezed_pair = facing_blanks
+            let kerned_boundary = fixed
+                && full
                 && spacing.pair_kerning
-                && glyphs.peek().is_some_and(|g| g.spacing.pair_kerning)
-                && delta < -(em_px + grid_px) * 0.5 - 1e-5;
+                && delta < -(em_px + grid_px) * 0.5 - 1e-5
+                && glyphs.peek().is_some_and(|g| g.spacing.pair_kerning);
+            let squeezed_center = mixed_cells
+                && kerned_boundary
+                && glyphs.peek().is_some_and(|g| {
+                    crate::line_wrap::punctuation_blank_after(text)
+                        && crate::line_wrap::is_centred_mark(g.text)
+                        || crate::line_wrap::is_centred_mark(text)
+                            && crate::line_wrap::punctuation_blank_before(g.text)
+                });
+            let squeezed_pair = facing_blanks && kerned_boundary || squeezed_center;
             // Mixed Japanese text can expand a proportional word space
             // after fixed cells. Carry their pitch correction into the
             // expanded gap, retaining the face's PDF width for the blank.
@@ -1597,7 +1607,8 @@ impl PrintPage {
                         && !spacing.legacy
                         && (text == " " || delta > 0.0))
                 && (delta.abs() <= em_px * 0.505
-                    || facing_blanks && -delta <= em_px + correction + grid_px + tracking_px + 1e-5
+                    || (facing_blanks || squeezed_pair)
+                        && -delta <= em_px + correction + grid_px + tracking_px + 1e-5
                     // A short, manually broken line may spread a full
                     // ideograph by more than half an em. Keep the measured
                     // expansion on a filled line so the printer still
@@ -1769,7 +1780,12 @@ impl PrintPage {
                 blank_sides: if gap < 0.0 && fixed {
                     let next = glyphs.peek().map_or("", |next| next.text);
                     let centered = |s: &str| matches!(s, "・" | "：" | "；");
-                    if centered(text) || centered(next) || facing_blanks && !squeezed_pair {
+                    if squeezed_center {
+                        // Pair kerning consumed the half-cell at the stop
+                        // or opening bracket. The other face of the gap
+                        // still contributes one quarter from a center mark.
+                        [u8::from(centered(text)), u8::from(centered(next))]
+                    } else if centered(text) || centered(next) || facing_blanks && !squeezed_pair {
                         let trailing = if centered(text) {
                             1
                         } else {
@@ -2622,7 +2638,12 @@ fn fit_mixed_cells(
     };
     let mut proportional = false;
     for (i, a) in advances.iter().enumerate() {
-        if a.leading_dots != 0.0 {
+        if a.leading_dots != 0.0
+            && !(i != 0
+                && advances[i - 1].mixed_blank == MixedBlank::Centered
+                && advances[i - 1].gap_before_next
+                && advances[i - 1].blank_sides == [1, 0])
+        {
             return None;
         }
         proportional |= a.pdf_width != 1000.0;
