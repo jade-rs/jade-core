@@ -8351,39 +8351,57 @@ where
         }
         // Keep a page lookup as well, but only for true page-start snapshots.
         if snapshot.column_index == 0 {
-            // A paragraph-final page break can paint its floating text box
-            // on the next page. Starting at the following body paragraph would
-            // omit that box, so keep a spanning resume at its anchor instead.
-            let floating_anchor = self
-                .text_box_debug_regions
-                .borrow()
-                .iter()
-                .filter(|region| {
-                    region.page == snapshot.page_number && region.paragraph_index < paragraph_index
-                })
-                .map(|region| region.paragraph_index)
-                .min()
-                .and_then(|anchor_index| {
-                    self.paragraph_seek_cache
+            let mut by_page = self.page_start_seek_cache_by_page.borrow_mut();
+            let page_snapshot =
+                match self.earlier_float_on_page(snapshot.page_number, paragraph_index) {
+                    None => Some(snapshot.clone()),
+                    Some(resume_before) => self
+                        .paragraph_seek_cache
                         .borrow()
-                        .get(&anchor_index)
+                        .range(..resume_before)
+                        .rev()
+                        .map(|(_, anchor)| anchor)
+                        .find(|anchor| anchor.page_number < snapshot.page_number)
                         .cloned()
-                })
-                .filter(|anchor| anchor.page_number < snapshot.page_number);
-            let page_snapshot = if let Some(mut anchor) = floating_anchor {
-                anchor.spanning = true;
-                anchor
-            } else {
-                snapshot.clone()
-            };
-            self.page_start_seek_cache_by_page
-                .borrow_mut()
-                .insert(snapshot.page_number, page_snapshot);
+                        .map(|anchor| PageStartSeekSnapshot {
+                            spanning: true,
+                            ..anchor
+                        }),
+                };
+            match page_snapshot {
+                Some(page_snapshot) => {
+                    by_page.insert(snapshot.page_number, page_snapshot);
+                }
+                None => {
+                    by_page.remove(&snapshot.page_number);
+                }
+            }
         }
         // Keep a (page, column) lookup; the latest snapshot for the page/column wins.
         self.page_column_seek_cache
             .borrow_mut()
             .insert((snapshot.page_number, snapshot.column_index), snapshot);
+    }
+
+    /// Whether `page` shows a float that an element before `paragraph_index`
+    /// owns, as the paragraph a walk has to resume before to paint it.
+    ///
+    /// A paragraph-final page break can paint its text box on the next page.
+    /// A floating table does not move the text below it, so the paragraph
+    /// after one that breaks across pages starts at the top of the page its
+    /// last rows are on.
+    fn earlier_float_on_page(&self, page: usize, paragraph_index: usize) -> Option<usize> {
+        let text_boxes = self.text_box_debug_regions.borrow();
+        let text_boxes = text_boxes
+            .iter()
+            .filter(|region| region.page == page && region.paragraph_index < paragraph_index)
+            .map(|region| region.paragraph_index + 1);
+        let tables = self
+            .floating_table_frames
+            .iter()
+            .filter(|frame| frame.page_number == page && frame.first_paragraph < paragraph_index)
+            .map(|frame| frame.first_paragraph);
+        text_boxes.chain(tables).min()
     }
 
     /// The note state for a seek snapshot taken now, or `None` while a note

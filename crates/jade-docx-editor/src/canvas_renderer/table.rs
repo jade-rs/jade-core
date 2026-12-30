@@ -229,6 +229,9 @@ pub(super) struct FloatingTableFrame {
     pub(super) top: f64,
     pub(super) bottom: f64,
     pub(super) prevents_overlap: bool,
+    /// The table's first paragraph: only a walk that resumes before it paints
+    /// this frame.
+    pub(super) first_paragraph: usize,
 }
 
 /// Clips to a rectangle for as long as it is alive.
@@ -5151,6 +5154,7 @@ where
                 top: requested_y,
                 bottom: requested_y + table_height,
                 prevents_overlap,
+                first_paragraph: self.paragraph_counter,
             };
             // With no text above it on the page, Word for Mac 16.118 keeps the
             // table where it is anchored, even above the body.
@@ -11589,6 +11593,7 @@ where
                 top: requested_y,
                 bottom: requested_y + table_height,
                 prevents_overlap,
+                first_paragraph: self.paragraph_counter,
             };
             let resolved_y = resolve_floating_table_overlap_y(
                 requested_frame,
@@ -37927,6 +37932,7 @@ mod tests {
             top,
             bottom: top + height,
             prevents_overlap,
+            first_paragraph: 0,
         }
     }
 
@@ -37939,6 +37945,7 @@ mod tests {
             top: 120.0,
             bottom: 180.0,
             prevents_overlap: false,
+            first_paragraph: 0,
         }];
 
         // The new table forbids overlap, so an intersecting requested frame is
@@ -38002,6 +38009,7 @@ mod tests {
             top: 120.0,
             bottom: 180.0,
             prevents_overlap: true,
+            first_paragraph: 0,
         }];
 
         assert_eq!(
