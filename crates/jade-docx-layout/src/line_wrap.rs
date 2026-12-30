@@ -16970,6 +16970,14 @@ fn windows_squeeze_admits(
         // adjacent opening marks and to a full stop followed by a bracket.
         let mut bound = if candidate.hangs {
             budget.final_blank + budget.whole_hang
+        } else if break_before_forbidden
+            && candidate.script == ScriptCategory::EastAsia
+            && style.forbids_line_start(candidate.text)
+        {
+            // Even when hanging is disabled, a forbidden line starter
+            // stays attached to its base. Include the mark in the fit
+            // budget, but compare the two breaks at the base.
+            candidate.width
         } else {
             0.0
         };
@@ -41566,6 +41574,41 @@ mod tests {
         assert!(fits(&style));
         style.east_asian_rules.wraps_like_word_6 = true;
         assert!(!fits(&style));
+    }
+
+    #[test]
+    fn legacy_windows_compares_both_breaks_at_the_base_of_a_bound_pair() {
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(11);
+            rules.overflow_punctuation = Some(false);
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let mut ctx = TestContext::new(10.0);
+        let font = "7.50pt 'MS Mincho', serif";
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        // Word keeps a forbidden line starter with its base at 42.5
+        // cells. This decision precedes distribution of the deficit.
+        for mark in ["）", "】", "〉", "？", "々"] {
+            let text = format!("{}春夏秋{mark}北西", "山、川冬春".repeat(8));
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &style, 0, 1000.0)
+                    .expect("build the squeeze candidates");
+            let line = &lines[0].clusters;
+            let fits = |overflow| {
+                windows_squeeze_admits(
+                    &line[..43],
+                    WindowsSqueezeMark::of(&line[43], false),
+                    overflow,
+                    10.0 - overflow,
+                    true,
+                    &style,
+                )
+            };
+            assert!(fits(15.0), "{mark}");
+            assert!(!fits(15.1), "{mark}");
+        }
     }
 
     #[test]

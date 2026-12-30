@@ -3194,14 +3194,14 @@ fn fit_inner_blanks(
     }
     let half = (cell * 0.5 / unit).round();
     if end == TerminalBlank::Bracket && overflow > 0.0 && overflow <= half {
-        // The bracket already fits at half pitch. Even on a justified
-        // soft wrap Word leaves the unused space after it. Round that
-        // short advance itself, as the printer does for a half cell.
+        // The trailing blank can absorb the entire overflow. Its
+        // unused part still contributes to the width of the last
+        // printer block and can shift the bracket origin by one dot.
+        let cut = overflow * unit;
         let a = advances.last_mut()?;
-        a.design -= half * unit;
-        a.device = (a.design / DESIGN_SCALE).round();
-        let natural = ((available + overflow - half) * unit / DESIGN_SCALE).round();
-        return Some((natural, false));
+        a.design -= cut;
+        a.device -= cut.round();
+        return Some((edge, false));
     }
     let inner_count = count - usize::from(terminal);
     // U+0020 can give up a quarter of its advance, U+3000 three
@@ -3583,6 +3583,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 88, 176, 263, 351, 438, 526, 613, 701, 788, 876, 963, 1051]
         );
+    }
+
+    #[test]
+    fn partially_compressed_final_bracket_keeps_the_unused_part_of_its_blank() {
+        // Windows Word 16.0.19127.20936, 42 full cells and a closing quote.
+        // Moving the margin by less than two points changes the last device advance.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        let em = 10.0 / 0.75;
+        for (width, expected) in [(8571.0, 3499), (8543.0, 3500), (8501.0, 3499)] {
+            let origins = page
+                .glyph_origins(
+                    0.0,
+                    42.5 * em,
+                    PrintAlignment::TerminalStop {
+                        right: width / 15.0,
+                        compress: true,
+                        bracket_first: true,
+                        legacy: true,
+                        soft_wrap: true,
+                    },
+                    (0..43).map(|i| PrintGlyph {
+                        spacing: PrintSpacing::default(),
+                        text: if i == 42 { "」" } else { "春" },
+                        offset_px: f64::from(i) * em,
+                        descriptor: "10pt 'MS Mincho', serif",
+                        starts_run: i == 0,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((origins[41] * DOTS_PER_PX).round() as i32, 3416);
+            assert_eq!((origins[42] * DOTS_PER_PX).round() as i32, expected);
+        }
     }
 
     #[test]
