@@ -566,6 +566,9 @@ pub enum PrintAlignment {
         right: f64,
         /// Whether a half-cell blank may be taken from the stop.
         compress: bool,
+        /// Older alternative kinsoku gives up the closing bracket's
+        /// trailing half cell before it touches the inner blanks.
+        bracket_first: bool,
         legacy: bool,
         /// Older formatters spread whole dots from the right on the
         /// last line. A soft wrap still uses justified design advances.
@@ -1992,7 +1995,7 @@ impl PrintPage {
                 fit_inner_blanks(
                     &mut advances,
                     right - start_px - first.offset_px,
-                    false,
+                    TerminalBlank::None,
                     first.spacing.legacy,
                 )
             }
@@ -2009,19 +2012,21 @@ impl PrintPage {
                 right,
                 legacy,
                 soft_wrap,
+                bracket_first,
                 ..
             } if visible_len < advances.len() => {
                 // Word fits the stop at the visible edge. Spaces beyond
                 // the stop still need their caret positions.
                 let width = right - start_px - first.offset_px;
                 let visible = &mut advances[..visible_len];
-                fit_inner_blanks(visible, width, true, legacy)
+                fit_inner_blanks(visible, width, TerminalBlank::stop(bracket_first), legacy)
                     .or_else(|| fit_terminal_blank(visible, width, legacy, soft_wrap))
             }
             PrintAlignment::TerminalStop {
                 right,
                 legacy,
                 soft_wrap,
+                bracket_first,
                 ..
             } => {
                 let width = right - start_px - first.offset_px;
@@ -2043,7 +2048,14 @@ impl PrintPage {
                     None
                 };
                 expanded
-                    .or_else(|| fit_inner_blanks(&mut advances, width, true, legacy))
+                    .or_else(|| {
+                        fit_inner_blanks(
+                            &mut advances,
+                            width,
+                            TerminalBlank::stop(bracket_first),
+                            legacy,
+                        )
+                    })
                     .or_else(|| fit_terminal_blank(&mut advances, width, legacy, soft_wrap))
             }
             PrintAlignment::Justified {
@@ -2080,7 +2092,12 @@ impl PrintPage {
                 };
                 expanded.or_else(|| {
                     if changed > 0 {
-                        fit_inner_blanks(&mut advances, width, false, first.spacing.legacy)
+                        fit_inner_blanks(
+                            &mut advances,
+                            width,
+                            TerminalBlank::None,
+                            first.spacing.legacy,
+                        )
                     } else {
                         None
                     }
@@ -3081,6 +3098,22 @@ fn fit_expanded_cells(
     }
     Some((dots(limit) - dots(left), hangs))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalBlank {
+    None,
+    Stop,
+    Bracket,
+}
+
+impl TerminalBlank {
+    fn stop(bracket_first: bool) -> Self {
+        if bracket_first {
+            Self::Bracket
+        } else {
+            Self::Stop
+        }
+    }
+}
 
 /// A compressed line of fixed cells is measured in design units. The
 /// average device advance used for wrapping can be a few dots longer.
@@ -3090,10 +3123,11 @@ fn fit_expanded_cells(
 fn fit_inner_blanks(
     advances: &mut [Advance],
     width_px: f64,
-    terminal: bool,
+    end: TerminalBlank,
     legacy: bool,
 ) -> Option<(f64, bool)> {
     let count = advances.len();
+    let terminal = end != TerminalBlank::None;
     let cell = advances.iter().map(|a| a.design).reduce(f64::max)?;
     if count < 2
         || !width_px.is_finite()
@@ -3104,7 +3138,7 @@ fn fit_inner_blanks(
             // cell each. The other blanks still divide the same deficit.
             let half = (a.design * 2.0 - cell).abs() <= 1e-5
                 || a.pdf_width == 500.0 && a.design < cell && a.leading_dots == 0.0;
-            a.gap > 1e-5
+            end != TerminalBlank::Bracket && a.gap > 1e-5
                 || if half {
                     a.pdf_width != 500.0 && a.pdf_width != 1000.0
                 } else {
@@ -3122,6 +3156,16 @@ fn fit_inner_blanks(
         return Some((edge, false));
     }
     let half = (cell * 0.5 / unit).round();
+    if end == TerminalBlank::Bracket && overflow > 0.0 && overflow <= half {
+        // The bracket already fits at half pitch. Even on a justified
+        // soft wrap Word leaves the unused space after it. Round that
+        // short advance itself, as the printer does for a half cell.
+        let a = advances.last_mut()?;
+        a.design -= half * unit;
+        a.device = (a.design / DESIGN_SCALE).round();
+        let natural = ((available + overflow - half) * unit / DESIGN_SCALE).round();
+        return Some((natural, false));
+    }
     let inner_count = count - usize::from(terminal);
     // U+0020 can give up a quarter of its advance, U+3000 three
     // quarters. Only the remainder reaches the punctuation blanks.
@@ -3156,7 +3200,7 @@ fn fit_inner_blanks(
         return None;
     }
     let capacity = blanks as f64 * half * divisor as f64 * 0.5;
-    let reduce_last = terminal && overflow > capacity;
+    let reduce_last = terminal && (end == TerminalBlank::Bracket || overflow > capacity);
     let hangs = reduce_last && overflow > capacity + half;
     if reduce_last {
         overflow -= if hangs { half * 2.0 } else { half };
@@ -3497,6 +3541,7 @@ mod tests {
                     PrintAlignment::TerminalStop {
                         right: 96.0 + 8940.0 / 15.0,
                         compress,
+                        bracket_first: false,
                         legacy,
                         soft_wrap,
                     },
@@ -3543,6 +3588,7 @@ mod tests {
                     PrintAlignment::TerminalStop {
                         right,
                         compress: true,
+                        bracket_first: false,
                         legacy,
                         soft_wrap: false,
                     },

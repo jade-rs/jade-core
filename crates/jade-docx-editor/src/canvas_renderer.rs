@@ -40565,10 +40565,18 @@ where
                     let compress = jade_docx_layout::line_wrap::compresses_punctuation(spacing);
                     // Full-cell hanging uses the explicit East Asian spacing mode.
                     // A Western comma still takes the justified space-fitting path.
+                    let bracket_first = compress
+                        && paragraph_style.east_asian_rules.alternative_kinsoku
+                        && wrapped_line
+                            .clusters
+                            .iter()
+                            .rfind(|c| !c.is_whitespace)
+                            .is_some_and(|c| paragraph_style.takes_bracket_blank_first(&c.text));
                     let alignment = if wrapped_line.tab_stops.is_empty()
                         && (break_kind == LineBreakKind::ParagraphEnd
                             || (break_kind == LineBreakKind::Soft
-                                && is_justified_alignment(&paragraph_style.alignment)))
+                                && (bracket_first
+                                    || is_justified_alignment(&paragraph_style.alignment))))
                         && matches!(
                             paragraph_style.alignment.as_str(),
                             "both" | "justify" | "left" | "start"
@@ -40592,6 +40600,7 @@ where
                             }) {
                         PrintAlignment::TerminalStop {
                             compress,
+                            bracket_first,
                             soft_wrap: break_kind == LineBreakKind::Soft,
                             right: jade_docx_layout::windows_print::justified_right_edge_px(
                                 column_origin_x,

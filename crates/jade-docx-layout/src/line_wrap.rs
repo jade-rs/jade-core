@@ -1669,6 +1669,15 @@ impl ParagraphStyle {
             && matches!(self.alignment.trim(), "both" | "justify" | "distribute")
     }
 
+    /// With the older alternative kinsoku table Word takes the final
+    /// bracket's blank before sharing any deficit among inner marks.
+    /// Commas and full stops keep their normal hanging behavior.
+    pub fn takes_bracket_blank_first(&self, mark: &str) -> bool {
+        self.east_asian_rules.alternative_kinsoku
+            && is_before_word_2013_layout(self)
+            && !is_hanging_comma_or_full_stop(mark)
+    }
+
     /// Whether a line ending with `break_kind` may hang its final punctuation:
     /// any soft line, and the paragraph's last line as
     /// [`Self::paragraph_end_punctuation_can_hang`] allows.
@@ -16898,12 +16907,9 @@ fn windows_squeeze_admits(
     };
     // In the alternative kinsoku table an end bracket may give up
     // only its trailing blank. Word 6 wrapping reserves that blank too.
-    // The mark still paints at its ordinary position once admitted.
     let alt_bracket = candidate.hangs
         && budget.whole_hang > 0.0
-        && style.east_asian_rules.alternative_kinsoku
-        && is_before_word_2013_layout(style)
-        && !is_hanging_comma_or_full_stop(candidate.text);
+        && style.takes_bracket_blank_first(candidate.text);
     let reserve = if alt_bracket {
         budget.whole_hang
             + if style.east_asian_rules.wraps_like_word_6 {
@@ -17143,11 +17149,17 @@ fn compress_windows_punctuation_on_completed_line(
     let blanks = budget.inner + budget.kana;
     let take_auto = (overflow - blanks - budget.final_blank).clamp(0.0, budget.auto);
     let overflow = overflow - take_auto;
+    let last = line
+        .clusters
+        .iter()
+        .rposition(|cluster| !cluster.is_whitespace);
+    let bracket_first = budget.whole_hang > 0.0
+        && last.is_some_and(|i| style.takes_bracket_blank_first(&line.clusters[i].text));
     let (terminal, inner) = if budget.final_blank > 0.0
         && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX
     {
         (budget.final_blank, 0.0)
-    } else if overflow <= blanks + WRAP_FIT_TOLERANCE_PX {
+    } else if !bracket_first && overflow <= blanks + WRAP_FIT_TOLERANCE_PX {
         (0.0, overflow)
     } else if overflow <= blanks + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
         (budget.final_blank, overflow - budget.final_blank)
@@ -17163,10 +17175,6 @@ fn compress_windows_punctuation_on_completed_line(
     } else {
         return;
     };
-    let last = line
-        .clusters
-        .iter()
-        .rposition(|cluster| !cluster.is_whitespace);
     let first = line.clusters[start..]
         .iter()
         .position(|cluster| !cluster.is_whitespace)
