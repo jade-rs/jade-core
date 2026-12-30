@@ -98,6 +98,15 @@ impl WordSession for DetachedSession<'_> {
         }
     }
 
+    /// The [`RunOnceEditCommand`] around the action holds the document as it
+    /// was, for its undo and for a failure.
+    fn apply_final_commands(&mut self, commands: Vec<HeadlessCommand>) -> Result<(), String> {
+        self.executor.discard_history(true);
+        let result = self.apply_commands(commands, false);
+        self.executor.discard_history(false);
+        result
+    }
+
     fn execute_command(
         &mut self,
         command: Box<dyn Command>,
@@ -723,5 +732,115 @@ mod tests {
         assert_eq!(session.page_label(2), Some(labels[1].clone()));
         assert_eq!(session.page_label(0), None);
         assert_eq!(session.page_label(3), None);
+    }
+
+    /// Replace All keeps no undo per paragraph, because the command around it
+    /// holds the whole document: the text it makes, its undo and a failure in
+    /// the middle are the same as with them.
+    #[test]
+    fn final_commands_edit_undo_and_fail_like_recorded_ones() {
+        let load = || {
+            let mut document = futures::executor::block_on(WordDocument::load(
+                &crate::word::new::blank_document(crate::word::new::Blank::Japanese),
+                &Options::default(),
+            ))
+            .expect("a blank document loads");
+            document.ensure_roundtrip_xml().unwrap();
+            let typed = |paragraph, text: &str| HeadlessCommand::InsertText {
+                paragraph,
+                offset: 0,
+                text: text.into(),
+            };
+            crate::headless_api::apply_headless_commands_with_executor_to_document(
+                &mut document,
+                &mut CommandExecutor::new(),
+                None,
+                &HeadlessEditRequest {
+                    commands: vec![
+                        HeadlessCommand::InsertParagraphBreak {
+                            paragraph: 0,
+                            offset: 0,
+                            count: 1,
+                        },
+                        typed(0, "a-b-a"),
+                        typed(1, "a-c-a-a"),
+                    ],
+                },
+            )
+            .unwrap();
+            document
+        };
+        let replace = |paragraph, at| HeadlessCommand::ReplaceRange {
+            start_paragraph: paragraph,
+            start_offset: at,
+            end_paragraph: paragraph,
+            end_offset: at + 1,
+            text: "xyz".into(),
+        };
+        let hits = vec![
+            replace(1, 6),
+            replace(1, 4),
+            replace(1, 0),
+            replace(0, 4),
+            replace(0, 0),
+        ];
+        // The document's text and XML after `commands`, then after undo and redo.
+        let run = |commands: Vec<HeadlessCommand>, last: bool| {
+            let mut document = load();
+            let state = |document: &WordDocument| {
+                let text: Vec<String> = (0..document.paragraph_count())
+                    .map(|index| {
+                        let paragraph = document.paragraph(index).unwrap();
+                        paragraph.runs.iter().map(|run| run.text.as_str()).collect()
+                    })
+                    .collect();
+                let xml = document.raw_document.as_ref().unwrap().root().clone();
+                (text, format!("{xml:?}"))
+            };
+            let before = state(&document);
+            let mut selection = None;
+            let mut executor = CommandExecutor::new();
+            let edit = RunOnceEditCommand::new("word_replace_all", move |document| {
+                let mut session = DetachedSession {
+                    document,
+                    selection: None,
+                    executor: CommandExecutor::new(),
+                    facts: Rc::new(LayoutFacts::default()),
+                    cells_selected: None,
+                };
+                if last {
+                    session.apply_final_commands(commands)
+                } else {
+                    session.apply_commands(commands, false)
+                }
+            });
+            let result = executor.execute(
+                Box::new(edit),
+                &mut CommandContext::new(&mut document, &mut selection),
+            );
+            let after = state(&document);
+            if result.is_err() {
+                assert_eq!(after, before, "a failed edit leaves nothing behind");
+                return (after, false);
+            }
+            executor
+                .undo(&mut CommandContext::new(&mut document, &mut selection))
+                .unwrap();
+            assert_eq!(state(&document), before, "undo");
+            executor
+                .redo(&mut CommandContext::new(&mut document, &mut selection))
+                .unwrap();
+            assert_eq!(state(&document), after, "redo");
+            (after, true)
+        };
+
+        let edited = run(hits.clone(), true);
+        assert!(edited.1);
+        assert_eq!(edited.0 .0, ["xyz-b-xyz", "xyz-c-xyz-xyz"]);
+        assert_eq!(edited, run(hits.clone(), false));
+
+        let mut failing = hits;
+        failing.push(replace(7, 0));
+        assert!(!run(failing, true).1);
     }
 }

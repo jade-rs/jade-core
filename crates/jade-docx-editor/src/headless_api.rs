@@ -1883,15 +1883,13 @@ fn refuse_locked_edits(
     word_doc: &WordDocument,
     commands: &[HeadlessCommand],
 ) -> Result<(), HeadlessApiApplyError> {
-    for (index, command) in commands.iter().enumerate() {
-        if let Some(reason) = word_doc.headless_edit_refusal(command) {
-            return Err(HeadlessApiApplyError::Command {
-                index,
-                source: CommandError::Custom(reason.to_string()),
-            });
-        }
+    match word_doc.headless_edits_refusal(commands) {
+        Some((index, reason)) => Err(HeadlessApiApplyError::Command {
+            index,
+            source: CommandError::Custom(reason.to_string()),
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Text typed over a content control's placeholder, or over a form text
@@ -2510,6 +2508,11 @@ fn apply_headless_commands(
             if let Some((command, count)) =
                 ReplaceInParagraphCommand::from_leading(word_doc, &request.commands[index..])
             {
+                let command = if command_executor.discards_history() {
+                    command.without_undo()
+                } else {
+                    command
+                };
                 command_executor
                     .execute(
                         Box::new(command),

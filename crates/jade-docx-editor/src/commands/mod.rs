@@ -382,6 +382,8 @@ pub struct CommandExecutor {
     recorded: u64,
     /// A synchronous provisional edit must not evict existing undo/redo entries.
     provisional_recording: bool,
+    /// See [`CommandExecutor::discard_history`].
+    discards_history: bool,
 }
 
 impl CommandExecutor {
@@ -455,7 +457,7 @@ impl CommandExecutor {
                 });
             }
         }
-        if command.should_record_history() {
+        if command.should_record_history() && !self.discards_history {
             if let Some(group) = self.group.as_mut() {
                 group.push(command);
             } else {
@@ -482,6 +484,17 @@ impl CommandExecutor {
     /// A subsequent ordinary edit commits the usual limit/redo invalidation.
     pub fn set_provisional_recording(&mut self, provisional: bool) {
         self.provisional_recording = provisional;
+    }
+
+    /// Records none of the commands executed from here on, and lets them skip
+    /// their own backups. For a caller that keeps the document as it was
+    /// before them all, and puts it back when one fails.
+    pub(crate) fn discard_history(&mut self, discard: bool) {
+        self.discards_history = discard;
+    }
+
+    pub(crate) fn discards_history(&self) -> bool {
+        self.discards_history
     }
 
     /// Starts collecting the commands executed from here on into one undo
