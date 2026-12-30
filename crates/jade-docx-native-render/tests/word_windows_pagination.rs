@@ -511,3 +511,191 @@ fn cell_text_fits_by_its_advances() {
     assert_eq!(line_count(twips + 1), 1);
     assert_eq!(line_count(twips - 20), 2);
 }
+
+/// A one-cell table holding a two-column table whose first column is one
+/// merged cell over a row per entry of `sides`.
+fn nested_merge(owner: &str, sides: &[String]) -> String {
+    let rows: String = sides
+        .iter()
+        .enumerate()
+        .map(|(index, side)| {
+            let (merge, content) = if index == 0 {
+                (r#"<w:vMerge w:val="restart"/>"#, owner.to_string())
+            } else {
+                ("<w:vMerge/>", para("", ""))
+            };
+            format!(
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/>{merge}</w:tcPr>{content}</w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{side}</w:tc></w:tr>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr><w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl>{}</w:tc></w:tr></w:tbl>{}"#,
+        para("", &text("Host end")),
+        para("", &text("After"))
+    )
+}
+
+fn numbered(prefix: &str, count: usize) -> String {
+    (0..count)
+        .map(|index| para("", &text(&format!("{prefix}{index}"))))
+        .collect()
+}
+
+/// Every labelled paragraph with its page and caret position.
+fn placed(document: &mut Doc) -> Vec<(String, usize, f64)> {
+    let count = document.paragraph_count();
+    let mut placed = Vec::new();
+    for paragraph in 0..count {
+        let label = document.caret_text(paragraph).unwrap_or_default();
+        if !label.is_empty() {
+            let (page, y) = end_of(document, paragraph);
+            placed.push((label, page, y));
+        }
+    }
+    placed
+}
+
+fn assert_nested_merge_flows(owner: &str, sides: &[String], labels: usize) {
+    let mut document = open(&nested_merge(owner, sides), &section("", MARGINS));
+    let placed = placed(&mut document);
+    assert_eq!(placed.len(), labels + 2, "{placed:?}");
+    let pages = document.page_count();
+    for (label, page, y) in &placed {
+        assert!(*page < pages, "{label}: page {page} of {pages}");
+        assert!((96.0..=960.5).contains(y), "{label}: page {page} y {y}");
+    }
+    let owner: Vec<_> = placed.iter().filter(|p| p.0.starts_with('m')).collect();
+    for pair in owner.windows(2) {
+        let (above, below) = (pair[0], pair[1]);
+        assert!(
+            (below.1 == above.1 && below.2 > above.2) || below.1 == above.1 + 1,
+            "{above:?} then {below:?}"
+        );
+    }
+    let (host, above) = placed[..placed.len() - 1].split_last().unwrap();
+    let last = above
+        .iter()
+        .max_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap())
+        .unwrap();
+    assert!(
+        (host.1, host.2) > (last.1, last.2),
+        "{last:?} then {host:?}"
+    );
+    assert!(
+        host.1 > last.1 || host.2 - last.2 < 3.0 * LINE_PX,
+        "{last:?} then {host:?}"
+    );
+}
+
+#[test]
+fn merged_text_of_a_nested_table_continues_on_the_next_pages() {
+    let sides: Vec<String> = (0..3).map(|row| numbered(&format!("s{row}-"), 1)).collect();
+    for lines in [40, 53, 54, 80, 130] {
+        assert_nested_merge_flows(&numbered("m", lines), &sides, lines + 3);
+    }
+}
+
+#[test]
+fn a_nested_merged_cell_breaks_beside_every_row_it_spans() {
+    for sides in [[70, 1, 1], [1, 70, 1], [1, 1, 70], [30, 30, 30]] {
+        let labels = 80 + sides.iter().sum::<usize>();
+        let sides: Vec<String> = sides
+            .iter()
+            .enumerate()
+            .map(|(row, &count)| numbered(&format!("s{row}-"), count))
+            .collect();
+        assert_nested_merge_flows(&numbered("m", 80), &sides, labels);
+    }
+}
+
+#[test]
+fn a_table_inside_a_nested_merged_cell_continues_on_the_next_page() {
+    let rows: String = (0..70)
+        .map(|index| {
+            format!(
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr>"#,
+                para("", &text(&format!("m{index}")))
+            )
+        })
+        .collect();
+    let inner = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="3000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>{rows}</w:tbl>{}"#,
+        para("", "")
+    );
+    let sides: Vec<String> = (0..3).map(|row| numbered(&format!("s{row}-"), 1)).collect();
+    assert_nested_merge_flows(&inner, &sides, 73);
+}
+
+#[test]
+fn a_dirty_index_shows_every_run_of_its_saved_result() {
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> INDEX \c "2" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let entry = |term: &str| format!("{}<w:r><w:tab/></w:r>", text(term));
+    let body = [
+        para("", &format!("{begin}{}", entry("Alpha"))),
+        para("", &format!("{}{end}", entry("Beta"))),
+    ]
+    .concat();
+    let document = open(&body, &section("", MARGINS));
+    assert_eq!(
+        document.renderer().paragraph_debug_texts(),
+        ["Alpha\t", "Beta\t"]
+    );
+}
+
+#[test]
+fn frame_properties_at_their_defaults_leave_the_paragraph_in_the_flow() {
+    // What some producers write in the document defaults. No position, size
+    // or wrap differs from a paragraph without a frame.
+    let unpositioned = r#"<w:framePr w:anchorLock="0" w:w="0" w:h="0" w:vSpace="0" w:hSpace="0" w:xAlign="left" w:y="0" w:hRule="exact" w:vAnchor="margin"/>"#;
+    let body = |properties: &str| {
+        [
+            lines(5),
+            para(properties, &text("Pasted text")),
+            para("", &text("After")),
+        ]
+        .concat()
+    };
+    let mut plain = open(&body(""), &section("", MARGINS));
+    let mut framed = open(&body(unpositioned), &section("", MARGINS));
+    for paragraph in [5, 6] {
+        let (page, y) = end_of(&mut plain, paragraph);
+        assert_at(end_of(&mut framed, paragraph), page, y, "caret");
+        assert_eq!(x_of(&mut framed, paragraph), x_of(&mut plain, paragraph));
+    }
+}
+
+#[test]
+fn a_row_boundary_inside_a_nested_merged_cell_has_no_resize_handle() {
+    let row = |merge: &str, content: &str| {
+        format!(
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/>{merge}</w:tcPr>{content}</w:tc></w:tr>"#
+        )
+    };
+    let nested = [
+        row(r#"<w:vMerge w:val="restart"/>"#, &lines(6)),
+        row("<w:vMerge/>", &para("", "")),
+        row("", &para("", &text("Below"))),
+    ]
+    .concat();
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr><w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{nested}</w:tbl>{}</w:tc></w:tr></w:tbl>{}"#,
+        para("", ""),
+        para("", "")
+    );
+    let document = open(&body, &section("", MARGINS));
+    let layout = document.renderer().table_resize_metadata();
+    let table = layout
+        .tables
+        .iter()
+        .find(|table| table.row_heights.len() == 3)
+        .unwrap();
+    let rows: Vec<usize> = layout
+        .row_handles
+        .iter()
+        .filter(|handle| handle.table_index == table.index)
+        .map(|handle| handle.row_index)
+        .collect();
+    assert_eq!(rows, [1, 2]);
+}
