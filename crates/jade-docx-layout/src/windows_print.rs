@@ -60,6 +60,12 @@ pub fn vertical_advance_px(px: f64) -> f64 {
     units(px) / UNITS_PER_PX
 }
 
+/// Word gives the lower half of a vertically centered cell any odd
+/// 1/4096 pt unit. Return the upper inset in layout pixels.
+pub fn centered_cell_inset_px(spare_px: f64) -> f64 {
+    (units(spare_px.max(0.0)) * 0.5).floor() / UNITS_PER_PX
+}
+
 /// Each inline shape advances the print cursor by the complete printer
 /// dots in its line box, including the effect insets. A fractional dot
 /// cannot carry over to an adjacent drawing. Keep the frame itself intact.
