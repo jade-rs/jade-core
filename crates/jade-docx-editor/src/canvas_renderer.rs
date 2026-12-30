@@ -349,6 +349,8 @@ struct PageStartSeekSnapshot {
     floats: SeekFloatState,
     /// Footnote/endnote state at the resume point; see [`NoteSeekState`].
     notes: NoteSeekState,
+    /// The margin line number reached before the resume point.
+    line_number: LineNumberState,
 }
 
 /// The note state a body walk has accumulated at a seek snapshot, as
@@ -5173,7 +5175,7 @@ struct CachedNumberingIncrement {
     has_start_override: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LineNumberState {
     counter: u32,
     page: usize,
@@ -8278,6 +8280,20 @@ where
         self.deferred_vertical_margins.is_some()
     }
 
+    fn line_number_state(&self) -> LineNumberState {
+        LineNumberState {
+            counter: self.line_number_counter,
+            page: self.line_number_page,
+            section: self.line_number_section,
+        }
+    }
+
+    fn restore_line_number_state(&mut self, state: LineNumberState) {
+        self.line_number_counter = state.counter;
+        self.line_number_page = state.page;
+        self.line_number_section = state.section;
+    }
+
     fn record_page_start_seek_snapshot(
         &self,
         paragraph_index: usize,
@@ -8335,6 +8351,7 @@ where
             table_counter: self.table_counter,
             floats: self.seek_float_state(),
             notes,
+            line_number: self.line_number_state(),
         };
         self.page_start_seek_cache
             .borrow_mut()
@@ -8613,6 +8630,7 @@ where
             table_counter: self.table_counter,
             floats: self.seek_float_state(),
             notes,
+            line_number: self.line_number_state(),
         };
         self.paragraph_seek_cache
             .borrow_mut()
@@ -22442,6 +22460,7 @@ where
                 // before them is drawn (`note_seek_state`).
                 self.rendered_footnote_count = self.footnote_order.len();
                 self.last_body_line_px = seek.notes.last_body_line_px;
+                self.restore_line_number_state(seek.line_number);
                 self.deferred_vertical_margins = None;
                 self.page_width = seek.page_width;
                 self.page_height = seek.page_height;
@@ -88704,6 +88723,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         let options = options_for_seek_tests();
@@ -88813,6 +88833,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         assert!(renderer
@@ -88847,6 +88868,7 @@ mod tests {
             table_counter: 0,
             floats: SeekFloatState::default(),
             notes: NoteSeekState::default(),
+            line_number: LineNumberState::default(),
         }
     }
 
@@ -90189,6 +90211,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90236,6 +90259,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90282,6 +90306,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90326,6 +90351,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90412,6 +90438,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -91968,6 +91995,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92014,6 +92042,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92044,6 +92073,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92110,6 +92140,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92162,6 +92193,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92210,6 +92242,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92262,6 +92295,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92309,6 +92343,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92367,6 +92402,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92427,6 +92463,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         // Fallback candidates (page start) for page 3.
@@ -92456,6 +92493,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         // Old cached layout for dirty paragraph to estimate its page (page 3 is 0-indexed=2).
@@ -92528,6 +92566,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92645,6 +92684,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92692,6 +92732,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         renderer.page_start_seek_cache_by_page.borrow_mut().insert(
@@ -92720,6 +92761,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         renderer.paragraph_layout_cache.borrow_mut().insert(
@@ -93083,6 +93125,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         renderer.page_start_seek_cache_by_page.borrow_mut().insert(
@@ -93111,6 +93154,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
