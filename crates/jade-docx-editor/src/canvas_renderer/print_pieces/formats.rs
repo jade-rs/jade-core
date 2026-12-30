@@ -254,7 +254,7 @@ impl<'a> Characters<'a> {
         } else {
             (raw + 1).next_multiple_of(2)
         };
-        self.push(value, bytes, raw % 2 != 0)
+        self.push(value, bytes, !raw.is_multiple_of(2))
     }
 }
 

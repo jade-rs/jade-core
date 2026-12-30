@@ -83,6 +83,24 @@ pub(crate) mod text_box_fit;
 #[path = "../../jade-docx-editor/src/word_document.rs"]
 pub mod word_document;
 
+// The shared loader records text pieces only for a renderer. Headless
+// documents have no print pass and need no layout data or extra scans.
+#[derive(Debug, Clone)]
+pub(crate) struct PrintPieces;
+
+impl PrintPieces {
+    pub(crate) fn with_header_stories(
+        _document: &document::Document,
+        _styles: Option<&styles::StylesPart>,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn for_source(self, _document: &std::rc::Rc<document::Document>) -> Self {
+        self
+    }
+}
+
 /// Logical selection primitives shared with the visual layout layer.
 pub mod selection {
     pub use jade_selection::{CellRectSelection, GridCell, SelectionRange, TextPosition};

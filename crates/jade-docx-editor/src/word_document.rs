@@ -1473,7 +1473,7 @@ pub struct WordDocument {
     hf_story_cache: RefCell<HashMap<String, HfStoryCacheEntry>>,
     /// Text-piece boundaries before style inheritance obscures the source records.
     #[serde(skip)]
-    pub(crate) initial_print_pieces: Option<Rc<crate::canvas_renderer::print_pieces::PrintPieces>>,
+    pub(crate) initial_print_pieces: Option<Rc<crate::PrintPieces>>,
     /// Retain one compressed source archive to copy untouched members during
     /// export. Clones and undo snapshots share these bytes rather than copying
     /// large embedded media or recompressing it on every save.
@@ -3608,10 +3608,7 @@ impl WordDocument {
             // Capture only the sparse boundaries. The cascade below fills in
             // missing properties, so it cannot tell us what occupied the pages.
             let print_pieces = if windows_first_paint && doc_settings.has_header_shape_defaults {
-                crate::canvas_renderer::print_pieces::PrintPieces::with_header_stories(
-                    &parsed_doc,
-                    document.styles_part.as_ref(),
-                )
+                crate::PrintPieces::with_header_stories(&parsed_doc, document.styles_part.as_ref())
             } else {
                 None
             };
