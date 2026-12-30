@@ -63350,7 +63350,9 @@ fn hf_story_is_page_independent(elements: &[BodyElement]) -> bool {
 
 /// Most computed values cover a whole field and should appear once across the
 /// result runs of the same source field. Numbered REF values are stored per run,
-/// including cached fragments, so each run paints its own part of the label.
+/// including cached fragments, so each run paints its own part of the label. A
+/// field Jade does not evaluate, such as INDEX, shows its saved result, whose
+/// pieces are per run too.
 fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: usize) -> bool {
     let Some(previous) = previous_index
         .and_then(|previous| runs.get(previous))
@@ -63367,7 +63369,7 @@ fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: 
                     RunFieldKind::Ref {
                         numbering: true,
                         ..
-                    }
+                    } | RunFieldKind::Unsupported { .. }
                 )
                 && field.kind == previous.kind
                 && field.source_field_id == previous.source_field_id

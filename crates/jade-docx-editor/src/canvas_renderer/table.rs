@@ -1007,6 +1007,15 @@ pub(super) enum TextAlign {
     Right,
 }
 
+/// Whether merged cells from above cover the whole row. The row's top boundary
+/// then lies inside their text and is not an edge to drag.
+fn row_only_continues_merged_cells(cells: &[PreparedCell]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|cell| cell.vertical_merge.as_deref() == Some("continue"))
+}
+
 // A grid column inside a horizontal merge has no visible boundary to drag.
 // Keeping a full-height handle there steals clicks from text and nested tables.
 fn column_boundary_crosses_merged_cell(cells: &[PreparedCell], boundary: usize) -> bool {
@@ -2172,6 +2181,8 @@ struct NestedRowLayout {
     source_index: usize,
     cells: Vec<PreparedCell>,
     height: f64,
+    /// Part of `height` that only the vertical merges ending here need.
+    merge_growth: f64,
     hidden: bool,
 }
 
@@ -11652,6 +11663,7 @@ where
                 && row_heights
                     .get(row_index - 1)
                     .is_some_and(|height| *height > ROW_SPLIT_EPSILON)
+                && !row_only_continues_merged_cells(&row.cells)
             {
                 self.table_row_handles.push(TableRowResizeHandle {
                     table_index,
@@ -17949,27 +17961,7 @@ fn flow_merged_cells(
         let Some(tail_index) = vertical_merge_continuation_index(&rows[row], cell) else {
             continue;
         };
-        let tail = if cell.height + cell.bottom_border_extent() <= limit + ROW_SPLIT_EPSILON {
-            blank_merge_fragment(cell)
-        } else if let Some(split) = split_prepared_row_for_available_height(
-            std::slice::from_ref(cell),
-            limit,
-            line_height,
-            full_page_height,
-            false,
-            true,
-        ) {
-            let SplitPreparedRow {
-                mut head_cells,
-                mut tail_cells,
-                ..
-            } = split;
-            *cell = head_cells.remove(0);
-            tail_cells.remove(0)
-        } else {
-            let blank = blank_merge_fragment(cell);
-            std::mem::replace(cell, blank)
-        };
+        let tail = split_merged_cell(cell, limit, line_height, full_page_height, true);
         row_spans[row_index][cell_index] = row - row_index + usize::from(splits);
         tails.push((tail_index, tail));
     }
@@ -18004,6 +17996,33 @@ fn flow_merged_cells(
         height: if splits { height } else { row_heights[row] },
         cells: tails,
     })
+}
+
+/// Leaves in `cell` what fits in `limit` and returns the rest, which is all
+/// of the content when nothing fits and none when everything does.
+fn split_merged_cell(
+    cell: &mut PreparedCell,
+    limit: f64,
+    line_height: f64,
+    full_page_height: f64,
+    keep_after_spacing: bool,
+) -> PreparedCell {
+    if cell.height + cell.bottom_border_extent() <= limit + ROW_SPLIT_EPSILON {
+        return blank_merge_fragment(cell);
+    }
+    if let Some(mut split) = split_prepared_row_for_available_height(
+        std::slice::from_ref(cell),
+        limit,
+        line_height,
+        full_page_height,
+        false,
+        keep_after_spacing,
+    ) {
+        *cell = split.head_cells.remove(0);
+        return split.tail_cells.remove(0);
+    }
+    let blank = blank_merge_fragment(cell);
+    std::mem::replace(cell, blank)
 }
 
 /// Breaks a row below its content: the next page holds only merged text.
@@ -19850,55 +19869,48 @@ fn split_nested_table_for_available_height(
     let body_page_height =
         (full_page_content_height - layout.margin_top - layout.margin_bottom).max(0.0);
     let mut consumed = layout.margin_top;
-    let mut head_rows = Vec::new();
-    let mut tail_rows = Vec::new();
-    for (index, row) in layout.rows.iter().enumerate() {
-        if consumed + row.height <= available_height + ROW_SPLIT_EPSILON {
-            consumed += row.height;
-            head_rows.push(row.clone());
-            continue;
+    let mut whole_rows = 0;
+    while let Some(row) = layout.rows.get(whole_rows) {
+        if consumed + row.height > available_height + ROW_SPLIT_EPSILON {
+            break;
         }
-        let source = layout.table.rows.get(row.source_index)?;
-        let can_split =
-            !cant_split_blocks_row_split(source.cant_split, row.height, body_page_height)
-                && !row_height_blocks_content_split(
-                    source,
-                    &row.cells,
-                    available_height - consumed,
-                    body_page_height,
-                );
-        if can_split {
-            if let Some(split) = split_prepared_row_for_available_height(
-                &row.cells,
-                available_height - consumed,
-                layout.line_height,
-                body_page_height,
-                false,
-                keep_after_spacing,
-            ) {
-                head_rows.push(NestedRowLayout {
-                    cells: split.head_cells,
-                    height: split.head_height,
-                    ..row.clone()
-                });
-                let tail_cells = split.tail_cells;
-                tail_rows.push(NestedRowLayout {
-                    height: continued_row_height(
-                        split.tail_height,
-                        source,
-                        &tail_cells,
-                        body_page_height,
-                    ),
-                    cells: tail_cells,
-                    ..row.clone()
-                });
-                tail_rows.extend_from_slice(&layout.rows[index + 1..]);
-                break;
-            }
-        }
-        tail_rows.extend_from_slice(&layout.rows[index..]);
-        break;
+        consumed += row.height;
+        whole_rows += 1;
     }
+    let broken = layout.rows.get(whole_rows)?;
+    let mut head_rows = layout.rows[..whole_rows].to_vec();
+    let from_break: Vec<&[PreparedCell]> = layout.rows[whole_rows..]
+        .iter()
+        .map(|row| row.cells.as_slice())
+        .collect();
+    // Merged cells starting here whose text a later row already has room for.
+    let flowing: Vec<usize> = compute_vertical_merge_row_spans(&from_break)[0]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &span)| span > 1 && layout.rows[whole_rows + span - 1].merge_growth > 0.0)
+        .map(|(cell, _)| cell)
+        .collect();
+    let split = split_nested_row(
+        layout,
+        broken,
+        &flowing,
+        available_height - consumed,
+        body_page_height,
+        keep_after_spacing,
+    );
+    let splits = split.is_some();
+    let mut tail_rows = Vec::with_capacity(layout.rows.len() - whole_rows);
+    if let Some((head, tail)) = split {
+        head_rows.push(head);
+        tail_rows.push(tail);
+    } else {
+        tail_rows.push(NestedRowLayout {
+            height: broken.height - broken.merge_growth,
+            merge_growth: 0.0,
+            ..broken.clone()
+        });
+    }
+    tail_rows.extend_from_slice(&layout.rows[whole_rows + 1..]);
     // Do not strand the original headers without any body content.
     let has_body = head_rows.iter().any(|row| {
         layout
@@ -19907,46 +19919,54 @@ fn split_nested_table_for_available_height(
             .get(row.source_index)
             .is_some_and(|source| !source.is_header)
     });
-    if head_rows.is_empty() || tail_rows.is_empty() || !has_body {
+    if !has_body {
         return None;
     }
     // A vertical merge crossing this boundary needs an owner on the
     // continuation page, including text that falls below the first fragment.
-    if let Some(first_tail) = tail_rows.first_mut() {
-        for cell in &mut first_tail.cells {
-            if cell.skip_render && cell.vertical_merge.as_deref() == Some("continue") {
-                let mut placed_height = 0.0;
-                let owner = head_rows.iter_mut().rev().find_map(|row| {
-                    placed_height += row.height;
-                    if row.source_index >= first_tail.source_index {
-                        return None;
-                    }
-                    row.cells.iter_mut().find(|candidate| {
-                        candidate.column_index == cell.column_index && !candidate.skip_render
-                    })
-                });
-                if let Some(owner) = owner {
-                    let mut continuation = split_nested_exact_merge_owner(
-                        owner,
-                        cell.span,
-                        placed_height,
-                        layout.line_height,
-                        body_page_height,
-                        keep_after_spacing,
-                    )
-                    .unwrap_or_else(|| {
-                        let mut blank = owner.fragment(Vec::new());
-                        blank.height = owner.height;
-                        blank.logical_paragraph_count = 0;
-                        blank.hidden_end_marker_paragraph_count = 0;
-                        blank
-                    });
-                    continuation.vertical_merge = Some("restart".to_string());
-                    *cell = continuation;
-                }
-            }
+    let limit = if splits { available_height } else { consumed };
+    let mut crossing = if splits { flowing } else { Vec::new() };
+    for (cell_index, cell) in tail_rows[0].cells.iter_mut().enumerate() {
+        if !cell.skip_render || cell.vertical_merge.as_deref() != Some("continue") {
+            continue;
+        }
+        let mut owner_top = consumed;
+        let owner = head_rows[..whole_rows].iter_mut().rev().find_map(|row| {
+            owner_top -= row.height;
+            row.cells.iter_mut().find(|candidate| {
+                candidate.column_index == cell.column_index && !candidate.skip_render
+            })
+        });
+        let Some(owner) = owner else {
+            continue;
+        };
+        let owns_text =
+            owner.span == cell.span && owner.vertical_merge.as_deref() == Some("restart");
+        *cell = if owns_text {
+            crossing.push(cell_index);
+            split_merged_cell(
+                owner,
+                limit - owner_top,
+                layout.line_height,
+                body_page_height,
+                keep_after_spacing,
+            )
+        } else {
+            blank_merge_fragment(owner)
+        };
+        cell.vertical_merge = Some("restart".to_string());
+        if splits {
+            let owner_bottom = owner_top + owner.height + owner.bottom_border_extent();
+            let head = &mut head_rows[whole_rows];
+            head.height = head.height.max(owner_bottom - consumed);
+        } else {
+            // The whole row moves below its opening rule, this cell with it.
+            cell.padding.top -= cell.page_top_inset;
+            cell.height -= cell.page_top_inset;
+            cell.page_top_inset = 0.0;
         }
     }
+    grow_continued_merge_rows(&mut tail_rows, &crossing);
     // The continued grid opens with its rule, as it does under the body's own
     // page break. The row above holds that rule where the rows stay together.
     let opening_rule = if jade_docx_layout::line_metrics::word_layout_platform()
@@ -19967,43 +19987,113 @@ fn split_nested_table_for_available_height(
     ))
 }
 
-/// Keep top-aligned horizontal paragraphs in the rows where they fit. Only an
-/// exact row can be shorter than its merged cell in the Windows layout.
-fn split_nested_exact_merge_owner(
-    owner: &mut PreparedCell,
-    span: usize,
-    placed_height: f64,
-    line_height: f64,
-    body_page_height: f64,
+/// Breaks a nested row at `available`, or `None` if it moves on whole.
+fn split_nested_row(
+    layout: &NestedTableLayout,
+    row: &NestedRowLayout,
+    flowing: &[usize],
+    available: f64,
+    full_page_height: f64,
     keep_after_spacing: bool,
-) -> Option<PreparedCell> {
-    if owner.vertical_merge.as_deref() != Some("restart")
-        || owner.span != span
-        || !(owner.row_height_is_exact
-            || jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
-        || owner.vertical_align_share != 0.0
-        || !cell_ink_projection_is_horizontal(owner.text_direction)
-        || owner.blocks.iter().any(|block| {
-            !matches!(
-                block.kind,
-                CellBlockKind::Paragraph(_) | CellBlockKind::Spacing
-            )
-        })
-    {
-        return None;
+) -> Option<(NestedRowLayout, NestedRowLayout)> {
+    let source = layout.table.rows.get(row.source_index)?;
+    let own_height = row.height - row.merge_growth;
+    let (head_cells, head_height, tail_cells) =
+        if row.merge_growth > 0.0 && own_height <= available + ROW_SPLIT_EPSILON {
+            // Only merged text is too tall: the row breaks below its own cells.
+            let mut head_cells = row.cells.clone();
+            let tail_cells: Vec<PreparedCell> = head_cells
+                .iter_mut()
+                .map(|cell| {
+                    cell.closes_table = false;
+                    if cell.skip_render {
+                        cell.clone()
+                    } else {
+                        split_merged_cell(
+                            cell,
+                            available,
+                            layout.line_height,
+                            full_page_height,
+                            keep_after_spacing,
+                        )
+                    }
+                })
+                .collect();
+            (head_cells, own_height, tail_cells)
+        } else {
+            if cant_split_blocks_row_split(source.cant_split, own_height, full_page_height)
+                || row_height_blocks_content_split(source, &row.cells, available, full_page_height)
+            {
+                return None;
+            }
+            let split = split_prepared_row_for_available_height(
+                &row.cells,
+                available,
+                layout.line_height,
+                full_page_height,
+                false,
+                keep_after_spacing,
+            )?;
+            (split.head_cells, split.head_height, split.tail_cells)
+        };
+    let tail_height = tail_cells
+        .iter()
+        .enumerate()
+        .filter(|(index, cell)| !cell.skip_render && !flowing.contains(index))
+        .map(|(_, cell)| cell.height + cell.bottom_border_extent())
+        .fold(MIN_ROW_HEIGHT_PX, f64::max);
+    let fragment = |cells, height| NestedRowLayout {
+        source_index: row.source_index,
+        cells,
+        height,
+        merge_growth: 0.0,
+        hidden: row.hidden,
+    };
+    let tail_height = continued_row_height(tail_height, source, &tail_cells, full_page_height);
+    Some((
+        fragment(head_cells, head_height),
+        fragment(tail_cells, tail_height),
+    ))
+}
+
+/// Gives the rows of a continued nested table room for the merged cells
+/// `crossing` of its first row: what the rows do not hold goes to the last
+/// one each cell spans, as in the unbroken table.
+fn grow_continued_merge_rows(rows: &mut [NestedRowLayout], crossing: &[usize]) {
+    if crossing.is_empty() {
+        return;
     }
-    let mut split = split_prepared_row_for_available_height(
-        std::slice::from_ref(owner),
-        placed_height,
-        line_height,
-        body_page_height,
-        false,
-        keep_after_spacing,
-    )?;
-    let continuation = split.tail_cells.pop()?;
-    *owner = split.head_cells.pop()?;
-    Some(continuation)
+    let cells: Vec<&[PreparedCell]> = rows.iter().map(|row| row.cells.as_slice()).collect();
+    let spans = compute_vertical_merge_row_spans(&cells);
+    let mut heights: Vec<f64> = rows.iter().map(|row| row.height).collect();
+    let mut ends: Vec<usize> = crossing.iter().map(|&cell| spans[0][cell] - 1).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    for end in ends {
+        let own_height = heights[end] - rows[end].merge_growth;
+        heights[end] = own_height;
+        for row in 0..=end {
+            for (index, cell) in rows[row].cells.iter().enumerate() {
+                let span = spans[row][index];
+                let merged = span > 1 || (row == 0 && crossing.contains(&index));
+                if merged && row + span == end + 1 {
+                    grow_rows_for_vertical_merges_to(
+                        &mut heights,
+                        row,
+                        span,
+                        cell.height + cell.bottom_border_extent(),
+                    );
+                }
+            }
+        }
+        rows[end].height = heights[end];
+        // A merge that ends in the first row is one of its own cells now.
+        rows[end].merge_growth = if end == 0 {
+            0.0
+        } else {
+            heights[end] - own_height
+        };
+    }
 }
 
 fn compute_split_cell_height(cell: &PreparedCell, line_height: f64) -> f64 {
@@ -24420,6 +24510,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
             source_index: rows.len(),
             cells: prepared,
             height: row_height,
+            merge_growth: 0.0,
             hidden,
         });
         total_height += row_height;
@@ -24449,8 +24540,12 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
                     );
                 }
             }
+            for (row, height) in rows.iter_mut().zip(&heights) {
+                row.merge_growth = -height;
+            }
             grow_rows_for_vertical_merges(&mut heights, &owners);
             for (row, height) in rows.iter_mut().zip(heights) {
+                row.merge_growth += height;
                 total_height += height - row.height;
                 row.height = height;
             }
@@ -39045,12 +39140,14 @@ mod tests {
             source_index: 0,
             height: 88.0,
             cells: vec![owner],
+            merge_growth: 0.0,
             hidden: false,
         });
         nested.rows.push(NestedRowLayout {
             source_index: 1,
             height: 16.0,
             cells: vec![make_prepared_cell(0, 2, Some("continue"), true)],
+            merge_growth: 0.0,
             hidden: false,
         });
         nested.table.rows = vec![TableRow::default(); 2];
@@ -39090,6 +39187,7 @@ mod tests {
                 source_index,
                 height: 16.0,
                 cells,
+                merge_growth: 0.0,
                 hidden: false,
             });
         }
@@ -39133,6 +39231,7 @@ mod tests {
             source_index: 0,
             height: 88.0,
             cells: vec![cell],
+            merge_growth: 0.0,
             hidden: false,
         });
         nested.table.rows.push(TableRow {
@@ -39172,6 +39271,7 @@ mod tests {
                     source_index,
                     height: cell.height,
                     cells: vec![cell],
+                    merge_growth: 0.0,
                     hidden: false,
                 });
                 nested.table.rows.push(TableRow {
@@ -39235,6 +39335,7 @@ mod tests {
                 source_index: index,
                 cells: vec![cell],
                 height: 16.0,
+                merge_growth: 0.0,
                 hidden: false,
             });
             nested.table.rows.push(TableRow {
@@ -39308,6 +39409,7 @@ mod tests {
             source_index: 0,
             cells: vec![inner_cell],
             height: 16.0,
+            merge_growth: 0.0,
             hidden: false,
         });
         let mut left = make_prepared_cell(0, 1, None, false);
@@ -39357,6 +39459,7 @@ mod tests {
                 source_index,
                 cells: vec![cell],
                 height: 16.0,
+                merge_growth: 0.0,
                 hidden: false,
             });
             layout.table.rows.push(TableRow::default());
