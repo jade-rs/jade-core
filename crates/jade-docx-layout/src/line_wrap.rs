@@ -965,9 +965,10 @@ fn single_char(text: &str) -> Option<char> {
 /// 禁則文字集合とは別の規則である。たとえば日本語ではASCIIの`)`を行頭に
 /// 置けない場合でも、`)`が行末からはみ出せるとは限らない。そのため、禁則文字の
 /// カスタマイズ結果をこのテーブルへ合成してはならない。
-const WORD_OVERFLOW_PUNCT_JAPANESE: &str = ",.’”、。」』〗），．］｝｡､";
-/// Word for Mac 16.118 also hangs `】`, but not `〉`.
-const MAC_OVERFLOW_PUNCT_JAPANESE: &str = ",.’”、。」』】〗），．］｝｡､";
+const WORD_OVERFLOW_PUNCT_JAPANESE: &str = ",.’”、。」』】〗），．］｝｡､";
+/// In older Windows layouts with alternate kinsoku the closing
+/// brackets use only their trailing blank, even with Word 6 wrapping.
+const ALT_OVERFLOW_PUNCT_JAPANESE: &str = ",.’”、。〗，．｡､";
 /// 簡体字中国語の`w:overflowPunct`固定テーブル。
 const WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED: &str =
     "!%),.:;>?]}¢°·ˇ’”‰′″℃∶、。〃〉》」』〗〕〞﹚﹜﹞！＂％＇），．：；？］｝￠";
@@ -1669,13 +1670,16 @@ impl ParagraphStyle {
             && matches!(self.alignment.trim(), "both" | "justify" | "distribute")
     }
 
-    /// With the older alternative kinsoku table Word takes the final
-    /// bracket's blank before sharing any deficit among inner marks.
-    /// Commas and full stops keep their normal hanging behavior.
+    /// Windows Word takes the trailing blank first when a mark cannot
+    /// hang whole. In older alternative kinsoku this also covers the
+    /// brackets that normally hang, leaving commas and stops unchanged.
     pub fn takes_bracket_blank_first(&self, mark: &str) -> bool {
-        self.east_asian_rules.alternative_kinsoku
-            && is_before_word_2013_layout(self)
-            && !is_hanging_comma_or_full_stop(mark)
+        punctuation_blank_after(mark)
+            && (self.east_asian_rules.overflow_punctuation == Some(false)
+                || matches!(mark, "〕" | "〉" | "》")
+                || self.east_asian_rules.alternative_kinsoku
+                    && is_before_word_2013_layout(self)
+                    && !is_hanging_comma_or_full_stop(mark))
     }
 
     /// Whether a line ending with `break_kind` may hang its final punctuation:
@@ -12676,9 +12680,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             .or(hangs_windows_marks.then_some(WORD_OVERFLOW_PUNCT_JAPANESE))
             .map(|set| {
                 if set == WORD_OVERFLOW_PUNCT_JAPANESE
-                    && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                    && paragraph_style.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Windows
+                    && paragraph_style.east_asian_rules.alternative_kinsoku
+                    && is_before_word_2013_layout(paragraph_style)
                 {
-                    MAC_OVERFLOW_PUNCT_JAPANESE
+                    ALT_OVERFLOW_PUNCT_JAPANESE
                 } else {
                     set
                 }
@@ -12739,7 +12746,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         && !next_grapheme.is_some_and(|next| {
                             next.starts_with(|ch: char| matches!(ch, '0'..='9' | '０'..='９'))
                         }))
-                    .then_some(MAC_OVERFLOW_PUNCT_JAPANESE)
+                    .then_some(WORD_OVERFLOW_PUNCT_JAPANESE)
                 });
 
             if grapheme == "\r" {
@@ -15546,7 +15553,7 @@ pub(crate) fn punctuation_blank_after(text: &str) -> bool {
 }
 
 fn mac_mark_hangs(text: &str) -> bool {
-    single_char(text).is_some_and(|mark| char_set_contains(MAC_OVERFLOW_PUNCT_JAPANESE, mark))
+    single_char(text).is_some_and(|mark| char_set_contains(WORD_OVERFLOW_PUNCT_JAPANESE, mark))
 }
 
 fn is_compressible_mark(text: &str) -> bool {
@@ -16908,12 +16915,9 @@ fn windows_squeeze_admits(
     };
     // In the alternative kinsoku table an end bracket may give up
     // only its trailing blank. Word 6 wrapping reserves that blank too.
-    let alt_bracket = candidate.hangs
-        && budget.whole_hang > 0.0
-        && style.takes_bracket_blank_first(candidate.text);
-    let reserve = if alt_bracket {
+    let reserve = if budget.final_blank > 0.0 && style.takes_bracket_blank_first(candidate.text) {
         budget.whole_hang
-            + if style.east_asian_rules.wraps_like_word_6 {
+            + if style.east_asian_rules.wraps_like_word_6 && is_before_word_2013_layout(style) {
                 budget.final_blank
             } else {
                 0.0
@@ -17162,7 +17166,7 @@ fn compress_windows_punctuation_on_completed_line(
         .clusters
         .iter()
         .rposition(|cluster| !cluster.is_whitespace);
-    let bracket_first = budget.whole_hang > 0.0
+    let bracket_first = budget.final_blank > 0.0
         && last.is_some_and(|i| style.takes_bracket_blank_first(&line.clusters[i].text));
     let (terminal, inner) = if budget.final_blank > 0.0
         && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX
@@ -40040,7 +40044,7 @@ mod tests {
     fn char_set_contains_matches_str_contains_for_every_overflow_table() {
         for set in [
             WORD_OVERFLOW_PUNCT_JAPANESE,
-            MAC_OVERFLOW_PUNCT_JAPANESE,
+            ALT_OVERFLOW_PUNCT_JAPANESE,
             WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED,
             WORD_OVERFLOW_PUNCT_CHINESE_TRADITIONAL,
             WORD_OVERFLOW_PUNCT_KOREAN,

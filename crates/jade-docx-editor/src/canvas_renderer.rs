@@ -40565,12 +40565,9 @@ where
                     let compress = jade_docx_layout::line_wrap::compresses_punctuation(spacing);
                     // Full-cell hanging uses the explicit East Asian spacing mode.
                     // A Western comma still takes the justified space-fitting path.
+                    let last_mark = wrapped_line.clusters.iter().rfind(|c| !c.is_whitespace);
                     let bracket_first = compress
-                        && paragraph_style.east_asian_rules.alternative_kinsoku
-                        && wrapped_line
-                            .clusters
-                            .iter()
-                            .rfind(|c| !c.is_whitespace)
+                        && last_mark
                             .is_some_and(|c| paragraph_style.takes_bracket_blank_first(&c.text));
                     let alignment = if wrapped_line.tab_stops.is_empty()
                         && (break_kind == LineBreakKind::ParagraphEnd
@@ -40581,23 +40578,20 @@ where
                             paragraph_style.alignment.as_str(),
                             "both" | "justify" | "left" | "start"
                         )
-                        && paragraph_style.allows_hanging_punctuation_at(break_kind)
-                        && wrapped_line
-                            .clusters
-                            .iter()
-                            .rfind(|c| !c.is_whitespace)
-                            .is_some_and(|c| {
-                                c.can_hang_line_end
-                                    && (compress
-                                        || (spacing == Some("doNotCompress")
-                                            && matches!(
-                                                c.text.chars().next(),
-                                                Some(
-                                                    '\u{3001}'..='\u{303f}'
-                                                    | '\u{ff01}'..='\u{ff60}',
-                                                )
-                                            )))
-                            }) {
+                        && (bracket_first
+                            || paragraph_style.allows_hanging_punctuation_at(break_kind)
+                                && last_mark.is_some_and(|c| {
+                                    c.can_hang_line_end
+                                        && (compress
+                                            || (spacing == Some("doNotCompress")
+                                                && matches!(
+                                                    c.text.chars().next(),
+                                                    Some(
+                                                        '\u{3001}'..='\u{303f}'
+                                                        | '\u{ff01}'..='\u{ff60}',
+                                                    )
+                                                )))
+                                })) {
                         PrintAlignment::TerminalStop {
                             compress,
                             bracket_first,
